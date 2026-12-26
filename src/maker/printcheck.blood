@@ -107,13 +107,83 @@ pub fn pc_overhang_area(s: Solid, max_overhang_deg: f64) -> f64 {
     pc_class_area(s, max_overhang_deg, s.bbox().lo.z, 1u8)
 }
 
+/// A flat underside this wide or less, held on two opposite sides, prints as a bridge without support.
+pub const PC_BRIDGE: f64 = 8.0
+
+/// A flat underside that sticks out this far or less from a wall prints without support.
+pub const PC_LEDGE: f64 = 2.0
+
 /// Per triangle: 0 fine, 1 overhang needing support, 2 on the bed.
 pub fn pc_overhang_map(s: Solid, max_overhang_deg: f64) -> Vec<u8> {
+    pc_overhang_map_at(s, max_overhang_deg, s.bbox().lo.z)
+}
+
+/// Like `pc_overhang_map`, with the bed at `bed_z`. Short bridges do not count as overhang.
+pub fn pc_overhang_map_at(s: Solid, max_overhang_deg: f64, bed_z: f64) -> Vec<u8> {
     let c = deg(max_overhang_deg).sin()
-    let z = s.bbox().lo.z
-    let out: Vec<u8> = Vec.with_capacity<u8>(s.ntri())
-    for t in 0..s.ntri() { out.push(pc_class(s, t, c, z)) }
+    let n = s.ntri()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    // Flat undersides, as sort keys: height in microns above the lowest point, then the triangle.
+    let flat: Vec<u64> = []
+    let low = s.bbox().lo.z
+    for t in 0..n {
+        let k = pc_class(s, t, c, bed_z)
+        out.push(k)
+        if k == 1u8 && s.tri_normal(t).z < 0.0 - 0.95 {
+            let h = maxf(0.0, (s.tri_center(t).z - low) * 1000.0).round().to_u64()
+            flat.push(h * 4194304 + t)
+        }
+    }
+    if flat.len() == 0 || flat.len() > 2000 || n > 60000 || n >= 4194304 { return out }
+    flat.sort()
+    let near: Vec<u64> = []
+    let near_h: u64 = NONE
+    let dirs: Vec<V3> = [v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.7071067811865476, 0.7071067811865476, 0.0), v3(0.7071067811865476, 0.0 - 0.7071067811865476, 0.0)]
+    for i in 0..flat.len() {
+        let t = flat[i] % 4194304
+        let h = flat[i] / 4194304
+        // Look just under the face. Only triangles that cross that height can be hit.
+        let ro = s.tri_center(t).add(v3(0.0, 0.0, 0.0 - 0.05))
+        if h != near_h {
+            near_h = h
+            near.clear()
+            for u in 0..n {
+                let z0 = s.pos[s.tri[u * 3]].z
+                let z1 = s.pos[s.tri[u * 3 + 1]].z
+                let z2 = s.pos[s.tri[u * 3 + 2]].z
+                if minf(z0, minf(z1, z2)) <= ro.z + 0.001 && maxf(z0, maxf(z1, z2)) >= ro.z - 0.001 { near.push(u) }
+            }
+        }
+        for d in 0..dirs.len() {
+            let a = pc_reach(s, near, ro, dirs[d])
+            let b = pc_reach(s, near, ro, dirs[d].neg())
+            if a + b <= PC_BRIDGE || a <= PC_LEDGE || b <= PC_LEDGE {
+                out[t] = 0u8
+                break
+            }
+        }
+    }
     out
+}
+
+/// Distance from `ro` along `rd` to the nearest of the triangles `some`; a large number when none is hit.
+priv fn pc_reach(s: Solid, some: [u64], ro: V3, rd: V3) -> f64 {
+    let best: f64 = 1000000000.0
+    for i in 0..some.len() {
+        if pc_ray_tri(s, some[i], ro, rd) is .Some(d) {
+            if d < best { best = d }
+        }
+    }
+    best
+}
+
+/// Total area of the triangles of class `want` in a map from `pc_overhang_map_at`.
+priv fn pc_map_area(s: Solid, map: [u8], want: u8) -> f64 {
+    let a = 0.0
+    for t in 0..s.ntri() {
+        if map[t] == want { a = a + s.tri_area(t) }
+    }
+    a
 }
 
 /// Moller-Trumbore. Edges are inclusive so a ray through a shared edge is not lost.
@@ -149,7 +219,41 @@ pub fn pc_raycast(s: Solid, ro: V3, rd: V3) -> Option<(f64, u64)> {
     if tri == NONE { .None } else { .Some((best, tri)) }
 }
 
+/// Thickness of the first piece of material that the ray enters within 0.6 mm; -1.0 when there is none.
+priv fn pc_slab(s: Solid, ro: V3, rd: V3) -> f64 {
+    let enter: f64 = 0.0 - 1.0
+    for u in 0..s.ntri() {
+        if pc_ray_tri(s, u, ro, rd) is .Some(d) {
+            if s.tri_normal(u).dot(rd) < 0.0 && d < 0.6 && (enter < 0.0 || d < enter) { enter = d }
+        }
+    }
+    if enter < 0.0 { return 0.0 - 1.0 }
+    let leave: f64 = 0.0 - 1.0
+    for u in 0..s.ntri() {
+        if pc_ray_tri(s, u, ro, rd) is .Some(d) {
+            if s.tri_normal(u).dot(rd) > 0.0 && d > enter && (leave < 0.0 || d < leave) { leave = d }
+        }
+    }
+    if leave < 0.0 { 0.0 - 1.0 } else { leave - enter }
+}
+
+/// A wall, not a rim or a lip: the same thickness is there 0.75 mm away in at least three of four directions.
+priv fn pc_is_wall(s: Solid, p: V3, nt: V3, d: f64) -> bool {
+    let n = nt.norm()
+    let u = n.any_perp()
+    let v = n.cross(u)
+    let limit = maxf(d * 1.5, d + 0.2)
+    let ok: u64 = 0
+    for k in 0..4u64 {
+        let off = if k == 0 { u.scale(0.75) } else if k == 1 { u.scale(0.0 - 0.75) } else if k == 2 { v.scale(0.75) } else { v.scale(0.0 - 0.75) }
+        let t = pc_slab(s, p.add(off).madd(n, 0.2), n.neg())
+        if t > 0.0 && t < limit { ok += 1 }
+    }
+    ok >= 3
+}
+
 /// Thinnest wall found by casting inward from up to `samples` triangles. 0.0 when not measured.
+/// A thin rim or lip edge does not count; see `pc_is_wall`.
 pub fn pc_min_wall(s: Solid, samples: u64) -> f64 {
     let n = s.ntri()
     if n > 200000 { return 0.0 }
@@ -165,8 +269,11 @@ pub fn pc_min_wall(s: Solid, samples: u64) -> f64 {
         for u in 0..n {
             if u == t { continue }
             if pc_ray_tri(s, u, ro, rd) is .Some(d) {
-                // Only faces where the ray leaves the material bound a wall.
-                if s.tri_normal(u).dot(rd) > 0.0 && (best == 0.0 || d + start < best) { best = d + start }
+                // Only faces where the ray leaves the material bound a wall, and only when they
+                // roughly face the start: the tip of a wedge or a chamfer is not a thin wall.
+                if s.tri_normal(u).norm().dot(rd) > 0.8 && (best == 0.0 || d + start < best) {
+                    if pc_is_wall(s, s.tri_center(t), nt, d + start) { best = d + start }
+                }
             }
         }
     }
@@ -268,7 +375,8 @@ pub fn pc_check(parts: [Solid], printer: PrinterProfile, mat: MaterialProfile) -
         volume = volume + parts[i].volume()
         area = area + parts[i].area()
         tris += parts[i].ntri()
-        let why = parts[i].problem()
+        // The looser test: a part that touches itself along an edge still slices.
+        let why = parts[i].closed_problem()
         if why != "" {
             watertight = false
             pc_issue(mut issues, 2u8, "open", "Part ${i + 1} is not watertight: $why")
@@ -283,7 +391,7 @@ pub fn pc_check(parts: [Solid], printer: PrinterProfile, mat: MaterialProfile) -
     let contact = 0.0
     let wall: f64 = 0.0
     for i in 0..parts.len() {
-        overhang = overhang + pc_class_area(parts[i], mat.max_overhang, bed_z, 1u8)
+        overhang = overhang + pc_map_area(parts[i], pc_overhang_map_at(parts[i], mat.max_overhang, bed_z), 1u8)
         contact = contact + pc_class_area(parts[i], mat.max_overhang, low, 2u8)
         let w = pc_min_wall(parts[i], 400)
         if w > 0.0 && (wall == 0.0 || w < wall) { wall = w }
@@ -523,4 +631,44 @@ test "print summary format" {
     let parts: Vec<Solid> = []
     parts.push(pc_test_box(v3(0.0, 0.0, 0.0), v3(42.0, 42.0, 21.0)))
     assert pc_summary(pc_test_report(parts), "PLA") == "42 x 42 x 21 mm | 37 cm3 | 45.9 g PLA | 105 layers | fits bed"
+}
+
+test "print check: a stock Gridfinity bin needs no support and has no thin wall" {
+    let bin = gf_bin(GfBin { nx: 2, ny: 2, ..gf_bin_default() })
+    let r = pc_check([bin], pc_printers()[0].p, pc_materials()[0].m)
+    assert pc_test_has(r, "overhang", 0u8)
+    assert r.min_wall > 0.75
+    let msg = ""
+    for i in 0..r.issues.len() { if r.issues[i].level > 0 { msg.push(r.issues[i].msg) } }
+    assert msg == ""
+}
+
+test "print check: a short bridge is fine, a long one and a ledge are not" {
+    // Two posts 6 mm apart with a slab on top: a bridge.
+    let a = prim_box(v3(0.0, 0.0, 0.0), v3(5.0, 20.0, 10.0))
+    let b = prim_box(v3(11.0, 0.0, 0.0), v3(16.0, 20.0, 10.0))
+    let top = prim_box(v3(0.0, 0.0, 10.0), v3(16.0, 20.0, 13.0))
+    let short = csg_union(csg_union(a, b)?, top)?
+    assert pc_test_near(pc_map_area(short, pc_overhang_map_at(short, 45.0, 0.0), 1u8), 0.0)
+    // 30 mm apart: support needed under the whole span.
+    let c = prim_box(v3(35.0, 0.0, 0.0), v3(40.0, 20.0, 10.0))
+    let top2 = prim_box(v3(0.0, 0.0, 10.0), v3(40.0, 20.0, 13.0))
+    let long = csg_union(csg_union(a, c)?, top2)?
+    assert pc_test_near(pc_map_area(long, pc_overhang_map_at(long, 45.0, 0.0), 1u8), 600.0)
+    // A 10 mm ledge held on one side only needs support; a 1.5 mm one does not.
+    let ledge = csg_union(a, prim_box(v3(0.0, 0.0, 10.0), v3(15.0, 20.0, 13.0)))?
+    assert pc_test_near(pc_map_area(ledge, pc_overhang_map_at(ledge, 45.0, 0.0), 1u8), 200.0)
+    let small = csg_union(a, prim_box(v3(0.0, 0.0, 10.0), v3(6.5, 20.0, 13.0)))?
+    assert pc_test_near(pc_map_area(small, pc_overhang_map_at(small, 45.0, 0.0), 1u8), 0.0)
+}
+
+test "print check: a thin fin counts as a thin wall, a thin rim does not" {
+    let block = prim_box(v3(0.0, 0.0, 0.0), v3(30.0, 30.0, 10.0))
+    let fin = prim_box(v3(10.0, 14.75, 10.0), v3(20.0, 15.25, 18.0))
+    let with_fin = csg_union(block, fin)?
+    assert pc_test_near(pc_min_wall(with_fin, 400), 0.5)
+    // A raised rim only 0.4 mm tall and 0.5 mm wide.
+    let rim = prim_box(v3(10.0, 14.75, 10.0), v3(20.0, 15.25, 10.4))
+    let with_rim = csg_union(block, rim)?
+    assert pc_min_wall(with_rim, 400) > 5.0
 }
