@@ -79,6 +79,22 @@ blood check           # at the end
   `'('` is a `u8` literal; `s.byte(i)` reads one byte; `s[a..b]` slices (traps inside a UTF-8 character).
 - `x is .Some((d, t))` destructures a tuple inside an `Option`.
 
+- `region` is a keyword: do not use it as a name.
+- Tuples: read with `.0` / `.1`; `Option<(u64, u64)>` works; avoid tuples of non-`Copy` values (use a struct).
+- Errors convert with `f() catch { MyErr { msg } => fail Other { msg } }`; `catch { _ => value }` catches anything.
+  A `catch` must also cover failures raised by a `?` inside the caught expression.
+- A literal cannot be a method receiver (`(2.0).sqrt()`, `3.0.sqrt()`): bind a typed value or write `2.0f64`.
+  A float list literal in a `for` header has no type: bind it first.
+- A shift amount must have the value's integer type: `16u8 >> col.to_u8()`.
+- `move x` at a call needs `move` on that parameter in the callee. A `move` parameter is not mutable: `let y = move x` first.
+- Move a non-`Copy` value out of a place with `std.mem.replace(mut place, replacement)`.
+- `for p in mut v { p = ... }` assigns whole elements. `f(mut v[i])` works on an indexed element.
+- `SkShape { a, b, ..sk_blank(SK_RECT) }`: a function call works as a struct-update base.
+- `for c in text.chars()` yields `u32` code points. `std.text.from_utf8(bytes)` borrows its argument.
+- A test can write real files inside `provide { std.sys.Host }`; use `provide { std.sys.MemFs }` for fake files.
+  A test cannot `provide { std.sys.Stdio }`. `blood test` caches passing tests.
+- Time: `std.perf.now_ns()`.
+
 ## Kernel map (read the file before you use it)
 
 | File | Gives you |
@@ -90,7 +106,15 @@ blood check           # at the end
 | `src/render/*.blood` | `Camera`, `Canvas` (software rasterizer), `RenderMesh`, `RsTint` |
 | `src/io/*.blood` | `stl_encode/decode`, `obj_encode`, `tmf_encode/decode` (3MF), `png_encode_rgba`, `infer_faces`, `IoError` |
 | `src/doc/expr.blood` | `expr_eval`, `Env`, `expr_fmt`, `expr_eval_params`, `ExprError` |
+| `src/kernel/csg.blood` | `csg_union/subtract/intersect/boolean(a, b, op)`, `CSG_UNION/SUBTRACT/INTERSECT`, `CsgError`; results pass `is_closed()` |
+| `src/kernel/ops.blood` | `ops_curves`, `ops_fillet/chamfer`, `ops_push_pull`, `ops_shell`, `ops_offset`, `ops_hole`, `ops_mirror`, `ops_pattern_linear/circular`, `ops_split`, `ops_face_shape`, `OpsError` |
+| `src/doc/sketch.blood` | `Sketch`, `SkShape`, `sk_rect/circle/polygon/slot/rrect/path`, `sk_profiles`, `sk_snap`, `sk_pick`, `sk_dims`, `sk_set_dim`, `sk_from_drag`, `sk_segments` |
+| `src/doc/doc.blood`, `docops.blood` | `Doc` (steps, replay with cache, undo, project file), `Feature`, `FK_*`, `FOP_*`, `feat_new/slots/flags/title`, `FRef`, `ERef`, `doc_face_ref`, `doc_edge_ref`, `Body`, `DocError` |
+| `src/maker/gridfinity.blood`, `thread.blood`, `fasteners.blood` | `gf_bin`, `gf_baseplate`, `GfBin`; `th_bolt/nut/tap/rod`; `fs_table`, `fs_find`, `FsSize` |
+| `src/render/font.blood` | `Canvas.text2`, `Canvas.label2`, `font_width` |
+| `src/app/session.blood` | the contract between the session and the shell (see `docs/app-spec.md`) |
 | `src/maker/printcheck.blood` | `pc_check`, `PrinterProfile`, `MaterialProfile`, `pc_auto_orient`, `pc_raycast` |
 
+A solid from a primitive passes `s.problem() == ""`; a boolean result passes the looser `s.is_closed()`.
 A valid solid passes `s.problem() == ""`: triangles counter-clockwise seen from outside, every edge shared by
 exactly two triangles, positive volume. Always assert this in tests of anything that makes a solid.

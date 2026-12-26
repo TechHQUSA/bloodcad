@@ -1,6 +1,200 @@
 /// Steps that use the modeling operations (edges, faces, holes, copies).
 namespace bw
 
+priv fn doc_ops_edges(f: Feature, s: Solid) -> Vec<OpsEdge> fails { DocError } {
+    let out: Vec<OpsEdge> = []
+    for i in 0..f.edges.len() {
+        let r = f.edges[i]
+        if r.body != f.body { continue }
+        if doc_find_edge(s, r) is .Some(pair) {
+            out.push(OpsEdge { f: pair.0, g: pair.1, p: r.p })
+        } else {
+            fail DocError { msg: "An edge this step uses is gone" }
+        }
+    }
+    if out.len() == 0 { fail DocError { msg: "Click the edges to change" } }
+    out
+}
+
+priv fn doc_ops_faces(f: Feature, s: Solid, need: bool) -> Vec<u64> fails { DocError } {
+    let out: Vec<u64> = []
+    for i in 0..f.faces.len() {
+        let r = f.faces[i]
+        if r.body != f.body { continue }
+        if doc_find_face(s, r) is .Some(fi) {
+            out.push(fi)
+        } else {
+            fail DocError { msg: "A face this step uses is gone" }
+        }
+    }
+    if need && out.len() == 0 { fail DocError { msg: "Click a face first" } }
+    out
+}
+
 pub fn doc_exec_ops(f: Feature, v: [f64], bodies: [Body], mut step: DocStep) fails { DocError } {
-    fail DocError { msg: "This step is not available yet" }
+    let k = f.kind
+    let ix = doc_body_at(bodies, f.body)?
+    let s = bodies[ix].solid
+    let out = Solid.new()
+    if k == FK_FILLET {
+        let es = doc_ops_edges(f, s)?
+        out = ops_fillet(s, es, v[0], f.id) catch { OpsError { msg } => fail DocError { msg } }
+    } else if k == FK_CHAMFER {
+        let es = doc_ops_edges(f, s)?
+        out = ops_chamfer(s, es, v[0], f.id) catch { OpsError { msg } => fail DocError { msg } }
+    } else if k == FK_SHELL {
+        let open = doc_ops_faces(f, s, false)?
+        out = ops_shell(s, v[0], open, f.id) catch { OpsError { msg } => fail DocError { msg } }
+    } else if k == FK_PUSHPULL {
+        let fs = doc_ops_faces(f, s, true)?
+        out = ops_push_pull(s, fs[0], v[0], f.id) catch { OpsError { msg } => fail DocError { msg } }
+    } else if k == FK_HOLE {
+        let spec = OpsHole { d: v[0], depth: v[1], cbore_d: v[2], cbore_h: v[3], csk_d: v[4], csk_deg: 90.0, teardrop: f.flag_on(0) }
+        out = ops_hole(s, doc_frame(f, bodies), spec, f.id) catch { OpsError { msg } => fail DocError { msg } }
+    } else if k == FK_THREAD_HOLE {
+        let z = doc_size(f)?
+        let fr = doc_frame(f, bodies)
+        // The tap runs along its +z; the hole must go into the material, against the face normal.
+        let down = Frame { o: fr.o, x: fr.x, y: fr.y.neg(), z: fr.z.neg() }
+        let tap = th_tap(z.d, z.pitch, v[0], v[1])
+        tap.transform(down.matrix())
+        tap.retag(f.id)
+        out = doc_csg(s, tap, CSG_SUBTRACT)?
+    } else if k == FK_OFFSET {
+        if absf(v[0]) < 0.000001 { fail DocError { msg: "The amount is zero" } }
+        out = ops_offset(s, v[0]) catch { OpsError { msg } => fail DocError { msg } }
+    } else if k == FK_MIRROR {
+        let fr = doc_frame(f, bodies)
+        let m = ops_mirror(s, fr.o, fr.z)
+        if f.flag_on(0) { out = doc_csg(s, m, CSG_UNION)? } else { out = move m }
+    } else if k == FK_PATTERN {
+        if absf(v[1]) + absf(v[2]) + absf(v[3]) < 0.000001 { fail DocError { msg: "The step between copies is zero" } }
+        out = ops_pattern_linear(s, v3(v[1], v[2], v[3]), v[0].to_u64()) catch { OpsError { msg } => fail DocError { msg } }
+    } else if k == FK_CIRCULAR {
+        let fr = doc_frame(f, bodies)
+        out = ops_pattern_circular(s, fr.o, fr.z, v[0].to_u64(), deg(v[1])) catch { OpsError { msg } => fail DocError { msg } }
+    } else if k == FK_SPLIT {
+        let fr = doc_frame(f, bodies)
+        let n = if f.flag_on(0) { fr.z.neg() } else { fr.z }
+        out = ops_split(s, fr.o.madd(fr.z, v[0]), n, f.id) catch { OpsError { msg } => fail DocError { msg } }
+    } else {
+        fail DocError { msg: "This kind of step is unknown" }
+    }
+    if out.is_empty() { fail DocError { msg: "Nothing is left of the body after this step" } }
+    step.set.push(DocSet { id: f.body, solid: move out })
+}
+
+priv fn doc_test_box(mut doc: Doc) -> u64 {
+    doc.push(feat_new(FK_BOX))
+}
+
+priv fn doc_test_face(doc: Doc, id: u64, local: u64, p: V3) -> FRef {
+    let fs = doc.bodies[0].solid.faces_tagged(id, local)
+    doc_face_ref(doc.bodies[0], fs[0], p)
+}
+
+test "docops round and chamfer box edges by reference" {
+    let doc = Doc.new()
+    let id = doc_test_box(mut doc)
+    // The box is 40 x 30 x 20, centred in X and Y. Edge between +X (1) and +Z (5).
+    let r = feat_new(FK_FILLET)
+    r.body = id
+    r.edges.push(ERef { body: id, fa: id, la: 1, fb: id, lb: 5, p: v3(20.0, 0.0, 20.0) })
+    r.x[0] = "3"
+    let rid = doc.push(move r)
+    assert doc.error_count() == 0
+    let s = doc.bodies[0].solid.clone()
+    assert s.is_closed()
+    assert s.volume() < 24000.0 && s.volume() > 24000.0 - 9.0 * 30.0
+    assert s.faces_tagged(rid, 2).len() == 1
+    let c = feat_new(FK_CHAMFER)
+    c.body = id
+    c.edges.push(ERef { body: id, fa: id, la: 0, fb: id, lb: 5, p: v3(0.0 - 20.0, 0.0, 20.0) })
+    c.x[0] = "2"
+    let _ = doc.push(move c)
+    assert doc.error_count() == 0
+    assert absf(doc.bodies[0].solid.volume() - (s.volume() - 2.0 * 30.0)) < 0.0001
+    // A wider box: both edge steps follow.
+    if doc.index_of(id) is .Some(i) { doc.d.features[i].x[0] = "60" }
+    doc.regen()
+    assert doc.error_count() == 0
+    assert doc.bodies[0].solid.is_closed()
+}
+
+test "docops shell, hole and threaded hole on the top face" {
+    let doc = Doc.new()
+    let id = doc_test_box(mut doc)
+    let sh = feat_new(FK_SHELL)
+    sh.body = id
+    sh.faces.push(doc_test_face(doc, id, 5, v3(0.0, 0.0, 20.0)))
+    let _ = doc.push(move sh)
+    assert doc.error_count() == 0
+    assert absf(doc.bodies[0].solid.volume() - (24000.0 - 36.0 * 26.0 * 18.0)) < 0.0001
+    assert doc.undo()
+    let h = feat_new(FK_HOLE)
+    h.body = id
+    h.frame = Frame { o: v3(5.0, 5.0, 20.0), ..Frame.world() }
+    h.faces.push(doc_test_face(doc, id, 5, v3(5.0, 5.0, 20.0)))
+    h.x[0] = "6"
+    h.x[1] = "8"
+    let _ = doc.push(move h)
+    assert doc.error_count() == 0
+    let n = circle_segments(3.0, CHORD_TOL).to_f64()
+    let disc = 0.5 * n * 9.0 * (TAU / n).sin()
+    assert absf(doc.bodies[0].solid.volume() - (24000.0 - disc * 8.0)) < 0.001
+    // A taller box: the hole stays 8 deep from the new top.
+    if doc.index_of(id) is .Some(i) { doc.d.features[i].x[2] = "30" }
+    doc.regen()
+    assert doc.error_count() == 0
+    assert absf(doc.bodies[0].solid.volume() - (36000.0 - disc * 8.0)) < 0.001
+    let t = feat_new(FK_THREAD_HOLE)
+    t.body = id
+    t.text = "M6"
+    t.frame = Frame { o: v3(0.0 - 10.0, 0.0, 30.0), ..Frame.world() }
+    t.faces.push(doc_test_face(doc, id, 5, v3(0.0 - 10.0, 0.0, 30.0)))
+    let before = doc.bodies[0].solid.volume()
+    let _ = doc.push(move t)
+    assert doc.error_count() == 0
+    assert doc.bodies[0].solid.is_closed()
+    let cut = before - doc.bodies[0].solid.volume()
+    assert cut > 150.0 && cut < 320.0
+}
+
+test "docops push/pull, mirror, patterns, split, grow" {
+    let doc = Doc.new()
+    let id = doc_test_box(mut doc)
+    let p = feat_new(FK_PUSHPULL)
+    p.body = id
+    p.faces.push(doc_test_face(doc, id, 5, v3(0.0, 0.0, 20.0)))
+    p.x[0] = "5"
+    let _ = doc.push(move p)
+    assert doc.error_count() == 0
+    assert absf(doc.bodies[0].solid.volume() - 30000.0) < 0.0001
+    let m = feat_new(FK_MIRROR)
+    m.body = id
+    m.frame = Frame { o: v3(20.0, 0.0, 0.0), x: V3.axis(1), y: V3.axis(2), z: V3.axis(0) }
+    let _ = doc.push(move m)
+    assert doc.error_count() == 0
+    assert absf(doc.bodies[0].solid.volume() - 60000.0) < 0.0001
+    let sp = feat_new(FK_SPLIT)
+    sp.body = id
+    sp.frame = Frame { o: v3(20.0, 0.0, 0.0), x: V3.axis(1), y: V3.axis(2), z: V3.axis(0) }
+    let _ = doc.push(move sp)
+    assert doc.error_count() == 0
+    assert absf(doc.bodies[0].solid.volume() - 30000.0) < 0.0001
+    let row = feat_new(FK_PATTERN)
+    row.body = id
+    row.x[0] = "3"
+    row.x[1] = "0"
+    row.x[2] = "40"
+    let _ = doc.push(move row)
+    assert doc.error_count() == 0
+    assert absf(doc.bodies[0].solid.volume() - 90000.0) < 0.001
+    let g = feat_new(FK_OFFSET)
+    g.body = id
+    g.x[0] = "-0.5"
+    let _ = doc.push(move g)
+    assert doc.error_count() == 0
+    assert doc.bodies[0].solid.volume() < 90000.0
+    assert doc.bodies[0].solid.is_closed()
 }
