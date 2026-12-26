@@ -12,6 +12,8 @@ const RS_SELECT: u32 = 0xFF9A2E
 const RS_OPAQUE: u8 = 0u8
 const RS_GHOST: u8 = 1u8
 const RS_OVER: u8 = 2u8
+/// Like RS_OVER, but the colour is light that is added to the picture.
+const RS_ADD: u8 = 3u8
 
 /// Frame buffers. `rgba` is straight RGBA8, row 0 at the top. `depth` is view depth (larger = farther).
 /// `id` is 0 where empty, else ((body + 1) << 20) | face.
@@ -116,6 +118,8 @@ priv fn rs_first(v: f64, n: u64) -> u64 {
 
 // ---------------- triangles ----------------
 
+const RS_BAYER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]
+
 /// A view-space vertex (right, up, depth) with its shaded colour.
 @derive(Copy)
 priv struct RsVert { x: f64, y: f64, z: f64, r: f64, g: f64, b: f64 }
@@ -216,7 +220,7 @@ priv fn rs_fill(mut cv: Canvas, p0: RsScr, p1: RsScr, p2: RsScr, persp: bool, mo
             if q < qmin { q = qmin }
             if q > qmax { q = qmax }
             let d = cv.depth[i]
-            let pass = if mode == RS_OVER {
+            let pass = if mode == RS_OVER || mode == RS_ADD {
                 if d == RS_EMPTY {
                     true
                 } else {
@@ -229,7 +233,17 @@ priv fn rs_fill(mut cv: Canvas, p0: RsScr, p1: RsScr, p2: RsScr, persp: bool, mo
             } else {
                 q < d
             }
-            if pass {
+            if pass && mode == RS_ADD {
+                // Ordered noise in place of rounding: a faint ramp shows no bands.
+                let n = (RS_BAYER[(x & 3) + (y & 3) * 4].to_f32() + 0.5) / 16.0 - 0.5
+                let k = i * 4
+                let ar = cv.rgba[k].to_f32() + r + dr * t + n
+                let ag = cv.rgba[k + 1].to_f32() + g + dg * t + n
+                let ab = cv.rgba[k + 2].to_f32() + bl + db * t + n
+                cv.rgba[k] = (if ar > 255.0 { 255.0f32 } else if ar > 0.0 { ar } else { 0.0f32 }).to_u8()
+                cv.rgba[k + 1] = (if ag > 255.0 { 255.0f32 } else if ag > 0.0 { ag } else { 0.0f32 }).to_u8()
+                cv.rgba[k + 2] = (if ab > 255.0 { 255.0f32 } else if ab > 0.0 { ab } else { 0.0f32 }).to_u8()
+            } else if pass {
                 let cr = if flat { fr } else { (r + dr * t).to_u8().to_u32() }
                 let cg = if flat { fg } else { (g + dg * t).to_u8().to_u32() }
                 let cb = if flat { fb } else { (bl + db * t).to_u8().to_u32() }
@@ -569,6 +583,41 @@ pub fn Canvas.tri3(mut cv: Canvas, cam: Camera, a: V3, b: V3, c: V3, color: u32,
     let vb = RsVert { x: lb.x, y: lb.y, z: lb.z, r, g, b: bl }
     let vc = RsVert { x: lc.x, y: lc.y, z: lc.z, r, g, b: bl }
     rs_tri(mut cv, v, va, vb, vc, RS_OVER, alpha.to_u32(), 0, 1.0 / v.scale)
+}
+
+/// A soft pool of light on a plane: a disc around `c` spanned by the unit vectors `ux` and `uy`.
+/// `color` is the light added at the centre; it falls to nothing at `radius`. Depth-tested, so
+/// bodies drawn before it stay as they are; it writes no depth and no id.
+pub fn Canvas.glow3(mut cv: Canvas, cam: Camera, c: V3, ux: V3, uy: V3, radius: f64, color: u32) {
+    if cv.w == 0 || cv.h == 0 || !(radius > 0.000001) || !(radius < 1000000000.0) { return }
+    let v = rs_view(cam, cv.w.to_f64(), cv.h.to_f64())
+    let r = rs_chan(color, 16)
+    let g = rs_chan(color, 8)
+    let bl = rs_chan(color, 0)
+    let rings: u64 = 6
+    let segs: u64 = 48
+    for ring in 0..rings {
+        let t0 = ring.to_f64() / rings.to_f64()
+        let t1 = (ring + 1).to_f64() / rings.to_f64()
+        let k0 = (1.0 - t0 * t0) * (1.0 - t0 * t0)
+        let k1 = (1.0 - t1 * t1) * (1.0 - t1 * t1)
+        for s in 0..segs {
+            let a0 = TAU * s.to_f64() / segs.to_f64()
+            let a1 = TAU * (s + 1).to_f64() / segs.to_f64()
+            let d0 = ux.scale(a0.cos()).madd(uy, a0.sin())
+            let d1 = ux.scale(a1.cos()).madd(uy, a1.sin())
+            let p00 = v.local(c.madd(d0, radius * t0))
+            let p01 = v.local(c.madd(d1, radius * t0))
+            let p10 = v.local(c.madd(d0, radius * t1))
+            let p11 = v.local(c.madd(d1, radius * t1))
+            let v00 = RsVert { x: p00.x, y: p00.y, z: p00.z, r: r * k0, g: g * k0, b: bl * k0 }
+            let v01 = RsVert { x: p01.x, y: p01.y, z: p01.z, r: r * k0, g: g * k0, b: bl * k0 }
+            let v10 = RsVert { x: p10.x, y: p10.y, z: p10.z, r: r * k1, g: g * k1, b: bl * k1 }
+            let v11 = RsVert { x: p11.x, y: p11.y, z: p11.z, r: r * k1, g: g * k1, b: bl * k1 }
+            if ring > 0 { rs_tri(mut cv, v, v00, v10, v01, RS_ADD, 255, 0, 1.0 / v.scale) }
+            rs_tri(mut cv, v, v01, v10, v11, RS_ADD, 255, 0, 1.0 / v.scale)
+        }
+    }
 }
 
 // ---------------- lines ----------------
