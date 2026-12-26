@@ -1,0 +1,819 @@
+/// The 2D sketch model: simple closed shapes on a plane (mm), no constraint solver. The 3D side
+/// extrudes `sk_profiles`; the editor uses the picking, snapping, drag and dimension helpers.
+namespace bw
+
+pub const SK_RECT: u8 = 0u8
+pub const SK_CIRCLE: u8 = 1u8
+pub const SK_POLYGON: u8 = 2u8
+pub const SK_SLOT: u8 = 3u8
+pub const SK_RRECT: u8 = 4u8
+pub const SK_PATH: u8 = 5u8
+
+pub const SK_SNAP_NONE: u8 = 0u8
+pub const SK_SNAP_GRID: u8 = 1u8
+/// A corner, end centre or path point.
+pub const SK_SNAP_POINT: u8 = 2u8
+pub const SK_SNAP_CENTER: u8 = 3u8
+/// Midpoint of a straight edge.
+pub const SK_SNAP_MID: u8 = 4u8
+pub const SK_SNAP_ORIGIN: u8 = 5u8
+/// On the X or Y axis.
+pub const SK_SNAP_AXIS: u8 = 6u8
+
+priv const SK_MIN: f64 = 0.000001
+
+/// One shape. Which fields matter depends on `kind`:
+/// rect and rounded rect use the corners `a`, `b` (any order; `r` = corner radius);
+/// circle uses centre `a` and `r`; polygon uses centre `a`, corner radius `r`, `n` sides and the
+/// first corner angle `rot`; slot uses the end centres `a`, `b` and half width `r`; path uses `pts`.
+@derive(std.Json)
+pub struct SkShape { pub id: u64, pub kind: u8, pub a: V2, pub b: V2, pub r: f64, pub n: u64, pub rot: f64, pub pts: Vec<V2> }
+
+/// Shape ids are unique and never reused.
+@derive(std.Json)
+pub struct Sketch { pub shapes: Vec<SkShape>, pub next_id: u64 }
+
+pub fn Sketch.new() -> Sketch { Sketch { shapes: [], next_id: 1 } }
+pub fn Sketch.is_empty(s: Sketch) -> bool { s.shapes.len() == 0 }
+
+/// Adds the shape under a fresh id (`sh.id` is ignored) and returns the id.
+pub fn Sketch.add(mut s: Sketch, move sh: SkShape) -> u64 {
+    let id = s.next_id
+    let v = sh
+    v.id = id
+    s.shapes.push(move v)
+    s.next_id = id + 1
+    id
+}
+
+pub fn Sketch.index_of(s: Sketch, id: u64) -> Option<u64> {
+    for i in 0..s.shapes.len() {
+        if s.shapes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Sketch.remove(mut s: Sketch, id: u64) -> bool {
+    if s.index_of(id) is .Some(i) {
+        let _ = s.shapes.remove(i) ?? sk_blank(SK_PATH)
+        return true
+    }
+    false
+}
+
+// ---- constructors and geometry ----
+
+priv fn sk_blank(kind: u8) -> SkShape {
+    SkShape { id: 0, kind, a: v2(0.0, 0.0), b: v2(0.0, 0.0), r: 0.0, n: 0, rot: 0.0, pts: [] }
+}
+
+pub fn sk_rect(a: V2, b: V2) -> SkShape { SkShape { a, b, ..sk_blank(SK_RECT) } }
+pub fn sk_circle(c: V2, r: f64) -> SkShape { SkShape { a: c, r, ..sk_blank(SK_CIRCLE) } }
+pub fn sk_polygon(c: V2, r: f64, n: u64, rot: f64) -> SkShape { SkShape { a: c, r, n, rot, ..sk_blank(SK_POLYGON) } }
+pub fn sk_slot(a: V2, b: V2, r: f64) -> SkShape { SkShape { a, b, r, ..sk_blank(SK_SLOT) } }
+pub fn sk_rrect(a: V2, b: V2, r: f64) -> SkShape { SkShape { a, b, r, ..sk_blank(SK_RRECT) } }
+pub fn sk_path(pts: [V2]) -> SkShape {
+    let sh = sk_blank(SK_PATH)
+    for p in pts { sh.pts.push(p) }
+    sh
+}
+
+/// The corners `a`, `b` as (lo, hi).
+priv fn sk_lo_hi(sh: SkShape) -> (V2, V2) {
+    (v2(minf(sh.a.x, sh.b.x), minf(sh.a.y, sh.b.y)), v2(maxf(sh.a.x, sh.b.x), maxf(sh.a.y, sh.b.y)))
+}
+
+/// The corner radius of a rounded rectangle as drawn: at most half the short side.
+priv fn sk_rr_radius(sh: SkShape) -> f64 {
+    let (lo, hi) = sk_lo_hi(sh)
+    maxf(0.0, minf(sh.r, minf(hi.x - lo.x, hi.y - lo.y) * 0.5))
+}
+
+/// True when the shape has usable size.
+pub fn sk_valid(sh: SkShape) -> bool {
+    if sh.kind == SK_RECT || sh.kind == SK_RRECT {
+        let (lo, hi) = sk_lo_hi(sh)
+        return hi.x - lo.x > SK_MIN && hi.y - lo.y > SK_MIN
+    }
+    if sh.kind == SK_CIRCLE || sh.kind == SK_SLOT { return sh.r > SK_MIN }
+    if sh.kind == SK_POLYGON { return sh.r > SK_MIN && sh.n >= 3 && sh.n <= 64 }
+    if sh.kind == SK_PATH {
+        return sh.pts.len() >= 3 && sh.pts.len() <= 1000 && absf(poly_area(sh.pts)) > 0.000000001
+    }
+    false
+}
+
+/// The profile edge id of edge `k` of shape `id`. Face tags in 3D, so it must stay stable.
+pub fn sk_edge_id(id: u64, k: u64) -> u64 { 2 + id * 1024 + k }
+
+/// The shape as a counter-clockwise loop.
+pub fn sk_loop(sh: SkShape) -> Loop2 {
+    let id0 = sk_edge_id(sh.id, 0)
+    let (lo, hi) = sk_lo_hi(sh)
+    if sh.kind == SK_RECT { return loop_rect(lo, hi, id0) }
+    if sh.kind == SK_CIRCLE { return loop_circle(sh.a, sh.r, id0) }
+    if sh.kind == SK_POLYGON { return loop_polygon(sh.a, sh.r, sh.n, sh.rot, id0) }
+    if sh.kind == SK_SLOT { return loop_slot(sh.a, sh.b, sh.r, id0) }
+    if sh.kind == SK_RRECT { return loop_rounded_rect(lo, hi, sh.r, id0) }
+    if sh.kind == SK_PATH { return loop_points(sh.pts, id0) }
+    Loop2.new()
+}
+
+priv fn sk_inside(x: Loop2, y: Loop2) -> bool {
+    for p in x.pts {
+        if !poly_contains(y.pts, p) { return false }
+    }
+    true
+}
+
+/// One profile per outline with its direct holes, in sketch order. Containment only: a shape at
+/// even depth is an outline, at odd depth a hole in its deepest container. Invalid shapes are
+/// skipped; partly overlapping shapes stay separate outlines.
+pub fn sk_profiles(s: Sketch) -> Vec<Profile> {
+    let loops: Vec<Loop2> = []
+    let areas: Vec<f64> = []
+    for i in 0..s.shapes.len() {
+        if !sk_valid(s.shapes[i]) { continue }
+        let l = sk_loop(s.shapes[i])
+        areas.push(absf(l.area()))
+        loops.push(move l)
+    }
+    let n = loops.len()
+    // containers[x] lists the shapes x is inside.
+    let containers: Vec<Vec<u64>> = []
+    for x in 0..n {
+        let c: Vec<u64> = []
+        for y in 0..n {
+            if x != y && areas[x] < areas[y] && sk_inside(loops[x], loops[y]) { c.push(y) }
+        }
+        containers.push(move c)
+    }
+    let parent: Vec<u64> = Vec.filled<u64>(n, NONE)
+    for x in 0..n {
+        for y in containers[x] {
+            let p = parent[x]
+            if p == NONE || containers[y].len() > containers[p].len() || (containers[y].len() == containers[p].len() && areas[y] < areas[p]) {
+                parent[x] = y
+            }
+        }
+    }
+    let out: Vec<Profile> = []
+    for x in 0..n {
+        if containers[x].len() % 2 != 0 { continue }
+        let prof = Profile.of(loops[x].clone())
+        for h in 0..n {
+            if parent[h] == x && containers[h].len() % 2 == 1 { prof.add(loops[h].reversed()) }
+        }
+        out.push(move prof)
+    }
+    out
+}
+
+/// Total filled area (overlaps counted twice).
+pub fn sk_area(s: Sketch) -> f64 {
+    let profs = sk_profiles(s)
+    let a = 0.0
+    for i in 0..profs.len() { a = a + profs[i].area() }
+    a
+}
+
+priv fn sk_pts_bbox(pts: [V2]) -> (V2, V2) {
+    if pts.len() == 0 { return (v2(0.0, 0.0), v2(0.0, 0.0)) }
+    let lo = pts[0]
+    let hi = pts[0]
+    for p in pts {
+        lo = v2(minf(lo.x, p.x), minf(lo.y, p.y))
+        hi = v2(maxf(hi.x, p.x), maxf(hi.y, p.y))
+    }
+    (lo, hi)
+}
+
+pub fn sk_shape_bbox(sh: SkShape) -> (V2, V2) {
+    if sh.kind == SK_RECT || sh.kind == SK_RRECT { return sk_lo_hi(sh) }
+    let d = v2(sh.r, sh.r)
+    if sh.kind == SK_CIRCLE { return (sh.a.sub(d), sh.a.add(d)) }
+    if sh.kind == SK_SLOT {
+        let (lo, hi) = sk_lo_hi(sh)
+        return (lo.sub(d), hi.add(d))
+    }
+    if sh.kind == SK_POLYGON {
+        let l = sk_loop(sh)
+        return sk_pts_bbox(l.pts)
+    }
+    sk_pts_bbox(sh.pts)
+}
+
+/// (lo, hi) of all shapes; both (0, 0) when empty.
+pub fn sk_bbox(s: Sketch) -> (V2, V2) {
+    let pts: Vec<V2> = []
+    for i in 0..s.shapes.len() {
+        let (lo, hi) = sk_shape_bbox(s.shapes[i])
+        pts.push(lo)
+        pts.push(hi)
+    }
+    sk_pts_bbox(pts)
+}
+
+priv fn sk_center(sh: SkShape) -> V2 {
+    if sh.kind == SK_CIRCLE || sh.kind == SK_POLYGON { return sh.a }
+    if sh.kind == SK_SLOT { return sh.a.add(sh.b).scale(0.5) }
+    let (lo, hi) = sk_shape_bbox(sh)
+    lo.add(hi).scale(0.5)
+}
+
+// ---- picking and snapping ----
+
+priv fn sk_seg_dist(p: V2, a: V2, b: V2) -> f64 {
+    let d = b.sub(a)
+    let l2 = d.dot(d)
+    if l2 <= 0.000000000001 { return p.dist(a) }
+    let t = clampf(p.sub(a).dot(d) / l2, 0.0, 1.0)
+    p.dist(a.add(d.scale(t)))
+}
+
+/// The id of the shape whose outline passes nearest within `tol`; else the smallest shape that
+/// contains `p`.
+pub fn sk_pick(s: Sketch, p: V2, tol: f64) -> Option<u64> {
+    let edge_id: u64 = NONE
+    let edge_d: f64 = 0.0
+    let in_id: u64 = NONE
+    let in_area: f64 = 0.0
+    for i in 0..s.shapes.len() {
+        if !sk_valid(s.shapes[i]) { continue }
+        let id = s.shapes[i].id
+        let l = sk_loop(s.shapes[i])
+        let n = l.pts.len()
+        for k in 0..n {
+            let d = sk_seg_dist(p, l.pts[k], l.pts[(k + 1) % n])
+            if d <= tol && (edge_id == NONE || d < edge_d) {
+                edge_id = id
+                edge_d = d
+            }
+        }
+        if poly_contains(l.pts, p) {
+            let area = absf(l.area())
+            if in_id == NONE || area < in_area {
+                in_id = id
+                in_area = area
+            }
+        }
+    }
+    if edge_id != NONE { return .Some(edge_id) }
+    if in_id != NONE { return .Some(in_id) }
+    .None
+}
+
+/// The candidate nearest to `p` within `tol`.
+priv fn sk_nearest(cands: [V2], p: V2, tol: f64) -> Option<V2> {
+    let best: Option<V2> = .None
+    let best_d: f64 = tol
+    for c in cands {
+        let d = p.dist(c)
+        if d <= best_d {
+            best = .Some(c)
+            best_d = d
+        }
+    }
+    best
+}
+
+priv fn sk_grid(x: f64, grid: f64) -> f64 {
+    if grid > 0.0 { std.f64.round(x / grid) * grid } else { x }
+}
+
+/// Snaps `p` and says to what (`SK_SNAP_*`). `skip` is a shape id to ignore, or 0.
+pub fn sk_snap(s: Sketch, p: V2, grid: f64, tol: f64, skip: u64) -> (V2, u8) {
+    let zero = v2(0.0, 0.0)
+    if p.len() <= tol { return (zero, SK_SNAP_ORIGIN) }
+    let points: Vec<V2> = []
+    let centres: Vec<V2> = []
+    let mids: Vec<V2> = []
+    for i in 0..s.shapes.len() {
+        let kind = s.shapes[i].kind
+        if s.shapes[i].id == skip || !sk_valid(s.shapes[i]) { continue }
+        centres.push(sk_center(s.shapes[i]))
+        if kind == SK_CIRCLE { continue }
+        if kind == SK_SLOT {
+            points.push(s.shapes[i].a)
+            points.push(s.shapes[i].b)
+            continue
+        }
+        // A rounded rectangle snaps to its bounding rectangle.
+        let l = if kind == SK_RRECT {
+            let (lo, hi) = sk_lo_hi(s.shapes[i])
+            loop_rect(lo, hi, 0)
+        } else {
+            sk_loop(s.shapes[i])
+        }
+        let n = l.pts.len()
+        for k in 0..n {
+            points.push(l.pts[k])
+            mids.push(l.pts[k].add(l.pts[(k + 1) % n]).scale(0.5))
+        }
+    }
+    if sk_nearest(points, p, tol) is .Some(q) { return (q, SK_SNAP_POINT) }
+    if sk_nearest(centres, p, tol) is .Some(q) { return (q, SK_SNAP_CENTER) }
+    if sk_nearest(mids, p, tol) is .Some(q) { return (q, SK_SNAP_MID) }
+    let on_y = absf(p.x) <= tol
+    let on_x = absf(p.y) <= tol
+    if on_x || on_y {
+        let x = if on_y { 0.0 } else { sk_grid(p.x, grid) }
+        let y = if on_x { 0.0 } else { sk_grid(p.y, grid) }
+        return (v2(x, y), SK_SNAP_AXIS)
+    }
+    if grid > 0.0 { return (v2(sk_grid(p.x, grid), sk_grid(p.y, grid)), SK_SNAP_GRID) }
+    (p, SK_SNAP_NONE)
+}
+
+// ---- transforms ----
+
+/// Moves a shape by `d`.
+pub fn sk_move(mut sh: SkShape, d: V2) {
+    sh.a = sh.a.add(d)
+    sh.b = sh.b.add(d)
+    for p in mut sh.pts { p = p.add(d) }
+}
+
+/// Turns a rect or rounded rect into a path with the same outline, keeping its id.
+priv fn sk_to_path(mut sh: SkShape) {
+    let l = sk_loop(sh)
+    sh.pts.clear()
+    for p in l.pts { sh.pts.push(p) }
+    sh.kind = SK_PATH
+    sh.a = v2(0.0, 0.0)
+    sh.b = v2(0.0, 0.0)
+    sh.r = 0.0
+}
+
+/// `p` turned about `c` by the angle with cosine `co` and sine `si`.
+priv fn sk_turn(p: V2, c: V2, co: f64, si: f64) -> V2 {
+    let d = p.sub(c)
+    v2(c.x + d.x * co - d.y * si, c.y + d.x * si + d.y * co)
+}
+
+/// Rotates about `c` by `ang` radians. A rect or rounded rect turned by other than a multiple of
+/// 90 degrees becomes a path.
+pub fn sk_rotate(mut sh: SkShape, c: V2, ang: f64) {
+    let co = ang.cos()
+    let si = ang.sin()
+    let turns = ang / (PI / 2.0)
+    let q = std.f64.round(turns)
+    if absf(turns - q) < 0.000000001 {
+        // Exact values, so quarter turns do not drift.
+        co = std.f64.round(co)
+        si = std.f64.round(si)
+    } else if sh.kind == SK_RECT || sh.kind == SK_RRECT {
+        sk_to_path(mut sh)
+    }
+    sh.a = sk_turn(sh.a, c, co, si)
+    sh.b = sk_turn(sh.b, c, co, si)
+    for p in mut sh.pts { p = sk_turn(p, c, co, si) }
+    if sh.kind == SK_POLYGON { sh.rot = sh.rot + ang }
+}
+
+/// Scales uniformly about `c` by `k`; does nothing when `k` is not positive.
+pub fn sk_scale(mut sh: SkShape, c: V2, k: f64) {
+    if !(k > 0.0) { return }
+    sh.a = c.add(sh.a.sub(c).scale(k))
+    sh.b = c.add(sh.b.sub(c).scale(k))
+    for p in mut sh.pts { p = c.add(p.sub(c).scale(k)) }
+    sh.r = sh.r * k
+}
+
+priv fn sk_reflect(p: V2, c: V2, u: V2) -> V2 {
+    let d = p.sub(c)
+    c.add(u.scale(2.0 * d.dot(u)).sub(d))
+}
+
+/// Mirrors across the line through `c` with direction `dir`. A rect or rounded rect stays one only
+/// for a line at a multiple of 45 degrees, else it becomes a path.
+pub fn sk_mirror(mut sh: SkShape, c: V2, dir: V2) {
+    let u = dir.norm()
+    if u.len() < 0.5 { return }
+    let square = absf(u.x) < 0.000000001 || absf(u.y) < 0.000000001 || absf(absf(u.x) - absf(u.y)) < 0.000000001
+    if !square && (sh.kind == SK_RECT || sh.kind == SK_RRECT) { sk_to_path(mut sh) }
+    sh.a = sk_reflect(sh.a, c, u)
+    sh.b = sk_reflect(sh.b, c, u)
+    for p in mut sh.pts { p = sk_reflect(p, c, u) }
+    if sh.kind == SK_POLYGON { sh.rot = 2.0 * std.f64.atan2(u.y, u.x) - sh.rot }
+}
+
+// ---- drawing and editing ----
+
+/// The shape drawn by dragging from `p0` to `p1` with the tool `kind` (not `SK_PATH`).
+pub fn sk_from_drag(kind: u8, p0: V2, p1: V2, sides: u64, slot_r: f64, centered: bool) -> SkShape {
+    let d = p1.sub(p0)
+    let a = if centered { p0.sub(d) } else { p0 }
+    if kind == SK_RECT { return sk_rect(a, p1) }
+    if kind == SK_RRECT { return sk_rrect(a, p1, minf(absf(p1.x - a.x), absf(p1.y - a.y)) * 0.15) }
+    if kind == SK_CIRCLE { return sk_circle(p0, d.len()) }
+    if kind == SK_POLYGON {
+        let n = if sides < 3 { 3u64 } else if sides > 64 { 64u64 } else { sides }
+        return sk_polygon(p0, d.len(), n, std.f64.atan2(d.y, d.x))
+    }
+    // A click without a drag must not make a slot.
+    if kind == SK_SLOT { return sk_slot(p0, p1, if d.len() > SK_MIN { slot_r } else { 0.0 }) }
+    sk_blank(SK_PATH)
+}
+
+/// One editable number of a shape.
+pub struct SkDim { pub label: str, pub value: f64 }
+
+priv fn sk_dim(label: str, value: f64) -> SkDim { SkDim { label: label.clone(), value } }
+
+/// The side panel's numbers in order; always ends with the centre "X" and "Y".
+pub fn sk_dims(sh: SkShape) -> Vec<SkDim> {
+    let out: Vec<SkDim> = []
+    let (lo, hi) = sk_lo_hi(sh)
+    if sh.kind == SK_RECT || sh.kind == SK_RRECT {
+        out.push(sk_dim("Width", hi.x - lo.x))
+        out.push(sk_dim("Height", hi.y - lo.y))
+        if sh.kind == SK_RRECT { out.push(sk_dim("Radius", sk_rr_radius(sh))) }
+    } else if sh.kind == SK_CIRCLE {
+        out.push(sk_dim("Diameter", sh.r * 2.0))
+    } else if sh.kind == SK_POLYGON {
+        out.push(sk_dim("Sides", sh.n.to_f64()))
+        out.push(sk_dim("Radius", sh.r))
+        out.push(sk_dim("Angle", to_deg(sh.rot)))
+    } else if sh.kind == SK_SLOT {
+        out.push(sk_dim("Length", sh.a.dist(sh.b)))
+        out.push(sk_dim("Width", sh.r * 2.0))
+    }
+    let c = sk_center(sh)
+    out.push(sk_dim("X", c.x))
+    out.push(sk_dim("Y", c.y))
+    out
+}
+
+/// Sets dimension `k` of `sk_dims`; sizes change about the centre. Returns false and changes
+/// nothing when the value is not usable.
+pub fn sk_set_dim(mut sh: SkShape, k: u64, value: f64) -> bool {
+    // False for NaN and infinities.
+    if !(value - value == 0.0) { return false }
+    let count = sk_dims(sh).len()
+    if k >= count { return false }
+    let c = sk_center(sh)
+    if k + 2 == count {
+        sk_move(mut sh, v2(value - c.x, 0.0))
+        return true
+    }
+    if k + 1 == count {
+        sk_move(mut sh, v2(0.0, value - c.y))
+        return true
+    }
+    if sh.kind == SK_POLYGON && k == 2 {
+        sh.rot = deg(value)
+        return true
+    }
+    if !(value > SK_MIN) { return false }
+    if sh.kind == SK_RECT || sh.kind == SK_RRECT {
+        let (lo, hi) = sk_lo_hi(sh)
+        if k == 2 {
+            sh.r = minf(value, minf(hi.x - lo.x, hi.y - lo.y) * 0.5)
+            return true
+        }
+        let w = if k == 0 { value } else { hi.x - lo.x }
+        let h = if k == 1 { value } else { hi.y - lo.y }
+        let half = v2(w * 0.5, h * 0.5)
+        sh.a = c.sub(half)
+        sh.b = c.add(half)
+        return true
+    }
+    if sh.kind == SK_CIRCLE {
+        if !(value * 0.5 > SK_MIN) { return false }
+        sh.r = value * 0.5
+        return true
+    }
+    if sh.kind == SK_POLYGON {
+        if k == 1 {
+            sh.r = value
+            return true
+        }
+        let n = std.f64.round(value)
+        if n < 3.0 || n > 64.0 { return false }
+        sh.n = n.to_u64()
+        return true
+    }
+    if k == 1 {
+        if !(value * 0.5 > SK_MIN) { return false }
+        sh.r = value * 0.5
+        return true
+    }
+    let d = sh.b.sub(sh.a)
+    let u = if d.len() > SK_MIN { d.norm() } else { v2(1.0, 0.0) }
+    let half = u.scale(value * 0.5)
+    sh.a = c.sub(half)
+    sh.b = c.add(half)
+    true
+}
+
+priv fn sk_num(x: f64) -> str {
+    let s: str = ""
+    std.text.push_f64_trimmed(mut s, x, 2)
+    s
+}
+
+/// One line for shape lists.
+pub fn sk_describe(sh: SkShape) -> str {
+    let (lo, hi) = sk_lo_hi(sh)
+    let w = sk_num(hi.x - lo.x)
+    let h = sk_num(hi.y - lo.y)
+    let r = sk_num(sh.r)
+    if sh.kind == SK_RECT { return "Rectangle $w x $h" }
+    if sh.kind == SK_RRECT { return "Rounded rectangle $w x $h r ${sk_num(sk_rr_radius(sh))}" }
+    if sh.kind == SK_CIRCLE { return "Circle ${sk_num(sh.r * 2.0)} dia" }
+    if sh.kind == SK_POLYGON {
+        if sh.n == 6 { return "Hexagon r $r" }
+        return "Polygon ${sh.n} sides r $r"
+    }
+    if sh.kind == SK_SLOT { return "Slot ${sk_num(sh.a.dist(sh.b))} x ${sk_num(sh.r * 2.0)}" }
+    "Path ${sh.pts.len()} points"
+}
+
+/// Outlines for drawing: two points per segment, and each segment's shape id.
+pub fn sk_segments(s: Sketch) -> (Vec<V2>, Vec<u64>) {
+    let pts: Vec<V2> = []
+    let ids: Vec<u64> = []
+    for i in 0..s.shapes.len() {
+        if !sk_valid(s.shapes[i]) { continue }
+        let l = sk_loop(s.shapes[i])
+        let n = l.pts.len()
+        for k in 0..n {
+            pts.push(l.pts[k])
+            pts.push(l.pts[(k + 1) % n])
+            ids.push(s.shapes[i].id)
+        }
+    }
+    (pts, ids)
+}
+
+// ---- tests ----
+
+priv fn sk_close(a: f64, b: f64) -> bool { absf(a - b) < 0.000001 }
+priv fn sk_at(p: V2, x: f64, y: f64) -> bool { sk_close(p.x, x) && sk_close(p.y, y) }
+priv fn sk_loop_area(sh: SkShape) -> f64 {
+    let l = sk_loop(sh)
+    l.area()
+}
+priv fn sk_box(x0: f64, y0: f64, x1: f64, y1: f64) -> SkShape { sk_rect(v2(x0, y0), v2(x1, y1)) }
+
+test "sketch: rect in circle in rect gives a holed outline and an island" {
+    let s = Sketch.new()
+    let _ = s.add(sk_box(0.0, 0.0, 40.0, 40.0))
+    let _ = s.add(sk_circle(v2(20.0, 20.0), 10.0))
+    let _ = s.add(sk_box(18.0, 18.0, 22.0, 22.0))
+    let p = sk_profiles(s)
+    let hole = sk_loop_area(sk_circle(v2(20.0, 20.0), 10.0))
+    assert p.len() == 2
+    assert p[0].loops.len() == 2
+    assert p[0].loops[1].area() < 0.0
+    assert sk_close(p[0].area(), 1600.0 - hole)
+    assert p[1].loops.len() == 1
+    assert sk_close(p[1].area(), 16.0)
+    assert sk_close(sk_area(s), 1616.0 - hole)
+}
+
+test "sketch: overlapping and crossing shapes make no holes" {
+    let s = Sketch.new()
+    let _ = s.add(sk_box(0.0, 0.0, 10.0, 10.0))
+    let _ = s.add(sk_box(5.0, 5.0, 15.0, 15.0))
+    let p = sk_profiles(s)
+    assert p.len() == 2 && p[0].loops.len() == 1 && p[1].loops.len() == 1
+    let t = Sketch.new()
+    let _ = t.add(sk_box(0.0, 0.0, 10.0, 10.0))
+    let _ = t.add(sk_circle(v2(10.0, 5.0), 2.0))
+    let _ = t.add(sk_box(3.0, 3.0, 3.0, 3.0))
+    let q = sk_profiles(t)
+    assert q.len() == 2 && q[0].loops.len() == 1 && q[1].loops.len() == 1
+}
+
+test "sketch: edge ids are stable and ids are never reused" {
+    let s = Sketch.new()
+    let _ = s.add(sk_circle(v2(0.0, 0.0), 1.0))
+    let b = s.add(sk_circle(v2(5.0, 0.0), 1.0))
+    let id = s.add(sk_box(10.0, 10.0, 0.0, 0.0))
+    assert id == 3
+    assert s.remove(b)
+    assert !s.remove(b)
+    let d = s.add(sk_circle(v2(9.0, 0.0), 1.0))
+    assert d == 4
+    let i = s.index_of(id) ?? NONE
+    assert i == 1
+    let l = sk_loop(s.shapes[i])
+    assert l.area() > 0.0
+    for k in 0..4u64 { assert l.edges[k].id == 2 + 3 * 1024 + k }
+    let c = sk_loop(s.shapes[0])
+    for k in 0..c.edges.len() { assert c.edges[k].id == sk_edge_id(1, 0) }
+}
+
+test "sketch: clockwise path gives a positive loop" {
+    let pts: Vec<V2> = [v2(0.0, 0.0), v2(0.0, 2.0), v2(2.0, 0.0)]
+    let sh = sk_path(pts)
+    assert sk_valid(sh)
+    assert sk_close(sk_loop_area(sh), 2.0)
+    let line: Vec<V2> = [v2(0.0, 0.0), v2(1.0, 1.0), v2(2.0, 2.0)]
+    assert !sk_valid(sk_path(line))
+}
+
+test "sketch: pick by outline, inside, nested and miss" {
+    let s = Sketch.new()
+    let outer = s.add(sk_box(0.0, 0.0, 20.0, 20.0))
+    let inner = s.add(sk_box(5.0, 5.0, 10.0, 10.0))
+    assert (sk_pick(s, v2(20.1, 7.0), 0.5) ?? NONE) == outer
+    assert (sk_pick(s, v2(15.0, 15.0), 0.5) ?? NONE) == outer
+    assert (sk_pick(s, v2(7.0, 7.0), 0.5) ?? NONE) == inner
+    assert (sk_pick(s, v2(10.2, 7.0), 0.5) ?? NONE) == inner
+    assert (sk_pick(s, v2(30.0, 30.0), 0.5) ?? NONE) == NONE
+}
+
+test "sketch: snap to point, centre, midpoint, origin, axis, grid and nothing" {
+    let s = Sketch.new()
+    let id = s.add(sk_box(10.0, 10.0, 30.0, 20.0))
+    let (a, ka) = sk_snap(s, v2(10.3, 9.8), 1.0, 0.5, 0)
+    assert ka == SK_SNAP_POINT && sk_at(a, 10.0, 10.0)
+    let (b, kb) = sk_snap(s, v2(20.2, 15.1), 1.0, 0.5, 0)
+    assert kb == SK_SNAP_CENTER && sk_at(b, 20.0, 15.0)
+    let (c, kc) = sk_snap(s, v2(20.2, 10.1), 1.0, 0.5, 0)
+    assert kc == SK_SNAP_MID && sk_at(c, 20.0, 10.0)
+    let (d, kd) = sk_snap(s, v2(0.2, 0.0 - 0.1), 1.0, 0.5, 0)
+    assert kd == SK_SNAP_ORIGIN && sk_at(d, 0.0, 0.0)
+    let (e, ke) = sk_snap(s, v2(0.2, 7.4), 1.0, 0.5, 0)
+    assert ke == SK_SNAP_AXIS && sk_at(e, 0.0, 7.0)
+    let (f, kf) = sk_snap(s, v2(7.4, 0.2), 0.0, 0.5, 0)
+    assert kf == SK_SNAP_AXIS && sk_at(f, 7.4, 0.0)
+    let (g, kg) = sk_snap(s, v2(3.4, 6.6), 5.0, 0.5, 0)
+    assert kg == SK_SNAP_GRID && sk_at(g, 5.0, 5.0)
+    let (h, kh) = sk_snap(s, v2(3.4, 6.6), 0.0, 0.5, 0)
+    assert kh == SK_SNAP_NONE && sk_at(h, 3.4, 6.6)
+    let (i, ki) = sk_snap(s, v2(10.3, 9.8), 0.0, 0.5, id)
+    assert ki == SK_SNAP_NONE && sk_at(i, 10.3, 9.8)
+}
+
+test "sketch: drag makes each kind, and a zero drag is invalid" {
+    let p0 = v2(1.0, 2.0)
+    let p1 = v2(11.0, 6.0)
+    let r = sk_from_drag(SK_RECT, p0, p1, 6, 2.0, false)
+    assert r.kind == SK_RECT && sk_close(sk_loop_area(r), 40.0)
+    let (lo, hi) = sk_shape_bbox(sk_from_drag(SK_RECT, p0, p1, 6, 2.0, true))
+    assert sk_at(lo, 0.0 - 9.0, 0.0 - 2.0) && sk_at(hi, 11.0, 6.0)
+    let rr = sk_from_drag(SK_RRECT, p0, p1, 6, 2.0, false)
+    assert rr.kind == SK_RRECT && sk_close(rr.r, 0.6)
+    let rc = sk_from_drag(SK_RRECT, p0, p1, 6, 2.0, true)
+    assert sk_close(rc.r, 1.2)
+    let c = sk_from_drag(SK_CIRCLE, p0, v2(4.0, 6.0), 6, 2.0, false)
+    assert c.kind == SK_CIRCLE && sk_close(c.r, 5.0) && sk_at(c.a, 1.0, 2.0)
+    let g = sk_from_drag(SK_POLYGON, p0, v2(1.0, 7.0), 5, 2.0, false)
+    assert g.n == 5 && sk_close(g.r, 5.0) && sk_close(g.rot, PI / 2.0)
+    let sl = sk_from_drag(SK_SLOT, p0, p1, 6, 2.0, false)
+    assert sk_at(sl.a, 1.0, 2.0) && sk_at(sl.b, 11.0, 6.0) && sk_close(sl.r, 2.0)
+    let kinds: [u8; 5] = [SK_RECT, SK_CIRCLE, SK_POLYGON, SK_SLOT, SK_RRECT]
+    for k in kinds {
+        assert sk_valid(sk_from_drag(k, p0, p1, 6, 2.0, false))
+        assert !sk_valid(sk_from_drag(k, p0, p0, 6, 2.0, false))
+    }
+}
+
+test "sketch: dims round trip and keep the centre" {
+    let r = sk_box(0.0, 0.0, 40.0, 20.0)
+    assert sk_set_dim(mut r, 0, 10.0)
+    let d = sk_dims(r)
+    assert d.len() == 4 && d[0].label == "Width" && d[1].label == "Height" && d[2].label == "X" && d[3].label == "Y"
+    assert sk_close(d[0].value, 10.0) && sk_close(d[1].value, 20.0) && sk_close(d[2].value, 20.0) && sk_close(d[3].value, 10.0)
+    assert sk_set_dim(mut r, 1, 6.0) && sk_set_dim(mut r, 2, 0.0 - 5.0) && sk_set_dim(mut r, 3, 0.0)
+    let (lo, hi) = sk_shape_bbox(r)
+    assert sk_at(lo, 0.0 - 10.0, 0.0 - 3.0) && sk_at(hi, 0.0, 3.0)
+    assert !sk_set_dim(mut r, 0, 0.0) && !sk_set_dim(mut r, 0, 0.0 - 1.0) && !sk_set_dim(mut r, 4, 1.0)
+    assert sk_close(sk_dims(r)[0].value, 10.0)
+
+    let rr = sk_rrect(v2(0.0, 0.0), v2(40.0, 20.0), 3.0)
+    assert sk_set_dim(mut rr, 2, 50.0)
+    assert sk_close(sk_dims(rr)[2].value, 10.0)
+    assert sk_set_dim(mut rr, 1, 8.0)
+    assert sk_close(sk_dims(rr)[1].value, 8.0) && sk_close(sk_dims(rr)[2].value, 4.0)
+
+    let c = sk_circle(v2(1.0, 2.0), 3.0)
+    assert sk_set_dim(mut c, 0, 12.0)
+    assert sk_close(c.r, 6.0) && sk_close(sk_dims(c)[0].value, 12.0) && sk_at(c.a, 1.0, 2.0)
+
+    let g = sk_polygon(v2(1.0, 2.0), 3.0, 6, 0.0)
+    assert sk_set_dim(mut g, 0, 8.0) && sk_set_dim(mut g, 1, 7.0) && sk_set_dim(mut g, 2, 0.0 - 30.0)
+    assert !sk_set_dim(mut g, 0, 2.0) && !sk_set_dim(mut g, 0, 65.0)
+    let gd = sk_dims(g)
+    assert gd.len() == 5 && sk_close(gd[0].value, 8.0) && sk_close(gd[1].value, 7.0) && sk_close(gd[2].value, 0.0 - 30.0)
+
+    let sl = sk_slot(v2(0.0, 0.0), v2(0.0, 10.0), 2.0)
+    assert sk_set_dim(mut sl, 0, 30.0) && sk_set_dim(mut sl, 1, 8.0)
+    assert sk_at(sl.a, 0.0, 0.0 - 10.0) && sk_at(sl.b, 0.0, 20.0) && sk_close(sl.r, 4.0)
+
+    let pts: Vec<V2> = [v2(0.0, 0.0), v2(2.0, 0.0), v2(0.0, 2.0)]
+    let p = sk_path(pts)
+    assert sk_dims(p).len() == 2
+    assert sk_set_dim(mut p, 0, 11.0)
+    assert sk_at(p.pts[0], 10.0, 0.0)
+}
+
+test "sketch: rotate keeps quarter turns and makes paths otherwise" {
+    let s = Sketch.new()
+    let id = s.add(sk_box(0.0, 0.0, 40.0, 20.0))
+    sk_rotate(mut s.shapes[0], v2(20.0, 10.0), PI / 2.0)
+    assert s.shapes[0].kind == SK_RECT
+    assert sk_close(sk_dims(s.shapes[0])[0].value, 20.0) && sk_close(sk_dims(s.shapes[0])[1].value, 40.0)
+    sk_rotate(mut s.shapes[0], v2(0.0, 0.0), 0.0 - PI)
+    assert s.shapes[0].kind == SK_RECT
+    sk_rotate(mut s.shapes[0], v2(0.0, 0.0), deg(30.0))
+    assert s.shapes[0].kind == SK_PATH && s.shapes[0].id == id && s.shapes[0].pts.len() == 4
+    assert sk_close(sk_loop_area(s.shapes[0]), 800.0)
+
+    let rr = sk_rrect(v2(0.0, 0.0), v2(10.0, 6.0), 1.0)
+    let before = sk_loop_area(rr)
+    sk_rotate(mut rr, v2(0.0, 0.0), 0.3)
+    assert rr.kind == SK_PATH && sk_close(sk_loop_area(rr), before)
+
+    let g = sk_polygon(v2(5.0, 0.0), 2.0, 5, 0.0)
+    sk_rotate(mut g, v2(0.0, 0.0), PI / 2.0)
+    assert sk_at(g.a, 0.0, 5.0) && sk_close(g.rot, PI / 2.0)
+}
+
+test "sketch: move, scale and mirror keep areas" {
+    let pts: Vec<V2> = [v2(0.0, 0.0), v2(4.0, 0.0), v2(1.0, 3.0)]
+    let shapes: Vec<SkShape> = []
+    shapes.push(sk_box(1.0, 1.0, 5.0, 3.0))
+    shapes.push(sk_circle(v2(2.0, 3.0), 4.0))
+    shapes.push(sk_polygon(v2(2.0, 3.0), 4.0, 5, 0.2))
+    shapes.push(sk_slot(v2(1.0, 1.0), v2(6.0, 4.0), 2.0))
+    shapes.push(sk_rrect(v2(0.0, 0.0), v2(8.0, 5.0), 1.0))
+    shapes.push(sk_path(pts))
+    for i in 0..shapes.len() {
+        let sh = shapes[i].clone()
+        let a = sk_loop_area(sh)
+        sk_move(mut sh, v2(3.0, 0.0 - 2.0))
+        assert sk_close(sk_loop_area(sh), a)
+        sk_mirror(mut sh, v2(1.0, 1.0), v2(0.0, 2.0))
+        assert sk_close(sk_loop_area(sh), a)
+        sk_scale(mut sh, v2(1.0, 1.0), 2.0)
+        // Arcs get more segments as they grow, so their area is not exactly four times.
+        let slack = if sh.kind == SK_CIRCLE || sh.kind == SK_SLOT || sh.kind == SK_RRECT { 0.02 * a } else { 0.000001 }
+        assert absf(sk_loop_area(sh) - 4.0 * a) < slack
+    }
+    let r = sk_box(0.0, 0.0, 4.0, 2.0)
+    sk_scale(mut r, v2(0.0, 0.0), 3.0)
+    assert sk_close(sk_loop_area(r), 72.0)
+    let rr = sk_rrect(v2(0.0, 0.0), v2(8.0, 5.0), 1.0)
+    sk_scale(mut rr, v2(0.0, 0.0), 2.0)
+    assert sk_close(rr.r, 2.0) && sk_close(sk_dims(rr)[0].value, 16.0)
+}
+
+test "sketch: mirror keeps a rect only on 45 degree steps" {
+    let r = sk_box(1.0, 0.0, 5.0, 2.0)
+    sk_mirror(mut r, v2(0.0, 0.0), v2(1.0, 1.0))
+    assert r.kind == SK_RECT
+    let (lo, hi) = sk_shape_bbox(r)
+    assert sk_at(lo, 0.0, 1.0) && sk_at(hi, 2.0, 5.0)
+    r.id = 7
+    sk_mirror(mut r, v2(0.0, 0.0), v2(deg(30.0).cos(), deg(30.0).sin()))
+    assert r.kind == SK_PATH && r.id == 7 && sk_close(sk_loop_area(r), 8.0)
+
+    let g = sk_polygon(v2(3.0, 0.0), 2.0, 3, 0.0)
+    sk_mirror(mut g, v2(0.0, 0.0), v2(0.0, 1.0))
+    assert sk_at(g.a, 0.0 - 3.0, 0.0)
+    assert sk_close(g.rot.cos(), 0.0 - 1.0)
+}
+
+test "sketch: describe" {
+    assert sk_describe(sk_box(0.0, 0.0, 40.0, 20.0)) == "Rectangle 40 x 20"
+    assert sk_describe(sk_circle(v2(0.0, 0.0), 6.0)) == "Circle 12 dia"
+    assert sk_describe(sk_polygon(v2(0.0, 0.0), 10.0, 6, 0.0)) == "Hexagon r 10"
+    assert sk_describe(sk_polygon(v2(0.0, 0.0), 10.0, 5, 0.0)) == "Polygon 5 sides r 10"
+    assert sk_describe(sk_slot(v2(0.0, 0.0), v2(30.0, 0.0), 4.0)) == "Slot 30 x 8"
+    assert sk_describe(sk_rrect(v2(0.0, 0.0), v2(40.0, 20.0), 3.0)) == "Rounded rectangle 40 x 20 r 3"
+    assert sk_describe(sk_box(0.0, 0.0, 1.256, 2.5)) == "Rectangle 1.26 x 2.5"
+    let pts: Vec<V2> = Vec.filled<V2>(7, v2(0.0, 0.0))
+    assert sk_describe(sk_path(pts)) == "Path 7 points"
+}
+
+test "sketch: json round trip and segments" {
+    let s = Sketch.new()
+    let _ = s.add(sk_box(0.0, 0.0, 4.0, 2.0))
+    let _ = s.add(sk_circle(v2(10.0, 0.0), 2.0))
+    let pts: Vec<V2> = [v2(0.0, 0.0), v2(2.0, 0.0), v2(0.0, 2.0)]
+    let _ = s.add(sk_path(pts))
+    assert s.remove(2)
+    let t: Sketch = std.json.decode(std.json.encode(s))?
+    assert t.shapes.len() == 2 && t.next_id == 4
+    assert t.shapes[0].id == 1 && t.shapes[1].id == 3 && t.shapes[1].pts.len() == 3
+
+    let u = Sketch.new()
+    assert u.is_empty()
+    let (lo, hi) = sk_bbox(u)
+    assert sk_at(lo, 0.0, 0.0) && sk_at(hi, 0.0, 0.0)
+    let _ = u.add(sk_box(0.0, 0.0, 4.0, 2.0))
+    let (p, ids) = sk_segments(u)
+    assert p.len() == 8 && ids.len() == 4
+    let _ = u.add(sk_circle(v2(10.0, 0.0), 2.0))
+    let (q, qids) = sk_segments(u)
+    let n = circle_segments(2.0, CHORD_TOL)
+    assert qids.len() == 4 + n && q.len() == 2 * (4 + n)
+    assert qids[4] == 2
+    let (blo, bhi) = sk_bbox(u)
+    assert sk_at(blo, 0.0, 0.0 - 2.0) && sk_at(bhi, 12.0, 2.0)
+}
