@@ -26,6 +26,9 @@ pub struct SesLive {
     pub have_start: bool
     pub start: V2
     pub start_vals: Vec<f64>
+    pub start_texts: Vec<str>
+    /// The face Mirror or Split can use as its plane (empty = none).
+    pub plane_face: Vec<FRef>
     pub pivot: V3
     pub free_angle: bool
     /// A value changed but the replay waits for the release (slow documents).
@@ -35,7 +38,7 @@ pub struct SesLive {
 pub fn ses_live_none() -> SesLive {
     SesLive {
         on: false, tool: 0, step: 0, checkpointed: false, is_new: false, was_dirty: false, base: [], base_meshes: [],
-        bad: [], errs: [], grab: 0, axis: 3, follow: false, have_start: false, start: v2(0.0, 0.0), start_vals: [], pivot: zero3(),
+        bad: [], errs: [], grab: 0, axis: 3, follow: false, have_start: false, start: v2(0.0, 0.0), start_vals: [], start_texts: [], plane_face: [], pivot: zero3(),
         free_angle: false, pending: false,
     }
 }
@@ -90,6 +93,12 @@ priv fn ses_live_clear(mut s: Session) {
 pub fn ses_accept(mut s: Session) {
     if s.live.on {
         if s.live.pending { s.doc.regen() }
+        if s.live.is_new && ses_step_index(s) is .Some(i) {
+            if feat_makes_shape(s.doc.d.features[i].kind) && s.doc.d.features[i].op == FOP_NEW && ses_find_body(s.doc.bodies, s.live.step) is .Some(_) {
+                s.sel.clear()
+                s.sel.push(ses_sel_body(s.live.step))
+            }
+        }
         ses_live_clear(mut s)
     }
     if !s.sketching { s.tool = CMD_SELECT }
@@ -175,7 +184,9 @@ pub fn ses_open_step(mut s: Session, id: u64) {
         s.live.step = id
         s.live.base = ses_bodies_before(mut s, i)
         s.live.base_meshes = ses_build_meshes(s.live.base)
-        s.sel.clear()
+        if kind == FK_MIRROR || kind == FK_SPLIT {
+            for k in 0..s.doc.d.features[i].faces.len() { s.live.plane_face.push(s.doc.d.features[i].faces[k]) }
+        }
     }
 }
 
@@ -211,7 +222,7 @@ pub fn ses_place_right(mut doc: Doc, id: u64) {
 priv fn ses_start_shape(mut s: Session, cmd: u64) {
     let kind = ses_kind_of_tool(cmd)
     let flat = ses_selected_flat(s)
-    let sel_body = ses_selected_body(s)
+    let sel_body = if ses_find_body(s.doc.bodies, ses_selected_body(s)) is .Some(_) { ses_selected_body(s) } else { 0u64 }
     ses_begin(mut s, cmd)
     let f = feat_new(kind)
     f.body = sel_body
@@ -222,7 +233,6 @@ priv fn ses_start_shape(mut s: Session, cmd: u64) {
     }
     let id = ses_add_step(mut s, move f)
     if !ses_is_primitive(kind) { ses_place_right(mut s.doc, id) }
-    s.sel.clear()
 }
 
 /// Puts the live shape where the user clicked: on a flat face or on the bed.
@@ -472,7 +482,7 @@ priv fn ses_click_face(mut s: Session, x: f64, y: f64) {
 /// The body a Change tool acts on: the selected one, else the only one.
 priv fn ses_target(s: Session) -> u64 {
     let id = ses_selected_body(s)
-    if id != 0 { return id }
+    if ses_find_body(s.doc.bodies, id) is .Some(_) { return id }
     if s.doc.bodies.len() == 1 { return s.doc.bodies[0].id }
     0
 }
@@ -495,9 +505,11 @@ priv fn ses_add_body_step(mut s: Session, id: u64, flat: Option<FRef>, centre: V
         f.x[1] = expr_fmt((size.x + 5.0).ceil())
     }
     if flat is .Some(r) {
-        if r.body == id && kind == FK_CIRCULAR {
+        if r.body == id && (kind == FK_CIRCULAR || kind == FK_MIRROR || kind == FK_SPLIT) {
             f.frame = Frame.from_normal(centre, r.n)
             f.faces.push(r)
+            s.live.plane_face.clear()
+            s.live.plane_face.push(r)
         }
     }
     let _ = ses_add_step(mut s, move f)
@@ -597,7 +609,6 @@ pub fn ses_start_tool(mut s: Session, cmd: u64) {
             f.body = edges[0].body
             for i in 0..edges.len() { if edges[i].body == f.body { f.edges.push(edges[i]) } }
             let _ = ses_add_step(mut s, move f)
-            s.sel.clear()
         }
     } else if kind == FK_SHELL {
         let id = if faces.len() > 0 { faces[0].body } else { target }
@@ -606,7 +617,6 @@ pub fn ses_start_tool(mut s: Session, cmd: u64) {
             f.body = id
             for i in 0..faces.len() { if faces[i].body == id { f.faces.push(faces[i]) } }
             let _ = ses_add_step(mut s, move f)
-            s.sel.clear()
         }
     } else if kind == FK_PUSHPULL {
         if flat is .Some(r) {
@@ -614,14 +624,11 @@ pub fn ses_start_tool(mut s: Session, cmd: u64) {
             f.body = r.body
             f.faces.push(r)
             let _ = ses_add_step(mut s, move f)
-            s.sel.clear()
         }
     } else if kind == FK_COMBINE {
         if target != 0 && (s.sel.len() == 0) { s.sel.push(ses_sel_body(target)) }
-    } else if kind == FK_HOLE || kind == FK_THREAD_HOLE {
-        // Waits for a click on a face.
-        s.sel.clear()
-    } else {
+    } else if kind != FK_HOLE && kind != FK_THREAD_HOLE {
+        // Holes wait for a click on a face.
         if target != 0 {
             // The body stays selected: it is still there afterwards.
             ses_add_body_step(mut s, target, flat, centre)
@@ -821,7 +828,13 @@ pub fn ses_import(mut s: Session, name: str, move solid: Solid) {
         s.say("That file has no shape in it")
         return
     }
-    if s.sketching { ses_sketch_leave(mut s) }
+    if s.sketching {
+        if !s.sk.sk.is_empty() || s.sk.pts.len() > 0 {
+            s.say("Finish or cancel the sketch first")
+            return
+        }
+        ses_sketch_leave(mut s)
+    }
     ses_accept(mut s)
     let box = m.bbox()
     let c = box.center()
