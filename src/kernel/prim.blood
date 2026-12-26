@@ -1,0 +1,560 @@
+/// Profiles (2D loops with edge identity) and the solids made from them: box, extrude, revolve,
+/// cylinder, cone, sphere, torus and loft.
+///
+/// Face tags: `local` 0 and 1 are the start and end caps. A side face takes the `id` of the profile
+/// edge that swept it, so callers give profile edges ids from 2 up.
+namespace bw
+
+/// Largest distance between a true circle and its polygon, in mm.
+pub const CHORD_TOL: f64 = 0.02
+
+/// What one profile edge is: a straight line, or part of a circle about `c` with radius `r`.
+@derive(Copy)
+pub struct PEdge { pub id: u64, pub arc: bool, pub c: V2, pub r: f64 }
+
+pub fn pedge_line(id: u64) -> PEdge { PEdge { id, arc: false, c: V2 { x: 0.0, y: 0.0 }, r: 0.0 } }
+pub fn pedge_arc(id: u64, c: V2, r: f64) -> PEdge { PEdge { id, arc: true, c, r } }
+
+/// A closed loop. `edges[i]` describes the edge from `pts[i]` to the next point.
+/// Counter-clockwise loops are outlines, clockwise loops are holes.
+pub struct Loop2 { pub pts: Vec<V2>, pub edges: Vec<PEdge> }
+
+pub fn Loop2.new() -> Loop2 { Loop2 { pts: [], edges: [] } }
+pub fn Loop2.push(mut l: Loop2, p: V2, e: PEdge) {
+    l.pts.push(p)
+    l.edges.push(e)
+}
+/// Like `push`, but a point equal to the last one only replaces that point's edge.
+priv fn Loop2.push_new(mut l: Loop2, p: V2, e: PEdge) {
+    let n = l.pts.len()
+    if n > 0 && absf(l.pts[n - 1].x - p.x) < 0.000000001 && absf(l.pts[n - 1].y - p.y) < 0.000000001 {
+        l.edges[n - 1] = e
+        return
+    }
+    l.pts.push(p)
+    l.edges.push(e)
+}
+/// Drops the last point when it equals the first.
+priv fn Loop2.close_up(mut l: Loop2) {
+    let n = l.pts.len()
+    if n > 1 && absf(l.pts[n - 1].x - l.pts[0].x) < 0.000000001 && absf(l.pts[n - 1].y - l.pts[0].y) < 0.000000001 {
+        let _ = l.pts.pop() ?? V2 { x: 0.0, y: 0.0 }
+        let _ = l.edges.pop() ?? pedge_line(0)
+    }
+}
+pub fn Loop2.area(l: Loop2) -> f64 { poly_area(l.pts) }
+/// The same loop walked the other way (an outline becomes a hole).
+pub fn Loop2.reversed(l: Loop2) -> Loop2 {
+    let n = l.pts.len()
+    let out = Loop2.new()
+    for i in 0..n {
+        let e = if i == n - 1 { l.edges[n - 1] } else { l.edges[n - 2 - i] }
+        out.push(l.pts[n - 1 - i], e)
+    }
+    out
+}
+pub fn Loop2.moved(l: Loop2, d: V2) -> Loop2 {
+    let out = Loop2.new()
+    for i in 0..l.pts.len() {
+        let e = l.edges[i]
+        out.push(l.pts[i].add(d), PEdge { c: e.c.add(d), ..e })
+    }
+    out
+}
+/// Rotates about the origin by `ang` radians.
+pub fn Loop2.turned(l: Loop2, ang: f64) -> Loop2 {
+    let out = Loop2.new()
+    for i in 0..l.pts.len() {
+        let e = l.edges[i]
+        out.push(l.pts[i].rot(ang), PEdge { c: e.c.rot(ang), ..e })
+    }
+    out
+}
+
+pub struct Profile { pub loops: Vec<Loop2> }
+
+pub fn Profile.new() -> Profile { Profile { loops: [] } }
+pub fn Profile.of(move l: Loop2) -> Profile {
+    let p = Profile.new()
+    p.loops.push(move l)
+    p
+}
+pub fn Profile.add(mut p: Profile, move l: Loop2) { p.loops.push(move l) }
+/// Net area: outlines minus holes.
+pub fn Profile.area(p: Profile) -> f64 {
+    let a = 0.0
+    for i in 0..p.loops.len() { a = a + poly_area(p.loops[i].pts) }
+    a
+}
+pub fn Profile.is_empty(p: Profile) -> bool { p.loops.len() == 0 }
+
+/// Rectangle; edge ids `id0..id0+3` are bottom, right, top, left.
+pub fn loop_rect(lo: V2, hi: V2, id0: u64) -> Loop2 {
+    let l = Loop2.new()
+    l.push(V2 { x: lo.x, y: lo.y }, pedge_line(id0))
+    l.push(V2 { x: hi.x, y: lo.y }, pedge_line(id0 + 1))
+    l.push(V2 { x: hi.x, y: hi.y }, pedge_line(id0 + 2))
+    l.push(V2 { x: lo.x, y: hi.y }, pedge_line(id0 + 3))
+    l
+}
+
+/// Circle with `n` segments (0 picks the count from `CHORD_TOL`). One edge id.
+pub fn loop_circle_n(c: V2, r: f64, id: u64, n: u64) -> Loop2 {
+    let k = if n < 3 { circle_segments(r, CHORD_TOL) } else { n }
+    let l = Loop2.new()
+    for i in 0..k {
+        let t = TAU * i.to_f64() / k.to_f64()
+        l.push(V2 { x: c.x + r * t.cos(), y: c.y + r * t.sin() }, pedge_arc(id, c, r))
+    }
+    l
+}
+pub fn loop_circle(c: V2, r: f64, id: u64) -> Loop2 { loop_circle_n(c, r, id, 0) }
+
+/// Rounded rectangle. Edge ids: `id0..id0+3` bottom, right, top, left; `id0+4..id0+7` the corners
+/// starting bottom-right, counter-clockwise. The radius is clamped to half the short side.
+pub fn loop_rounded_rect(lo: V2, hi: V2, radius: f64, id0: u64) -> Loop2 {
+    let w = hi.x - lo.x
+    let h = hi.y - lo.y
+    let r = minf(radius, minf(w, h) * 0.5)
+    if r <= 0.000001 { return loop_rect(lo, hi, id0) }
+    let n = maxf(2.0, (circle_segments(r, CHORD_TOL) / 4).to_f64()).to_u64()
+    let l = Loop2.new()
+    let cs: [V2; 4] = [
+        V2 { x: hi.x - r, y: lo.y + r }, V2 { x: hi.x - r, y: hi.y - r },
+        V2 { x: lo.x + r, y: hi.y - r }, V2 { x: lo.x + r, y: lo.y + r },
+    ]
+    let line_after: [u64; 4] = [1u64, 2, 3, 0]
+    for k in 0..4u64 {
+        let a0 = 0.0 - PI / 2.0 + (PI / 2.0) * k.to_f64()
+        for i in 0..(n + 1) {
+            let t = a0 + (PI / 2.0) * i.to_f64() / n.to_f64()
+            // Snap the arc ends so straight sides are exactly straight.
+            let p = if i == 0 {
+                if k == 0 { V2 { x: cs[k].x, y: lo.y } } else if k == 1 { V2 { x: hi.x, y: cs[k].y } } else if k == 2 { V2 { x: cs[k].x, y: hi.y } } else { V2 { x: lo.x, y: cs[k].y } }
+            } else if i == n {
+                if k == 0 { V2 { x: hi.x, y: cs[k].y } } else if k == 1 { V2 { x: cs[k].x, y: hi.y } } else if k == 2 { V2 { x: lo.x, y: cs[k].y } } else { V2 { x: cs[k].x, y: lo.y } }
+            } else {
+                V2 { x: cs[k].x + r * t.cos(), y: cs[k].y + r * t.sin() }
+            }
+            let e = if i == n { pedge_line(id0 + line_after[k]) } else { pedge_arc(id0 + 4 + k, cs[k], r) }
+            l.push_new(p, e)
+        }
+    }
+    l.close_up()
+    l
+}
+
+/// Regular polygon with `n` corners on a circle of radius `r`; the first corner is at angle `rot`.
+pub fn loop_polygon(c: V2, r: f64, n: u64, rot: f64, id0: u64) -> Loop2 {
+    let k = if n < 3 { 3u64 } else { n }
+    let l = Loop2.new()
+    for i in 0..k {
+        let t = rot + TAU * i.to_f64() / k.to_f64()
+        l.push(V2 { x: c.x + r * t.cos(), y: c.y + r * t.sin() }, pedge_line(id0 + i))
+    }
+    l
+}
+
+/// Slot (stadium) around the segment a-b. Edge ids: `id0`, `id0+1` the straight sides, `id0+2` the
+/// round end at b, `id0+3` the round end at a.
+pub fn loop_slot(a: V2, b: V2, r: f64, id0: u64) -> Loop2 {
+    let d = b.sub(a)
+    if d.len() < 0.000001 { return loop_circle(a, r, id0 + 2) }
+    let ang = std.f64.atan2(d.y, d.x)
+    let n = maxf(4.0, (circle_segments(r, CHORD_TOL) / 2).to_f64()).to_u64()
+    let l = Loop2.new()
+    for i in 0..(n + 1) {
+        let t = ang - PI / 2.0 + PI * i.to_f64() / n.to_f64()
+        let e = if i == n { pedge_line(id0 + 1) } else { pedge_arc(id0 + 2, b, r) }
+        l.push(V2 { x: b.x + r * t.cos(), y: b.y + r * t.sin() }, e)
+    }
+    for i in 0..(n + 1) {
+        let t = ang + PI / 2.0 + PI * i.to_f64() / n.to_f64()
+        let e = if i == n { pedge_line(id0) } else { pedge_arc(id0 + 3, a, r) }
+        l.push(V2 { x: a.x + r * t.cos(), y: a.y + r * t.sin() }, e)
+    }
+    l
+}
+
+/// A closed polyline, made counter-clockwise. Edge ids are `id0 + i` in the given point order.
+pub fn loop_points(pts: [V2], id0: u64) -> Loop2 {
+    let n = pts.len()
+    let l = Loop2.new()
+    for i in 0..n { l.push(pts[i], pedge_line(id0 + i)) }
+    if poly_area(pts) < 0.0 { return l.reversed() }
+    l
+}
+
+/// Axis-aligned box. Faces 0..5 are -X, +X, -Y, +Y, -Z, +Z.
+pub fn prim_box(a: V3, b: V3) -> Solid {
+    let lo = V3 { x: minf(a.x, b.x), y: minf(a.y, b.y), z: minf(a.z, b.z) }
+    let hi = V3 { x: maxf(a.x, b.x), y: maxf(a.y, b.y), z: maxf(a.z, b.z) }
+    let s = Solid.new()
+    for k in 0..2u64 {
+        let z = if k == 0 { lo.z } else { hi.z }
+        let _ = s.vert(V3 { x: lo.x, y: lo.y, z })
+        let _ = s.vert(V3 { x: hi.x, y: lo.y, z })
+        let _ = s.vert(V3 { x: hi.x, y: hi.y, z })
+        let _ = s.vert(V3 { x: lo.x, y: hi.y, z })
+    }
+    let f0 = s.face(face_plane(0, lo, V3.axis(0).neg()))
+    let f1 = s.face(face_plane(1, hi, V3.axis(0)))
+    let f2 = s.face(face_plane(2, lo, V3.axis(1).neg()))
+    let f3 = s.face(face_plane(3, hi, V3.axis(1)))
+    let f4 = s.face(face_plane(4, lo, V3.axis(2).neg()))
+    let f5 = s.face(face_plane(5, hi, V3.axis(2)))
+    s.add_quad(0, 4, 7, 3, f0)
+    s.add_quad(1, 2, 6, 5, f1)
+    s.add_quad(0, 1, 5, 4, f2)
+    s.add_quad(3, 7, 6, 2, f3)
+    s.add_quad(0, 3, 2, 1, f4)
+    s.add_quad(4, 5, 6, 7, f5)
+    s
+}
+
+/// Sweeps the profile along the frame's z axis from `z0` to `z1`.
+pub fn prim_extrude(p: Profile, f: Frame, z0: f64, z1: f64) -> Solid {
+    let s = Solid.new()
+    let lo = minf(z0, z1)
+    let hi = maxf(z0, z1)
+    let fbot = s.face(face_plane(0, f.at(0.0, 0.0, lo), f.z.neg()))
+    let ftop = s.face(face_plane(1, f.at(0.0, 0.0, hi), f.z))
+    let side: Map<u64, u64> = Map.new()
+    let all: Vec<V2> = []
+    let loops: Vec<Vec<u64>> = []
+    for li in 0..p.loops.len() {
+        let n = p.loops[li].pts.len()
+        if n < 3 { continue }
+        let base = all.len()
+        let idx: Vec<u64> = Vec.with_capacity<u64>(n)
+        for i in 0..n {
+            let q = p.loops[li].pts[i]
+            all.push(q)
+            idx.push(base + i)
+            let _ = s.vert(f.at(q.x, q.y, lo))
+        }
+        loops.push(move idx)
+    }
+    let nb = all.len()
+    for i in 0..nb {
+        let _ = s.vert(f.at(all[i].x, all[i].y, hi))
+    }
+    let base: u64 = 0
+    for li in 0..p.loops.len() {
+        let n = p.loops[li].pts.len()
+        if n < 3 { continue }
+        for i in 0..n {
+            let j = (i + 1) % n
+            let e = p.loops[li].edges[i]
+            let fi = side.lookup(e.id) ?? NONE
+            if fi == NONE {
+                let a = p.loops[li].pts[i]
+                let b = p.loops[li].pts[j]
+                let d = b.sub(a)
+                let face = if e.arc {
+                    face_cyl(e.id, f.at(e.c.x, e.c.y, lo), f.z, e.r)
+                } else {
+                    face_plane(e.id, f.at(a.x, a.y, lo), f.x.scale(d.y).madd(f.y, 0.0 - d.x))
+                }
+                fi = s.face(face)
+                side.insert(e.id, fi)
+            }
+            s.add_quad(base + i, base + j, nb + base + j, nb + base + i, fi)
+        }
+        base += n
+    }
+    let tris = poly_triangulate(all, loops)
+    for t in 0..(tris.len() / 3) {
+        let a = tris[t * 3]
+        let b = tris[t * 3 + 1]
+        let c = tris[t * 3 + 2]
+        s.add_tri(nb + a, nb + b, nb + c, ftop)
+        s.add_tri(a, c, b, fbot)
+    }
+    s
+}
+
+/// Revolves loops drawn in the (radius, height) half-plane about the frame's z axis.
+/// `angle` in radians; a full turn (or more) closes the solid without caps. A side face is a
+/// cylinder where its edge is vertical, a plane where it is horizontal, and free otherwise.
+/// Here the edge `id` is the face `local` as it is (caps of a partial turn are 0 and 1).
+pub fn prim_revolve(p: Profile, f: Frame, angle: f64, segs: u64) -> Solid {
+    let s = Solid.new()
+    let full = angle >= TAU - 0.000001 || angle <= 0.0
+    let ang = if full { TAU } else { angle }
+    let n = if segs < 3 { 3u64 } else { segs }
+    let cols = if full { n } else { n + 1 }
+    let faces: Map<u64, u64> = Map.new()
+    let all: Vec<V2> = []
+    let loops: Vec<Vec<u64>> = []
+    let first: Vec<u64> = []
+    let onaxis: Vec<bool> = []
+    for li in 0..p.loops.len() {
+        let m = p.loops[li].pts.len()
+        if m < 3 { continue }
+        let base = all.len()
+        let idx: Vec<u64> = Vec.with_capacity<u64>(m)
+        for i in 0..m {
+            let q = p.loops[li].pts[i]
+            all.push(q)
+            idx.push(base + i)
+            let ax = absf(q.x) < 0.000000001
+            onaxis.push(ax)
+            first.push(s.pos.len())
+            if ax {
+                let _ = s.vert(f.at(0.0, 0.0, q.y))
+            } else {
+                for k in 0..cols {
+                    let t = ang * k.to_f64() / n.to_f64()
+                    let _ = s.vert(f.at(q.x * t.cos(), q.x * t.sin(), q.y))
+                }
+            }
+        }
+        loops.push(move idx)
+    }
+    let base: u64 = 0
+    for li in 0..p.loops.len() {
+        let m = p.loops[li].pts.len()
+        if m < 3 { continue }
+        for i in 0..m {
+            let ia = base + i
+            let ib = base + (i + 1) % m
+            if onaxis[ia] && onaxis[ib] { continue }
+            let e = p.loops[li].edges[i]
+            let fi = faces.lookup(e.id) ?? NONE
+            if fi == NONE {
+                let a = all[ia]
+                let d = all[ib].sub(a)
+                let face = if e.arc {
+                    face_free(e.id)
+                } else if absf(d.x) < 0.000000001 {
+                    face_cyl(e.id, f.o, f.z, a.x)
+                } else if absf(d.y) < 0.000000001 {
+                    face_plane(e.id, f.at(0.0, 0.0, a.y), if d.x > 0.0 { f.z.neg() } else { f.z })
+                } else {
+                    face_free(e.id)
+                }
+                fi = s.face(face)
+                faces.insert(e.id, fi)
+            }
+            for k in 0..n {
+                let k1 = if full { (k + 1) % n } else { k + 1 }
+                if onaxis[ia] {
+                    s.add_tri(first[ia], first[ib] + k1, first[ib] + k, fi)
+                } else if onaxis[ib] {
+                    s.add_tri(first[ia] + k, first[ia] + k1, first[ib], fi)
+                } else {
+                    s.add_quad(first[ia] + k, first[ia] + k1, first[ib] + k1, first[ib] + k, fi)
+                }
+            }
+        }
+        base += m
+    }
+    if !full {
+        let tris = poly_triangulate(all, loops)
+        let f0 = s.face(face_plane(0, f.o, f.y.neg()))
+        let f1 = s.face(face_plane(1, f.o, f.x.scale(0.0 - ang.sin()).madd(f.y, ang.cos())))
+        for t in 0..(tris.len() / 3) {
+            let a = tris[t * 3]
+            let b = tris[t * 3 + 1]
+            let c = tris[t * 3 + 2]
+            s.add_tri(first[a], first[b], first[c], f0)
+            let ea = first[a] + (if onaxis[a] { 0u64 } else { n })
+            let eb = first[b] + (if onaxis[b] { 0u64 } else { n })
+            let ec = first[c] + (if onaxis[c] { 0u64 } else { n })
+            s.add_tri(ea, ec, eb, f1)
+        }
+    }
+    s
+}
+
+/// Cylinder on the frame's xy plane, rising `h` along z. Faces: 0 bottom, 1 top, 2 side.
+pub fn prim_cylinder(f: Frame, r: f64, h: f64) -> Solid {
+    prim_extrude(Profile.of(loop_circle(V2 { x: 0.0, y: 0.0 }, r, 2)), f, 0.0, h)
+}
+
+/// Cone or frustum: radius `r0` on the frame's xy plane, `r1` at height `h`. Faces: 0 bottom, 1 top, 2 side.
+pub fn prim_cone(f: Frame, r0: f64, r1: f64, h: f64) -> Solid {
+    let l = Loop2.new()
+    l.push(V2 { x: 0.0, y: 0.0 }, pedge_line(0))
+    if r0 > 0.000000001 { l.push(V2 { x: r0, y: 0.0 }, pedge_line(2)) }
+    if r1 > 0.000000001 { l.push(V2 { x: r1, y: h }, pedge_line(1)) }
+    l.push(V2 { x: 0.0, y: h }, pedge_line(3))
+    if r0 <= 0.000000001 { l.edges[0] = pedge_line(2) }
+    prim_revolve(Profile.of(move l), f, TAU, circle_segments(maxf(r0, r1), CHORD_TOL))
+}
+
+/// Sphere. One free face, local 0.
+pub fn prim_sphere(c: V3, r: f64) -> Solid {
+    let n = circle_segments(r, CHORD_TOL)
+    let m = n / 2
+    let l = Loop2.new()
+    for i in 0..(m + 1) {
+        let t = 0.0 - PI / 2.0 + PI * i.to_f64() / m.to_f64()
+        let p = if i == 0 { V2 { x: 0.0, y: 0.0 - r } } else if i == m { V2 { x: 0.0, y: r } } else { V2 { x: r * t.cos(), y: r * t.sin() } }
+        l.push(p, pedge_arc(0, V2 { x: 0.0, y: 0.0 }, r))
+    }
+    let f = Frame.world()
+    f.o = c
+    prim_revolve(Profile.of(move l), f, TAU, n)
+}
+
+/// Torus about the frame's z axis: ring radius `big`, tube radius `small`. One free face, local 0.
+pub fn prim_torus(f: Frame, big: f64, small: f64) -> Solid {
+    let tube = loop_circle(V2 { x: big, y: 0.0 }, small, 0)
+    prim_revolve(Profile.of(move tube), f, TAU, circle_segments(big + small, CHORD_TOL))
+}
+
+/// Newell normal of a 3D polygon (unit length; counter-clockwise seen from its tip).
+pub fn ring_normal(r: [V3]) -> V3 {
+    let n = zero3()
+    for i in 0..r.len() {
+        let a = r[i]
+        let b = r[(i + 1) % r.len()]
+        n = V3 { x: n.x + (a.y - b.y) * (a.z + b.z), y: n.y + (a.z - b.z) * (a.x + b.x), z: n.z + (a.x - b.x) * (a.y + b.y) }
+    }
+    n.norm()
+}
+
+/// Adds the points as new vertices and returns the index of the first.
+pub fn Solid.add_ring(mut s: Solid, pts: [V3]) -> u64 {
+    let first = s.pos.len()
+    for p in pts { s.pos.push(p) }
+    first
+}
+
+/// Joins two rings of `n` vertices starting at `a` and `b`. With both rings counter-clockwise seen
+/// from the direction a -> b, the band faces outward.
+pub fn Solid.add_band(mut s: Solid, a: u64, b: u64, n: u64, face: u64) {
+    for i in 0..n {
+        let j = (i + 1) % n
+        s.add_quad(a + i, a + j, b + j, b + i, face)
+    }
+}
+
+/// Fills flat loops with triangles. `loops` index into `pts2` (outlines counter-clockwise, holes
+/// clockwise) and `vid[k]` is the solid's vertex for `pts2[k]`. `flip` reverses the triangles.
+pub fn Solid.add_cap(mut s: Solid, pts2: [V2], loops: [Vec<u64>], vid: [u64], face: u64, flip: bool) {
+    let tris = poly_triangulate(pts2, loops)
+    for t in 0..(tris.len() / 3) {
+        let a = vid[tris[t * 3]]
+        let b = vid[tris[t * 3 + 1]]
+        let c = vid[tris[t * 3 + 2]]
+        if flip { s.add_tri(a, c, b, face) } else { s.add_tri(a, b, c, face) }
+    }
+}
+
+/// Skins rings of equal vertex count in order and caps both ends. Each ring is counter-clockwise
+/// seen from the loft direction. Faces: 0 first cap, 1 last cap, 2 + k the band after ring k.
+pub fn prim_loft(rings: [Vec<V3>]) -> Solid {
+    let s = Solid.new()
+    let m = rings.len()
+    if m < 2 { return s }
+    let n = rings[0].len()
+    if n < 3 { return s }
+    for r in 0..m {
+        if rings[r].len() != n { return Solid.new() }
+        let _ = s.add_ring(rings[r])
+    }
+    let n0 = ring_normal(rings[0])
+    let n1 = ring_normal(rings[m - 1])
+    let fa = s.face(face_plane(0, rings[0][0], n0.neg()))
+    let fb = s.face(face_plane(1, rings[m - 1][0], n1))
+    for r in 0..(m - 1) {
+        let fi = s.face(face_free(2 + r))
+        s.add_band(r * n, (r + 1) * n, n, fi)
+    }
+    for k in 0..2u64 {
+        let ri = if k == 0 { 0u64 } else { m - 1 }
+        let fr = Frame.from_normal(rings[ri][0], if k == 0 { n0 } else { n1 })
+        let p2: Vec<V2> = []
+        let idx: Vec<u64> = []
+        let vid: Vec<u64> = []
+        for i in 0..n {
+            p2.push(fr.local2(rings[ri][i]))
+            idx.push(i)
+            vid.push(ri * n + i)
+        }
+        let loops: Vec<Vec<u64>> = []
+        loops.push(move idx)
+        s.add_cap(p2, loops, vid, if k == 0 { fa } else { fb }, k == 0)
+    }
+    s
+}
+
+test "box is valid with exact volume" {
+    let b = prim_box(v3(0.0, 0.0, 0.0), v3(10.0, 20.0, 30.0))
+    assert b.problem() == ""
+    assert absf(b.volume() - 6000.0) < EPS
+    assert b.faces.len() == 6
+    for t in 0..b.ntri() { assert b.tri_normal(t).dot(b.faces[b.tface[t]].n) > 0.999 }
+}
+
+test "extruded rectangle with a round hole" {
+    let p = Profile.of(loop_rect(v2(0.0, 0.0), v2(20.0, 10.0), 2))
+    let hole = loop_circle_n(v2(10.0, 5.0), 3.0, 6, 32)
+    p.add(hole.reversed())
+    let s = prim_extrude(p, Frame.world(), 0.0, 5.0)
+    assert s.problem() == ""
+    let circle = 0.5 * 32.0 * 9.0 * (TAU / 32.0).sin()
+    assert absf(s.volume() - (200.0 - circle) * 5.0) < 0.000001
+    assert s.faces.len() == 7
+    for t in 0..s.ntri() {
+        let fc = s.faces[s.tface[t]]
+        if fc.kind == PLANE { assert s.tri_normal(t).dot(fc.n) > 0.999 }
+    }
+}
+
+test "rounded rectangle and slot areas" {
+    let r = loop_rounded_rect(v2(0.0, 0.0), v2(40.0, 20.0), 5.0, 2)
+    let want = 800.0 - (4.0 - PI) * 25.0
+    assert absf(r.area() - want) < 0.5
+    assert r.area() < want
+    let full = loop_rounded_rect(v2(0.0, 0.0), v2(20.0, 10.0), 99.0, 2)
+    assert absf(full.area() - (100.0 + PI * 25.0)) < 0.5
+    let s = loop_slot(v2(0.0, 0.0), v2(10.0, 0.0), 2.0, 2)
+    assert absf(s.area() - (40.0 + PI * 4.0)) < 0.1
+    assert loop_points([v2(0.0, 0.0), v2(0.0, 5.0), v2(5.0, 5.0)], 2).area() > 0.0
+}
+
+test "cylinder, cone, sphere and torus are valid" {
+    let c = prim_cylinder(Frame.world(), 5.0, 10.0)
+    assert c.problem() == ""
+    assert absf(c.volume() - PI * 250.0) / (PI * 250.0) < 0.01
+    assert c.faces.len() == 3
+    let k = prim_cone(Frame.world(), 5.0, 0.0, 12.0)
+    assert k.problem() == ""
+    assert absf(k.volume() - PI * 100.0) / (PI * 100.0) < 0.01
+    let fr = prim_cone(Frame.world(), 5.0, 2.0, 6.0)
+    assert fr.problem() == ""
+    assert fr.faces.len() == 3
+    let s = prim_sphere(v3(1.0, 2.0, 3.0), 10.0)
+    assert s.problem() == ""
+    let sv = 4.0 / 3.0 * PI * 1000.0
+    assert absf(s.volume() - sv) / sv < 0.02
+    assert s.centroid().dist(v3(1.0, 2.0, 3.0)) < 0.001
+    let t = prim_torus(Frame.world(), 10.0, 3.0)
+    assert t.problem() == ""
+    let tv = 2.0 * PI * PI * 10.0 * 9.0
+    assert absf(t.volume() - tv) / tv < 0.01
+}
+
+test "quarter revolve has caps" {
+    let p = Profile.of(loop_rect(v2(2.0, 0.0), v2(5.0, 4.0), 2))
+    let s = prim_revolve(p, Frame.world(), PI / 2.0, 16)
+    assert s.problem() == ""
+    let ring = 0.5 * 16.0 * (PI / 32.0).sin() * (25.0 - 4.0) * 4.0
+    assert absf(s.volume() - ring) < 0.000001
+    assert s.faces.len() == 6
+}
+
+test "loft of two squares is a frustum" {
+    let a: Vec<V3> = [v3(-2.0, -2.0, 0.0), v3(2.0, -2.0, 0.0), v3(2.0, 2.0, 0.0), v3(-2.0, 2.0, 0.0)]
+    let b: Vec<V3> = [v3(-1.0, -1.0, 3.0), v3(1.0, -1.0, 3.0), v3(1.0, 1.0, 3.0), v3(-1.0, 1.0, 3.0)]
+    let rings: Vec<Vec<V3>> = []
+    rings.push(move a)
+    rings.push(move b)
+    let s = prim_loft(rings)
+    assert s.problem() == ""
+    assert absf(s.volume() - 28.0) < EPS
+}
