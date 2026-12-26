@@ -1,0 +1,1120 @@
+/// Shape operations on solids: edge chamfer and fillet, push/pull, offset, shell, holes, copies and cuts.
+namespace bw
+
+pub struct OpsError { pub msg: str }
+
+pub const OPS_LINE: u8 = 0u8
+pub const OPS_CIRCLE: u8 = 1u8
+pub const OPS_OTHER: u8 = 2u8
+
+/// How far cutters stick out into air (or fillers reach into material).
+priv const OPS_MARGIN: f64 = 0.05
+
+/// A chain of feature edges between the same two faces. Walking `pts`, face `f` is on the left.
+pub struct OpsCurve { pub f: u64, pub g: u64, pub kind: u8, pub closed: bool, pub pts: Vec<V3>, pub c: V3, pub axis: V3, pub r: f64 }
+
+@derive(Copy)
+pub struct OpsEdge { pub f: u64, pub g: u64, pub p: V3 }
+
+pub struct OpsFaceShape { pub frame: Frame, pub profile: Profile }
+
+@derive(Copy)
+pub struct OpsHole { pub d: f64, pub depth: f64, pub cbore_d: f64, pub cbore_h: f64, pub csk_d: f64, pub csk_deg: f64, pub teardrop: bool }
+
+// ---------------------------------------------------------------- small helpers
+
+priv fn ops_seg_dist(p: V3, a: V3, b: V3) -> f64 {
+    let d = b.sub(a)
+    let l2 = d.len2()
+    let t: f64 = 0.0
+    if l2 > 0.000000000001 { t = clampf(p.sub(a).dot(d) / l2, 0.0, 1.0) }
+    p.dist(a.madd(d, t))
+}
+
+/// Removes the points of a closed ring that lie on the line between their neighbours.
+priv fn ops_corners(pts: [V3]) -> Vec<V3> {
+    let ring: Vec<V3> = []
+    for p in pts { ring.push(p) }
+    let i: u64 = 0
+    while i < ring.len() && ring.len() > 3 {
+        let n = ring.len()
+        let a = ring[(i + n - 1) % n]
+        let b = ring[(i + 1) % n]
+        if ops_seg_dist(ring[i], a, b) < 0.0000001 {
+            let _ = ring.remove(i) ?? zero3()
+            if i > 0 { i = i - 1 }
+        } else {
+            i += 1
+        }
+    }
+    ring
+}
+
+/// A boolean whose result must be a closed, non-empty solid.
+priv fn ops_bool(a: Solid, b: Solid, op: u8, why: str) -> Solid fails { OpsError } {
+    let r = csg_boolean(a, b, op) catch { CsgError { msg } => fail OpsError { msg: msg.clone() } }
+    if r.is_empty() || !r.is_closed() { fail OpsError { msg: why.clone() } }
+    r
+}
+
+// ---------------------------------------------------------------- edge curves
+
+/// Splits the directed segments of one face pair into chains of vertex ids.
+priv fn ops_chains(segs: [FEdge]) -> Vec<Vec<u64>> {
+    let out_of: Map<u64, Vec<u64>> = Map.new()
+    let balance: Map<u64, i64> = Map.new()
+    for i in 0..segs.len() {
+        let e = segs[i]
+        let lst: Vec<u64> = out_of.remove(e.a) ?? []
+        lst.push(i)
+        out_of.insert(e.a, move lst)
+        balance.insert(e.a, (balance.lookup(e.a) ?? 0) + 1)
+        balance.insert(e.b, (balance.lookup(e.b) ?? 0) - 1)
+    }
+    let used: Vec<bool> = Vec.filled<bool>(segs.len(), false)
+    let chains: Vec<Vec<u64>> = []
+    // Open chains start where more segments leave than arrive; what is left after that is loops.
+    for pass in 0..2u64 {
+        for i in 0..segs.len() {
+            if used[i] { continue }
+            let start = segs[i].a
+            if pass == 0 && (balance.lookup(start) ?? 0) <= 0 { continue }
+            let chain: Vec<u64> = []
+            chain.push(start)
+            let cur = start
+            while true {
+                let next = NONE
+                if out_of.get_view(cur) is .Some(lst) {
+                    for j in 0..lst.len() {
+                        if !used[lst[j]] {
+                            next = lst[j]
+                            break
+                        }
+                    }
+                }
+                if next == NONE { break }
+                used[next] = true
+                cur = segs[next].b
+                chain.push(cur)
+                if cur == start { break }
+            }
+            chains.push(move chain)
+        }
+    }
+    chains
+}
+
+priv fn ops_classify(s: Solid, f: u64, g: u64, move pts: Vec<V3>, closed: bool) -> OpsCurve {
+    let n = pts.len()
+    if !closed && n >= 2 {
+        let a = pts[0]
+        let b = pts[n - 1]
+        let straight = a.dist(b) > 0.000000001
+        for p in pts { if ops_seg_dist(p, a, b) > 0.000001 { straight = false } }
+        if straight {
+            let ends: Vec<V3> = [a, b]
+            return OpsCurve { f, g, kind: OPS_LINE, closed: false, pts: move ends, c: zero3(), axis: zero3(), r: 0.0 }
+        }
+    }
+    let fa = s.faces[f]
+    let fb = s.faces[g]
+    if closed && ((fa.kind == PLANE && fb.kind == CYL) || (fa.kind == CYL && fb.kind == PLANE)) {
+        let pl = if fa.kind == PLANE { fa } else { fb }
+        let cy = if fa.kind == CYL { fa } else { fb }
+        if absf(pl.n.dot(cy.n)) > 0.9999 {
+            let c = cy.o.madd(pl.n, pl.o.sub(cy.o).dot(pl.n))
+            let corners = ops_corners(pts)
+            let round = corners.len() >= 3
+            for p in corners { if absf(p.dist(c) - cy.r) > 0.001 { round = false } }
+            if round {
+                return OpsCurve { f, g, kind: OPS_CIRCLE, closed: true, pts, c, axis: pl.n, r: cy.r }
+            }
+        }
+    }
+    OpsCurve { f, g, kind: OPS_OTHER, closed, pts, c: zero3(), axis: zero3(), r: 0.0 }
+}
+
+pub fn ops_curves(s: Solid) -> Vec<OpsCurve> {
+    let nf = s.faces.len()
+    let groups: Map<u64, Vec<FEdge>> = Map.new()
+    for raw in s.feature_edges() {
+        let e = if raw.f < raw.g { raw } else { FEdge { a: raw.b, b: raw.a, f: raw.g, g: raw.f } }
+        let k = e.f * nf + e.g
+        let lst: Vec<FEdge> = groups.remove(k) ?? []
+        lst.push(e)
+        groups.insert(k, move lst)
+    }
+    let keys: Vec<u64> = []
+    for k in groups.keys_view() { keys.push(k) }
+    keys.sort()
+    let out: Vec<OpsCurve> = []
+    for k in keys {
+        let segs: Vec<FEdge> = groups.remove(k) ?? []
+        if segs.len() == 0 { continue }
+        let chains = ops_chains(segs)
+        for ci in 0..chains.len() {
+            let n = chains[ci].len()
+            let closed = n > 2 && chains[ci][0] == chains[ci][n - 1]
+            let count = if closed { n - 1 } else { n }
+            let pts: Vec<V3> = []
+            for i in 0..count { pts.push(s.pos[chains[ci][i]]) }
+            out.push(ops_classify(s, k / nf, k % nf, move pts, closed))
+        }
+    }
+    out
+}
+
+pub fn ops_find_curve(curves: [OpsCurve], e: OpsEdge) -> Option<u64> {
+    let best = NONE
+    let best_d: f64 = 0.0
+    for i in 0..curves.len() {
+        let f = curves[i].f
+        let g = curves[i].g
+        if !((f == e.f && g == e.g) || (f == e.g && g == e.f)) { continue }
+        let n = curves[i].pts.len()
+        let segs = if curves[i].closed { n } else { n - 1 }
+        for k in 0..segs {
+            let d = ops_seg_dist(e.p, curves[i].pts[k], curves[i].pts[(k + 1) % n])
+            if best == NONE || d < best_d {
+                best = i
+                best_d = d
+            }
+        }
+    }
+    if best == NONE { .None } else { .Some(best) }
+}
+
+// ---------------------------------------------------------------- chamfer and fillet
+
+/// The corner between two faces seen end on. `u` runs from the corner into a face, `n` is that
+/// face's outward normal. `side` is +1 for an outer corner (cut) and -1 for an inner one (fill).
+@derive(Copy)
+priv struct OpsCorner { pub at: V2, pub u1: V2, pub n1: V2, pub u2: V2, pub n2: V2, pub side: f64, pub m2: f64 }
+
+priv struct OpsTool { pub solid: Solid, pub add: bool }
+
+/// Cross-section of the cutter or filler. The chamfer or round edge has id 2.
+priv fn ops_section(k: OpsCorner, t: f64, size: f64, fillet: bool) -> Loop2 {
+    let m1 = k.side * OPS_MARGIN
+    let m2 = k.side * k.m2
+    let a1 = k.at.add(k.u1.scale(t))
+    let a2 = k.at.add(k.u2.scale(t))
+    let l = Loop2.new()
+    l.push(a1, pedge_line(10))
+    l.push(a1.add(k.n1.scale(m1)), pedge_line(11))
+    l.push(k.at.add(k.n1.scale(m1)), pedge_line(12))
+    l.push(k.at.add(k.n2.scale(m2)), pedge_line(13))
+    l.push(a2.add(k.n2.scale(m2)), pedge_line(14))
+    if !fillet {
+        l.push(a2, pedge_line(2))
+    } else {
+        let c = a1.sub(k.n1.scale(k.side * size))
+        let from = a2.sub(c)
+        let to = a1.sub(c)
+        let start = std.f64.atan2(from.y, from.x)
+        let sweep = std.f64.atan2(from.cross(to), from.dot(to))
+        let step = TAU / circle_segments(size, CHORD_TOL).to_f64()
+        let n = maxf(1.0, (absf(sweep) / step - 0.000000001).ceil()).to_u64()
+        l.push(a2, pedge_arc(2, c, size))
+        for i in 1..n {
+            let ang = start + sweep * i.to_f64() / n.to_f64()
+            l.push(V2 { x: c.x + size * ang.cos(), y: c.y + size * ang.sin() }, pedge_arc(2, c, size))
+        }
+    }
+    if l.area() < 0.0 { l.reversed() } else { l }
+}
+
+priv fn ops_face_extent(s: Solid, face: u64, o: V3, u: V3) -> f64 {
+    let far: f64 = 0.0
+    for t in 0..s.ntri() {
+        if s.tface[t] != face { continue }
+        for k in 0..3u64 { far = maxf(far, s.pos[s.tri[t * 3 + k]].sub(o).dot(u)) }
+    }
+    far
+}
+
+priv fn ops_line_tool(s: Solid, c: OpsCurve, size: f64, fillet: bool) -> OpsTool fails { OpsError } {
+    let fa = s.faces[c.f]
+    let fb = s.faces[c.g]
+    if fa.kind != PLANE || fb.kind != PLANE {
+        fail OpsError { msg: "This edge cannot be rounded yet. Straight edges and full-circle edges work." }
+    }
+    let p0 = c.pts[0]
+    let p1 = c.pts[1]
+    let len = p0.dist(p1)
+    let e = p1.sub(p0).norm()
+    let u1 = fa.n.cross(e).norm()
+    let u2 = e.cross(fb.n).norm()
+    let theta = std.f64.acos(clampf(u1.dot(u2), 0.0 - 1.0, 1.0))
+    if theta > deg(170.0) || theta < deg(2.0) { fail OpsError { msg: "This edge is too flat or too sharp to change" } }
+    let convex = u1.dot(fb.n) < 0.0
+    let side: f64 = if convex { 1.0 } else { 0.0 - 1.0 }
+    let t = if fillet { size / std.f64.tan(theta / 2.0) } else { size }
+    if t > ops_face_extent(s, c.f, p0, u1) - 0.000001 || t > ops_face_extent(s, c.g, p0, u2) - 0.000001 {
+        fail OpsError { msg: "The size is too large for this edge" }
+    }
+    let y = e.cross(u1)
+    let frame = Frame { o: p0, x: u1, y, z: e }
+    let corner = OpsCorner {
+        at: v2(0.0, 0.0),
+        u1: v2(1.0, 0.0),
+        n1: v2(fa.n.dot(u1), fa.n.dot(y)).norm(),
+        u2: v2(u2.dot(u1), u2.dot(y)).norm(),
+        n2: v2(fb.n.dot(u1), fb.n.dot(y)).norm(),
+        side,
+        m2: OPS_MARGIN,
+    }
+    // Past each end: does the cutter run into air (cut on) or the filler into material (fill on)?
+    let inward = fa.n.add(fb.n).norm().scale(0.0 - 0.01 * side)
+    let out0 = s.contains_point(p0.madd(e, 0.0 - 0.01).add(inward))
+    let out1 = s.contains_point(p1.madd(e, 0.01).add(inward))
+    let ext0: f64 = if out0 != convex { OPS_MARGIN } else { 0.0 }
+    let ext1: f64 = if out1 != convex { OPS_MARGIN } else { 0.0 }
+    let solid = prim_extrude(Profile.of(ops_section(corner, t, size, fillet)), frame, 0.0 - ext0, len + ext1)
+    OpsTool { solid: move solid, add: !convex }
+}
+
+priv fn ops_circle_tool(s: Solid, c: OpsCurve, size: f64, fillet: bool) -> OpsTool fails { OpsError } {
+    let pf = if s.faces[c.f].kind == PLANE { c.f } else { c.g }
+    let qf = if pf == c.f { c.g } else { c.f }
+    let z = c.axis
+    let e = c.pts[1].sub(c.pts[0]).norm()
+    let np = s.faces[pf].n
+    let inplane = if pf == c.f { np.cross(e) } else { e.cross(np) }
+    let mid = c.pts[0].add(c.pts[1]).scale(0.5).sub(c.c)
+    // +1 when the flat face lies outside the circle.
+    let sr: f64 = if inplane.dot(mid) > 0.0 { 1.0 } else { 0.0 - 1.0 }
+    // +1 when the round face's normal points away from the axis.
+    let nq: f64 = 1.0
+    for t in 0..s.ntri() {
+        if s.tface[t] != qf { continue }
+        let d = s.tri_center(t).sub(c.c)
+        let radial = d.madd(z, 0.0 - d.dot(z))
+        let dot = s.tri_normal(t).dot(radial.norm())
+        if absf(dot) < 0.5 { continue }
+        if dot < 0.0 { nq = 0.0 - 1.0 }
+        break
+    }
+    // +1 when the round face rises above the flat face.
+    let sh = nq * sr
+    let convex = sh < 0.0
+    let too_big = OpsError { msg: "The size is too large for this edge" }
+    if sr < 0.0 && size > c.r - 0.000001 { fail too_big }
+    if ops_face_extent(s, qf, c.c, z.scale(sh)) < size + 0.000001 { fail too_big }
+    // Other outlines of the flat face must stay clear of the new surface.
+    let w = Welder.new(0.000001)
+    for p in c.pts { let _ = w.add(p) }
+    let nring = w.pts.len()
+    for fe in s.feature_edges() {
+        if fe.f != pf && fe.g != pf { continue }
+        let a = s.pos[fe.a]
+        let b = s.pos[fe.b]
+        if (fe.f == qf || fe.g == qf) && w.add(a) < nring && w.add(b) < nring { continue }
+        if sr > 0.0 {
+            let near = ops_seg_dist(c.c, a, b)
+            if near > c.r - 0.001 && near - c.r < size + 0.000001 { fail too_big }
+        } else {
+            let far = maxf(a.dist(c.c), b.dist(c.c))
+            if far < c.r - 0.001 && c.r - far < size + 0.000001 { fail too_big }
+        }
+    }
+    let corners = ops_corners(c.pts)
+    let x0 = corners[0].sub(c.c)
+    let x = x0.madd(z, 0.0 - x0.dot(z)).norm()
+    let frame = Frame { o: c.c, x, y: z.cross(x), z }
+    let corner = OpsCorner {
+        at: v2(c.r, 0.0),
+        u1: v2(sr, 0.0),
+        n1: v2(0.0, 1.0),
+        u2: v2(0.0, sh),
+        n2: v2(nq, 0.0),
+        side: if convex { 1.0 } else { 0.0 - 1.0 },
+        m2: minf(OPS_MARGIN, c.r * 0.5),
+    }
+    // Match the facets of the round face when they are evenly spaced.
+    let segs = corners.len()
+    let chord = 2.0 * c.r * (PI / segs.to_f64()).sin()
+    for i in 0..segs {
+        if absf(corners[i].dist(corners[(i + 1) % segs]) - chord) > 0.001 { segs = circle_segments(c.r, CHORD_TOL) }
+        if segs != corners.len() { break }
+    }
+    let solid = prim_revolve(Profile.of(ops_section(corner, size, size, fillet)), frame, TAU, segs)
+    OpsTool { solid: move solid, add: !convex }
+}
+
+priv fn ops_edge_treat(s: Solid, edges: [OpsEdge], size: f64, fillet: bool, feat: u64) -> Solid fails { OpsError } {
+    if size <= 0.000001 { fail OpsError { msg: "The size must be more than zero" } }
+    let curves = ops_curves(s)
+    let done: Vec<bool> = Vec.filled<bool>(curves.len(), false)
+    let tools: Vec<OpsTool> = []
+    // Every tool comes from the original solid: face numbers change after each boolean.
+    for i in 0..edges.len() {
+        let found = ops_find_curve(curves, edges[i])
+        let k = found ?? NONE
+        if k == NONE { fail OpsError { msg: "That edge is no longer there. Pick it again." } }
+        if done[k] { continue }
+        done[k] = true
+        if curves[k].kind == OPS_LINE {
+            let t = ops_line_tool(s, curves[k], size, fillet)?
+            tools.push(move t)
+        } else if curves[k].kind == OPS_CIRCLE {
+            let t = ops_circle_tool(s, curves[k], size, fillet)?
+            tools.push(move t)
+        } else {
+            fail OpsError { msg: "This edge cannot be rounded yet. Straight edges and full-circle edges work." }
+        }
+    }
+    let out = s.clone()
+    for i in 0..tools.len() {
+        let tool = tools[i].solid.clone()
+        tool.retag(feat)
+        let op = if tools[i].add { CSG_UNION } else { CSG_SUBTRACT }
+        out = ops_bool(out, tool, op, "The size is too large for this edge")?
+    }
+    out
+}
+
+pub fn ops_chamfer(s: Solid, edges: [OpsEdge], d: f64, feat: u64) -> Solid fails { OpsError } {
+    ops_edge_treat(s, edges, d, false, feat)?
+}
+
+pub fn ops_fillet(s: Solid, edges: [OpsEdge], r: f64, feat: u64) -> Solid fails { OpsError } {
+    ops_edge_treat(s, edges, r, true, feat)?
+}
+
+// ---------------------------------------------------------------- faces
+
+priv fn ops_check_flat(s: Solid, face: u64) fails { OpsError } {
+    if face >= s.faces.len() { fail OpsError { msg: "That face is no longer there. Pick it again." } }
+    if s.faces[face].kind != PLANE { fail OpsError { msg: "Only flat faces work here" } }
+}
+
+/// The directed edges around one face (the face is on their left).
+priv fn ops_border(s: Solid, face: u64) -> Vec<FEdge> {
+    let nv = s.pos.len()
+    let have: Map<u64, bool> = Map.new()
+    for t in 0..s.ntri() {
+        if s.tface[t] != face { continue }
+        for k in 0..3u64 { have.insert(s.tri[t * 3 + k] * nv + s.tri[t * 3 + (k + 1) % 3], true) }
+    }
+    let border: Vec<FEdge> = []
+    for t in 0..s.ntri() {
+        if s.tface[t] != face { continue }
+        for k in 0..3u64 {
+            let a = s.tri[t * 3 + k]
+            let b = s.tri[t * 3 + (k + 1) % 3]
+            if !have.contains(b * nv + a) { border.push(FEdge { a, b, f: face, g: face }) }
+        }
+    }
+    border
+}
+
+pub fn ops_face_shape(s: Solid, face: u64) -> OpsFaceShape fails { OpsError } {
+    ops_check_flat(s, face)?
+    let border = ops_border(s, face)
+    let chains = ops_chains(border)
+    if chains.len() == 0 { fail OpsError { msg: "That face has no outline" } }
+    let n = s.faces[face].n
+    let frame = Frame.from_normal(s.pos[chains[0][0]], n)
+    let profile = Profile.new()
+    let id: u64 = 2
+    for ci in 0..chains.len() {
+        let ring: Vec<V3> = []
+        for i in 0..(chains[ci].len() - 1) { ring.push(s.pos[chains[ci][i]]) }
+        let corners = ops_corners(ring)
+        if corners.len() < 3 { continue }
+        let l = Loop2.new()
+        for p in corners {
+            l.push(frame.local2(p), pedge_line(id))
+            id += 1
+        }
+        profile.add(move l)
+    }
+    OpsFaceShape { frame, profile: move profile }
+}
+
+pub fn ops_merge_coplanar(mut s: Solid) {
+    let up: Vec<u64> = []
+    for i in 0..s.faces.len() { up.push(i) }
+    for e in s.feature_edges() {
+        let a = s.faces[e.f]
+        let b = s.faces[e.g]
+        if a.kind != PLANE || b.kind != PLANE { continue }
+        if a.n.dot(b.n) < 0.999999 || absf(a.n.dot(a.o.sub(b.o))) > 0.000001 { continue }
+        let x = e.f
+        while up[x] != x { x = up[x] }
+        let y = e.g
+        while up[y] != y { y = up[y] }
+        if x < y { up[y] = x } else { up[x] = y }
+    }
+    for t in 0..s.ntri() {
+        let x = s.tface[t]
+        while up[x] != x { x = up[x] }
+        s.tface[t] = x
+    }
+}
+
+pub fn ops_push_pull(s: Solid, face: u64, d: f64, feat: u64) -> Solid fails { OpsError } {
+    ops_check_flat(s, face)?
+    if absf(d) < 0.000001 { return s.clone() }
+    let shape = ops_face_shape(s, face)?
+    // A cut starts a little above the face, in air.
+    let z1 = if d > 0.0 { d } else { OPS_MARGIN }
+    let z0 = if d > 0.0 { 0.0 } else { d }
+    let tool = prim_extrude(shape.profile, shape.frame, z0, z1)
+    tool.retag(feat)
+    let op = if d > 0.0 { CSG_UNION } else { CSG_SUBTRACT }
+    let out = ops_bool(s, tool, op, "The face cannot be moved that far")?
+    ops_merge_coplanar(mut out)
+    out.compact()
+    out
+}
+
+/// Solves the symmetric system (a b c; b d e; c e f) x = v.
+priv fn ops_solve3(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, v: V3) -> Option<V3> {
+    let det = a * (d * f - e * e) - b * (b * f - e * c) + c * (b * e - d * c)
+    if absf(det) < 0.000000000001 { return .None }
+    let x = v.x * (d * f - e * e) - b * (v.y * f - e * v.z) + c * (v.y * e - d * v.z)
+    let y = a * (v.y * f - v.z * e) - v.x * (b * f - e * c) + c * (b * v.z - v.y * c)
+    let z = a * (d * v.z - e * v.y) - b * (b * v.z - v.y * c) + v.x * (b * e - d * c)
+    .Some(V3 { x: x / det, y: y / det, z: z / det })
+}
+
+/// The move that puts a vertex on all its offset planes (`ns[i] · m = ds[i]`).
+priv fn ops_vertex_move(ns: [V3], ds: [f64]) -> Option<V3> {
+    if ns.len() == 0 { return .Some(zero3()) }
+    if ns.len() == 1 { return .Some(ns[0].scale(ds[0])) }
+    let k = zero3()
+    for i in 1..ns.len() {
+        let x = ns[0].cross(ns[i])
+        if x.len() > k.len() { k = x }
+    }
+    if k.len() < 0.0001 { return .None }
+    k = k.norm()
+    let flat = true
+    for n in ns { if absf(n.dot(k)) > 0.0001 { flat = false } }
+    let a: f64 = 0.0
+    let b: f64 = 0.0
+    let c: f64 = 0.0
+    let d: f64 = 0.0
+    let e: f64 = 0.0
+    let f: f64 = 0.0
+    let v = zero3()
+    for i in 0..ns.len() {
+        let n = ns[i]
+        a = a + n.x * n.x
+        b = b + n.x * n.y
+        c = c + n.x * n.z
+        d = d + n.y * n.y
+        e = e + n.y * n.z
+        f = f + n.z * n.z
+        v = v.madd(n, ds[i])
+    }
+    // All normals in one plane: nothing fixes the move along `k`, so hold it at zero.
+    if flat {
+        a = a + k.x * k.x
+        b = b + k.x * k.y
+        c = c + k.x * k.z
+        d = d + k.y * k.y
+        e = e + k.y * k.z
+        f = f + k.z * k.z
+    }
+    ops_solve3(a, b, c, d, e, f, v)
+}
+
+priv fn ops_thin(s: Solid, t: u64) -> bool {
+    let a = s.pos[s.tri[t * 3]]
+    let b = s.pos[s.tri[t * 3 + 1]]
+    let c = s.pos[s.tri[t * 3 + 2]]
+    let longest = maxf(a.dist(b), maxf(b.dist(c), c.dist(a)))
+    s.tri_area(t) * 2.0 < 0.00001 * longest
+}
+
+priv fn ops_crosses(a: V2, b: V2, c: V2, d: V2) -> bool {
+    let e: f64 = 0.000000001
+    let o1 = b.sub(a).cross(c.sub(a))
+    let o2 = b.sub(a).cross(d.sub(a))
+    let o3 = d.sub(c).cross(a.sub(c))
+    let o4 = d.sub(c).cross(b.sub(c))
+    ((o1 > e && o2 < 0.0 - e) || (o1 < 0.0 - e && o2 > e)) && ((o3 > e && o4 < 0.0 - e) || (o3 < 0.0 - e && o4 > e))
+}
+
+/// Checks the outline of every flat face of `out` (moved from `old`). Where the old triangles no
+/// longer fit the new outline, the face is triangulated again from the same vertices.
+priv fn ops_reflow_planes(old: Solid, mut out: Solid) fails { OpsError } {
+    let why = "The offset is too large for this shape"
+    let redo: Vec<bool> = Vec.filled<bool>(out.faces.len(), false)
+    let fresh: Vec<u64> = []
+    let fresh_face: Vec<u64> = []
+    for f in 0..out.faces.len() {
+        if old.faces[f].kind != PLANE { continue }
+        let border = ops_border(old, f)
+        if border.len() == 0 { continue }
+        // An edge that turns round means that part of the outline has collapsed.
+        for e in border {
+            if out.pos[e.b].sub(out.pos[e.a]).dot(old.pos[e.b].sub(old.pos[e.a])) <= 0.0 { fail OpsError { msg: why.clone() } }
+        }
+        let fr = Frame.from_normal(out.pos[border[0].a], old.faces[f].n)
+        for i in 0..border.len() {
+            let a = fr.local2(out.pos[border[i].a])
+            let b = fr.local2(out.pos[border[i].b])
+            for j in (i + 1)..border.len() {
+                if ops_crosses(a, b, fr.local2(out.pos[border[j].a]), fr.local2(out.pos[border[j].b])) { fail OpsError { msg: why.clone() } }
+            }
+        }
+        let bad = false
+        for t in 0..out.ntri() {
+            if out.tface[t] != f { continue }
+            let a = out.pos[out.tri[t * 3]]
+            let n = out.pos[out.tri[t * 3 + 1]].sub(a).cross(out.pos[out.tri[t * 3 + 2]].sub(a))
+            if n.dot(old.faces[f].n) < 0.0 - 0.000000001 { bad = true }
+        }
+        if !bad { continue }
+        redo[f] = true
+        let chains = ops_chains(border)
+        let pts: Vec<V2> = []
+        let vid: Vec<u64> = []
+        let loops: Vec<Vec<u64>> = []
+        let want: f64 = 0.0
+        for ci in 0..chains.len() {
+            let idx: Vec<u64> = []
+            let ring: Vec<V2> = []
+            for i in 0..(chains[ci].len() - 1) {
+                let p = fr.local2(out.pos[chains[ci][i]])
+                idx.push(pts.len())
+                pts.push(p)
+                ring.push(p)
+                vid.push(chains[ci][i])
+            }
+            want = want + poly_area(ring)
+            loops.push(move idx)
+        }
+        let tris = poly_triangulate(pts, loops)
+        let got: f64 = 0.0
+        for t in 0..(tris.len() / 3) {
+            let a = pts[tris[t * 3]]
+            got = got + pts[tris[t * 3 + 1]].sub(a).cross(pts[tris[t * 3 + 2]].sub(a)) * 0.5
+            for k in 0..3u64 { fresh.push(vid[tris[t * 3 + k]]) }
+            fresh_face.push(f)
+        }
+        if absf(got - want) > 0.000001 * (1.0 + absf(want)) { fail OpsError { msg: why.clone() } }
+    }
+    let tri: Vec<u64> = []
+    let tface: Vec<u64> = []
+    for t in 0..out.ntri() {
+        if redo[out.tface[t]] { continue }
+        for k in 0..3u64 { tri.push(out.tri[t * 3 + k]) }
+        tface.push(out.tface[t])
+    }
+    for i in 0..fresh.len() { tri.push(fresh[i]) }
+    for f in fresh_face { tface.push(f) }
+    out.tri = move tri
+    out.tface = move tface
+}
+
+pub fn ops_offset_faces(s: Solid, dist: [f64]) -> Solid fails { OpsError } {
+    let why = "The offset is too large for this shape"
+    if dist.len() != s.faces.len() { fail OpsError { msg: "The shape changed. Pick the faces again." } }
+    let w = s.clone()
+    w.weld(0.00001)
+    let nv = w.pos.len()
+    let vn: Vec<Vec<V3>> = []
+    let vd: Vec<Vec<f64>> = []
+    for i in 0..nv {
+        let a: Vec<V3> = []
+        let b: Vec<f64> = []
+        vn.push(move a)
+        vd.push(move b)
+    }
+    // Thin triangles have unreliable normals: they only count for vertices that have nothing else.
+    for pass in 0..2u64 {
+        let lone: Vec<bool> = []
+        for i in 0..nv { lone.push(vn[i].len() == 0) }
+        for t in 0..w.ntri() {
+            if pass == 0 && ops_thin(w, t) { continue }
+            let fc = w.faces[w.tface[t]]
+            let n = if fc.kind == PLANE { fc.n } else { w.tri_normal(t) }
+            let d = dist[w.tface[t]]
+            for k in 0..3u64 {
+                let v = w.tri[t * 3 + k]
+                if pass == 1 && !lone[v] { continue }
+                let same = false
+                for j in 0..vn[v].len() {
+                    if vn[v][j].dot(n) > 0.99999 {
+                        if absf(d) > absf(vd[v][j]) { vd[v][j] = d }
+                        same = true
+                        break
+                    }
+                }
+                if !same {
+                    vn[v].push(n)
+                    vd[v].push(d)
+                }
+            }
+        }
+    }
+    let out = w.clone()
+    for i in 0..nv {
+        let m = ops_vertex_move(vn[i], vd[i]) ?? v3(1000000000000.0, 0.0, 0.0)
+        if m.len() > 1000000.0 { fail OpsError { msg: why.clone() } }
+        out.pos[i] = w.pos[i].add(m)
+    }
+    // Curved faces keep their triangles, so none of them may turn over.
+    for t in 0..w.ntri() {
+        if w.faces[w.tface[t]].kind == PLANE || ops_thin(w, t) { continue }
+        if out.tri_area(t) < 0.000000000001 || out.tri_normal(t).dot(w.tri_normal(t)) < 0.1 {
+            fail OpsError { msg: why.clone() }
+        }
+    }
+    ops_reflow_planes(w, mut out)?
+    let radius: Vec<f64> = Vec.filled<f64>(w.faces.len(), 0.0)
+    let moved: Vec<bool> = Vec.filled<bool>(w.faces.len(), false)
+    for t in 0..out.ntri() {
+        let f = out.tface[t]
+        let fc = w.faces[f]
+        for k in 0..3u64 {
+            let v = out.tri[t * 3 + k]
+            let p = out.pos[v].sub(fc.o)
+            radius[f] = maxf(radius[f], p.madd(fc.n, 0.0 - p.dot(fc.n)).len())
+            if out.pos[v].dist(w.pos[v]) > 0.000000001 { moved[f] = true }
+        }
+    }
+    for i in 0..out.faces.len() {
+        let fc = out.faces[i]
+        if fc.kind == PLANE {
+            out.faces[i] = Face { o: fc.o.madd(fc.n, dist[i]), ..fc }
+        } else if fc.kind == CYL && moved[i] {
+            if radius[i] > 0.000001 {
+                out.faces[i] = Face { r: radius[i], ..fc }
+            } else {
+                out.faces[i] = Face { kind: FREE, r: 0.0, ..fc }
+            }
+        }
+    }
+    if !out.is_closed() { fail OpsError { msg: why.clone() } }
+    out
+}
+
+pub fn ops_offset(s: Solid, d: f64) -> Solid fails { OpsError } {
+    if absf(d) < 0.000000001 { return s.clone() }
+    let dist: Vec<f64> = Vec.filled<f64>(s.faces.len(), d)
+    ops_offset_faces(s, dist)?
+}
+
+pub fn ops_shell(s: Solid, t: f64, open: [u64], feat: u64) -> Solid fails { OpsError } {
+    if t <= 0.000001 { fail OpsError { msg: "The wall thickness must be more than zero" } }
+    let dist: Vec<f64> = Vec.filled<f64>(s.faces.len(), 0.0 - t)
+    for f in open {
+        if f >= dist.len() { fail OpsError { msg: "That face is no longer there. Pick it again." } }
+        dist[f] = 0.5
+    }
+    let why = "The wall is too thick for this shape"
+    let core = ops_offset_faces(s, dist) catch { OpsError { .. } => fail OpsError { msg: why.clone() } }
+    core.retag(feat)
+    ops_bool(s, core, CSG_SUBTRACT, why)?
+}
+
+// ---------------------------------------------------------------- holes
+
+pub fn ops_hole_simple(d: f64, depth: f64) -> OpsHole {
+    OpsHole { d, depth, cbore_d: 0.0, cbore_h: 0.0, csk_d: 0.0, csk_deg: 90.0, teardrop: false }
+}
+
+priv fn ops_has_cbore(h: OpsHole) -> bool { h.cbore_d > h.d && h.cbore_h > 0.0 }
+
+/// Depth of the countersink cone, from the surface down to the bore.
+priv fn ops_csk_depth(h: OpsHole) -> f64 {
+    let a = if h.csk_deg <= 0.0 || h.csk_deg >= 180.0 { 90.0 } else { h.csk_deg }
+    (h.csk_d - h.d) * 0.5 / std.f64.tan(deg(a) * 0.5)
+}
+
+pub fn ops_hole_tool(f: Frame, h: OpsHole, through_len: f64) -> Solid {
+    let r = h.d * 0.5
+    let depth = if h.depth > 0.0 { h.depth } else { through_len }
+    let top: f64 = 0.5
+    if h.teardrop && absf(f.z.z) < 0.7 {
+        // The point of the drop looks at world up, so the roof prints without support.
+        let up = v2(f.x.z, f.y.z).norm()
+        let base = std.f64.atan2(up.y, up.x)
+        let quarter = circle_segments(r, CHORD_TOL) / 4
+        let n = quarter * 3
+        let l = Loop2.new()
+        for i in 0..(n + 1) {
+            let a = base + PI / 4.0 + 1.5 * PI * i.to_f64() / n.to_f64()
+            let e = if i == n { pedge_line(7) } else { pedge_arc(2, v2(0.0, 0.0), r) }
+            l.push(v2(r * a.cos(), r * a.sin()), e)
+        }
+        l.push(up.scale(r * 1.4142135623730951), pedge_line(8))
+        let s = prim_extrude(Profile.of(move l), f, 0.0 - depth, top)
+        s.faces[0] = Face { local: 3, ..s.faces[0] }
+        s.faces[1] = Face { local: 9, ..s.faces[1] }
+        return s
+    }
+    let l = Loop2.new()
+    let widest = r
+    l.push(v2(0.0, 0.0 - depth), pedge_line(3))
+    l.push(v2(r, 0.0 - depth), pedge_line(2))
+    if ops_has_cbore(h) {
+        let ch = minf(h.cbore_h, depth - 0.001)
+        widest = h.cbore_d * 0.5
+        l.push(v2(r, 0.0 - ch), pedge_line(5))
+        l.push(v2(widest, 0.0 - ch), pedge_line(4))
+        l.push(v2(widest, top), pedge_line(7))
+    } else if h.csk_d > h.d {
+        widest = h.csk_d * 0.5
+        let cone = minf(ops_csk_depth(h), depth - 0.001)
+        l.push(v2(r, 0.0 - cone), pedge_line(6))
+        l.push(v2(widest, 0.0), pedge_line(9))
+        l.push(v2(widest, top), pedge_line(7))
+    } else {
+        l.push(v2(r, top), pedge_line(7))
+    }
+    l.push(v2(0.0, top), pedge_line(8))
+    prim_revolve(Profile.of(move l), f, TAU, circle_segments(widest, CHORD_TOL))
+}
+
+pub fn ops_hole(s: Solid, f: Frame, h: OpsHole, feat: u64) -> Solid fails { OpsError } {
+    if h.d <= 0.000001 { fail OpsError { msg: "The hole size must be more than zero" } }
+    let teardrop = h.teardrop && absf(f.z.z) < 0.7
+    if h.depth > 0.0 && !teardrop {
+        if ops_has_cbore(h) && h.cbore_h >= h.depth { fail OpsError { msg: "The counterbore is deeper than the hole" } }
+        if !ops_has_cbore(h) && h.csk_d > h.d && ops_csk_depth(h) >= h.depth {
+            fail OpsError { msg: "The countersink is deeper than the hole" }
+        }
+    }
+    let tool = ops_hole_tool(f, h, s.bbox().diag() + 2.0)
+    tool.retag(feat)
+    ops_bool(s, tool, CSG_SUBTRACT, "This hole would leave nothing of the shape")?
+}
+
+// ---------------------------------------------------------------- copies and cuts
+
+/// The solid reflected in the plane through `o` with normal `n`.
+pub fn ops_mirror(s: Solid, o: V3, n: V3) -> Solid {
+    let out = s.clone()
+    out.transform(M4.mirror(o, n))
+    out
+}
+
+priv fn ops_check_count(count: u64) fails { OpsError } {
+    if count < 1 { fail OpsError { msg: "The number of copies must be at least 1" } }
+    if count > 200 { fail OpsError { msg: "Too many copies. The most is 200." } }
+}
+
+pub fn ops_pattern_linear(s: Solid, step: V3, count: u64) -> Solid fails { OpsError } {
+    ops_check_count(count)?
+    let out = s.clone()
+    for i in 1..count {
+        let c = s.clone()
+        c.transform(M4.translate(step.scale(i.to_f64())))
+        out = ops_bool(out, c, CSG_UNION, "The copies could not be joined")?
+    }
+    out
+}
+
+/// A full turn spaces the copies `total_angle / count` apart. A part turn puts the last copy at
+/// `total_angle`.
+pub fn ops_pattern_circular(s: Solid, o: V3, axis: V3, count: u64, total_angle: f64) -> Solid fails { OpsError } {
+    ops_check_count(count)?
+    let out = s.clone()
+    if count == 1 { return out }
+    let parts = if absf(total_angle) >= TAU - 0.000001 { count } else { count - 1 }
+    let step = total_angle / parts.to_f64()
+    for i in 1..count {
+        let c = s.clone()
+        c.transform(M4.rotate_about(o, axis, step * i.to_f64()))
+        out = ops_bool(out, c, CSG_UNION, "The copies could not be joined")?
+    }
+    out
+}
+
+/// Keeps the part on the -n side of the plane. The new cut face is (`feat`, 0).
+pub fn ops_split(s: Solid, o: V3, n: V3, feat: u64) -> Solid fails { OpsError } {
+    if n.len() < 0.000001 { fail OpsError { msg: "The cut direction is missing" } }
+    let u = n.norm()
+    let lo: f64 = 1000000000000.0
+    let hi = 0.0 - lo
+    for p in s.pos {
+        let h = p.sub(o).dot(u)
+        lo = minf(lo, h)
+        hi = maxf(hi, h)
+    }
+    if hi <= 0.000001 { return s.clone() }
+    if lo >= 0.0 - 0.000001 { fail OpsError { msg: "Nothing is left on that side" } }
+    let box = s.bbox()
+    let mid = box.center()
+    let fr = Frame.from_normal(mid.madd(u, 0.0 - mid.sub(o).dot(u)), u)
+    let half = box.diag() + 10.0
+    let cutter = prim_extrude(Profile.of(loop_rect(v2(0.0 - half, 0.0 - half), v2(half, half), 2)), fr, 0.0, hi + 10.0)
+    cutter.retag(feat)
+    ops_bool(s, cutter, CSG_SUBTRACT, "Nothing is left on that side")?
+}
+
+// ---------------------------------------------------------------- tests
+
+priv fn ops_test_box() -> Solid { prim_box(v3(0.0, 0.0, 0.0), v3(20.0, 20.0, 10.0)) }
+
+/// Area of the regular `n`-gon on a circle of radius `r`.
+priv fn ops_test_ngon(r: f64, n: u64) -> f64 { 0.5 * n.to_f64() * r * r * (TAU / n.to_f64()).sin() }
+
+/// Area between a square corner and the faceted quarter circle of radius `r`.
+priv fn ops_test_spandrel(r: f64) -> f64 {
+    r * r - ops_test_ngon(r, circle_segments(r, CHORD_TOL)) / 4.0
+}
+
+priv fn ops_test_near(a: f64, b: f64, tol: f64) -> bool { absf(a - b) <= tol }
+
+/// The first curve of `kind` whose midpoint test point is nearest to `p`.
+priv fn ops_test_edge(s: Solid, kind: u8, p: V3) -> OpsEdge {
+    let curves = ops_curves(s)
+    let best = OpsEdge { f: NONE, g: NONE, p }
+    let best_d: f64 = 1000000000.0
+    for i in 0..curves.len() {
+        if curves[i].kind != kind { continue }
+        let n = curves[i].pts.len()
+        let segs = if curves[i].closed { n } else { n - 1 }
+        for k in 0..segs {
+            let d = ops_seg_dist(p, curves[i].pts[k], curves[i].pts[(k + 1) % n])
+            if d < best_d {
+                best_d = d
+                best = OpsEdge { f: curves[i].f, g: curves[i].g, p }
+            }
+        }
+    }
+    best
+}
+
+priv fn ops_test_plate_hole() -> Solid fails { CsgError } {
+    let plate = prim_box(v3(0.0, 0.0, 0.0), v3(30.0, 20.0, 5.0))
+    let f = Frame.world()
+    f.o = v3(15.0, 10.0, 0.0 - 1.0)
+    csg_subtract(plate, prim_cylinder(f, 4.0, 7.0))?
+}
+
+test "ops curves of a box and a cylinder" {
+    let b = ops_curves(ops_test_box())
+    assert b.len() == 12
+    for i in 0..b.len() { assert b[i].kind == OPS_LINE && b[i].pts.len() == 2 }
+    let c = ops_curves(prim_cylinder(Frame.world(), 10.0, 20.0))
+    assert c.len() == 2
+    for i in 0..c.len() {
+        assert c[i].kind == OPS_CIRCLE && c[i].closed
+        assert ops_test_near(c[i].r, 10.0, 0.000001)
+    }
+    let found = ops_find_curve(b, OpsEdge { f: 5, g: 2, p: v3(10.0, 0.0, 10.0) })
+    assert (found ?? NONE) != NONE
+}
+
+test "ops chamfer and fillet one box edge" {
+    let s = ops_test_box()
+    let edges: Vec<OpsEdge> = [OpsEdge { f: 2, g: 5, p: v3(10.0, 0.0, 10.0) }]
+    let c = ops_chamfer(s, edges, 2.0, 7)?
+    assert c.is_closed()
+    assert ops_test_near(c.volume(), 4000.0 - 40.0, 0.000001)
+    assert c.faces_tagged(7, 2).len() == 1
+    let r = ops_fillet(s, edges, 2.0, 7)?
+    assert r.is_closed()
+    assert ops_test_near(r.volume(), 4000.0 - ops_test_spandrel(2.0) * 20.0, 0.001)
+    let nf = r.faces_tagged(7, 2)
+    assert nf.len() == 1
+    assert r.faces[nf[0]].kind == CYL
+    assert r.faces.len() == 7
+}
+
+test "ops fillet four vertical edges" {
+    let edges: Vec<OpsEdge> = [
+        OpsEdge { f: 0, g: 2, p: v3(0.0, 0.0, 5.0) },
+        OpsEdge { f: 2, g: 1, p: v3(20.0, 0.0, 5.0) },
+        OpsEdge { f: 1, g: 3, p: v3(20.0, 20.0, 5.0) },
+        OpsEdge { f: 3, g: 0, p: v3(0.0, 20.0, 5.0) },
+    ]
+    let r = ops_fillet(ops_test_box(), edges, 3.0, 7)?
+    assert r.is_closed()
+    assert ops_test_near(r.volume(), 4000.0 - 4.0 * ops_test_spandrel(3.0) * 10.0, 0.001)
+    assert r.faces.len() == 10
+    let too_big = ops_fillet(ops_test_box(), edges, 30.0, 7) catch { OpsError { .. } => Solid.new() }
+    assert too_big.is_empty()
+}
+
+test "ops chamfer and fillet a cylinder rim" {
+    let s = prim_cylinder(Frame.world(), 10.0, 20.0)
+    let edges: Vec<OpsEdge> = [ops_test_edge(s, OPS_CIRCLE, v3(10.0, 0.0, 20.0))]
+    let c = ops_chamfer(s, edges, 2.0, 7)?
+    assert c.is_closed()
+    let want = 2.0 * TAU * (10.0 - 2.0 / 3.0)
+    assert ops_test_near(s.volume() - c.volume(), want, want * 0.03)
+    let r = ops_fillet(s, edges, 2.0, 7)?
+    assert r.is_closed()
+    let fw = ops_test_spandrel(2.0) * TAU * (10.0 - 0.2234 * 2.0)
+    assert ops_test_near(s.volume() - r.volume(), fw, fw * 0.03)
+}
+
+test "ops fillet the rim of a tilted and turned cylinder" {
+    let s = prim_cylinder(Frame.world(), 6.0, 12.0)
+    s.transform(M4.translate(v3(3.0, 4.0, 5.0)).mul(M4.rotate(v3(1.0, 2.0, 3.0), 0.7)))
+    let curves = ops_curves(s)
+    assert curves.len() == 2
+    assert curves[0].kind == OPS_CIRCLE
+    let edges: Vec<OpsEdge> = [OpsEdge { f: curves[0].f, g: curves[0].g, p: curves[0].pts[0] }]
+    let r = ops_fillet(s, edges, 1.0, 7)?
+    assert r.is_closed()
+    let fw = ops_test_spandrel(1.0) * TAU * (6.0 - 0.2234)
+    assert ops_test_near(s.volume() - r.volume(), fw, fw * 0.03)
+}
+
+test "ops fillet the rim of a hole" {
+    let s = ops_test_plate_hole()?
+    let edges: Vec<OpsEdge> = [ops_test_edge(s, OPS_CIRCLE, v3(19.0, 10.0, 5.0))]
+    let r = ops_fillet(s, edges, 1.0, 7)?
+    assert r.is_closed()
+    let fw = ops_test_spandrel(1.0) * TAU * (4.0 + 0.2234)
+    assert ops_test_near(s.volume() - r.volume(), fw, fw * 0.03)
+    let c = ops_chamfer(s, edges, 1.0, 7)?
+    assert c.is_closed()
+    let cw = 0.5 * TAU * (4.0 + 1.0 / 3.0)
+    assert ops_test_near(s.volume() - c.volume(), cw, cw * 0.03)
+}
+
+test "ops fill the inner corner of an L and the foot of a boss" {
+    let pts: Vec<V2> = [v2(0.0, 0.0), v2(20.0, 0.0), v2(20.0, 5.0), v2(5.0, 5.0), v2(5.0, 20.0), v2(0.0, 20.0)]
+    let l = prim_extrude(Profile.of(loop_points(pts, 2)), Frame.world(), 0.0, 10.0)
+    let edges: Vec<OpsEdge> = [ops_test_edge(l, OPS_LINE, v3(5.0, 5.0, 5.0))]
+    let c = ops_chamfer(l, edges, 2.0, 7)?
+    assert c.is_closed()
+    assert ops_test_near(c.volume(), l.volume() + 20.0, 0.000001)
+    let r = ops_fillet(l, edges, 2.0, 7)?
+    assert r.is_closed()
+    assert ops_test_near(r.volume(), l.volume() + ops_test_spandrel(2.0) * 10.0, 0.001)
+    let plate = prim_box(v3(0.0 - 15.0, 0.0 - 15.0, 0.0), v3(15.0, 15.0, 3.0))
+    let f = Frame.world()
+    f.o = v3(0.0, 0.0, 3.0)
+    let boss = csg_union(plate, prim_cylinder(f, 5.0, 8.0))?
+    let foot: Vec<OpsEdge> = [ops_test_edge(boss, OPS_CIRCLE, v3(5.0, 0.0, 3.0))]
+    let b = ops_fillet(boss, foot, 2.0, 7)?
+    assert b.is_closed()
+    let fw = ops_test_spandrel(2.0) * TAU * (5.0 + 0.2234 * 2.0)
+    assert ops_test_near(b.volume() - boss.volume(), fw, fw * 0.03)
+}
+
+test "ops face shape, push and pull" {
+    let s = ops_test_box()
+    let shape = ops_face_shape(s, 5)?
+    assert ops_test_near(shape.profile.area(), 400.0, 0.000001)
+    assert shape.frame.z.z > 0.99
+    let up = ops_push_pull(s, 5, 5.0, 7)?
+    assert up.is_closed()
+    assert ops_test_near(up.volume(), 6000.0, 0.000001)
+    assert up.faces.len() == 6
+    let down = ops_push_pull(s, 5, 0.0 - 3.0, 7)?
+    assert down.is_closed()
+    assert ops_test_near(down.volume(), 2800.0, 0.000001)
+    assert down.faces.len() == 6
+    let holed = ops_test_plate_hole()?
+    let top = holed.faces_tagged(0, 5)[0]
+    assert ops_face_shape(holed, top)?.profile.loops.len() == 2
+    let pulled = ops_push_pull(holed, top, 2.0, 7)?
+    assert pulled.is_closed()
+    assert ops_test_near(pulled.volume(), holed.volume() * 7.0 / 5.0, 0.00001)
+}
+
+test "ops offset a box and a plate with a hole" {
+    let big = ops_offset(ops_test_box(), 0.5)?
+    assert ops_test_near(big.volume(), 21.0 * 21.0 * 11.0, 0.000001)
+    let s = ops_test_plate_hole()?
+    let small = ops_offset(s, 0.0 - 0.2)?
+    assert small.is_closed()
+    let n = circle_segments(4.0, CHORD_TOL).to_f64()
+    let apothem = 4.0 * (PI / n).cos() + 0.2
+    let hole = n * std.f64.tan(PI / n) * apothem * apothem
+    assert ops_test_near(small.volume(), (29.6 * 19.6 - hole) * 4.6, 0.0001)
+    let gone = ops_offset(ops_test_box(), 0.0 - 6.0) catch { OpsError { .. } => Solid.new() }
+    assert gone.is_empty()
+}
+
+test "ops shell a box, a cylinder and a plate with a hole" {
+    let top: Vec<u64> = [5u64]
+    let none: Vec<u64> = []
+    let cup = ops_shell(ops_test_box(), 2.0, top, 7)?
+    assert cup.is_closed()
+    assert ops_test_near(cup.volume(), 4000.0 - 16.0 * 16.0 * 8.0, 0.000001)
+    let void = ops_shell(ops_test_box(), 2.0, none, 7)?
+    assert void.is_closed()
+    assert ops_test_near(void.volume(), 4000.0 - 16.0 * 16.0 * 6.0, 0.000001)
+    let cyl = prim_cylinder(Frame.world(), 10.0, 20.0)
+    let lid: Vec<u64> = [1u64]
+    let tube = ops_shell(cyl, 2.0, lid, 7)?
+    assert tube.is_closed()
+    let n = circle_segments(10.0, CHORD_TOL)
+    let apothem = 10.0 * (PI / n.to_f64()).cos() - 2.0
+    let inner = n.to_f64() * std.f64.tan(PI / n.to_f64()) * apothem * apothem
+    let want = ops_test_ngon(10.0, n) * 20.0 - inner * 18.0
+    assert ops_test_near(tube.volume(), want, want * 0.01)
+    assert ops_curves(tube).len() == 4
+    for c in [0u64, 1, 2, 3] { assert ops_curves(tube)[c].kind == OPS_CIRCLE }
+    let holed = ops_shell(ops_test_plate_hole()?, 1.0, none, 7)?
+    assert holed.is_closed()
+    assert holed.volume() < ops_test_plate_hole()?.volume()
+    let thick = ops_shell(ops_test_box(), 11.0, top, 7) catch { OpsError { .. } => Solid.new() }
+    assert thick.is_empty()
+}
+
+test "ops holes: through, blind, counterbore, countersink, teardrop" {
+    let s = prim_box(v3(0.0, 0.0, 0.0), v3(30.0, 20.0, 10.0))
+    let f = Frame.world()
+    f.o = v3(15.0, 10.0, 10.0)
+    let n = circle_segments(2.5, CHORD_TOL)
+    let through = ops_hole(s, f, ops_hole_simple(5.0, 0.0), 7)?
+    assert through.is_closed()
+    assert ops_test_near(through.volume(), 6000.0 - ops_test_ngon(2.5, n) * 10.0, 0.00001)
+    assert through.faces_tagged(7, 2).len() == 1
+    let blind = ops_hole(s, f, ops_hole_simple(5.0, 6.0), 7)?
+    assert blind.is_closed()
+    assert ops_test_near(blind.volume(), 6000.0 - ops_test_ngon(2.5, n) * 6.0, 0.00001)
+    assert blind.faces_tagged(7, 3).len() == 1
+    let big = circle_segments(5.0, CHORD_TOL)
+    let cb = ops_hole(s, f, OpsHole { cbore_d: 10.0, cbore_h: 3.0, ..ops_hole_simple(5.0, 0.0) }, 7)?
+    assert cb.is_closed()
+    assert ops_test_near(cb.volume(), 6000.0 - ops_test_ngon(5.0, big) * 3.0 - ops_test_ngon(2.5, big) * 7.0, 0.00001)
+    assert cb.faces_tagged(7, 5).len() == 1
+    let cs = ops_hole(s, f, OpsHole { csk_d: 10.0, ..ops_hole_simple(5.0, 0.0) }, 7)?
+    assert cs.is_closed()
+    let k = ops_test_ngon(1.0, big)
+    assert ops_test_near(cs.volume(), 6000.0 - k * 2.5 * (25.0 + 12.5 + 6.25) / 3.0 - k * 6.25 * 7.5, 0.00001)
+    let side = Frame.from_normal(v3(15.0, 0.0, 5.0), v3(0.0, 0.0 - 1.0, 0.0))
+    let td = ops_hole(s, side, OpsHole { teardrop: true, ..ops_hole_simple(5.0, 0.0) }, 7)?
+    assert td.is_closed()
+    let round = ops_test_ngon(2.5, n) * 20.0
+    assert 6000.0 - td.volume() > round && 6000.0 - td.volume() < round * 1.25
+    let tool = ops_hole_tool(side, OpsHole { teardrop: true, ..ops_hole_simple(5.0, 4.0) }, 10.0)
+    assert tool.problem() == ""
+    assert ops_test_near(tool.bbox().hi.z, 5.0 + 2.5 * 1.4142135623730951, 0.000001)
+}
+
+test "ops mirror and patterns" {
+    let m = ops_mirror(prim_cylinder(Frame.world(), 3.0, 8.0), v3(10.0, 0.0, 0.0), v3(1.0, 0.0, 0.0))
+    assert m.problem() == ""
+    assert m.bbox().lo.x > 16.9
+    let cube = prim_box(v3(0.0, 0.0, 0.0), v3(10.0, 10.0, 10.0))
+    let row = ops_pattern_linear(cube, v3(5.0, 0.0, 0.0), 3)?
+    assert row.is_closed()
+    assert ops_test_near(row.volume(), 2000.0, 0.000001)
+    let f = Frame.world()
+    f.o = v3(10.0, 0.0, 0.0)
+    let peg = prim_cylinder(f, 2.0, 5.0)
+    let ring = ops_pattern_circular(peg, zero3(), v3(0.0, 0.0, 1.0), 6, TAU)?
+    assert ring.is_closed()
+    assert ops_test_near(ring.volume(), peg.volume() * 6.0, 0.00001)
+    let none = ops_pattern_linear(cube, v3(5.0, 0.0, 0.0), 0) catch { OpsError { .. } => Solid.new() }
+    assert none.is_empty()
+}
+
+test "ops split a sphere in half" {
+    let s = prim_sphere(v3(1.0, 2.0, 3.0), 8.0)
+    let half = ops_split(s, v3(1.0, 2.0, 3.0), v3(0.0, 0.0, 1.0), 7)?
+    assert half.is_closed()
+    assert ops_test_near(half.volume(), s.volume() / 2.0, s.volume() * 0.0001)
+    assert half.faces_tagged(7, 0).len() == 1
+    assert half.bbox().hi.z < 3.000001
+    let gone = ops_split(s, v3(0.0, 0.0, 0.0 - 50.0), v3(0.0, 0.0, 1.0), 7) catch { OpsError { .. } => Solid.new() }
+    assert gone.is_empty()
+}
