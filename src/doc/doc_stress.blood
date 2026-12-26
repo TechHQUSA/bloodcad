@@ -198,3 +198,115 @@ test "a step with a far-away or broken position fails with a reason" {
     assert doc.bodies.len() == 1
     assert doc.bodies[0].solid.problem() == ""
 }
+
+priv fn dst_load_error(doc: Doc) -> str {
+    let bytes = doc_save_bytes(doc) catch { DocError { msg } => return "save: $msg" }
+    let _ = doc_load_bytes(bytes) catch { DocError { msg } => return msg.clone() }
+    ""
+}
+
+test "a project with a huge id or too many steps is refused with a reason" {
+    let doc = Doc.new()
+    let f = feat_new(FK_EXTRUDE)
+    let _ = f.sketch.add(sk_rect(v2(0.0, 0.0), v2(10.0, 5.0)))
+    let _ = doc.push(move f)
+    assert dst_load_error(doc) == ""
+    // A shape id this large made the edge ids overflow.
+    doc.d.features[0].sketch.shapes[0].id = 18014398509481984
+    doc.regen()
+    assert doc.errors[0].contains("damaged")
+    assert dst_load_error(doc).contains("damaged or too large")
+    doc.d.features[0].sketch.shapes[0].id = 1
+    doc.d.next_id = 18446744073709551615
+    assert dst_load_error(doc).contains("damaged or too large")
+    doc.d.next_id = 2
+    for i in 0..5001u64 { doc.d.params.push(DocParam { name: "p$i", expr: "1" }) }
+    assert dst_load_error(doc).contains("damaged or too large")
+}
+
+test "a project whose next id is too low gets a free id for the next step" {
+    let doc = Doc.new()
+    let _ = doc.push(feat_new(FK_BOX))
+    let _ = doc.push(feat_new(FK_BOX))
+    doc.d.next_id = 1
+    let again = doc_load_bytes(doc_save_bytes(doc)?)?
+    let id = again.push(feat_new(FK_BOX))
+    assert id == 3
+    assert again.bodies.len() == 3
+}
+
+test "steps that would make far too much geometry fail with a reason" {
+    let doc = Doc.new()
+    // A long bolt has about 100,000 triangles: 200 copies are too many.
+    let long = feat_new(FK_BOLT)
+    long.text = "M5"
+    long.x[0] = "200"
+    let id = doc.push(move long)
+    assert doc.errors[0] == ""
+    assert doc.bodies[0].solid.ntri() > 25000
+    let row = feat_new(FK_PATTERN)
+    row.body = id
+    row.x[0] = "200"
+    let _ = doc.push(move row)
+    assert doc.errors[doc.errors.len() - 1].contains("too many triangles")
+    let bolt = feat_new(FK_BOLT)
+    bolt.text = "M5"
+    bolt.x[0] = "100000"
+    let _ = doc.push(move bolt)
+    assert doc.errors[doc.errors.len() - 1].contains("too large")
+    // Three scales of 1000 make a body of thousands of kilometres.
+    let box = doc.push(feat_new(FK_BOX))
+    for i in 0..3u64 {
+        let m = feat_new(FK_MOVE)
+        m.body = box
+        m.x[6] = "1000"
+        let _ = doc.push(move m)
+    }
+    assert doc.errors[doc.errors.len() - 1].contains("too large or too far away")
+    for i in 0..doc.bodies.len() { assert doc.bodies[i].solid.is_closed() }
+}
+
+test "a sketch of 300 separate circles extrudes fast, and more than 400 shapes fail with a reason" {
+    let doc = Doc.new()
+    let f = feat_new(FK_EXTRUDE)
+    for i in 0..300u64 {
+        let _ = f.sketch.add(sk_circle(v2((i % 20).to_f64() * 6.0, (i / 20).to_f64() * 6.0), 2.0))
+    }
+    let t0 = std.perf.now_ns()
+    let id = doc.push(move f)
+    let ms = (std.perf.now_ns() - t0) / 1000000
+    assert dst_errors(doc) == ""
+    assert doc.bodies.len() == 1
+    assert doc.bodies[0].solid.is_closed()
+    assert ms < 3000
+    let vol = doc.bodies[0].solid.volume()
+    assert vol > 300.0 * 12.0 * 10.0 * 0.95 && vol < 300.0 * 12.6 * 10.0
+    if doc.index_of(id) is .Some(at) {
+        for i in 0..101u64 {
+            let _ = doc.d.features[at].sketch.add(sk_circle(v2(200.0 + i.to_f64() * 6.0, 0.0), 2.0))
+        }
+    }
+    doc.regen()
+    assert doc.errors[0].contains("more than 400 shapes")
+}
+
+test "a body keeps its tag when another body changes, and the cache drops what it does not use" {
+    let doc = Doc.new()
+    let a = doc.push(feat_new(FK_BOX))
+    let b = feat_new(FK_CYLINDER)
+    let bid = doc.push(move b)
+    assert doc.srcs.len() == 2
+    let tag_a = doc.srcs[0]
+    let tag_b = doc.srcs[1]
+    assert tag_a != 0 && tag_b != 0 && tag_a != tag_b
+    for i in 0..500u64 {
+        if doc.index_of(bid) is .Some(at) { doc.d.features[at].x[0] = "${10 + i}" }
+        doc.regen()
+    }
+    assert doc.srcs[0] == tag_a
+    assert doc.srcs[1] != tag_b
+    assert doc.cache.len() <= 401
+    assert doc.bodies[0].solid.problem() == ""
+    assert a == 1
+}
+

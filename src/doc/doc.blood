@@ -45,7 +45,14 @@ pub const DOC_SLOT_NUM: u8 = 3u8
 pub const DOC_FORMAT: u64 = 1
 priv const DOC_UNDO_MAX: u64 = 100
 priv const DOC_CACHE_MAX: u64 = 400
+/// The cache drops results that the last replay did not use when it holds more triangles than this.
+priv const DOC_CACHE_TRIS: u64 = 3000000
 priv const DOC_BIG: f64 = 100000.0
+/// The most triangles one step may make (the same as the largest mesh a file may hold).
+pub const DOC_MAX_TRIS: u64 = 5000000
+priv const DOC_MAX_STEPS: u64 = 5000
+priv const DOC_MAX_PARAMS: u64 = 500
+priv const DOC_MAX_ID: u64 = 4294967296
 
 pub struct DocError { pub msg: str }
 
@@ -137,9 +144,9 @@ pub fn feat_slots(kind: u64) -> Vec<DocSlotDef> {
         ]
     }
     if kind == FK_GF_PLATE { return [doc_count("Cells X", "2", 12.0), doc_count("Cells Y", "2", 12.0), doc_len0("Base thickness", "0")] }
-    if kind == FK_BOLT { return [doc_len("Length", "20")] }
+    if kind == FK_BOLT { return [doc_slot("Length", "20", DOC_SLOT_MM, 0.01, 1000.0)] }
     if kind == FK_NUT { return [doc_slot("Fit clearance", "0.15", DOC_SLOT_MM, 0.0, 2.0)] }
-    if kind == FK_THREAD_HOLE { return [doc_len("Depth", "10"), doc_slot("Fit clearance", "0.15", DOC_SLOT_MM, 0.0, 2.0)] }
+    if kind == FK_THREAD_HOLE { return [doc_slot("Depth", "10", DOC_SLOT_MM, 0.01, 1000.0), doc_slot("Fit clearance", "0.15", DOC_SLOT_MM, 0.0, 2.0)] }
     if kind == FK_IMPORT { return [doc_slot("Scale", "1", DOC_SLOT_NUM, 0.001, 1000.0)] }
     []
 }
@@ -254,6 +261,8 @@ pub struct Doc {
     pub d: DocData
     /// Result of the last replay.
     pub bodies: Vec<Body>
+    /// One tag per body, from the step result it holds: equal tags mean equal geometry.
+    pub srcs: Vec<u64>
     /// One entry per step: "" or why the step failed.
     pub errors: Vec<str>
     pub env: Env
@@ -265,6 +274,8 @@ pub struct Doc {
     pub undo_stack: Vec<DocData>
     pub redo_stack: Vec<DocData>
     pub cache: Map<u64, DocStep>
+    /// Triangles held by the cache.
+    pub cache_tris: u64
     pub regen_ms: f64
     /// How many steps the last replay ran (the others came from the cache).
     pub regen_ran: u64
@@ -274,6 +285,7 @@ pub fn Doc.new() -> Doc {
     Doc {
         d: DocData { format: DOC_FORMAT, features: [], params: [], props: [], next_id: 1, cursor: 0, printer: "Generic 220", material: "PLA" },
         bodies: [],
+        srcs: [],
         errors: [],
         env: Env.new(),
         param_error: "",
@@ -283,6 +295,7 @@ pub fn Doc.new() -> Doc {
         undo_stack: [],
         redo_stack: [],
         cache: Map.new(),
+        cache_tris: 0,
         regen_ms: 0.0,
         regen_ran: 0,
     }
@@ -582,10 +595,24 @@ priv fn doc_extrude(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocEr
         z1 = 0.0
     }
     let out = Solid.new()
+    // Parts whose boxes are apart cannot touch: they join without a boolean (hundreds of holes or pegs).
+    let boxes: Vec<Aabb> = []
     for i in 0..profs.len() {
         let part = prim_extrude(profs[i], fr, z0, z1)
         if part.is_empty() { continue }
-        if out.is_empty() { out = move part } else { out = doc_csg(out, part, CSG_UNION)? }
+        let box = part.bbox().grow(0.001)
+        let apart = true
+        for k in 0..boxes.len() {
+            if boxes[k].overlaps(box) { apart = false }
+        }
+        boxes.push(box)
+        if out.is_empty() {
+            out = move part
+        } else if apart {
+            out.append(part)
+        } else {
+            out = doc_csg(out, part, CSG_UNION)?
+        }
     }
     out
 }
@@ -670,8 +697,48 @@ pub fn doc_in_reach(f: Feature) -> bool {
     true
 }
 
+/// "" when the sketch of the step has a size the program can work with, or why not.
+priv fn doc_sketch_limit(f: Feature) -> str {
+    if f.sketch.shapes.len() > SK_MAX_SHAPES { return "The sketch has more than 400 shapes" }
+    for i in 0..f.sketch.shapes.len() {
+        if f.sketch.shapes[i].id > DOC_MAX_ID || f.sketch.shapes[i].pts.len() > SK_MAX_POINTS { return "The sketch of this step is damaged" }
+    }
+    ""
+}
+
+/// "" when the bodies a step made have a size the program can work with, or why not.
+priv fn doc_step_limit(st: DocStep) -> str {
+    for k in 0..st.set.len() {
+        if st.set[k].solid.ntri() > DOC_MAX_TRIS { return "This step makes more than 5,000,000 triangles" }
+        let b = st.set[k].solid.bbox()
+        if !b.is_empty() && !(doc_near3(b.lo) && doc_near3(b.hi)) { return "This step makes a body that is too large or too far away" }
+    }
+    ""
+}
+
+/// Refuses a project that holds more steps, values or ids than the program can work with.
+/// Raises `next_id` above every step id, so that a new step cannot get the id of an old one.
+priv fn doc_check_data(mut d: DocData) fails { DocError } {
+    let bad = "The project file is damaged or too large"
+    if d.features.len() > DOC_MAX_STEPS || d.params.len() > DOC_MAX_PARAMS || d.props.len() > DOC_MAX_STEPS || d.next_id > DOC_MAX_ID {
+        fail DocError { msg: bad.clone() }
+    }
+    let top: u64 = 0
+    for i in 0..d.features.len() {
+        let ok = d.features[i].id <= DOC_MAX_ID && d.features[i].sketch.next_id <= DOC_MAX_ID && d.features[i].x.len() <= 64 && d.features[i].flag.len() <= 64 && d.features[i].faces.len() <= 4096 && d.features[i].edges.len() <= 4096 && d.features[i].sketch.shapes.len() <= 4096
+        if !ok { fail DocError { msg: bad.clone() } }
+        for k in 0..d.features[i].sketch.shapes.len() {
+            if d.features[i].sketch.shapes[k].id > DOC_MAX_ID { fail DocError { msg: bad.clone() } }
+        }
+        if d.features[i].id > top { top = d.features[i].id }
+    }
+    if d.next_id <= top { d.next_id = top + 1 }
+}
+
 priv fn doc_exec(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], mut step: DocStep) fails { DocError } {
     if !doc_in_reach(f) { fail DocError { msg: "This step holds a position that is not a number or is too far away" } }
+    let why = doc_sketch_limit(f)
+    if why != "" { fail DocError { msg: why } }
     let k = f.kind
     if k == FK_BOX {
         let s = prim_box(v3(0.0 - v[0] * 0.5, 0.0 - v[1] * 0.5, 0.0), v3(v[0] * 0.5, v[1] * 0.5, v[2]))
@@ -829,13 +896,42 @@ priv fn doc_step_key(h0: u64, f: Feature, v: [f64]) -> u64 {
     doc_hash(doc_hash(h0, text), "|")
 }
 
-priv fn doc_drop_body(mut bodies: Vec<Body>, id: u64) {
+priv fn doc_drop_body(mut bodies: Vec<Body>, mut tags: Vec<u64>, id: u64) {
     for i in 0..bodies.len() {
         if bodies[i].id == id {
             let _ = bodies.remove(i) catch { std.NotFound { .. } => return }
+            let _ = tags.remove_copy(i) catch { std.NotFound { .. } => return }
             return
         }
     }
+}
+
+/// The tag of result `k` of the step with cache key `key`. Never 0.
+@overflow(wrap)
+priv fn doc_tag(key: u64, k: u64) -> u64 {
+    let t = (key ^ (k + 1)) * 1099511628211
+    if t == 0 { 1u64 } else { t }
+}
+
+priv fn doc_step_tris(st: DocStep) -> u64 {
+    let n: u64 = 0
+    for k in 0..st.set.len() { n += st.set[k].solid.ntri() }
+    n
+}
+
+/// Drops the cached results that the last replay did not use: old states of a drag or an undo.
+priv fn doc_cache_trim(mut doc: Doc, used: [u64]) {
+    let keep: Map<u64, bool> = Map.new()
+    for i in 0..used.len() { keep.insert(used[i], true) }
+    let keys = doc.cache.keys()
+    for i in 0..keys.len() {
+        if !keep.contains(keys[i]) { let _ = doc.cache.remove(keys[i]) }
+    }
+    let tris: u64 = 0
+    for i in 0..used.len() {
+        if doc.cache.get_view(used[i]) is .Some(st) { tris += doc_step_tris(st) }
+    }
+    doc.cache_tris = tris
 }
 
 priv fn doc_eval_params(d: DocData, mut err: str) -> Env {
@@ -861,8 +957,9 @@ pub fn Doc.regen(mut doc: Doc) {
     let perr = ""
     doc.env = doc_eval_params(doc.d, mut perr)
     doc.param_error = move perr
-    if doc.cache.len() > DOC_CACHE_MAX { doc.cache.clear() }
     let bodies: Vec<Body> = []
+    let tags: Vec<u64> = []
+    let used: Vec<u64> = []
     doc.errors.clear()
     for i in 0..doc.d.features.len() { doc.errors.push("") }
     let n = if doc.d.cursor < doc.d.features.len() { doc.d.cursor } else { doc.d.features.len() }
@@ -878,19 +975,22 @@ pub fn Doc.regen(mut doc: Doc) {
         }
         let key = doc_step_key(h, doc.d.features[i], vals)
         h = key
+        used.push(key)
         if !doc.cache.contains(key) {
             let st = DocStep.new()
             doc_exec(doc.d.features[i], vals, bodies, doc.assets, mut st) catch { DocError { msg } => { st.err = msg.clone() } }
+            if st.err == "" { st.err = doc_step_limit(st) }
             if st.err != "" {
                 st.set.clear()
                 st.del.clear()
             }
+            doc.cache_tris += doc_step_tris(st)
             doc.cache.insert(key, move st)
             doc.regen_ran += 1
         }
         let st = doc.cache.lookup(key) ?? DocStep.new()
         doc.errors[i] = st.err.clone()
-        for k in 0..st.del.len() { doc_drop_body(mut bodies, st.del[k]) }
+        for k in 0..st.del.len() { doc_drop_body(mut bodies, mut tags, st.del[k]) }
         for k in 0..st.set.len() {
             let id = st.set[k].id
             let solid = std.mem.replace(mut st.set[k].solid, Solid.new())
@@ -898,10 +998,12 @@ pub fn Doc.regen(mut doc: Doc) {
             for b in 0..bodies.len() { if bodies[b].id == id { at = b } }
             if at != NONE {
                 bodies[at].solid = move solid
+                tags[at] = doc_tag(key, k)
             } else {
                 let name = "Body $id"
                 if doc.index_of(id) is .Some(fi) { name = doc.d.features[fi].name.clone() }
                 bodies.push(Body { id, name, color: doc_palette(bodies.len()), hidden: false, solid: move solid })
+                tags.push(doc_tag(key, k))
             }
         }
     }
@@ -914,6 +1016,8 @@ pub fn Doc.regen(mut doc: Doc) {
         }
     }
     doc.bodies = move bodies
+    doc.srcs = move tags
+    if doc.cache.len() > DOC_CACHE_MAX || doc.cache_tris > DOC_CACHE_TRIS { doc_cache_trim(mut doc, used) }
     doc.regen_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
 }
 
@@ -957,6 +1061,7 @@ pub fn doc_load_bytes(data: [u8]) -> Doc fails { DocError } {
     let text = std.text.from_utf8(raw) catch { _ => fail DocError { msg: "The project file is damaged" } }
     let d: DocData = std.json.decode(text) catch { _ => fail DocError { msg: "The project file is damaged or from a newer version" } }
     if d.format > DOC_FORMAT { fail DocError { msg: "This project was made by a newer Bendwright" } }
+    doc_check_data(mut d)?
     let doc = Doc.new()
     doc.d = move d
     let es = a.entries()
