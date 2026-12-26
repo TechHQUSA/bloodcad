@@ -1,0 +1,1057 @@
+/// Software rasterizer: z-buffer, id buffer, meshes, lines and screen overlays.
+///
+/// Depth is interpolated as q, which is affine in screen space: q = 1/z in perspective and q = z
+/// in orthographic views. Triangles, edges, lines and picking all use the same q.
+namespace bw
+
+const RS_EMPTY: f32 = 300000000000000000000000000000000000000.0
+const RS_EMPTY64: f64 = 300000000000000000000000000000000000000.0
+const RS_HOVER: u32 = 0x4DA3FF
+const RS_SELECT: u32 = 0xFF9A2E
+
+const RS_OPAQUE: u8 = 0u8
+const RS_GHOST: u8 = 1u8
+const RS_OVER: u8 = 2u8
+
+/// Frame buffers. `rgba` is straight RGBA8, row 0 at the top. `depth` is view depth (larger = farther).
+/// `id` is 0 where empty, else ((body + 1) << 20) | face.
+pub struct Canvas {
+    pub w: u64
+    pub h: u64
+    pub rgba: Vec<u8>
+    pub depth: Vec<f32>
+    pub id: Vec<u32>
+}
+
+priv fn rs_fit<T: std.Copy>(mut v: Vec<T>, n: u64, x: T) {
+    if v.len() > n { v.truncate(n) }
+    while v.len() < n { v.push(x.clone()) }
+}
+
+pub fn Canvas.new(w: u64, h: u64) -> Canvas {
+    let cv = Canvas { w: 0, h: 0, rgba: [], depth: [], id: [] }
+    cv.resize(w, h)
+    cv
+}
+
+/// Keeps allocations when shrinking. Contents are unspecified until the next `clear`.
+pub fn Canvas.resize(mut cv: Canvas, w: u64, h: u64) {
+    cv.w = w
+    cv.h = h
+    let n = w * h
+    rs_fit(mut cv.rgba, n * 4, 0u8)
+    rs_fit(mut cv.depth, n, RS_EMPTY)
+    rs_fit(mut cv.id, n, 0u32)
+}
+
+priv fn rs_chan(c: u32, shift: u32) -> f64 { ((c >> shift) & 0xFF).to_f64() }
+
+/// Vertical gradient of 0xRRGGBB colours; resets depth and id.
+pub fn Canvas.clear(mut cv: Canvas, top: u32, bottom: u32) {
+    let span = if cv.h > 1 { (cv.h - 1).to_f64() } else { 1.0 }
+    for y in 0..cv.h {
+        let t = y.to_f64() / span
+        let r = (rs_chan(top, 16) + (rs_chan(bottom, 16) - rs_chan(top, 16)) * t + 0.5).to_u8()
+        let g = (rs_chan(top, 8) + (rs_chan(bottom, 8) - rs_chan(top, 8)) * t + 0.5).to_u8()
+        let b = (rs_chan(top, 0) + (rs_chan(bottom, 0) - rs_chan(top, 0)) * t + 0.5).to_u8()
+        let row = y * cv.w
+        for x in 0..cv.w {
+            let i = row + x
+            cv.rgba[i * 4] = r
+            cv.rgba[i * 4 + 1] = g
+            cv.rgba[i * 4 + 2] = b
+            cv.rgba[i * 4 + 3] = 255
+            cv.depth[i] = RS_EMPTY
+            cv.id[i] = 0
+        }
+    }
+}
+
+pub fn Canvas.id_at(cv: Canvas, x: f64, y: f64) -> u32 {
+    if !(x >= 0.0 && y >= 0.0 && x < cv.w.to_f64() && y < cv.h.to_f64()) { return 0 }
+    cv.id[y.to_u64() * cv.w + x.to_u64()]
+}
+
+pub fn Canvas.depth_at(cv: Canvas, x: f64, y: f64) -> f64 {
+    if !(x >= 0.0 && y >= 0.0 && x < cv.w.to_f64() && y < cv.h.to_f64()) { return RS_EMPTY64 }
+    let d = cv.depth[y.to_u64() * cv.w + x.to_u64()]
+    if d == RS_EMPTY { RS_EMPTY64 } else { d.to_f64() }
+}
+
+/// Only valid when id != 0.
+pub fn rs_id_body(id: u32) -> u64 { (id >> 20).to_u64() - 1 }
+pub fn rs_id_face(id: u32) -> u64 { (id & 0xFFFFF).to_u64() }
+
+/// Writes one pixel colour, blending with alpha 0..255. `i` is the pixel index.
+priv fn rs_put(mut cv: Canvas, i: u64, r: u32, g: u32, b: u32, a: u32) {
+    let k = i * 4
+    if a >= 255 {
+        cv.rgba[k] = r.to_u8()
+        cv.rgba[k + 1] = g.to_u8()
+        cv.rgba[k + 2] = b.to_u8()
+    } else {
+        let na = 255 - a
+        cv.rgba[k] = ((cv.rgba[k].to_u32() * na + r * a + 127) / 255).to_u8()
+        cv.rgba[k + 1] = ((cv.rgba[k + 1].to_u32() * na + g * a + 127) / 255).to_u8()
+        cv.rgba[k + 2] = ((cv.rgba[k + 2].to_u32() * na + b * a + 127) / 255).to_u8()
+    }
+    cv.rgba[k + 3] = 255
+}
+
+/// First index in 0..=n whose pixel centre is at or after `v`. NaN gives 0.
+priv fn rs_first(v: f64, n: u64) -> u64 {
+    let c = (v - 0.5).ceil()
+    if !(c > 0.0) { 0u64 } else if c >= n.to_f64() { n } else { c.to_u64() }
+}
+
+// ---------------- triangles ----------------
+
+/// A view-space vertex (right, up, depth) with its shaded colour.
+@derive(Copy)
+priv struct RsVert { x: f64, y: f64, z: f64, r: f64, g: f64, b: f64 }
+
+/// A screen-space vertex: pixels, q, colour.
+@derive(Copy)
+priv struct RsScr { x: f64, y: f64, q: f64, r: f64, g: f64, b: f64 }
+
+priv fn rs_screen(v: RsView, p: RsVert) -> RsScr {
+    let k = if v.persp { v.scale / p.z } else { v.scale }
+    let q = if v.persp { 1.0 / p.z } else { p.z }
+    RsScr { x: v.cx + p.x * k, y: v.cy - p.y * k, q, r: p.r, g: p.g, b: p.b }
+}
+
+/// Intersection with the near plane, always computed from the inside end so shared edges agree.
+priv fn rs_cut(i: RsVert, o: RsVert, near: f64) -> RsVert {
+    let t = (i.z - near) / (i.z - o.z)
+    RsVert {
+        x: i.x + (o.x - i.x) * t, y: i.y + (o.y - i.y) * t, z: near,
+        r: i.r + (o.r - i.r) * t, g: i.g + (o.g - i.g) * t, b: i.b + (o.b - i.b) * t,
+    }
+}
+
+/// x of the edge p->q (p.y <= q.y) at height y. Both triangles sharing an edge get the same bits.
+priv fn rs_edge_x(p: RsScr, q: RsScr, y: f64) -> f64 { p.x + (q.x - p.x) * ((y - p.y) / (q.y - p.y)) }
+
+/// Scanline fill with half-open spans, so triangles sharing an edge neither crack nor overlap.
+/// `bias_k` is only used by RS_OVER: the extra depth allowance in mm (perspective: per mm of depth).
+priv fn rs_fill(mut cv: Canvas, p0: RsScr, p1: RsScr, p2: RsScr, persp: bool, mode: u8, alpha: u32, id: u32, bias_k: f64) {
+    let det = (p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y)
+    if !(absf(det) > 0.000000001) { return }
+    let a = p0
+    let b = p1
+    let c = p2
+    if b.y < a.y {
+        let t = a
+        a = b
+        b = t
+    }
+    if c.y < a.y {
+        let t = a
+        a = c
+        c = t
+    }
+    if c.y < b.y {
+        let t = b
+        b = c
+        c = t
+    }
+    let y0 = rs_first(a.y, cv.h)
+    let y1 = rs_first(c.y, cv.h)
+    if y0 >= y1 { return }
+
+    let inv = 1.0 / det
+    let ex1 = p1.x - p0.x
+    let ey1 = p1.y - p0.y
+    let ex2 = p2.x - p0.x
+    let ey2 = p2.y - p0.y
+    let qx = ((p1.q - p0.q) * ey2 - (p2.q - p0.q) * ey1) * inv
+    let qy = ((p2.q - p0.q) * ex1 - (p1.q - p0.q) * ex2) * inv
+    let rx = ((p1.r - p0.r) * ey2 - (p2.r - p0.r) * ey1) * inv
+    let ry = ((p2.r - p0.r) * ex1 - (p1.r - p0.r) * ex2) * inv
+    let gx = ((p1.g - p0.g) * ey2 - (p2.g - p0.g) * ey1) * inv
+    let gy = ((p2.g - p0.g) * ex1 - (p1.g - p0.g) * ex2) * inv
+    let bx = ((p1.b - p0.b) * ey2 - (p2.b - p0.b) * ey1) * inv
+    let by = ((p2.b - p0.b) * ex1 - (p1.b - p0.b) * ex2) * inv
+    let flat = p0.r == p1.r && p0.r == p2.r && p0.g == p1.g && p0.g == p2.g && p0.b == p1.b && p0.b == p2.b
+    let fr = (p0.r + 0.5).to_u8().to_u32()
+    let fg = (p0.g + 0.5).to_u8().to_u32()
+    let fb = (p0.b + 0.5).to_u8().to_u32()
+
+    let qmin = minf(p0.q, minf(p1.q, p2.q)).to_f32()
+    let qmax = maxf(p0.q, maxf(p1.q, p2.q)).to_f32()
+    let dq = qx.to_f32()
+    let dr = rx.to_f32()
+    let dg = gx.to_f32()
+    let db = bx.to_f32()
+    let bias = bias_k.to_f32()
+
+    for y in y0..y1 {
+        let py = y.to_f64() + 0.5
+        let xa = rs_edge_x(a, c, py)
+        let xb = if py < b.y { rs_edge_x(a, b, py) } else { rs_edge_x(b, c, py) }
+        let x0 = rs_first(minf(xa, xb), cv.w)
+        let x1 = rs_first(maxf(xa, xb), cv.w)
+        if x0 >= x1 { continue }
+        let ox = x0.to_f64() + 0.5 - p0.x
+        let oy = py - p0.y
+        let q0 = (p0.q + qx * ox + qy * oy).to_f32()
+        let r = (p0.r + rx * ox + ry * oy + 0.5).to_f32()
+        let g = (p0.g + gx * ox + gy * oy + 0.5).to_f32()
+        let bl = (p0.b + bx * ox + by * oy + 0.5).to_f32()
+        let row = y * cv.w
+        let t: f32 = 0.0
+        for x in x0..x1 {
+            let i = row + x
+            let q = q0 + dq * t
+            if q < qmin { q = qmin }
+            if q > qmax { q = qmax }
+            let d = cv.depth[i]
+            let pass = if mode == RS_OVER {
+                if d == RS_EMPTY {
+                    true
+                } else {
+                    let z: f32 = if persp { 1.0 / q } else { q }
+                    let add = if persp { z * bias } else { bias }
+                    z <= d + d.abs() * 0.0005 + add
+                }
+            } else if persp {
+                q * d > 1.0
+            } else {
+                q < d
+            }
+            if pass {
+                let cr = if flat { fr } else { (r + dr * t).to_u8().to_u32() }
+                let cg = if flat { fg } else { (g + dg * t).to_u8().to_u32() }
+                let cb = if flat { fb } else { (bl + db * t).to_u8().to_u32() }
+                rs_put(mut cv, i, cr, cg, cb, alpha)
+                if mode != RS_OVER {
+                    cv.depth[i] = if persp { 1.0 / q } else { q }
+                    cv.id[i] = id
+                }
+            }
+            t += 1.0
+        }
+    }
+}
+
+/// Clips a view-space triangle to the near plane, projects and fills it (1 or 2 triangles).
+priv fn rs_tri(mut cv: Canvas, v: RsView, a: RsVert, b: RsVert, c: RsVert, mode: u8, alpha: u32, id: u32, bias_k: f64) {
+    let tri: [RsVert; 3] = [a, b, c]
+    let poly: [RsVert; 4] = [a, a, a, a]
+    let n: u64 = 0
+    for k in 0..3u64 {
+        let p = tri[k]
+        let q = tri[(k + 1) % 3]
+        let pin = p.z >= v.near
+        let qin = q.z >= v.near
+        if pin {
+            poly[n] = p
+            n += 1
+        }
+        if pin != qin {
+            poly[n] = if pin { rs_cut(p, q, v.near) } else { rs_cut(q, p, v.near) }
+            n += 1
+        }
+    }
+    if n < 3 { return }
+    let s0 = rs_screen(v, poly[0])
+    let s1 = rs_screen(v, poly[1])
+    let s2 = rs_screen(v, poly[2])
+    rs_fill(mut cv, s0, s1, s2, v.persp, mode, alpha, id, bias_k)
+    if n == 4 {
+        let s3 = rs_screen(v, poly[3])
+        rs_fill(mut cv, s0, s2, s3, v.persp, mode, alpha, id, bias_k)
+    }
+}
+
+// ---------------- meshes ----------------
+
+/// Draw-ready copy of a solid, built once per solid version.
+pub struct RenderMesh {
+    /// 9 per triangle.
+    pub pos: Vec<f32>
+    /// 9 per triangle: per-corner unit normals.
+    pub nrm: Vec<f32>
+    /// Per triangle.
+    pub face: Vec<u32>
+    pub nfaces: u64
+    /// 6 per feature-edge segment (ax ay az bx by bz).
+    pub edges: Vec<f32>
+    /// 2 per segment: the two face indices.
+    pub edge_f: Vec<u32>
+    pub bbox: Aabb
+}
+
+priv fn rs_push3(mut out: Vec<f32>, p: V3) {
+    out.push(p.x.to_f32())
+    out.push(p.y.to_f32())
+    out.push(p.z.to_f32())
+}
+
+priv fn rs_load(xs: Vec<f32>, i: u64) -> V3 { V3 { x: xs[i].to_f64(), y: xs[i + 1].to_f64(), z: xs[i + 2].to_f64() } }
+
+/// PLANE faces get flat normals. CYL and FREE faces get area-weighted smooth normals over the
+/// triangles of the same face that share the vertex and lie within 50 degrees.
+pub fn RenderMesh.build(s: Solid) -> RenderMesh {
+    let nt = s.ntri()
+    let nv = s.pos.len()
+    let raw: Vec<V3> = Vec.with_capacity<V3>(nt)
+    let unit: Vec<V3> = Vec.with_capacity<V3>(nt)
+    // Vertex -> triangle adjacency, as offsets into one list.
+    let start: Vec<u64> = Vec.filled<u64>(nv + 1, 0)
+    for t in 0..nt {
+        let a = s.pos[s.tri[t * 3]]
+        let n = s.pos[s.tri[t * 3 + 1]].sub(a).cross(s.pos[s.tri[t * 3 + 2]].sub(a))
+        raw.push(n)
+        let l = n.len()
+        unit.push(if l > 0.0 { n.scale(1.0 / l) } else { zero3() })
+        for k in 0..3u64 { start[s.tri[t * 3 + k] + 1] += 1 }
+    }
+    for i in 0..nv { start[i + 1] += start[i] }
+    let fill: Vec<u64> = Vec.filled<u64>(nv, 0)
+    let adj: Vec<u64> = Vec.filled<u64>(nt * 3, 0)
+    for t in 0..nt {
+        for k in 0..3u64 {
+            let vi = s.tri[t * 3 + k]
+            adj[start[vi] + fill[vi]] = t
+            fill[vi] += 1
+        }
+    }
+
+    let cos50 = 0.6427876096865394
+    let pos: Vec<f32> = Vec.with_capacity<f32>(nt * 9)
+    let nrm: Vec<f32> = Vec.with_capacity<f32>(nt * 9)
+    let face: Vec<u32> = Vec.with_capacity<u32>(nt)
+    for t in 0..nt {
+        let f = s.tface[t]
+        face.push(f.to_u32())
+        let smooth = s.faces[f].kind != PLANE
+        let own = unit[t]
+        for k in 0..3u64 {
+            let vi = s.tri[t * 3 + k]
+            rs_push3(mut pos, s.pos[vi])
+            let n = own
+            if smooth {
+                let sum = zero3()
+                for j in start[vi]..start[vi + 1] {
+                    let o = adj[j]
+                    if s.tface[o] == f && unit[o].dot(own) >= cos50 { sum = sum.add(raw[o]) }
+                }
+                if sum.len2() > 0.0 {
+                    let l = sum.len()
+                    n = sum.scale(1.0 / l)
+                }
+            }
+            rs_push3(mut nrm, n)
+        }
+    }
+
+    let edges: Vec<f32> = []
+    let edge_f: Vec<u32> = []
+    let fe = s.feature_edges()
+    for e in fe {
+        rs_push3(mut edges, s.pos[e.a])
+        rs_push3(mut edges, s.pos[e.b])
+        edge_f.push(e.f.to_u32())
+        edge_f.push(e.g.to_u32())
+    }
+    RenderMesh { pos, nrm, face, nfaces: s.faces.len(), edges, edge_f, bbox: s.bbox() }
+}
+
+/// Highlight state for one drawn body.
+pub struct RsTint {
+    /// 0 none, 1 hover, 2 selected.
+    pub body: u8
+    /// Per face: 0 none, 1 hover, 2 selected; may be shorter than the face count.
+    pub faces: Vec<u8>
+    /// Draw as a preview: blend 50% over what is there, still write depth and id.
+    pub ghost: bool
+}
+
+pub fn RsTint.none() -> RsTint { RsTint { body: 0, faces: [], ghost: false } }
+
+/// Shaded colour of one corner: `color` lit by intensity `k`, then tinted.
+priv fn rs_shade(v: RsView, l2: V3, n: V3, color: u32, state: u8, p: V3) -> RsVert {
+    let head = maxf(0.0, 0.0 - n.dot(v.f))
+    let fill = maxf(0.0, n.dot(l2))
+    let k = 0.35 + 0.5 * head + 0.25 * fill
+    let r = minf(255.0, rs_chan(color, 16) * k)
+    let g = minf(255.0, rs_chan(color, 8) * k)
+    let b = minf(255.0, rs_chan(color, 0) * k)
+    if state != 0 {
+        let tint = if state == 1 { RS_HOVER } else { RS_SELECT }
+        let m = if state == 1 { 0.25 } else { 0.55 }
+        r += (rs_chan(tint, 16) - r) * m
+        g += (rs_chan(tint, 8) - g) * m
+        b += (rs_chan(tint, 0) - b) * m
+    }
+    RsVert { x: p.x, y: p.y, z: p.z, r, g, b }
+}
+
+/// Rasterizes the mesh with z-buffer. `model` places the body, `body` goes into the id buffer.
+/// Back faces are culled and triangles crossing the near plane are clipped.
+pub fn Canvas.draw_mesh(mut cv: Canvas, m: RenderMesh, model: M4, cam: Camera, color: u32, body: u64, tint: RsTint) {
+    if cv.w == 0 || cv.h == 0 { return }
+    let v = rs_view(cam, cv.w.to_f64(), cv.h.to_f64())
+    // Fill light from the upper left, fixed to the view.
+    let l2 = v.u.sub(v.r).sub(v.f).norm()
+    let sign = if model.det() < 0.0 { 0.0 - 1.0 } else { 1.0 }
+    // Normals transform by the cofactor matrix of the linear part.
+    let row0 = V3 { x: model.m[0], y: model.m[1], z: model.m[2] }
+    let row1 = V3 { x: model.m[4], y: model.m[5], z: model.m[6] }
+    let row2 = V3 { x: model.m[8], y: model.m[9], z: model.m[10] }
+    let c0 = row1.cross(row2).scale(sign)
+    let c1 = row2.cross(row0).scale(sign)
+    let c2 = row0.cross(row1).scale(sign)
+    let base = (body + 1).to_u32() << 20
+    let mode = if tint.ghost { RS_GHOST } else { RS_OPAQUE }
+    let alpha: u32 = if tint.ghost { 128 } else { 255 }
+
+    for t in 0..m.face.len() {
+        let o = t * 9
+        let a = model.point(rs_load(m.pos, o))
+        let b = model.point(rs_load(m.pos, o + 3))
+        let c = model.point(rs_load(m.pos, o + 6))
+        let gn = b.sub(a).cross(c.sub(a))
+        let facing = if v.persp { gn.dot(a.sub(v.eye)) } else { gn.dot(v.f) }
+        if !(facing * sign < 0.0) { continue }
+        let la = v.local(a)
+        let lb = v.local(b)
+        let lc = v.local(c)
+        if la.z < v.near && lb.z < v.near && lc.z < v.near { continue }
+
+        let f = m.face[t].to_u64()
+        let state = if f < tint.faces.len() { tint.faces[f] } else { 0u8 }
+        if state == 0 { state = tint.body }
+
+        let na = rs_load(m.nrm, o)
+        let nb = rs_load(m.nrm, o + 3)
+        let nc = rs_load(m.nrm, o + 6)
+        let wa = V3 { x: c0.dot(na), y: c1.dot(na), z: c2.dot(na) }.norm()
+        let va = rs_shade(v, l2, wa, color, state, la)
+        // Flat triangles (all PLANE faces) light once.
+        let vb = va
+        let vc = va
+        if na.x == nb.x && na.y == nb.y && na.z == nb.z && na.x == nc.x && na.y == nc.y && na.z == nc.z {
+            vb = RsVert { x: lb.x, y: lb.y, z: lb.z, ..va }
+            vc = RsVert { x: lc.x, y: lc.y, z: lc.z, ..va }
+        } else {
+            let wb = V3 { x: c0.dot(nb), y: c1.dot(nb), z: c2.dot(nb) }.norm()
+            let wc = V3 { x: c0.dot(nc), y: c1.dot(nc), z: c2.dot(nc) }.norm()
+            vb = rs_shade(v, l2, wb, color, state, lb)
+            vc = rs_shade(v, l2, wc, color, state, lc)
+        }
+        rs_tri(mut cv, v, va, vb, vc, mode, alpha, base | (f.to_u32() & 0xFFFFF), 0.0)
+    }
+}
+
+/// A filled world-space triangle, two-sided, blended and depth-tested, without depth or id writes.
+pub fn Canvas.tri3(mut cv: Canvas, cam: Camera, a: V3, b: V3, c: V3, color: u32, alpha: u8) {
+    if cv.w == 0 || cv.h == 0 { return }
+    let v = rs_view(cam, cv.w.to_f64(), cv.h.to_f64())
+    let r = rs_chan(color, 16)
+    let g = rs_chan(color, 8)
+    let bl = rs_chan(color, 0)
+    let la = v.local(a)
+    let lb = v.local(b)
+    let lc = v.local(c)
+    let va = RsVert { x: la.x, y: la.y, z: la.z, r, g, b: bl }
+    let vb = RsVert { x: lb.x, y: lb.y, z: lb.z, r, g, b: bl }
+    let vc = RsVert { x: lc.x, y: lc.y, z: lc.z, r, g, b: bl }
+    rs_tri(mut cv, v, va, vb, vc, RS_OVER, alpha.to_u32(), 0, 1.0 / v.scale)
+}
+
+// ---------------- lines ----------------
+
+/// Clips a world segment to the near plane and projects it.
+priv fn rs_segment(v: RsView, a: V3, b: V3) -> Option<(RsScr, RsScr)> {
+    let p = rs_vert(v.local(a))
+    let q = rs_vert(v.local(b))
+    let pin = p.z >= v.near
+    let qin = q.z >= v.near
+    if !pin && !qin { return .None }
+    let s = if pin { p } else { rs_cut(q, p, v.near) }
+    let e = if qin { q } else { rs_cut(p, q, v.near) }
+    .Some((rs_screen(v, s), rs_screen(v, e)))
+}
+
+priv fn rs_vert(l: V3) -> RsVert { RsVert { x: l.x, y: l.y, z: l.z, r: 0.0, g: 0.0, b: 0.0 } }
+
+/// Depth test for a line: pass when z <= buffer * `mul` + allowance.
+@derive(Copy)
+priv struct RsTest { on: bool, persp: bool, mul: f64, bias_k: f64 }
+
+priv fn rs_no_test() -> RsTest { RsTest { on: false, persp: false, mul: 1.0, bias_k: 0.0 } }
+
+/// The usual line test: allows `width` pixels of depth so edges beat their own surface.
+priv fn rs_line_test(v: RsView, width: f64) -> RsTest {
+    RsTest { on: true, persp: v.persp, mul: 1.0005, bias_k: maxf(width, 1.0) / v.scale }
+}
+
+/// Liang-Barsky step: narrows [t0, t1] to where p*t <= q.
+priv fn rs_slab(p: f64, q: f64, mut t0: f64, mut t1: f64) -> bool {
+    if p == 0.0 { return q >= 0.0 }
+    let r = q / p
+    if p < 0.0 {
+        if r > t0 { t0 = r }
+    } else {
+        if r < t1 { t1 = r }
+    }
+    t0 <= t1
+}
+
+/// Steps one pixel along the major axis and fills a run across the minor axis.
+priv fn rs_stroke(mut cv: Canvas, a: RsScr, b: RsScr, color: u32, alpha: u8, width: f64, dt: RsTest) {
+    if cv.w == 0 || cv.h == 0 || alpha == 0 { return }
+    let wd = clampf(width, 1.0, 64.0)
+    let pad = wd + 2.0
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let t0 = 0.0
+    let t1 = 1.0
+    if !rs_slab(0.0 - dx, a.x + pad, mut t0, mut t1) { return }
+    if !rs_slab(dx, cv.w.to_f64() + pad - a.x, mut t0, mut t1) { return }
+    if !rs_slab(0.0 - dy, a.y + pad, mut t0, mut t1) { return }
+    if !rs_slab(dy, cv.h.to_f64() + pad - a.y, mut t0, mut t1) { return }
+    let x0 = a.x + dx * t0
+    let y0 = a.y + dy * t0
+    let x1 = a.x + dx * t1
+    let y1 = a.y + dy * t1
+    let q0 = a.q + (b.q - a.q) * t0
+    let q1 = a.q + (b.q - a.q) * t1
+    // False for NaN or infinite input.
+    if !(absf(x0) + absf(y0) + absf(x1) + absf(y1) < 1000000000.0) { return }
+
+    let steep = absf(y1 - y0) > absf(x1 - x0)
+    let m0 = if steep { y0 } else { x0 }
+    let m1 = if steep { y1 } else { x1 }
+    let n0 = if steep { x0 } else { y0 }
+    let n1 = if steep { x1 } else { y1 }
+    let major = m1 - m0
+    let minor = n1 - n0
+    let stretch = if major == 0.0 { 1.0 } else { (1.0 + (minor / major) * (minor / major)).sqrt() }
+    let run = maxf(1.0, (wd * stretch + 0.5).floor()).to_i64()
+    let major_len = if steep { cv.h.to_i64() } else { cv.w.to_i64() }
+    let minor_len = if steep { cv.w.to_i64() } else { cv.h.to_i64() }
+    let lo = minf(m0, m1).floor().to_i64()
+    let hi = maxf(m0, m1).floor().to_i64()
+    if lo < 0 { lo = 0 }
+    if hi > major_len - 1 { hi = major_len - 1 }
+    let cr = (color >> 16) & 0xFF
+    let cg = (color >> 8) & 0xFF
+    let cb = color & 0xFF
+    let al = alpha.to_u32()
+    let k = lo
+    while k <= hi {
+        let t = if major == 0.0 { 0.0 } else { clampf((k.to_f64() + 0.5 - m0) / major, 0.0, 1.0) }
+        let q = q0 + (q1 - q0) * t
+        let z = if dt.persp { 1.0 / q } else { q }
+        let add = if dt.persp { z * dt.bias_k } else { dt.bias_k }
+        let first = (n0 + minor * t - run.to_f64() * 0.5 + 0.5).floor().to_i64()
+        for j in 0..run {
+            let n = first + j
+            if n < 0 || n >= minor_len { continue }
+            let i = if steep { k.to_u64() * cv.w + n.to_u64() } else { n.to_u64() * cv.w + k.to_u64() }
+            if dt.on {
+                let d = cv.depth[i]
+                if d != RS_EMPTY && !(z <= d.to_f64() * dt.mul + add) { continue }
+            }
+            rs_put(mut cv, i, cr, cg, cb, al)
+        }
+        k += 1
+    }
+}
+
+/// A world-space line. `depth_test` false draws over everything.
+pub fn Canvas.line3(mut cv: Canvas, cam: Camera, a: V3, b: V3, color: u32, alpha: u8, width: f64, depth_test: bool) {
+    let v = rs_view(cam, cv.w.to_f64(), cv.h.to_f64())
+    if rs_segment(v, a, b) is .Some(s) {
+        let dt = if depth_test { rs_line_test(v, width) } else { rs_no_test() }
+        rs_stroke(mut cv, s.0, s.1, color, alpha, width, dt)
+    }
+}
+
+/// Draws the feature edges, depth-tested with a bias so their own surface does not hide them.
+pub fn Canvas.draw_edges(mut cv: Canvas, m: RenderMesh, model: M4, cam: Camera, color: u32, width: f64) {
+    let v = rs_view(cam, cv.w.to_f64(), cv.h.to_f64())
+    let dt = rs_line_test(v, width)
+    for e in 0..m.edge_f.len() / 2 {
+        let a = model.point(rs_load(m.edges, e * 6))
+        let b = model.point(rs_load(m.edges, e * 6 + 3))
+        if rs_segment(v, a, b) is .Some(s) { rs_stroke(mut cv, s.0, s.1, color, 255, width, dt) }
+    }
+}
+
+/// Only the segments between faces `f` and `g` (either order), no depth test.
+pub fn Canvas.draw_edge_pair(mut cv: Canvas, m: RenderMesh, model: M4, cam: Camera, f: u64, g: u64, color: u32, width: f64) {
+    let v = rs_view(cam, cv.w.to_f64(), cv.h.to_f64())
+    for e in 0..m.edge_f.len() / 2 {
+        let ef = m.edge_f[e * 2].to_u64()
+        let eg = m.edge_f[e * 2 + 1].to_u64()
+        if !((ef == f && eg == g) || (ef == g && eg == f)) { continue }
+        let a = model.point(rs_load(m.edges, e * 6))
+        let b = model.point(rs_load(m.edges, e * 6 + 3))
+        if rs_segment(v, a, b) is .Some(s) { rs_stroke(mut cv, s.0, s.1, color, 255, width, rs_no_test()) }
+    }
+}
+
+/// Index of the visible feature-edge segment nearest to pixel (x, y) within `max_px`.
+pub fn RenderMesh.pick_edge(m: RenderMesh, model: M4, cam: Camera, cv: Canvas, x: f64, y: f64, max_px: f64) -> Option<u64> {
+    let v = rs_view(cam, cv.w.to_f64(), cv.h.to_f64())
+    let best: Option<u64> = .None
+    let best_d = max_px
+    let best_z = RS_EMPTY64
+    for e in 0..m.edge_f.len() / 2 {
+        let a = model.point(rs_load(m.edges, e * 6))
+        let b = model.point(rs_load(m.edges, e * 6 + 3))
+        if rs_segment(v, a, b) is .Some(s) {
+            let p = s.0
+            let r = s.1
+            let dx = r.x - p.x
+            let dy = r.y - p.y
+            let l2 = dx * dx + dy * dy
+            let t = if l2 > 0.000000000001 { clampf(((x - p.x) * dx + (y - p.y) * dy) / l2, 0.0, 1.0) } else { 0.0 }
+            let sx = p.x + dx * t
+            let sy = p.y + dy * t
+            let d = ((sx - x) * (sx - x) + (sy - y) * (sy - y)).sqrt()
+            if !(d <= best_d + 0.25) { continue }
+            let q = p.q + (r.q - p.q) * t
+            let z = if v.persp { 1.0 / q } else { q }
+            if !(z <= cv.depth_at(sx, sy) * 1.002 + 2.0 * v.pixel_mm(z)) { continue }
+            // Nearer on screen wins; segments that coincide on screen go to the nearer in depth.
+            let closer = d < best_d - 0.25 || z < best_z
+            if d <= max_px && (best is .None || closer) {
+                best = .Some(e)
+                best_d = d
+                best_z = z
+            }
+        }
+    }
+    best
+}
+
+// ---------------- screen overlays ----------------
+
+pub fn Canvas.line2(mut cv: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, color: u32, alpha: u8, width: f64) {
+    let a = RsScr { x: x0, y: y0, q: 0.0, r: 0.0, g: 0.0, b: 0.0 }
+    let b = RsScr { x: x1, y: y1, q: 0.0, r: 0.0, g: 0.0, b: 0.0 }
+    rs_stroke(mut cv, a, b, color, alpha, width, rs_no_test())
+}
+
+/// Anti-aliased annulus between radii `inner` and `outer`.
+priv fn rs_annulus(mut cv: Canvas, x: f64, y: f64, inner: f64, outer: f64, color: u32, alpha: u8) {
+    if !(outer > 0.0 && absf(x) + absf(y) + outer < 1000000000.0) { return }
+    let x0 = rs_first(x - outer - 1.0, cv.w)
+    let x1 = rs_first(x + outer + 1.0, cv.w)
+    let y0 = rs_first(y - outer - 1.0, cv.h)
+    let y1 = rs_first(y + outer + 1.0, cv.h)
+    for py in y0..y1 {
+        let dy = py.to_f64() + 0.5 - y
+        for px in x0..x1 {
+            let dx = px.to_f64() + 0.5 - x
+            let d = (dx * dx + dy * dy).sqrt()
+            let cover = minf(clampf(outer + 0.5 - d, 0.0, 1.0), clampf(d - inner + 0.5, 0.0, 1.0))
+            let a = (alpha.to_f64() * cover + 0.5).to_u32()
+            if a > 0 { rs_put(mut cv, py * cv.w + px, (color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF, a) }
+        }
+    }
+}
+
+pub fn Canvas.disc2(mut cv: Canvas, x: f64, y: f64, r: f64, color: u32, alpha: u8) {
+    rs_annulus(mut cv, x, y, 0.0 - 1.0, r, color, alpha)
+}
+
+pub fn Canvas.ring2(mut cv: Canvas, x: f64, y: f64, r: f64, color: u32, alpha: u8, width: f64) {
+    rs_annulus(mut cv, x, y, r - width * 0.5, r + width * 0.5, color, alpha)
+}
+
+pub fn Canvas.rect2(mut cv: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, color: u32, alpha: u8) {
+    let ax = rs_first(minf(x0, x1), cv.w)
+    let bx = rs_first(maxf(x0, x1), cv.w)
+    let ay = rs_first(minf(y0, y1), cv.h)
+    let by = rs_first(maxf(y0, y1), cv.h)
+    for py in ay..by {
+        for px in ax..bx {
+            rs_put(mut cv, py * cv.w + px, (color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF, alpha.to_u32())
+        }
+    }
+}
+
+// ---------------- grid ----------------
+
+/// One grid line `c` mm off the origin, in pieces that fade toward the edge of the extent.
+priv fn rs_grid_line(mut cv: Canvas, v: RsView, o: V3, along: V3, across: V3, c: f64, extent: f64, color: u32, alpha: f64) {
+    let base = o.madd(across, c)
+    // Pushed back a little so coplanar faces win.
+    let dt = RsTest { on: true, persp: v.persp, mul: 0.999, bias_k: 0.0 }
+    let piece = extent / 4.0
+    for k in 0..8u64 {
+        let s0 = piece * k.to_f64() - extent
+        let mid = s0 + piece * 0.5
+        let far = (c * c + mid * mid).sqrt() / extent
+        let a = (alpha * clampf((1.1 - far) * 1.6, 0.0, 1.0)).to_u8()
+        if a == 0 { continue }
+        if rs_segment(v, base.madd(along, s0), base.madd(along, s0 + piece)) is .Some(s) {
+            rs_stroke(mut cv, s.0, s.1, color, a, 1.0, dt)
+        }
+    }
+}
+
+/// Ground grid through `o` spanned by unit `ux`, `uy`: lines every `step` mm within +-`extent` mm,
+/// every 10th stronger. `axes` adds a red line along ux and a green one along uy.
+pub fn Canvas.grid(mut cv: Canvas, cam: Camera, o: V3, ux: V3, uy: V3, step: f64, extent: f64, axes: bool) {
+    if !(step > 0.0 && extent > 0.0 && extent < 1000000000.0) { return }
+    let s = step
+    // At most 200 lines each side; coarsen by decades past that.
+    while extent / s > 200.0 { s = s * 10.0 }
+    let n = (extent / s + 0.000001).floor().to_i64()
+    let v = rs_view(cam, cv.w.to_f64(), cv.h.to_f64())
+    let i = 0 - n
+    while i <= n {
+        if !(axes && i == 0) {
+            let c = i.to_f64() * s
+            let alpha = if i % 10 == 0 { 130.0 } else { 60.0 }
+            rs_grid_line(mut cv, v, o, ux, uy, c, extent, 0x7A828C, alpha)
+            rs_grid_line(mut cv, v, o, uy, ux, c, extent, 0x7A828C, alpha)
+        }
+        i += 1
+    }
+    if axes {
+        rs_grid_line(mut cv, v, o, ux, uy, 0.0, extent, 0xD9534F, 230.0)
+        rs_grid_line(mut cv, v, o, uy, ux, 0.0, extent, 0x5CB85C, 230.0)
+    }
+}
+
+/// Copies `src` into `dst` (resized to dw*dh RGBA) scaled with nearest-neighbour.
+pub fn rs_upscale(src: Canvas, mut dst: Vec<u8>, dw: u64, dh: u64) {
+    rs_fit(mut dst, dw * dh * 4, 0u8)
+    if src.w == 0 || src.h == 0 { return }
+    for y in 0..dh {
+        let from = (y * src.h / dh) * src.w
+        let to = y * dw
+        for x in 0..dw {
+            let s = (from + x * src.w / dw) * 4
+            let d = (to + x) * 4
+            dst[d] = src.rgba[s]
+            dst[d + 1] = src.rgba[s + 1]
+            dst[d + 2] = src.rgba[s + 2]
+            dst[d + 3] = src.rgba[s + 3]
+        }
+    }
+}
+
+// ---------------- tests ----------------
+
+priv fn rs_test_cube(c: V3, h: f64) -> Solid {
+    let s = Solid.new()
+    for i in 0..8u64 {
+        let dx = if i % 2 == 1 { h } else { 0.0 - h }
+        let dy = if (i / 2) % 2 == 1 { h } else { 0.0 - h }
+        let dz = if i / 4 == 1 { h } else { 0.0 - h }
+        s.vert(c.add(v3(dx, dy, dz)))
+    }
+    let quads: [u64; 24] = [0, 4, 6, 2, 1, 3, 7, 5, 0, 1, 5, 4, 2, 6, 7, 3, 0, 2, 3, 1, 4, 5, 7, 6]
+    for k in 0..6u64 {
+        let a = s.pos[quads[k * 4]]
+        let n = s.pos[quads[k * 4 + 1]].sub(a).cross(s.pos[quads[k * 4 + 2]].sub(a))
+        let f = s.face(face_plane(k, a, n))
+        s.add_quad(quads[k * 4], quads[k * 4 + 1], quads[k * 4 + 2], quads[k * 4 + 3], f)
+    }
+    s
+}
+
+/// A capped cylinder along Z: face 0 is the CYL side, 1 the bottom, 2 the top.
+priv fn rs_test_cyl(r: f64, h: f64, n: u64) -> Solid {
+    let s = Solid.new()
+    for i in 0..n {
+        let a = TAU * i.to_f64() / n.to_f64()
+        s.vert(v3(r * a.cos(), r * a.sin(), 0.0))
+        s.vert(v3(r * a.cos(), r * a.sin(), h))
+    }
+    let cb = s.vert(v3(0.0, 0.0, 0.0))
+    let ct = s.vert(v3(0.0, 0.0, h))
+    let side = s.face(face_cyl(0, zero3(), V3.axis(2), r))
+    let bot = s.face(face_plane(1, zero3(), v3(0.0, 0.0, 0.0 - 1.0)))
+    let top = s.face(face_plane(2, v3(0.0, 0.0, h), V3.axis(2)))
+    for i in 0..n {
+        let j = (i + 1) % n
+        s.add_quad(i * 2, j * 2, j * 2 + 1, i * 2 + 1, side)
+        s.add_tri(cb, j * 2, i * 2, bot)
+        s.add_tri(ct, i * 2 + 1, j * 2 + 1, top)
+    }
+    s
+}
+
+priv fn rs_test_px(cv: Canvas, x: u64, y: u64) -> u32 {
+    let k = (y * cv.w + x) * 4
+    (cv.rgba[k].to_u32() << 16) | (cv.rgba[k + 1].to_u32() << 8) | cv.rgba[k + 2].to_u32()
+}
+
+test "a framed cube draws with id, depth and shading" {
+    let s = rs_test_cube(zero3(), 10.0)
+    assert s.is_valid()
+    let m = RenderMesh.build(s)
+    assert m.face.len() == 12 && m.nfaces == 6 && m.edge_f.len() == 24 && m.pos.len() == 108
+    let cam = Camera.default()
+    cam.frame(m.bbox)
+    let cv = Canvas.new(200, 150)
+    cv.clear(0x202830, 0x101418)
+    let bg = rs_test_px(cv, 100, 75)
+    cv.draw_mesh(m, M4.identity(), cam, 0xB0B8C0, 3, RsTint.none())
+    let id = cv.id_at(100.0, 75.0)
+    assert id != 0 && rs_id_body(id) == 3 && rs_id_face(id) < 6
+    assert cv.depth_at(100.0, 75.0) < cam.dist
+    assert rs_test_px(cv, 100, 75) != bg
+    assert cv.id_at(0.0, 0.0) == 0 && cv.depth_at(0.0, 0.0) == RS_EMPTY64
+    assert cv.id_at(0.0 - 1.0, 5.0) == 0 && cv.id_at(500.0, 5.0) == 0
+}
+
+test "depth and id match ray casting in both projections" {
+    let m = RenderMesh.build(rs_test_cube(zero3(), 10.0))
+    for mode in 0..2u64 {
+        let cam = Camera.default()
+        cam.ortho = mode == 1
+        cam.frame(m.bbox)
+        let cv = Canvas.new(160, 120)
+        cv.clear(0, 0)
+        cv.draw_mesh(m, M4.identity(), cam, 0x808080, 0, RsTint.none())
+        let covered: u64 = 0
+        let wrong: u64 = 0
+        for py in 0..120u64 {
+            for px in 0..160u64 {
+                let x = px.to_f64() + 0.5
+                let y = py.to_f64() + 0.5
+                let (ro, rd) = cam.ray(x, y, 160.0, 120.0)
+                // Slab test: the entry distance of the ray into the cube, or none.
+                let near = 0.0 - 1000000000.0
+                let far = 1000000000.0
+                for k in 0..3u64 {
+                    let o = ro.get(k)
+                    let d = rd.get(k)
+                    if absf(d) > 0.000000000001 {
+                        let a = (0.0 - 10.0 - o) / d
+                        let b = (10.0 - o) / d
+                        near = maxf(near, minf(a, b))
+                        far = minf(far, maxf(a, b))
+                    }
+                }
+                let hit = near < far
+                if cv.id_at(x, y) != 0 {
+                    covered += 1
+                    let z = ro.madd(rd, near).sub(cam.eye()).dot(cam.forward())
+                    if !hit || absf(cv.depth_at(x, y) - z) > 0.01 { wrong += 1 }
+                } else if hit && far - near > 0.01 {
+                    wrong += 1
+                }
+            }
+        }
+        assert covered > 1000
+        assert wrong == 0
+    }
+}
+
+test "the nearer cube wins in either draw order" {
+    let near = RenderMesh.build(rs_test_cube(v3(0.0, 0.0 - 30.0, 0.0), 5.0))
+    let far = RenderMesh.build(rs_test_cube(v3(0.0, 30.0, 0.0), 15.0))
+    let cam = Camera.default()
+    cam.set_view(0)
+    cam.dist = 100.0
+    for order in 0..2u64 {
+        let cv = Canvas.new(100, 100)
+        cv.clear(0, 0)
+        if order == 0 {
+            cv.draw_mesh(near, M4.identity(), cam, 0xFF0000, 1, RsTint.none())
+            cv.draw_mesh(far, M4.identity(), cam, 0x00FF00, 2, RsTint.none())
+        } else {
+            cv.draw_mesh(far, M4.identity(), cam, 0x00FF00, 2, RsTint.none())
+            cv.draw_mesh(near, M4.identity(), cam, 0xFF0000, 1, RsTint.none())
+        }
+        assert rs_id_body(cv.id_at(50.0, 50.0)) == 1
+    }
+}
+
+test "near plane clipping from inside a flipped cube covers every pixel" {
+    let s = rs_test_cube(zero3(), 500.0)
+    s.flip()
+    let m = RenderMesh.build(s)
+    for mode in 0..2u64 {
+        let cam = Camera.default()
+        cam.ortho = mode == 1
+        cam.target = v3(480.0, 0.0, 0.0)
+        cam.dist = 30.0
+        let cv = Canvas.new(120, 90)
+        cv.clear(0, 0)
+        cv.draw_mesh(m, M4.identity(), cam, 0x808080, 0, RsTint.none())
+        let holes: u64 = 0
+        for i in 0..cv.id.len() { if cv.id[i] == 0 || !(cv.depth[i] > 0.0 && cv.depth[i] < RS_EMPTY) { holes += 1 } }
+        assert holes == 0
+        cv.draw_edges(m, M4.identity(), cam, 0, 2.0)
+        cv.grid(cam, zero3(), V3.axis(0), V3.axis(1), 10.0, 1000.0, true)
+    }
+}
+
+test "backfaces inside a cube and degenerate input are harmless" {
+    let m = RenderMesh.build(rs_test_cube(zero3(), 500.0))
+    let cam = Camera.default()
+    cam.dist = 10.0
+    let cv = Canvas.new(40, 30)
+    cv.clear(0, 0)
+    cv.draw_mesh(m, M4.identity(), cam, 0x808080, 0, RsTint.none())
+    assert cv.id_at(20.0, 15.0) == 0
+    let none = Canvas.new(0, 0)
+    none.clear(0, 0)
+    none.draw_mesh(m, M4.identity(), cam, 0x808080, 0, RsTint.none())
+    none.line2(0.0, 0.0, 10.0, 10.0, 0xFFFFFF, 255, 2.0)
+    none.disc2(0.0, 0.0, 5.0, 0xFFFFFF, 255)
+    none.grid(cam, zero3(), V3.axis(0), V3.axis(1), 1.0, 10.0, true)
+    let flat = Solid.new()
+    let a = flat.vert(zero3())
+    let f = flat.face(face_free(0))
+    flat.add_tri(a, a, a, f)
+    cv.draw_mesh(RenderMesh.build(flat), M4.identity(), cam, 0x808080, 0, RsTint.none())
+    cv.line2(0.0 - 1000000000000.0, 5.0, 1000000000000.0, 5.0, 0xFFFFFF, 255, 1.0)
+    cv.line3(cam, v3(0.0, 0.0, 0.0), v3(0.0, 0.0 - 1000000.0, 0.0), 0xFFFFFF, 255, 3.0, true)
+}
+
+test "tints, ghost and mirrored models" {
+    let m = RenderMesh.build(rs_test_cube(zero3(), 10.0))
+    let cam = Camera.default()
+    cam.set_view(0)
+    cam.dist = 60.0
+    let cv = Canvas.new(80, 80)
+    cv.clear(0, 0)
+    cv.draw_mesh(m, M4.identity(), cam, 0x808080, 0, RsTint.none())
+    let plain = rs_test_px(cv, 40, 40)
+    let front = cv.id_at(40.0, 40.0)
+    assert rs_id_face(front) == 2
+    cv.clear(0, 0)
+    cv.draw_mesh(m, M4.identity(), cam, 0x808080, 0, RsTint { body: 1, faces: [0, 0, 2], ghost: false })
+    let sel = rs_test_px(cv, 40, 40)
+    assert sel != plain && (sel >> 16) > (sel & 0xFF)
+    cv.clear(0, 0)
+    cv.draw_mesh(m, M4.identity(), cam, 0x808080, 0, RsTint { body: 0, faces: [], ghost: true })
+    assert cv.id_at(40.0, 40.0) == front
+    assert (rs_test_px(cv, 40, 40) & 0xFF) < (plain & 0xFF)
+    cv.clear(0, 0)
+    cv.draw_mesh(m, M4.mirror(zero3(), V3.axis(0)), cam, 0x808080, 0, RsTint.none())
+    assert cv.id_at(40.0, 40.0) == front
+    assert rs_test_px(cv, 40, 40) == plain
+}
+
+test "edges, overlays and translucent fills" {
+    let m = RenderMesh.build(rs_test_cube(zero3(), 10.0))
+    let cam = Camera.default()
+    cam.set_view(0)
+    cam.dist = 60.0
+    let cv = Canvas.new(80, 80)
+    cv.clear(0, 0)
+    cv.draw_mesh(m, M4.identity(), cam, 0x808080, 0, RsTint.none())
+    let s = cam.project(v3(0.0, 0.0 - 10.0, 10.0), 80.0, 80.0)
+    let y = s.y.floor().to_u64()
+    cv.draw_edges(m, M4.identity(), cam, 0xFF0000, 2.0)
+    assert rs_test_px(cv, 40, y) == 0xFF0000 || rs_test_px(cv, 40, y - 1) == 0xFF0000
+    // A fill on the front face shows; one behind it does not. Neither writes depth or id.
+    let before = cv.depth_at(40.0, 40.0)
+    let mid = rs_test_px(cv, 40, 40)
+    cv.tri3(cam, v3(0.0 - 5.0, 0.0, 0.0 - 5.0), v3(5.0, 0.0, 0.0 - 5.0), v3(0.0, 0.0, 5.0), 0x0000FF, 255)
+    assert rs_test_px(cv, 40, 40) == mid
+    cv.tri3(cam, v3(0.0 - 5.0, 0.0 - 10.0, 0.0 - 5.0), v3(5.0, 0.0 - 10.0, 0.0 - 5.0), v3(0.0, 0.0 - 10.0, 5.0), 0x0000FF, 255)
+    assert rs_test_px(cv, 40, 40) == 0x0000FF
+    assert cv.depth_at(40.0, 40.0) == before
+    cv.rect2(10.0, 10.0, 0.0, 0.0, 0x00FF00, 255)
+    assert rs_test_px(cv, 0, 0) == 0x00FF00 && rs_test_px(cv, 10, 10) != 0x00FF00
+    cv.disc2(70.0, 70.0, 4.0, 0xFFFF00, 255)
+    cv.ring2(20.0, 70.0, 6.0, 0xFF00FF, 255, 2.0)
+    assert rs_test_px(cv, 70, 70) == 0xFFFF00 && (rs_test_px(cv, 26, 70) >> 16) > 240 && rs_test_px(cv, 20, 70) == 0
+    cv.draw_edge_pair(m, M4.identity(), cam, 2, 5, 0x00FFFF, 2.0)
+    assert rs_test_px(cv, 40, y) == 0x00FFFF || rs_test_px(cv, 40, y - 1) == 0x00FFFF
+}
+
+test "pick_edge finds a near visible edge only" {
+    let m = RenderMesh.build(rs_test_cube(zero3(), 10.0))
+    let cam = Camera.default()
+    cam.frame(m.bbox)
+    let cv = Canvas.new(400, 300)
+    cv.clear(0, 0)
+    cv.draw_mesh(m, M4.identity(), cam, 0x808080, 0, RsTint.none())
+    // The front top edge is visible; the back bottom edge is hidden behind the cube.
+    let s = cam.project(v3(0.0, 0.0 - 10.0, 10.0), 400.0, 300.0)
+    let hit = m.pick_edge(M4.identity(), cam, cv, s.x + 2.0, s.y + 1.0, 6.0)
+    assert hit is .Some(_)
+    let e = hit ?? 0
+    let a = rs_load(m.edges, e * 6)
+    let b = rs_load(m.edges, e * 6 + 3)
+    assert absf(a.y + 10.0) < EPS && absf(b.y + 10.0) < EPS && absf(a.z - 10.0) < EPS && absf(b.z - 10.0) < EPS
+    let h = cam.project(v3(0.0, 10.0, 0.0 - 10.0), 400.0, 300.0)
+    assert m.pick_edge(M4.identity(), cam, cv, h.x, h.y, 2.0) is .None
+    assert m.pick_edge(M4.identity(), cam, cv, 3.0, 3.0, 6.0) is .None
+}
+
+test "cylinder side is smooth and caps are flat" {
+    let s = rs_test_cyl(5.0, 10.0, 16)
+    assert s.is_valid()
+    let m = RenderMesh.build(s)
+    // Triangles 0, 1 are side quad 0; quad 1 starts at triangle 4. They share vertices 2 and 3.
+    let p0 = rs_load(m.pos, 9)
+    let q0 = rs_load(m.pos, 4 * 9)
+    assert m.face[0] == 0 && m.face[1] == 0 && m.face[4] == 0
+    assert p0.dist(rs_load(m.pos, 4 * 9 + 9)) > 0.0
+    // Every pair of side corners at one position has one normal.
+    let checked: u64 = 0
+    let differ: u64 = 0
+    for i in 0..m.face.len() * 3 {
+        for j in i + 1..m.face.len() * 3 {
+            if m.face[i / 3] != 0 || m.face[j / 3] != 0 { continue }
+            if rs_load(m.pos, i * 3).dist(rs_load(m.pos, j * 3)) > 0.0 { continue }
+            checked += 1
+            if rs_load(m.nrm, i * 3).dist(rs_load(m.nrm, j * 3)) > 0.0 { differ += 1 }
+        }
+    }
+    assert checked >= 32 && differ == 0
+    assert q0.z == 0.0 && absf(rs_load(m.nrm, 4 * 9).z) < EPS
+    // Triangle 2 is the bottom cap.
+    for k in 0..3u64 { assert rs_load(m.nrm, 2 * 9 + k * 3).dist(v3(0.0, 0.0, 0.0 - 1.0)) < EPS }
+}
+
+test "upscale repeats pixels" {
+    let src = Canvas.new(2, 2)
+    src.clear(0, 0)
+    for i in 0..4u64 { src.rgba[i * 4] = i.to_u8() }
+    let out: Vec<u8> = []
+    rs_upscale(src, mut out, 4, 4)
+    assert out.len() == 64
+    let got: Vec<u8> = []
+    for i in 0..16u64 { got.push(out[i * 4]) }
+    let want: [u8; 16] = [0, 0, 1, 1, 0, 0, 1, 1, 2, 2, 3, 3, 2, 2, 3, 3]
+    for i in 0..16u64 { assert got[i] == want[i] }
+    src.resize(1, 1)
+    assert src.rgba.len() == 4 && src.depth.len() == 1 && src.id.len() == 1
+}
+
+test "twenty thousand triangles at 800x600" {
+    // A 100 x 100 wavy sheet facing up.
+    let s = Solid.new()
+    let n: u64 = 100
+    for j in 0..n + 1 {
+        for i in 0..n + 1 {
+            let x = i.to_f64() - 50.0
+            let y = j.to_f64() - 50.0
+            s.vert(v3(x, y, 3.0 * (x * 0.2).sin() * (y * 0.2).cos()))
+        }
+    }
+    let f = s.face(face_free(0))
+    for j in 0..n {
+        for i in 0..n {
+            let a = j * (n + 1) + i
+            s.add_quad(a, a + 1, a + n + 2, a + n + 1, f)
+        }
+    }
+    let m = RenderMesh.build(s)
+    assert m.face.len() == 20000
+    let cam = Camera.default()
+    cam.frame(m.bbox)
+    let cv = Canvas.new(800, 600)
+    cv.clear(0x303844, 0x14181E)
+    cv.draw_mesh(m, M4.identity(), cam, 0xB0B8C0, 0, RsTint.none())
+    assert cv.id_at(400.0, 300.0) != 0
+}
