@@ -1,0 +1,241 @@
+/// STL import and export.
+namespace bw
+
+priv fn stl_push_v3(mut out: std.bytes.Bytes, p: V3) {
+    out.push_u32_le(std.f32.to_bits(p.x.to_f32()))
+    out.push_u32_le(std.f32.to_bits(p.y.to_f32()))
+    out.push_u32_le(std.f32.to_bits(p.z.to_f32()))
+}
+
+/// Binary STL of all parts merged, with an 80-byte header starting with "Bendwright".
+pub fn stl_encode(parts: [Solid]) -> Vec<u8> {
+    let count: u64 = 0
+    for p in parts { count = count + p.ntri() }
+    let out = std.bytes.Bytes.with_capacity(84 + 50 * count)
+    out.push_str("Bendwright")
+    for i in 10..80u64 { out.push_byte(0u8) }
+    out.push_u32_le(count.to_u32())
+    for p in parts {
+        for t in 0..p.ntri() {
+            stl_push_v3(mut out, p.tri_normal(t))
+            for k in 0..3u64 { stl_push_v3(mut out, p.pos[p.tri[t * 3 + k]]) }
+            out.push_u16_le(0u16)
+        }
+    }
+    out.into_vec()
+}
+
+/// Welds the three corners and keeps the triangle unless two of them merge.
+priv fn stl_add_tri(mut w: Welder, mut tri: Vec<u64>, p: V3, q: V3, r: V3) {
+    let a = w.add(p)
+    let b = w.add(q)
+    let c = w.add(r)
+    if a == b || b == c || a == c { return }
+    tri.push(a)
+    tri.push(b)
+    tri.push(c)
+}
+
+priv fn stl_read_v3(data: [u8], at: u64) -> V3 fails { IoError } {
+    let p = v3(
+        std.f32.from_bits(std.bytes.load_u32_le(data, at)).to_f64(),
+        std.f32.from_bits(std.bytes.load_u32_le(data, at + 4)).to_f64(),
+        std.f32.from_bits(std.bytes.load_u32_le(data, at + 8)).to_f64(),
+    )
+    io_check_point(p)?
+    p
+}
+
+priv fn stl_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+
+/// Advances `at` past the next token and returns where that token starts (equal to `at` at the end).
+priv fn stl_token(data: [u8], mut at: u64) -> u64 {
+    while at < data.len() && stl_space(data[at]) { at += 1 }
+    let start = at
+    while at < data.len() && !stl_space(data[at]) { at += 1 }
+    start
+}
+
+/// ASCII case-insensitive comparison of `data[from..to]` with a lower-case word.
+priv fn stl_is(data: [u8], from: u64, to: u64, word: str) -> bool {
+    if to - from != word.len() { return false }
+    for i in 0..word.len() {
+        let c = data[from + i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lc != word.byte(i) { return false }
+    }
+    true
+}
+
+priv fn stl_expect(data: [u8], mut at: u64, word: str) fails { IoError } {
+    let from = stl_token(data, mut at)
+    if !stl_is(data, from, at, word) { fail IoError { msg: "ASCII STL: expected \"$word\"" } }
+}
+
+priv fn stl_number(data: [u8], mut at: u64) -> f64 fails { IoError } {
+    let from = stl_token(data, mut at)
+    if from == at { fail IoError { msg: "ASCII STL: file ends inside a facet" } }
+    std.num.parse_f64_bytes(data[from..at]) catch { _ => fail IoError { msg: "ASCII STL: bad number" } }
+}
+
+priv fn stl_skip_line(data: [u8], mut at: u64) {
+    while at < data.len() && data[at] != '\n' { at += 1 }
+}
+
+priv fn stl_parse_ascii(data: [u8], mut w: Welder, mut tri: Vec<u64>) fails { IoError } {
+    let at: u64 = 0
+    stl_expect(data, mut at, "solid")?
+    stl_skip_line(data, mut at)
+    let seen: u64 = 0
+    loop {
+        let from = stl_token(data, mut at)
+        if stl_is(data, from, at, "endsolid") {
+            // Some exporters write several solids one after another.
+            stl_skip_line(data, mut at)
+            let next = stl_token(data, mut at)
+            if next == at { break }
+            if !stl_is(data, next, at, "solid") { fail IoError { msg: "ASCII STL: text after endsolid" } }
+            stl_skip_line(data, mut at)
+            continue
+        }
+        if !stl_is(data, from, at, "facet") { fail IoError { msg: "ASCII STL: truncated or malformed" } }
+        stl_expect(data, mut at, "normal")?
+        for i in 0..3u64 { let _ = stl_token(data, mut at) }
+        stl_expect(data, mut at, "outer")?
+        stl_expect(data, mut at, "loop")?
+        let p: [V3; 3] = [zero3(), zero3(), zero3()]
+        for k in 0..3u64 {
+            stl_expect(data, mut at, "vertex")?
+            let x = stl_number(data, mut at)?
+            let y = stl_number(data, mut at)?
+            let z = stl_number(data, mut at)?
+            p[k] = v3(x, y, z)
+            io_check_point(p[k])?
+        }
+        stl_expect(data, mut at, "endloop")?
+        stl_expect(data, mut at, "endfacet")?
+        seen += 1
+        if seen > IO_MAX_TRIS { fail IoError { msg: "STL has more than 5,000,000 triangles" } }
+        stl_add_tri(mut w, mut tri, p[0], p[1], p[2])
+    }
+}
+
+/// Reads binary or ASCII STL. Vertices are welded, collapsed triangles dropped and faces inferred.
+pub fn stl_decode(data: [u8]) -> Solid fails { IoError } {
+    let w = Welder.new(0.00001)
+    let tri: Vec<u64> = []
+    let count: u64 = if data.len() >= 84 { std.bytes.load_u32_le(data, 80).to_u64() } else { 0u64 }
+    if data.len() >= 84 && data.len() == 84 + 50 * count {
+        if count > IO_MAX_TRIS { fail IoError { msg: "STL has more than 5,000,000 triangles" } }
+        for t in 0..count {
+            let at = 84 + 50 * t + 12
+            let p = stl_read_v3(data, at)?
+            let q = stl_read_v3(data, at + 12)?
+            let r = stl_read_v3(data, at + 24)?
+            stl_add_tri(mut w, mut tri, p, q, r)
+        }
+    } else if std.bytes.starts_with(data, std.bytes.of_str("solid")) {
+        stl_parse_ascii(data, mut w, mut tri)?
+    } else {
+        fail IoError { msg: "not an STL file, or the binary STL is truncated" }
+    }
+    if tri.len() == 0 { fail IoError { msg: "STL has no triangles" } }
+    let s = Solid.new()
+    s.tface = Vec.filled<u64>(tri.len() / 3, 0u64)
+    s.pos = std.mem.take(mut w.pts)
+    s.tri = move tri
+    s.faces = [face_free(0)]
+    s.compact()
+    infer_faces(mut s, 30.0)
+    s
+}
+
+priv fn stl_fails(data: [u8]) -> bool {
+    let s = stl_decode(data) catch { IoError { .. } => Solid.new() }
+    s.is_empty()
+}
+
+priv fn stl_fails_text(text: str) -> bool { stl_fails(std.bytes.of_str(text)) }
+
+test "binary STL round trip of a cube" {
+    let parts = [io_test_box(v3(-1.0, -1.0, -1.0), v3(1.0, 1.0, 1.0))]
+    let data = stl_encode(parts)
+    assert data.len() == 84 + 50 * 12
+    assert std.bytes.starts_with(data, std.bytes.of_str("Bendwright"))
+    let s = stl_decode(data)?
+    assert s.ntri() == 12
+    assert s.pos.len() == 8
+    assert absf(s.volume() - 8.0) < 0.000000001
+    assert s.faces.len() == 6
+    for f in s.faces { assert f.kind == PLANE }
+    assert s.is_valid()
+}
+
+test "STL encode merges parts" {
+    let a = io_test_box(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0))
+    let b = io_test_box(v3(3.0, 0.0, 0.0), v3(4.0, 2.0, 1.0))
+    let s = stl_decode(stl_encode([move a, move b]))?
+    assert s.ntri() == 24
+    assert absf(s.volume() - 3.0) < 0.000000001
+}
+
+priv const STL_TETRA: str = r#"solid tetra facet name
+ facet normal 0 0 -1
+  outer loop
+   vertex 0 0 0
+   vertex 0 1 0
+   vertex 1 0 0
+  endloop
+ endfacet
+ FACET NORMAL 0 -1 0
+  outer loop
+   vertex 0 0 0
+   vertex 1 0 0
+   vertex 0 0 1
+  endloop
+ endfacet
+ facet normal -1 0 0
+  outer loop
+   vertex 0 0 0
+   vertex 0 0 1
+   vertex 0 1 0
+  endloop
+ endfacet
+ facet normal 1 1 1
+  outer loop
+   vertex 1.0e+00 0 0
+   vertex 0 1 0
+   vertex 0 0 1
+  endloop
+ endfacet
+endsolid tetra
+"#
+
+test "ASCII STL tetrahedron" {
+    let s = stl_decode(std.bytes.of_str(STL_TETRA))?
+    assert s.ntri() == 4
+    assert s.pos.len() == 4
+    assert absf(s.volume() - 1.0 / 6.0) < 0.000000001
+    assert s.faces.len() == 4
+    assert s.is_valid()
+}
+
+test "ASCII STL number forms" {
+    let s = stl_decode(std.bytes.of_str(STL_TETRA.replace("1.0e+00", "+1.000000E+000").replace("vertex 0 1 0", "vertex .0 +1. 0")))?
+    assert s.pos.len() == 4
+    assert absf(s.volume() - 1.0 / 6.0) < 0.000000001
+}
+
+test "bad STL fails without trapping" {
+    let data = stl_encode([io_test_box(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0))])
+    assert stl_fails(data.view_of()[0..data.len() - 1])
+    assert stl_fails(data.view_of()[0..50])
+    assert stl_fails(stl_encode([]))
+    assert stl_fails_text("")
+    assert stl_fails_text("solid x\n facet normal 0 0 1\n  outer loop\n   vertex 0 0 0\n")
+    assert stl_fails_text("solid x\n")
+    assert stl_fails_text(STL_TETRA.replace("endsolid tetra", ""))
+    assert stl_fails_text(STL_TETRA.replace("1.0e+00", "1e30"))
+    assert stl_fails_text(STL_TETRA.replace("1.0e+00", "nan"))
+    assert stl_fails(stl_encode([io_test_box(v3(0.0, 0.0, 0.0), v3(1.0e30, 1.0, 1.0))]))
+}

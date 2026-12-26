@@ -1,0 +1,481 @@
+/// 3MF core-specification packages.
+namespace bw
+
+/// `color` is 0xRRGGBB.
+pub struct TmfPart { pub name: str, pub color: u32, pub solid: Solid }
+
+priv const TMF_TYPES: str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+ <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+ <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>
+</Types>
+"#
+
+priv const TMF_RELS: str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+ <Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
+</Relationships>
+"#
+
+priv const TMF_HEAD: str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+"#
+
+/// Appends `s` as XML text or attribute content. Control characters XML cannot hold are dropped.
+priv fn tmf_escape(mut out: std.bytes.Bytes, s: str) {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '<' {
+            out.push_str("&lt;")
+        } else if c == '>' {
+            out.push_str("&gt;")
+        } else if c == '"' {
+            out.push_str("&quot;")
+        } else if c >= ' ' {
+            out.push_byte(c)
+        }
+    }
+}
+
+priv fn tmf_color(mut out: std.bytes.Bytes, color: u32) {
+    let hex = "0123456789ABCDEF"
+    out.push_byte('#')
+    for i in 0..6u64 {
+        let shift: u32 = (20 - 4 * i).to_u32()
+        out.push_byte(hex.byte(((color >> shift) & 15u32).to_u64()))
+    }
+}
+
+priv fn tmf_attr_num(mut out: std.bytes.Bytes, name: str, x: f64) {
+    out.push_str(name)
+    out.push_str("=\"")
+    io_push_num(mut out, x)
+    out.push_str("\"")
+}
+
+priv fn tmf_attr_int(mut out: std.bytes.Bytes, name: str, x: u64) {
+    out.push_str(name)
+    out.push_str("=\"")
+    out.push_u64(x)
+    out.push_str("\"")
+}
+
+priv fn tmf_model(parts: [TmfPart], title: str) -> Vec<u8> fails { IoError } {
+    if parts.len() == 0 { fail IoError { msg: "3MF needs at least one part" } }
+    let out = std.bytes.Bytes.new()
+    out.push_str(TMF_HEAD)
+    out.push_str(" <metadata name=\"Title\">")
+    tmf_escape(mut out, title)
+    out.push_str("</metadata>\n <metadata name=\"Application\">Bendwright</metadata>\n <resources>\n  <basematerials id=\"1\">\n")
+    for i in 0..parts.len() {
+        out.push_str("   <base name=\"")
+        tmf_escape(mut out, parts[i].name)
+        out.push_str("\" displaycolor=\"")
+        tmf_color(mut out, parts[i].color)
+        out.push_str("\"/>\n")
+    }
+    out.push_str("  </basematerials>\n")
+    for i in 0..parts.len() {
+        if parts[i].solid.is_empty() { fail IoError { msg: "3MF part has no triangles" } }
+        out.push_str("  <object type=\"model\"")
+        tmf_attr_int(mut out, " id", i + 2)
+        out.push_str(" pid=\"1\"")
+        tmf_attr_int(mut out, " pindex", i)
+        out.push_str(" name=\"")
+        tmf_escape(mut out, parts[i].name)
+        out.push_str("\">\n   <mesh>\n    <vertices>\n")
+        let nv = parts[i].solid.pos.len()
+        for p in parts[i].solid.pos {
+            io_check_point(p)?
+            out.push_str("     <vertex")
+            tmf_attr_num(mut out, " x", p.x)
+            tmf_attr_num(mut out, " y", p.y)
+            tmf_attr_num(mut out, " z", p.z)
+            out.push_str("/>\n")
+        }
+        out.push_str("    </vertices>\n    <triangles>\n")
+        for t in 0..parts[i].solid.ntri() {
+            let a = parts[i].solid.tri[t * 3]
+            let b = parts[i].solid.tri[t * 3 + 1]
+            let c = parts[i].solid.tri[t * 3 + 2]
+            if a >= nv || b >= nv || c >= nv { fail IoError { msg: "3MF part has a bad vertex index" } }
+            out.push_str("     <triangle")
+            tmf_attr_int(mut out, " v1", a)
+            tmf_attr_int(mut out, " v2", b)
+            tmf_attr_int(mut out, " v3", c)
+            out.push_str("/>\n")
+        }
+        out.push_str("    </triangles>\n   </mesh>\n  </object>\n")
+    }
+    out.push_str(" </resources>\n <build>\n")
+    for i in 0..parts.len() {
+        out.push_str("  <item")
+        tmf_attr_int(mut out, " objectid", i + 2)
+        out.push_str("/>\n")
+    }
+    out.push_str(" </build>\n</model>\n")
+    out.into_vec()
+}
+
+priv fn tmf_put(mut a: zip.Archive, path: str, plain: [u8]) fails { IoError } {
+    a.put(path, plain, .Deflated) catch { _ => fail IoError { msg: "3MF: could not add $path" } }
+}
+
+/// A 3MF package. The same input always gives the same bytes.
+pub fn tmf_encode(parts: [TmfPart], title: str) -> Vec<u8> fails { IoError } {
+    let model = tmf_model(parts, title)?
+    let a = zip.Archive.new()
+    tmf_put(mut a, "[Content_Types].xml", std.bytes.of_str(TMF_TYPES))?
+    tmf_put(mut a, "_rels/.rels", std.bytes.of_str(TMF_RELS))?
+    tmf_put(mut a, "3D/3dmodel.model", model)?
+    a.to_bytes()
+}
+
+// --- Reading ---
+
+priv fn tmf_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+
+priv fn tmf_equals(data: [u8], from: u64, to: u64, word: str) -> bool {
+    if to - from != word.len() { return false }
+    for i in 0..word.len() { if data[from + i] != word.byte(i) { return false } }
+    true
+}
+
+/// The index just after the first `end` at or after `from`, or the length of `data`.
+priv fn tmf_after(data: [u8], from: u64, end: str) -> u64 {
+    let i = from
+    while i + end.len() <= data.len() {
+        if tmf_equals(data, i, i + end.len(), end) { return i + end.len() }
+        i += 1
+    }
+    data.len()
+}
+
+@derive(Copy)
+priv struct TmfSpan { from: u64, to: u64 }
+
+/// The value range of attribute `name` among the attributes in `data[from..to]`.
+priv fn tmf_attr(data: [u8], from: u64, to: u64, name: str) -> Option<TmfSpan> {
+    let i = from
+    loop {
+        while i < to && (tmf_space(data[i]) || data[i] == '/') { i += 1 }
+        let key = i
+        while i < to && data[i] != '=' && !tmf_space(data[i]) { i += 1 }
+        let key_end = i
+        while i < to && tmf_space(data[i]) { i += 1 }
+        if i >= to || data[i] != '=' { return .None }
+        i += 1
+        while i < to && tmf_space(data[i]) { i += 1 }
+        if i >= to || (data[i] != '"' && data[i] != '\'') { return .None }
+        let quote = data[i]
+        i += 1
+        let value = i
+        while i < to && data[i] != quote { i += 1 }
+        if i >= to { return .None }
+        if tmf_equals(data, key, key_end, name) { return .Some(TmfSpan { from: value, to: i }) }
+        i += 1
+    }
+    .None
+}
+
+priv fn tmf_float(data: [u8], span: TmfSpan) -> f64 fails { IoError } {
+    std.num.parse_f64_bytes(data[span.from..span.to]) catch { _ => fail IoError { msg: "3MF: bad number" } }
+}
+
+priv fn tmf_uint(data: [u8], span: TmfSpan) -> u64 fails { IoError } {
+    if span.to == span.from || span.to - span.from > 12 { fail IoError { msg: "3MF: bad index" } }
+    let v: u64 = 0
+    for i in span.from..span.to {
+        let c = data[i]
+        if c < '0' || c > '9' { fail IoError { msg: "3MF: bad index" } }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    v
+}
+
+priv fn tmf_need(data: [u8], from: u64, to: u64, name: str) -> TmfSpan fails { IoError } {
+    let .Some(span) = tmf_attr(data, from, to, name) else { fail IoError { msg: "3MF: missing attribute $name" } }
+    span
+}
+
+priv fn tmf_unit(data: [u8], span: TmfSpan) -> f64 fails { IoError } {
+    let a = span.from
+    let b = span.to
+    if tmf_equals(data, a, b, "millimeter") {
+        1.0
+    } else if tmf_equals(data, a, b, "micron") {
+        0.001
+    } else if tmf_equals(data, a, b, "centimeter") {
+        10.0
+    } else if tmf_equals(data, a, b, "inch") {
+        25.4
+    } else if tmf_equals(data, a, b, "foot") {
+        304.8
+    } else if tmf_equals(data, a, b, "meter") {
+        1000.0
+    } else {
+        fail IoError { msg: "3MF: unknown unit" }
+    }
+}
+
+/// Converts the 12 numbers of a 3MF transform (row vectors, translation last) to an `M4`.
+priv fn tmf_matrix(data: [u8], span: TmfSpan) -> M4 fails { IoError } {
+    let t: [f64; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let n: u64 = 0
+    let i = span.from
+    loop {
+        while i < span.to && tmf_space(data[i]) { i += 1 }
+        if i >= span.to { break }
+        let start = i
+        while i < span.to && !tmf_space(data[i]) { i += 1 }
+        if n >= 12 { fail IoError { msg: "3MF: transform needs 12 numbers" } }
+        t[n] = tmf_float(data, TmfSpan { from: start, to: i })?
+        if !(t[n].abs() <= IO_MAX_COORD) { fail IoError { msg: "3MF: transform is out of range" } }
+        n += 1
+    }
+    if n != 12 { fail IoError { msg: "3MF: transform needs 12 numbers" } }
+    M4 { m: [t[0], t[3], t[6], t[9], t[1], t[4], t[7], t[10], t[2], t[5], t[8], t[11]] }
+}
+
+priv struct TmfMesh { id: u64, solid: Solid, place: M4, placed: bool }
+
+/// Checks the collected triangles and makes a one-face solid from them.
+priv fn tmf_solid(move pos: Vec<V3>, tri: Vec<u64>) -> Solid fails { IoError } {
+    let n = pos.len()
+    let s = Solid.new()
+    let f = s.face(face_free(0))
+    for t in 0..tri.len() / 3 {
+        let a = tri[t * 3]
+        let b = tri[t * 3 + 1]
+        let c = tri[t * 3 + 2]
+        if a >= n || b >= n || c >= n { fail IoError { msg: "3MF: triangle index out of range" } }
+        if a == b || b == c || a == c { continue }
+        s.add_tri(a, b, c, f)
+    }
+    s.pos = move pos
+    s
+}
+
+priv fn tmf_parse(data: [u8]) -> Vec<Solid> fails { IoError } {
+    let meshes: Vec<TmfMesh> = []
+    let by_id: Map<u64, u64> = Map.new()
+    let unit: f64 = 1.0
+    let id: u64 = 0
+    let pos: Vec<V3> = []
+    let tri: Vec<u64> = []
+    let total: u64 = 0
+    let i: u64 = 0
+    let closed = false
+    while i < data.len() {
+        if data[i] != '<' {
+            i += 1
+            continue
+        }
+        i += 1
+        if i + 3 <= data.len() && tmf_equals(data, i, i + 3, "!--") {
+            i = tmf_after(data, i + 3, "-->")
+            continue
+        }
+        if i + 8 <= data.len() && tmf_equals(data, i, i + 8, "![CDATA[") {
+            i = tmf_after(data, i + 8, "]]>")
+            continue
+        }
+        let closing = i < data.len() && data[i] == '/'
+        if closing { i += 1 }
+        let name = i
+        while i < data.len() && !tmf_space(data[i]) && data[i] != '/' && data[i] != '>' {
+            // Drop any namespace prefix.
+            if data[i] == ':' { name = i + 1 }
+            i += 1
+        }
+        let name_end = i
+        let quote: u8 = 0
+        while i < data.len() && (quote != 0u8 || data[i] != '>') {
+            if quote != 0u8 {
+                if data[i] == quote { quote = 0u8 }
+            } else if data[i] == '"' || data[i] == '\'' {
+                quote = data[i]
+            }
+            i += 1
+        }
+        if i >= data.len() { fail IoError { msg: "3MF: the model XML is truncated" } }
+        let end = i
+        let self_closing = data[end - 1] == '/'
+        if tmf_equals(data, name, name_end, "vertex") && !closing {
+            let x = tmf_float(data, tmf_need(data, name_end, end, "x")?)?
+            let y = tmf_float(data, tmf_need(data, name_end, end, "y")?)?
+            let z = tmf_float(data, tmf_need(data, name_end, end, "z")?)?
+            let p = v3(x, y, z)
+            io_check_point(p)?
+            pos.push(p)
+        } else if tmf_equals(data, name, name_end, "triangle") && !closing {
+            tri.push(tmf_uint(data, tmf_need(data, name_end, end, "v1")?)?)
+            tri.push(tmf_uint(data, tmf_need(data, name_end, end, "v2")?)?)
+            tri.push(tmf_uint(data, tmf_need(data, name_end, end, "v3")?)?)
+            total += 1
+            if total > IO_MAX_TRIS { fail IoError { msg: "3MF has more than 5,000,000 triangles" } }
+        } else if tmf_equals(data, name, name_end, "object") {
+            if !closing {
+                id = tmf_uint(data, tmf_need(data, name_end, end, "id")?)?
+                pos.clear()
+                tri.clear()
+            }
+            if (closing || self_closing) && tri.len() > 0 {
+                let solid = tmf_solid(std.mem.take(mut pos), tri)?
+                tri.clear()
+                if !solid.is_empty() {
+                    by_id.insert(id, meshes.len())
+                    meshes.push(TmfMesh { id, solid: move solid, place: M4.identity(), placed: false })
+                }
+            }
+        } else if tmf_equals(data, name, name_end, "item") && !closing {
+            let target = tmf_uint(data, tmf_need(data, name_end, end, "objectid")?)?
+            let at = by_id.lookup(target) ?? NONE
+            if at != NONE && !meshes[at].placed {
+                if tmf_attr(data, name_end, end, "transform") is .Some(span) {
+                    meshes[at].place = tmf_matrix(data, span)?
+                }
+                meshes[at].placed = true
+            }
+        } else if tmf_equals(data, name, name_end, "model") {
+            if closing {
+                closed = true
+            } else if tmf_attr(data, name_end, end, "unit") is .Some(span) {
+                unit = tmf_unit(data, span)?
+            }
+        }
+        i = end + 1
+    }
+    if !closed { fail IoError { msg: "3MF: the model XML is truncated" } }
+    let out: Vec<Solid> = []
+    let scale = M4.scale(v3(unit, unit, unit))
+    for k in 0..meshes.len() {
+        let s = meshes[k].solid.clone()
+        s.transform(scale.mul(meshes[k].place))
+        // A transform or unit can push good input out of range.
+        for p in s.pos { io_check_point(p)? }
+        s.compact()
+        infer_faces(mut s, 30.0)
+        out.push(move s)
+    }
+    out
+}
+
+/// The XML of the root model part.
+priv fn tmf_model_bytes(data: [u8]) -> Vec<u8> fails { IoError } {
+    let big: u64 = 1073741824
+    let opts = zip.Options { max_archive_bytes: big, max_entry_bytes: big, max_inflated_bytes: big, max_inflate_bytes: big, ..zip.Options.default() }
+    let a = zip.Archive.from_bytes_with(data, opts) catch { _ => fail IoError { msg: "3MF: not a readable zip package" } }
+    let at: u64 = a.find("3D/3dmodel.model") ?? NONE
+    if at == NONE {
+        let entries = a.entries()
+        for k in 0..entries.len() {
+            if at == NONE && entries[k].path.ends_with(".model") { at = k }
+        }
+    }
+    if at == NONE { fail IoError { msg: "3MF: no model part" } }
+    a.bytes_at(at, opts) catch { _ => fail IoError { msg: "3MF: the model part is damaged" } }
+}
+
+/// Every object with a mesh, in file order, placed by its first build item and converted to mm.
+/// Components are ignored.
+pub fn tmf_decode(data: [u8]) -> Vec<Solid> fails { IoError } {
+    let model = tmf_model_bytes(data)?
+    let out = tmf_parse(model)?
+    if out.len() == 0 { fail IoError { msg: "3MF: no meshes found" } }
+    out
+}
+
+priv fn tmf_test_parts() -> Vec<TmfPart> {
+    [
+        TmfPart { name: "base <A&B> \"x\"", color: 0xFF8000u32, solid: io_test_box(v3(0.0, 0.0, 0.0), v3(2.0, 3.0, 4.0)) },
+        TmfPart { name: "lid", color: 0x000A0Bu32, solid: io_test_box(v3(-5.0, 0.0, 0.0), v3(-4.0, 1.0, 1.5)) },
+    ]
+}
+
+priv fn tmf_test_xml(text: str) -> Vec<Solid> fails { IoError } {
+    let a = zip.Archive.new()
+    tmf_put(mut a, "3D/3dmodel.model", std.bytes.of_str(text))?
+    tmf_decode(a.to_bytes())?
+}
+
+priv fn tmf_test_fails(text: str) -> bool {
+    let out = tmf_test_xml(text) catch { IoError { .. } => [] }
+    out.len() == 0
+}
+
+test "3MF is deterministic and holds the three entries" {
+    let data = tmf_encode(tmf_test_parts(), "A & B")?
+    let again = tmf_encode(tmf_test_parts(), "A & B")?
+    assert data.len() == again.len()
+    for i in 0..data.len() { assert data[i] == again[i] }
+    let a = zip.Archive.from_bytes(data)?
+    assert a.entries().len() == 3
+    assert a.find("[Content_Types].xml").is_some()
+    assert a.find("_rels/.rels").is_some()
+    let text = std.text.from_utf8(a.bytes("3D/3dmodel.model", zip.Options.default())?)?
+    assert text.contains("unit=\"millimeter\"")
+    assert text.contains("xml:lang=\"en-US\"")
+    assert text.contains("<metadata name=\"Title\">A &amp; B</metadata>")
+    assert text.contains("name=\"base &lt;A&amp;B&gt; &quot;x&quot;\"")
+    assert text.contains("displaycolor=\"#FF8000\"")
+    assert text.contains("displaycolor=\"#000A0B\"")
+    assert text.contains("id=\"3\" pid=\"1\" pindex=\"1\"")
+}
+
+test "3MF round trip of two parts" {
+    let out = tmf_decode(tmf_encode(tmf_test_parts(), "t")?)?
+    assert out.len() == 2
+    assert out[0].ntri() == 12
+    assert out[1].ntri() == 12
+    assert absf(out[0].volume() - 24.0) < 0.000000001
+    assert absf(out[1].volume() - 1.5) < 0.000000001
+    assert out[0].faces.len() == 6
+    assert out[0].is_valid() && out[1].is_valid()
+}
+
+priv const TMF_TETRA: str = r#"<?xml version="1.0"?>
+<!-- <vertex x="bad"/> -->
+<m:model unit = 'centimeter' xmlns:m="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+<m:resources><m:object pid="9" name="a>b" id='7'><m:mesh><m:vertices>
+<m:vertex z="0" y="0" x="0"/><m:vertex x="1" y="0" z="0"/><m:vertex x="0" y="1" z="0"/><m:vertex x="0" y="0" z="1"/>
+</m:vertices><m:triangles>
+<m:triangle v1="0" v2="2" v3="1"/><m:triangle v1="0" v2="1" v3="3"/><m:triangle v1="0" v2="3" v3="2"/><m:triangle v1="1" v2="2" v3="3"/>
+</m:triangles></m:mesh></m:object></m:resources>
+<m:build><m:item objectid="7" transform="0 1 0 -1 0 0 0 0 1 10 20 30"/></m:build>
+</m:model>
+"#
+
+test "3MF transform, unit, prefixes and quoting" {
+    let out = tmf_test_xml(TMF_TETRA)?
+    assert out.len() == 1
+    let b = out[0].bbox()
+    // Rotated +90 degrees about z, moved by (10, 20, 30), then centimetres to millimetres.
+    assert b.lo.dist(v3(90.0, 200.0, 300.0)) < EPS
+    assert b.hi.dist(v3(100.0, 210.0, 310.0)) < EPS
+    // The image of the local x axis tip, which a transposed matrix would move elsewhere.
+    let found = false
+    for q in out[0].pos { if q.dist(v3(100.0, 210.0, 300.0)) < EPS { found = true } }
+    assert found
+    assert absf(out[0].volume() - 1000.0 / 6.0) < 0.000001
+    assert out[0].is_valid()
+}
+
+test "3MF number forms" {
+    let out = tmf_test_xml(TMF_TETRA.replace("x=\"1\"", "x=\"+1\"").replace("y=\"1\"", "y=\"+.1E+001\""))?
+    assert absf(out[0].volume() - 1000.0 / 6.0) < 0.000001
+}
+
+test "bad 3MF fails without trapping" {
+    assert tmf_test_fails(TMF_TETRA.replace("v3=\"3\"", "v3=\"4\""))
+    assert tmf_test_fails(TMF_TETRA.replace("x=\"1\"", "x=\"1e999\""))
+    assert tmf_test_fails(TMF_TETRA.replace("</m:model>", ""))
+    assert tmf_test_fails(TMF_TETRA.replace("0 0 1 10 20 30", "0 0 1 10"))
+    assert tmf_test_fails(TMF_TETRA.replace("centimeter", "cubit"))
+    assert tmf_test_fails("<model></model>")
+    assert tmf_test_fails(TMF_TETRA.replace("10 20 30", "1000000000 20 30"))
+    let junk = tmf_decode(std.bytes.of_str("not a zip")) catch { IoError { .. } => [] }
+    assert junk.len() == 0
+}

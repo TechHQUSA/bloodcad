@@ -1,0 +1,229 @@
+/// Face inference for imported meshes, plus the error type and helpers shared by the file formats.
+namespace bw
+
+pub struct IoError { pub msg: str }
+
+/// Largest mesh any importer accepts.
+pub const IO_MAX_TRIS: u64 = 5000000
+/// Largest coordinate magnitude (mm) an importer accepts. It keeps `Welder` cell indices small.
+pub const IO_MAX_COORD: f64 = 1000000000.0
+
+/// Fails on NaN, infinity and absurdly large values.
+pub fn io_check_point(p: V3) fails { IoError } {
+    let ok = p.x.abs() <= IO_MAX_COORD && p.y.abs() <= IO_MAX_COORD && p.z.abs() <= IO_MAX_COORD
+    if !ok { fail IoError { msg: "coordinate is not finite or is out of range" } }
+}
+
+/// Appends `x` with at most 6 decimals, trailing zeros trimmed, and no negative zero.
+pub fn io_push_num(mut out: std.bytes.Bytes, x: f64) {
+    if x.abs() < 0.0000005 {
+        out.push_str("0")
+    } else {
+        let t: str = ""
+        std.text.push_f64_trimmed(mut t, x, 6)
+        out.push_str(t)
+    }
+}
+
+/// Unnormalised normal of triangle `t`, or zero for a sliver with no usable direction.
+priv fn infer_cross(s: Solid, t: u64) -> V3 {
+    let a = s.pos[s.tri[t * 3]]
+    let b = s.pos[s.tri[t * 3 + 1]]
+    let c = s.pos[s.tri[t * 3 + 2]]
+    let u = b.sub(a)
+    let v = c.sub(a)
+    let n = u.cross(v)
+    let longest = maxf(maxf(u.len2(), v.len2()), c.sub(b).len2())
+    if n.len() <= longest * 0.000001 { zero3() } else { n }
+}
+
+/// Rebuilds the face table of a mesh that has no face information (an import). Triangles joined
+/// across an edge with a dihedral angle below `crease_deg` degrees share a face. A flat group becomes
+/// a PLANE face, any other a FREE face. Non-manifold input is allowed.
+pub fn infer_faces(mut s: Solid, crease_deg: f64) {
+    let nt = s.ntri()
+    let n = s.pos.len()
+    let cross: Vec<V3> = Vec.with_capacity<V3>(nt)
+    let edges: Map<u64, u64> = Map.new()
+    for t in 0..nt {
+        cross.push(infer_cross(s, t))
+        for k in 0..3u64 {
+            let a = s.tri[t * 3 + k]
+            let b = s.tri[t * 3 + (k + 1) % 3]
+            edges.insert(a * n + b, t)
+        }
+    }
+
+    // Flood fill. A sliver carries the normal of the triangle that reached it, so it neither
+    // splits a face nor bridges a crease.
+    let cos_crease = deg(crease_deg).cos()
+    let group: Vec<u64> = Vec.filled<u64>(nt, NONE)
+    let ref_n: Vec<V3> = Vec.filled<V3>(nt, zero3())
+    let stack: Vec<u64> = []
+    let ngroups: u64 = 0
+    for pass in 0..2u64 {
+        for seed in 0..nt {
+            if group[seed] != NONE { continue }
+            if pass == 0 && cross[seed].len2() == 0.0 { continue }
+            group[seed] = ngroups
+            ref_n[seed] = cross[seed].norm()
+            stack.push(seed)
+            while stack.len() > 0 {
+                let t = stack[stack.len() - 1]
+                stack.truncate(stack.len() - 1)
+                let from = ref_n[t]
+                for k in 0..3u64 {
+                    let a = s.tri[t * 3 + k]
+                    let b = s.tri[t * 3 + (k + 1) % 3]
+                    let t2 = edges.lookup(b * n + a) ?? NONE
+                    if t2 == NONE || group[t2] != NONE { continue }
+                    let sliver = cross[t2].len2() == 0.0
+                    let to = if sliver { from } else { cross[t2].norm() }
+                    if sliver || from.len2() == 0.0 || from.dot(to) > cos_crease {
+                        group[t2] = ngroups
+                        ref_n[t2] = to
+                        stack.push(t2)
+                    }
+                }
+            }
+            ngroups = ngroups + 1
+        }
+    }
+
+    // Number the groups by their first triangle.
+    let order: Vec<u64> = Vec.filled<u64>(ngroups, NONE)
+    let next: u64 = 0
+    for t in 0..nt {
+        let g = group[t]
+        if order[g] == NONE {
+            order[g] = next
+            next = next + 1
+        }
+        group[t] = order[g]
+    }
+
+    let normal: Vec<V3> = Vec.filled<V3>(ngroups, zero3())
+    let centre: Vec<V3> = Vec.filled<V3>(ngroups, zero3())
+    let weight: Vec<f64> = Vec.filled<f64>(ngroups, 0.0)
+    for t in 0..nt {
+        let g = group[t]
+        let w = cross[t].len()
+        normal[g] = normal[g].add(cross[t])
+        centre[g] = centre[g].madd(s.tri_center(t), w)
+        weight[g] = weight[g] + w
+    }
+    let flat: Vec<bool> = Vec.filled<bool>(ngroups, false)
+    for g in 0..ngroups {
+        normal[g] = normal[g].norm()
+        if weight[g] > 0.0 {
+            centre[g] = centre[g].scale(1.0 / weight[g])
+            flat[g] = normal[g].len2() > 0.0
+        }
+    }
+    let cos_flat = deg(0.5).cos()
+    for t in 0..nt {
+        let g = group[t]
+        if !flat[g] { continue }
+        if cross[t].len2() > 0.0 && cross[t].norm().dot(normal[g]) < cos_flat { flat[g] = false }
+        for k in 0..3u64 {
+            if s.pos[s.tri[t * 3 + k]].sub(centre[g]).dot(normal[g]).abs() > 0.0001 { flat[g] = false }
+        }
+    }
+
+    let faces: Vec<Face> = Vec.with_capacity<Face>(ngroups)
+    for g in 0..ngroups {
+        faces.push(if flat[g] { face_plane(g, centre[g], normal[g]) } else { face_free(g) })
+    }
+    s.faces = move faces
+    s.tface = move group
+}
+
+/// A box from `lo` to `hi` with one planar face per side.
+priv fn io_test_box(lo: V3, hi: V3) -> Solid {
+    let s = Solid.new()
+    for i in 0..8u64 {
+        let x = if i == 1 || i == 2 || i == 5 || i == 6 { hi.x } else { lo.x }
+        let y = if i == 2 || i == 3 || i == 6 || i == 7 { hi.y } else { lo.y }
+        let z = if i >= 4 { hi.z } else { lo.z }
+        let _ = s.vert(v3(x, y, z))
+    }
+    let bottom = s.face(face_plane(0, lo, v3(0.0, 0.0, -1.0)))
+    s.add_quad(0, 3, 2, 1, bottom)
+    let top = s.face(face_plane(1, hi, v3(0.0, 0.0, 1.0)))
+    s.add_quad(4, 5, 6, 7, top)
+    let front = s.face(face_plane(2, lo, v3(0.0, -1.0, 0.0)))
+    s.add_quad(0, 1, 5, 4, front)
+    let right = s.face(face_plane(3, hi, v3(1.0, 0.0, 0.0)))
+    s.add_quad(1, 2, 6, 5, right)
+    let back = s.face(face_plane(4, hi, v3(0.0, 1.0, 0.0)))
+    s.add_quad(2, 3, 7, 6, back)
+    let left = s.face(face_plane(5, lo, v3(-1.0, 0.0, 0.0)))
+    s.add_quad(3, 0, 4, 7, left)
+    s
+}
+
+priv fn io_test_one_face(mut s: Solid) {
+    s.faces = [face_free(0)]
+    for f in mut s.tface { f = 0 }
+}
+
+priv fn io_test_count(s: Solid, kind: u8) -> u64 {
+    let c: u64 = 0
+    for f in s.faces { if f.kind == kind { c = c + 1 } }
+    c
+}
+
+test "inference splits a cube into six planes" {
+    let s = io_test_box(v3(-1.0, -1.0, -1.0), v3(1.0, 1.0, 1.0))
+    assert s.is_valid()
+    io_test_one_face(mut s)
+    infer_faces(mut s, 30.0)
+    assert s.faces.len() == 6
+    assert io_test_count(s, PLANE) == 6
+    for t in 0..s.ntri() {
+        assert s.faces[s.tface[t]].n.dot(s.tri_normal(t)) > 0.999999
+        assert s.faces[s.tface[t]].local == s.tface[t]
+    }
+}
+
+test "inference keeps a cylinder side as one free face" {
+    let s = Solid.new()
+    let n: u64 = 16
+    for i in 0..n {
+        let a = TAU * i.to_f64() / n.to_f64()
+        let _ = s.vert(v3(5.0 * a.cos(), 5.0 * a.sin(), 0.0))
+        let _ = s.vert(v3(5.0 * a.cos(), 5.0 * a.sin(), 10.0))
+    }
+    let c0 = s.vert(v3(0.0, 0.0, 0.0))
+    let c1 = s.vert(v3(0.0, 0.0, 10.0))
+    let f = s.face(face_free(0))
+    for i in 0..n {
+        let j = (i + 1) % n
+        s.add_quad(i * 2, j * 2, j * 2 + 1, i * 2 + 1, f)
+        s.add_tri(c0, j * 2, i * 2, f)
+        s.add_tri(c1, i * 2 + 1, j * 2 + 1, f)
+    }
+    assert s.is_valid()
+    infer_faces(mut s, 30.0)
+    assert s.faces.len() == 3
+    assert io_test_count(s, FREE) == 1
+    assert io_test_count(s, PLANE) == 2
+}
+
+test "inference accepts slivers and non-manifold edges" {
+    let s = Solid.new()
+    let a = s.vert(v3(0.0, 0.0, 0.0))
+    let b = s.vert(v3(1.0, 0.0, 0.0))
+    let c = s.vert(v3(0.0, 1.0, 0.0))
+    let d = s.vert(v3(0.0, 0.0, 1.0))
+    let m = s.vert(v3(0.5, 0.0, 0.0))
+    let f = s.face(face_free(0))
+    s.add_tri(a, m, b, f)
+    s.add_tri(a, b, c, f)
+    s.add_tri(a, b, d, f)
+    s.add_tri(b, a, d, f)
+    infer_faces(mut s, 30.0)
+    assert s.tface.len() == 4
+    assert s.faces.len() > 0
+    for t in 0..s.ntri() { assert s.tface[t] < s.faces.len() }
+}
