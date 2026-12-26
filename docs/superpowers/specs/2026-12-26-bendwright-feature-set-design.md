@@ -104,7 +104,7 @@ the kernel is our own mesh kernel in pure Blood, the program is an interactive m
 
 ```
 pub struct ShpError { pub msg: str }
-pub struct ShpSection { pub loop: Loop2, pub frame: Frame }
+pub struct ShpSection { pub ring: Loop2, pub frame: Frame }
 pub fn shp_offset_loop(l: Loop2, d: f64) -> Loop2 fails { ShpError }       // d > 0 grows; round joins; fails when the loop closes up or crosses itself
 pub fn shp_offset_profile(p: Profile, d: f64) -> Profile fails { ShpError } // holes move the other way
 pub fn shp_extrude_draft(p: Profile, f: Frame, z0: f64, z1: f64, draft_deg: f64) -> Solid fails { ShpError }
@@ -181,7 +181,7 @@ Limits: 8 MB of text, 20,000 loops, 200,000 points. Check: Inkscape opens the SV
 
 - Threads: `pub const TH_METRIC, TH_TRAPEZOID, TH_SQUARE, TH_BUTTRESS, TH_ROUND: u8`; `th_rod_of(form: u8, d, pitch, len) -> Solid`, `th_tap_of(form, d, pitch, len, clearance) -> Solid`, `th_nut_of`, `th_bolt_of`; `th_forms() -> Vec<str>`; `th_standard(form: u8, d: f64) -> f64` (the usual pitch: Tr and Rd tables). The old functions stay and call the new ones with `TH_METRIC`. Each form has the standard flank angles (60, 30, 0, 45/3 buttress, 30 round with radii). A test checks that a nut of each form goes on its rod: the two bodies do not cut each other (`csg_intersect` volume under 1 mm3) at the stated clearance.
 - Magnets: `mg_table() -> Vec<MgSize>` (6x2, 6x3, 8x2, 8x3, 10x2, 10x3, 10x5, 12x2, 12x3, 12x4), `mg_fits() -> Vec<str>` ("Press", "Snug", "Glue"), `mg_pocket(size: MgSize, fit: u8, frame: Frame, sealed: bool, layer: f64) -> Solid` (the tool to cut: a cylinder with the fit clearance and a small lead-in; `sealed` leaves a roof of 2 layers for a pause-and-insert print), `mg_body(size, frame) -> Solid`.
-- Gridfinity: `GfBin` gets `clearance` (per side, default 0.25), `depth` (0 = full; else the cavity depth from the top) and `pockets: Vec<GfPocket>` (`GfPocket { loop: Vec<V2>, depth: f64, finger: f64 }`: an outline in the bin's own millimetres, cut from a solid top; `finger` > 0 adds a round finger scoop of that diameter at the middle of the longest side). `gf_pocket_rect/round/slot` make outlines. The default bin does not change (a test holds its volume).
+- Gridfinity: `GfBin` gets `clearance` (per side, default 0.25), `depth` (0 = full; else the cavity depth from the top) and `pockets: Vec<GfPocket>` (`GfPocket { outline: Vec<V2>, depth: f64, finger: f64 }`: an outline in the bin's own millimetres, cut from a solid top; `finger` > 0 adds a round finger scoop of that diameter at the middle of the longest side). `gf_pocket_rect/round/slot` make outlines. The default bin does not change (a test holds its volume).
 
 ### U1. Unfold (`src/maker/unfold.blood`, `unfold_tests.blood`; prefix `uf_`)
 
@@ -289,6 +289,56 @@ Tools for every new step with their panels and picks (Loft: pick sketches in ord
 - Watchdog: a replay that takes more than 60 s is stopped the same way, with a message. A worker that ends by itself (a trap in the kernel) is started again; the step that caused it is refused with "This step stopped the geometry engine. It was not applied." The window never closes because of a kernel fault.
 - The in-process replay stays for the command line, the tests and `--no-worker`.
 - First task: a spike of `std.sys.spawn_io`, a request and an answer of 10 MB, and the cost per round trip. If the spike fails, the package stops and reports; the window keeps the in-process replay.
+
+## Review answers (binding: where this section and the text above differ, this section wins)
+
+Two reviewers read the frozen design (24 findings). Each one is answered here.
+
+**K1 shapes**
+- `loop` is a keyword. The field is `ring`.
+- Sweep: section i is the profile in `f`, moved by `path[i] - path[0]` and turned with the path. Draft is exact at `z0` and narrows toward `z1` for a positive angle. Face locals: 0 and 1 are the caps; a side keeps the id of its profile edge.
+
+**K2 direct edits**
+- `problem()` has no crossing test. K2 writes its own (`dir_crosses(s) -> bool`, triangle pairs through a grid). An edit fails unless every flat neighbour stays flat and no two triangles cross. Resize cylinder builds the cylinder again with fresh segments.
+- Tests: a box top moved 5 mm adds area times 5; defeature of a hole gives the box volume back; a move through the far face fails; resize of a hole changes the volume by the closed form.
+
+**S1 sketch**
+- `SkRef { pub shape: u64, pub kind: u8, pub index: u64 }`. `shape` is the place in the list plus 1 (0 = none). `kind`: `SKR_POINT 1`, `SKR_SIDE 2`, `SKR_CENTRE 3`, `SKR_RADIUS 4`. Removing a shape removes its constraints and renumbers the rest. `SKC_*` are 1..14 in the order listed.
+- `sk_from_loops(loops: [Vec<V2>]) -> Vec<SkShape> fails { IoError }` turns imported outlines into path shapes inside the sketch limits (a loop is thinned by tolerance to at most `SK_MAX_POINTS`; more than `SK_MAX_SHAPES` loops fail with a reason).
+
+**I1 2D files**
+- Tests: SVG and DXF round trips keep the area within 0.1 %; each element type has one test; damaged input fails with a reason; the limits are tested.
+
+**M1 maker**
+- `GfBin` does not change and stays `Copy`. New: `pub struct GfOpt { pub clearance: f64, pub depth: f64, pub pockets: Vec<GfPocket> }`, `gf_opt_default()` (0.25, 0.0, none) and `gf_bin_opt(spec: GfBin, opt: GfOpt) -> Solid fails { CsgError }`. `gf_bin` keeps its signature.
+- `MgSize { pub name: str, pub d: f64, pub h: f64 }`. Clearance on the diameter: Press 0, Snug 0.15, Glue 0.3. The nut test uses clearance 0.2. `TH_*` are 0..4.
+
+**U1 unfold**
+- Flat length of an L with outer legs a and b, thickness t and inside radius r: `(a - t - r) + (b - t - r) + (PI / 2) * (r + k_factor * t)`. The test accepts 0.05 mm.
+
+**X1 3D export**
+- IGES writes a manifold solid (entity 186 with 514, 510, 508, 504, 502). If FreeCAD does not load that as a solid, the writer goes back to trimmed faces (144) and the check script sews them first. The report says which form shipped.
+
+**X2 3D import**
+- `brl_mesh(m, tol) -> BrlMeshed fails { IoError }` with `BrlMeshed { pub solids: Vec<Solid>, pub skipped: Vec<str> }`.
+- When a file has no (u, v) curves, the points are projected to the surface and unwrapped along the loop. A seam edge that is used twice is sampled once. A side that ends in a pole becomes a fan. IGES curves are paired when their ends and middle agree within 0.01 mm. Inner shells stay in their solid (a cavity).
+- The samples and `volumes.txt` are already in `tests/data/brep/`.
+
+**D1 document core**
+- `doc_save_bytes(doc)` stays. New: `doc_save_bytes_thumb(doc, thumb: [u8])`. A save writes `format: DOC_FORMAT`.
+- `fit` in expressions is the constant `DOC_FIT = 0.2`.
+- Planes: `doc_frame(f, bodies)` keeps its signature. The replay resolves the frame of a step that has `plane` and runs the step on a copy that holds the resolved frame. `feat_reads` and the step key include the Plane step. `DocFrame { pub id: u64, pub axis: bool, pub frame: Frame }`. Plane and Axis steps make no body (the "every step makes or changes a body" rule excepts them).
+- Placements: `Body.solid` stays where the history made it. `Body.place: Frame` holds the placement and `Body.placed() -> Solid` gives the moved copy for export and print check. A pick on a placed body goes through the inverse frame before it is stored. A step that reads two bodies whose placements differ first turns each placement into a Move step (one replay, once).
+- Many bodies: `Feature` gets `bodies: Option<Vec<u64>>` (Sew, Fill, Align of several); `feat_reads` counts them.
+- Bake: an asset can be a mesh file of our own (`.bwm`: f64 points, triangles and the face table) under a key that is the hash of its content. An Import step of a baked body does not retag, so later face and edge references hold. Bake is refused with a reason when a step of another body reads this body before its last step.
+- Reference bodies: a reference import skips the closed check of `try_push`. Patch and Sew may read a reference body; they make a new normal body and leave the reference body as it is.
+- The sketch solve in the replay (so a constraint value that uses a parameter follows it) is joined in W1, because it needs S1 and D1.
+
+**W1**
+- Move gets "Turn about axis": with `plane` set to an Axis step, Angle turns the body about that axis.
+
+**G1**
+- `Doc.regen` stays a blocking call for its callers. With a worker it runs a wait loop inside (draw, camera, Cancel); the panels are locked for that time; one request is in flight; the worker's output is read before each write so the pipes cannot fill.
 
 ## Checks
 
