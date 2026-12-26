@@ -132,6 +132,13 @@ Read `AGENTS.md` before you write Blood. The design is in
 - Drag arrows exist for Extrude and Push/Pull. Other tools take numbers in the panel (Move, Turn and Scale also follow the mouse).
 - Closing the window does not ask to save. It writes `~/.bendwright/recover.bwproj`, and the next start opens it.
 - The print check is a first version: size, volume, mass, layers, thinnest wall, overhang, bed contact. It is not a slicer.
+- Size limits, so that a damaged or hostile file cannot fill the memory. Each one fails with a reason:
+  - One step makes at most 5,000,000 triangles, and no point may be farther than 1 km from the origin.
+  - A sketch holds at most 400 shapes, and a path at most 1000 points.
+  - A bolt is at most 1000 mm long. A threaded hole is at most 1000 mm deep.
+  - A project holds at most 5000 steps and 500 named values.
+  - The model part of a 3MF file is at most 128 MB of text (about 1.2 million triangles). STL has no such limit below 5,000,000 triangles.
+  - A file with more than 24 objects comes in as one body.
 - The app window was tested by screenshots and scripted input. Native file dialogs, resize and long sessions by hand are not tested yet.
 
 ## Licence

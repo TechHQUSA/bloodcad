@@ -246,6 +246,36 @@ pub fn brpi_decode(text: [u8]) -> BrlModel fails { IoError }
 
 Step kinds: `FK_SWEEP 12`, `FK_LOFT 13`, `FK_TAPER 26`, `FK_MAGNET 45`, `FK_MAGNET_BODY 46`, `FK_UNFOLD 47`, `FK_THREAD 48` (rod), `FK_MOVE_FACE 60`, `FK_SCALE_FACE 61`, `FK_RESIZE_CYL 62`, `FK_TWEAK_FACE 63`, `FK_MERGE_FACES 64`, `FK_DEFEATURE 65`, `FK_MOVE_HOLE 66`, `FK_SEPARATE 70`, `FK_SEW 71`, `FK_PATCH 72`, `FK_FILL 73`, `FK_ALIGN 74`. Extrude gets "Draft angle"; Split gets "Keep both sides"; Bolt, Nut, Thread hole get the thread form; Gridfinity bin gets clearance, depth and pockets (from the step's sketch). A slot can be a choice: `DocSlotDef` gets `opts: Vec<str>`.
 
+Each step, with its fields (`x`), options (`flag`), what the user picks, and the call it makes:
+
+| Step | Fields | Options | Picks | Call |
+|---|---|---|---|---|
+| Extrude (changed) | Distance, Draft angle (0, -45..45) | as today | | `shp_extrude_draft` when the angle is not 0 |
+| Sweep 12 | Twist (deg), End scale (1) | Closed path | profile sketch = `sketch` + `frame`; path = `parts[0]` (its first open path, or its first closed shape) | `shp_sweep`, then `op` |
+| Loft 13 | | | sections = `sketch` + `frame`, then `parts[..]`; a part whose sketch has only an open path is the guide | `shp_loft` or `shp_loft_guided`, then `op` |
+| Taper 26 | Angle (deg, -45..45) | | `body`; `frame` gives the axis (default: z through the lowest point) | `shp_taper` |
+| Thread rod 48 | Diameter, Pitch (0 = standard), Length | | choice Form | `th_rod_of`, then `op` |
+| Bolt, Nut, Thread hole (changed) | as today | | choice Form (default Metric) | `th_bolt_of`, `th_nut_of`, `th_tap_of` |
+| Magnet pocket 45 | | Sealed | `body`, a face and a point (`faces[0]`, `frame`); choices Size, Fit | `mg_pocket`, cut from the body |
+| Magnet body 46 | | | choice Size; `frame` | `mg_body`; the new body is a reference body |
+| Unfold 47 | K factor (0.4, 0..1) | Paper model | `body`, seed face `faces[0]` | `uf_unfold` + `uf_body` (a new body beside the part); the paper model makes one body per piece |
+| Move face 60 | X, Y, Z | Along the face normal (then X is the distance) | `body`, `faces[0]` | `dir_move_face` |
+| Scale face 61 | Factor (1, 0.05..20) | | `body`, `faces[0]` | `dir_scale_face` |
+| Resize cylinder 62 | Diameter | | `body`, `faces[0]` (a cylinder face) | `dir_resize_cyl` |
+| Tilt face 63 | Angle (deg) | | `body`, `faces[0]`, the hinge edge `edges[0]` | `dir_tweak_face` |
+| Merge faces 64 | | | `body`, `faces[..]` | `dir_merge_faces` |
+| Remove feature 65 | | | `body`, `faces[..]` | `dir_defeature` |
+| Move hole 66 | X, Y (in the plane of the wall) | | `body`, `faces[0]` (the hole wall) | `dir_move_hole` |
+| Separate 70 | | | `body` | `shp_separate`; the largest part keeps the id, the others get ids from the step id |
+| Sew 71 | Tolerance (0.01) | | `body`, `tool` | `shp_sew`; `tool` is removed |
+| Patch 72 | | | `body` | `shp_patch` |
+| Fill 73 | | | the point `frame.o`; the tools are all bodies that show | `shp_fill`, a new body |
+| Align 74 | Gap (0) | | `body` moves, `tool` stays; choices X, Y, Z each one of None, Min, Centre, Max, Touch; or `faces[0]` on `faces[1]` | a transform of `body` |
+| Split (changed) | Offset | Keep the other side, Keep both sides | as today | `ops_split` twice; the second part is a new body |
+| Gridfinity bin (changed) | + Clearance (0.25), Depth (0 = full) | + Finger scoops | pockets = the closed shapes of `sketch` (in the bin's top plane); field Pocket depth | `gf_bin` |
+
+A body id that a step makes beyond its own (`Separate`, `Split` with both sides, `Unfold` paper model) is `DOC_DERIVED + step id * 64 + k` with `DOC_DERIVED = 2^40` and `k < 64`, so it can never equal a step id (step ids stay below `DOC_MAX_ID = 2^32`). The loader accepts body references below `2^47`. A step that would make more than 64 bodies fails with a reason.
+
 Command line: `import FILE -o out.bwproj`; `export` learns `.step .iges .brep .glb .dxf .svg` (2D: `--section z=5` or `--outline`); `unfold FILE --face top -o flat.dxf`; `thread --form trapezoid`; `magnet`; `gridfinity --clearance --depth --pocket rect:60x20x12 --pocket-svg tool.svg --finger 20`; `naca 2412 --chord 100 --span 200 -o wing.stl`; `info` shows groups and reference bodies.
 
 ### W2. Window (`src/app/*`)
