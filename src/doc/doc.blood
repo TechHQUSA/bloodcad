@@ -1,0 +1,1117 @@
+/// The document. A document is a list of steps ("features"). Replaying the steps in order makes
+/// the bodies. Every size is an expression, so named values ("parameters") can drive the model.
+/// Undo keeps copies of the step list; a cache keyed by a chained hash makes replays cheap.
+namespace bw
+
+pub const FK_BOX: u64 = 1
+pub const FK_CYLINDER: u64 = 2
+pub const FK_SPHERE: u64 = 3
+pub const FK_CONE: u64 = 4
+pub const FK_TORUS: u64 = 5
+pub const FK_EXTRUDE: u64 = 10
+pub const FK_REVOLVE: u64 = 11
+pub const FK_FILLET: u64 = 20
+pub const FK_CHAMFER: u64 = 21
+pub const FK_SHELL: u64 = 22
+pub const FK_PUSHPULL: u64 = 23
+pub const FK_HOLE: u64 = 24
+pub const FK_OFFSET: u64 = 25
+pub const FK_COMBINE: u64 = 30
+pub const FK_MOVE: u64 = 31
+pub const FK_MIRROR: u64 = 32
+pub const FK_PATTERN: u64 = 33
+pub const FK_CIRCULAR: u64 = 34
+pub const FK_SPLIT: u64 = 35
+pub const FK_COPY: u64 = 36
+pub const FK_DELETE: u64 = 37
+pub const FK_GF_BIN: u64 = 40
+pub const FK_GF_PLATE: u64 = 41
+pub const FK_BOLT: u64 = 42
+pub const FK_NUT: u64 = 43
+pub const FK_THREAD_HOLE: u64 = 44
+pub const FK_IMPORT: u64 = 50
+
+/// What a step that makes a shape does with it.
+pub const FOP_NEW: u64 = 0
+pub const FOP_ADD: u64 = 1
+pub const FOP_CUT: u64 = 2
+pub const FOP_COMMON: u64 = 3
+
+pub const SLOT_MM: u8 = 0u8
+pub const SLOT_DEG: u8 = 1u8
+pub const SLOT_COUNT: u8 = 2u8
+pub const SLOT_NUM: u8 = 3u8
+
+pub const DOC_FORMAT: u64 = 1
+priv const DOC_UNDO_MAX: u64 = 100
+priv const DOC_CACHE_MAX: u64 = 400
+priv const DOC_BIG: f64 = 100000.0
+
+pub struct DocError { pub msg: str }
+
+/// A face of a body, found again after a replay by its lineage tag; `p` picks one when several match.
+@derive(Copy, std.Json)
+pub struct FRef { pub body: u64, pub feat: u64, pub local: u64, pub p: V3, pub n: V3 }
+
+/// An edge of a body: the tags of the two faces that meet there, and a point on it.
+@derive(Copy, std.Json)
+pub struct ERef { pub body: u64, pub fa: u64, pub la: u64, pub fb: u64, pub lb: u64, pub p: V3 }
+
+/// One step. One struct serves every kind; `feat_slots` and `feat_flags` say what `x` and `flag` mean.
+@derive(std.Json)
+pub struct Feature {
+    pub id: u64
+    pub kind: u64
+    pub name: str
+    /// Switched off: the replay skips it.
+    pub off: bool
+    pub op: u64
+    /// The body this step changes (the id of the step that made it). 0 = none.
+    pub body: u64
+    /// A second body (Combine).
+    pub tool: u64
+    /// Where the shape goes: sketch plane, hole position, mirror plane, pattern axis.
+    pub frame: Frame
+    pub sketch: Sketch
+    /// Size expressions, one per slot.
+    pub x: Vec<str>
+    pub flag: Vec<bool>
+    pub faces: Vec<FRef>
+    pub edges: Vec<ERef>
+    /// Preset or asset name ("M5", an imported file).
+    pub text: str
+}
+
+pub struct SlotDef { pub label: str, pub def: str, pub unit: u8, pub lo: f64, pub hi: f64 }
+pub struct FlagDef { pub label: str, pub def: bool }
+
+priv fn doc_slot(label: str, def: str, unit: u8, lo: f64, hi: f64) -> SlotDef {
+    SlotDef { label: label.clone(), def: def.clone(), unit, lo, hi }
+}
+priv fn doc_len(label: str, def: str) -> SlotDef { doc_slot(label, def, SLOT_MM, 0.01, DOC_BIG) }
+priv fn doc_len0(label: str, def: str) -> SlotDef { doc_slot(label, def, SLOT_MM, 0.0, DOC_BIG) }
+priv fn doc_any(label: str, def: str) -> SlotDef { doc_slot(label, def, SLOT_MM, 0.0 - DOC_BIG, DOC_BIG) }
+priv fn doc_count(label: str, def: str, hi: f64) -> SlotDef { doc_slot(label, def, SLOT_COUNT, 1.0, hi) }
+priv fn doc_flag(label: str, def: bool) -> FlagDef { FlagDef { label: label.clone(), def } }
+
+/// The size fields of a step kind, in the order of `Feature.x`.
+pub fn feat_slots(kind: u64) -> Vec<SlotDef> {
+    if kind == FK_BOX { return [doc_len("Width", "40"), doc_len("Depth", "30"), doc_len("Height", "20")] }
+    if kind == FK_CYLINDER { return [doc_len("Diameter", "20"), doc_len("Height", "20")] }
+    if kind == FK_SPHERE { return [doc_len("Diameter", "20")] }
+    if kind == FK_CONE { return [doc_len0("Bottom diameter", "20"), doc_len0("Top diameter", "0"), doc_len("Height", "20")] }
+    if kind == FK_TORUS { return [doc_len("Ring diameter", "30"), doc_len("Tube diameter", "8")] }
+    if kind == FK_EXTRUDE { return [doc_len("Distance", "10")] }
+    if kind == FK_REVOLVE { return [doc_slot("Angle", "360", SLOT_DEG, 1.0, 360.0)] }
+    if kind == FK_FILLET { return [doc_len("Radius", "2")] }
+    if kind == FK_CHAMFER { return [doc_len("Size", "1")] }
+    if kind == FK_SHELL { return [doc_len("Wall", "2")] }
+    if kind == FK_PUSHPULL { return [doc_any("Distance", "5")] }
+    if kind == FK_OFFSET { return [doc_any("Amount", "-0.2")] }
+    if kind == FK_HOLE {
+        return [doc_len("Diameter", "5"), doc_len0("Depth (0 = through)", "0"), doc_len0("Counterbore diameter", "0"), doc_len0("Counterbore depth", "0"), doc_len0("Countersink diameter", "0")]
+    }
+    if kind == FK_MOVE {
+        return [
+            doc_any("Move X", "0"),
+            doc_any("Move Y", "0"),
+            doc_any("Move Z", "0"),
+            doc_slot("Turn X", "0", SLOT_DEG, 0.0 - 3600.0, 3600.0),
+            doc_slot("Turn Y", "0", SLOT_DEG, 0.0 - 3600.0, 3600.0),
+            doc_slot("Turn Z", "0", SLOT_DEG, 0.0 - 3600.0, 3600.0),
+            doc_slot("Scale", "1", SLOT_NUM, 0.001, 1000.0),
+        ]
+    }
+    if kind == FK_PATTERN { return [doc_count("Count", "3", 200.0), doc_any("Step X", "20"), doc_any("Step Y", "0"), doc_any("Step Z", "0")] }
+    if kind == FK_CIRCULAR { return [doc_count("Count", "6", 200.0), doc_slot("Angle", "360", SLOT_DEG, 1.0, 360.0)] }
+    if kind == FK_SPLIT { return [doc_any("Offset", "0")] }
+    if kind == FK_GF_BIN {
+        return [
+            doc_count("Cells X", "2", 12.0),
+            doc_count("Cells Y", "1", 12.0),
+            doc_count("Height units", "3", 30.0),
+            doc_slot("Wall", "0.95", SLOT_MM, 0.4, 5.0),
+            doc_slot("Floor", "2.25", SLOT_MM, 0.4, 20.0),
+            doc_count("Compartments X", "1", 12.0),
+            doc_count("Compartments Y", "1", 12.0),
+        ]
+    }
+    if kind == FK_GF_PLATE { return [doc_count("Cells X", "2", 12.0), doc_count("Cells Y", "2", 12.0), doc_len0("Base thickness", "0")] }
+    if kind == FK_BOLT { return [doc_len("Length", "20")] }
+    if kind == FK_NUT { return [doc_slot("Fit clearance", "0.15", SLOT_MM, 0.0, 2.0)] }
+    if kind == FK_THREAD_HOLE { return [doc_len("Depth", "10"), doc_slot("Fit clearance", "0.15", SLOT_MM, 0.0, 2.0)] }
+    if kind == FK_IMPORT { return [doc_slot("Scale", "1", SLOT_NUM, 0.001, 1000.0)] }
+    []
+}
+
+/// The yes/no options of a step kind, in the order of `Feature.flag`.
+pub fn feat_flags(kind: u64) -> Vec<FlagDef> {
+    if kind == FK_EXTRUDE { return [doc_flag("Both ways", false), doc_flag("Flip direction", false), doc_flag("Through everything", false)] }
+    if kind == FK_REVOLVE { return [doc_flag("Around the red axis", false)] }
+    if kind == FK_HOLE { return [doc_flag("Teardrop (prints sideways without supports)", false)] }
+    if kind == FK_COMBINE { return [doc_flag("Keep the second body", false)] }
+    if kind == FK_MIRROR { return [doc_flag("Keep the original", true)] }
+    if kind == FK_SPLIT { return [doc_flag("Keep the other side", false)] }
+    if kind == FK_GF_BIN { return [doc_flag("Stacking lip", true), doc_flag("Magnet holes", false), doc_flag("Solid block", false)] }
+    []
+}
+
+pub fn feat_title(kind: u64) -> str {
+    if kind == FK_BOX { return "Box" }
+    if kind == FK_CYLINDER { return "Cylinder" }
+    if kind == FK_SPHERE { return "Sphere" }
+    if kind == FK_CONE { return "Cone" }
+    if kind == FK_TORUS { return "Ring" }
+    if kind == FK_EXTRUDE { return "Extrude" }
+    if kind == FK_REVOLVE { return "Revolve" }
+    if kind == FK_FILLET { return "Round edge" }
+    if kind == FK_CHAMFER { return "Chamfer" }
+    if kind == FK_SHELL { return "Shell" }
+    if kind == FK_PUSHPULL { return "Push/Pull" }
+    if kind == FK_HOLE { return "Hole" }
+    if kind == FK_OFFSET { return "Grow/Shrink" }
+    if kind == FK_COMBINE { return "Combine" }
+    if kind == FK_MOVE { return "Move" }
+    if kind == FK_MIRROR { return "Mirror" }
+    if kind == FK_PATTERN { return "Row pattern" }
+    if kind == FK_CIRCULAR { return "Circle pattern" }
+    if kind == FK_SPLIT { return "Split" }
+    if kind == FK_COPY { return "Copy" }
+    if kind == FK_DELETE { return "Delete" }
+    if kind == FK_GF_BIN { return "Gridfinity bin" }
+    if kind == FK_GF_PLATE { return "Gridfinity baseplate" }
+    if kind == FK_BOLT { return "Bolt" }
+    if kind == FK_NUT { return "Nut" }
+    if kind == FK_THREAD_HOLE { return "Threaded hole" }
+    if kind == FK_IMPORT { return "Imported mesh" }
+    "Step"
+}
+
+/// True when the step makes a shape that `op` then starts, adds, cuts or intersects.
+pub fn feat_makes_shape(kind: u64) -> bool {
+    kind <= FK_REVOLVE || kind == FK_GF_BIN || kind == FK_GF_PLATE || kind == FK_BOLT || kind == FK_NUT || kind == FK_IMPORT
+}
+
+/// A new step of this kind with default sizes. `Doc.add` gives it an id and a name.
+pub fn feat_new(kind: u64) -> Feature {
+    let f = Feature {
+        id: 0,
+        kind,
+        name: "",
+        off: false,
+        op: FOP_NEW,
+        body: 0,
+        tool: 0,
+        frame: Frame.world(),
+        sketch: Sketch.new(),
+        x: [],
+        flag: [],
+        faces: [],
+        edges: [],
+        text: "",
+    }
+    let sl = feat_slots(kind)
+    for i in 0..sl.len() { f.x.push(sl[i].def.clone()) }
+    let fl = feat_flags(kind)
+    for i in 0..fl.len() { f.flag.push(fl[i].def) }
+    if kind == FK_BOLT || kind == FK_NUT || kind == FK_THREAD_HOLE { f.text = "M5" }
+    f
+}
+
+pub fn Feature.flag_on(f: Feature, i: u64) -> bool { i < f.flag.len() && f.flag[i] }
+
+pub struct Body { pub id: u64, pub name: str, pub color: u32, pub hidden: bool, pub solid: Solid }
+
+@derive(std.Json)
+pub struct DocParam { pub name: str, pub expr: str }
+
+/// What the user set on a body: these are not steps.
+@derive(std.Json)
+pub struct BodyProp { pub id: u64, pub name: str, pub color: u32, pub hidden: bool }
+
+/// Everything that is saved and that undo restores.
+@derive(std.Json)
+pub struct DocData {
+    pub format: u64
+    pub features: Vec<Feature>
+    pub params: Vec<DocParam>
+    pub props: Vec<BodyProp>
+    pub next_id: u64
+    /// Only the first `cursor` steps are replayed (the history marker).
+    pub cursor: u64
+    pub printer: str
+    pub material: str
+}
+
+pub struct DocSet { pub id: u64, pub solid: Solid }
+/// What one step did: bodies it set or removed, or why it failed.
+pub struct DocStep { pub set: Vec<DocSet>, pub del: Vec<u64>, pub err: str }
+pub fn DocStep.new() -> DocStep { DocStep { set: [], del: [], err: "" } }
+
+pub struct DocAsset { pub key: str, pub solid: Solid }
+
+pub struct Doc {
+    pub d: DocData
+    /// Result of the last replay.
+    pub bodies: Vec<Body>
+    /// One entry per step: "" or why the step failed.
+    pub errors: Vec<str>
+    pub env: Env
+    pub param_error: str
+    /// Goes up at every replay, so views know when to rebuild.
+    pub rev: u64
+    pub dirty: bool
+    pub assets: Vec<DocAsset>
+    pub undo_stack: Vec<DocData>
+    pub redo_stack: Vec<DocData>
+    pub cache: Map<u64, DocStep>
+    pub regen_ms: f64
+    /// How many steps the last replay ran (the others came from the cache).
+    pub regen_ran: u64
+}
+
+pub fn Doc.new() -> Doc {
+    Doc {
+        d: DocData { format: DOC_FORMAT, features: [], params: [], props: [], next_id: 1, cursor: 0, printer: "Generic 220", material: "PLA" },
+        bodies: [],
+        errors: [],
+        env: Env.new(),
+        param_error: "",
+        rev: 0,
+        dirty: false,
+        assets: [],
+        undo_stack: [],
+        redo_stack: [],
+        cache: Map.new(),
+        regen_ms: 0.0,
+        regen_ran: 0,
+    }
+}
+
+priv fn doc_palette(i: u64) -> u32 {
+    let k = i % 8
+    if k == 0 { return 0x4C9BE8u32 }
+    if k == 1 { return 0xE8894Cu32 }
+    if k == 2 { return 0x5CC98Au32 }
+    if k == 3 { return 0xD86A8Au32 }
+    if k == 4 { return 0xB59BE8u32 }
+    if k == 5 { return 0xE8D24Cu32 }
+    if k == 6 { return 0x59C7C7u32 }
+    0xB0B6BEu32
+}
+
+/// Call before a change the user can undo.
+pub fn Doc.checkpoint(mut doc: Doc) {
+    doc.undo_stack.push(doc.d.clone())
+    if doc.undo_stack.len() > DOC_UNDO_MAX {
+        let _ = doc.undo_stack.remove(0) ?? doc.d.clone()
+    }
+    doc.redo_stack.clear()
+    doc.dirty = true
+}
+
+/// Throws away the newest checkpoint (the change was cancelled before it did anything).
+pub fn Doc.drop_checkpoint(mut doc: Doc) {
+    let _ = doc.undo_stack.pop() ?? doc.d.clone()
+}
+
+pub fn Doc.can_undo(doc: Doc) -> bool { doc.undo_stack.len() > 0 }
+pub fn Doc.can_redo(doc: Doc) -> bool { doc.redo_stack.len() > 0 }
+
+pub fn Doc.undo(mut doc: Doc) -> bool {
+    if doc.undo_stack.len() == 0 { return false }
+    let prev = doc.undo_stack.pop() ?? doc.d.clone()
+    let cur = std.mem.replace(mut doc.d, move prev)
+    doc.redo_stack.push(move cur)
+    doc.dirty = true
+    doc.regen()
+    true
+}
+
+pub fn Doc.redo(mut doc: Doc) -> bool {
+    if doc.redo_stack.len() == 0 { return false }
+    let next = doc.redo_stack.pop() ?? doc.d.clone()
+    let cur = std.mem.replace(mut doc.d, move next)
+    doc.undo_stack.push(move cur)
+    doc.dirty = true
+    doc.regen()
+    true
+}
+
+pub fn Doc.index_of(doc: Doc, id: u64) -> Option<u64> {
+    for i in 0..doc.d.features.len() { if doc.d.features[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Doc.body_index(doc: Doc, id: u64) -> Option<u64> {
+    for i in 0..doc.bodies.len() { if doc.bodies[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Puts the step at the history marker, gives it an id and a name. No checkpoint, no replay.
+pub fn Doc.add(mut doc: Doc, move f: Feature) -> u64 {
+    let g = move f
+    let id = doc.d.next_id
+    doc.d.next_id += 1
+    g.id = id
+    if g.name == "" {
+        let n: u64 = 1
+        for i in 0..doc.d.features.len() { if doc.d.features[i].kind == g.kind { n += 1 } }
+        g.name = "${feat_title(g.kind)} $n"
+    }
+    let at = if doc.d.cursor < doc.d.features.len() { doc.d.cursor } else { doc.d.features.len() }
+    let _ = doc.d.features.insert(at, move g) ?? ()
+    doc.d.cursor = at + 1
+    id
+}
+
+/// Checkpoint, add, replay. Returns the new step's id.
+pub fn Doc.push(mut doc: Doc, move f: Feature) -> u64 {
+    doc.checkpoint()
+    let id = doc.add(move f)
+    doc.regen()
+    id
+}
+
+/// Removes a step. Steps that needed it show an error after the replay.
+pub fn Doc.remove(mut doc: Doc, id: u64) -> bool {
+    if doc.index_of(id) is .Some(i) {
+        let _ = doc.d.features.remove(i) ?? feat_new(FK_BOX)
+        if doc.d.cursor > i { doc.d.cursor -= 1 }
+        return true
+    }
+    false
+}
+
+/// The history marker: steps after `n` are kept but not replayed.
+pub fn Doc.set_cursor(mut doc: Doc, n: u64) {
+    doc.d.cursor = if n < doc.d.features.len() { n } else { doc.d.features.len() }
+}
+
+priv fn doc_prop_index(mut doc: Doc, id: u64) -> u64 {
+    for i in 0..doc.d.props.len() { if doc.d.props[i].id == id { return i } }
+    let name = ""
+    let color = doc_palette(doc.d.props.len())
+    if doc.body_index(id) is .Some(b) {
+        name = doc.bodies[b].name.clone()
+        color = doc.bodies[b].color
+    }
+    doc.d.props.push(BodyProp { id, name, color, hidden: false })
+    doc.d.props.len() - 1
+}
+
+pub fn Doc.set_body_name(mut doc: Doc, id: u64, name: str) {
+    let i = doc_prop_index(mut doc, id)
+    doc.d.props[i].name = name.clone()
+    if doc.body_index(id) is .Some(b) { doc.bodies[b].name = name.clone() }
+}
+
+pub fn Doc.set_body_color(mut doc: Doc, id: u64, color: u32) {
+    let i = doc_prop_index(mut doc, id)
+    doc.d.props[i].color = color
+    if doc.body_index(id) is .Some(b) { doc.bodies[b].color = color }
+}
+
+pub fn Doc.set_body_hidden(mut doc: Doc, id: u64, hidden: bool) {
+    let i = doc_prop_index(mut doc, id)
+    doc.d.props[i].hidden = hidden
+    if doc.body_index(id) is .Some(b) { doc.bodies[b].hidden = hidden }
+}
+
+/// Sets or adds a named value. Returns false for a bad name.
+pub fn Doc.set_param(mut doc: Doc, name: str, expr: str) -> bool {
+    if !expr_valid_name(name) { return false }
+    for i in 0..doc.d.params.len() {
+        if doc.d.params[i].name == name {
+            doc.d.params[i].expr = expr.clone()
+            return true
+        }
+    }
+    doc.d.params.push(DocParam { name: name.clone(), expr: expr.clone() })
+    true
+}
+
+pub fn Doc.remove_param(mut doc: Doc, name: str) {
+    for i in 0..doc.d.params.len() {
+        if doc.d.params[i].name == name {
+            let _ = doc.d.params.remove(i) ?? DocParam { name: "", expr: "" }
+            return
+        }
+    }
+}
+
+/// Stores a mesh that an Import step uses. Returns its key.
+pub fn Doc.add_asset(mut doc: Doc, name: str, move solid: Solid) -> str {
+    let key = "${doc.assets.len() + 1}-$name"
+    doc.assets.push(DocAsset { key: key.clone(), solid: move solid })
+    key
+}
+
+/// The face a reference points at, in this solid.
+pub fn doc_find_face(s: Solid, r: FRef) -> Option<u64> {
+    let c = s.faces_tagged(r.feat, r.local)
+    if c.len() == 0 { return .None }
+    if c.len() == 1 { return .Some(c[0]) }
+    let best = c[0]
+    let bd = 1000000000000000000.0
+    for t in 0..s.ntri() {
+        let fi = s.tface[t]
+        let hit = false
+        for k in 0..c.len() { if c[k] == fi { hit = true } }
+        if !hit { continue }
+        let d = s.tri_center(t).dist(r.p)
+        if d < bd {
+            bd = d
+            best = fi
+        }
+    }
+    .Some(best)
+}
+
+pub fn doc_face_ref(b: Body, face: u64, p: V3) -> FRef {
+    let f = b.solid.faces[face]
+    let n = if f.kind == PLANE { f.n } else { V3.axis(2) }
+    FRef { body: b.id, feat: f.feat, local: f.local, p, n }
+}
+
+pub fn doc_edge_ref(b: Body, f: u64, g: u64, p: V3) -> ERef {
+    let a = b.solid.faces[f]
+    let c = b.solid.faces[g]
+    ERef { body: b.id, fa: a.feat, la: a.local, fb: c.feat, lb: c.local, p }
+}
+
+/// The pair of faces an edge reference points at, in this solid: the matching edge nearest to `p`.
+pub fn doc_find_edge(s: Solid, r: ERef) -> Option<(u64, u64)> {
+    let es = s.feature_edges()
+    let found = false
+    let bf: u64 = 0
+    let bg: u64 = 0
+    let bd = 1000000000000000000.0
+    for i in 0..es.len() {
+        let a = s.faces[es[i].f]
+        let c = s.faces[es[i].g]
+        let ok1 = a.feat == r.fa && a.local == r.la && c.feat == r.fb && c.local == r.lb
+        let ok2 = a.feat == r.fb && a.local == r.lb && c.feat == r.fa && c.local == r.la
+        if !ok1 && !ok2 { continue }
+        let d = s.pos[es[i].a].lerp(s.pos[es[i].b], 0.5).dist(r.p)
+        if d < bd {
+            bd = d
+            bf = es[i].f
+            bg = es[i].g
+            found = true
+        }
+    }
+    if found { .Some((bf, bg)) } else { .None }
+}
+
+pub fn doc_body_at(bodies: [Body], id: u64) -> u64 fails { DocError } {
+    for i in 0..bodies.len() { if bodies[i].id == id { return i } }
+    fail DocError { msg: "The body this step changes is gone" }
+}
+
+pub fn doc_csg(a: Solid, b: Solid, op: u8) -> Solid fails { DocError } {
+    csg_boolean(a, b, op) catch { CsgError { msg } => fail DocError { msg } }
+}
+
+/// The step's frame. When the step sits on a flat face, the frame follows that face.
+pub fn doc_frame(f: Feature, bodies: [Body]) -> Frame {
+    if f.faces.len() == 0 { return f.frame }
+    let r = f.faces[0]
+    for i in 0..bodies.len() {
+        if bodies[i].id != r.body { continue }
+        if doc_find_face(bodies[i].solid, r) is .Some(fi) {
+            let face = bodies[i].solid.faces[fi]
+            if face.kind != PLANE { return f.frame }
+            let n = face.n
+            let o = f.frame.o.madd(n, 0.0 - f.frame.o.sub(face.o).dot(n))
+            let x = f.frame.x.madd(n, 0.0 - f.frame.x.dot(n))
+            let xx = if x.len() < 0.001 { n.any_perp() } else { x.norm() }
+            return Frame { o, x: xx, y: n.cross(xx), z: n }
+        }
+    }
+    f.frame
+}
+
+/// Starts a body from the shape, or adds it to, cuts it from or intersects it with the step's body.
+pub fn doc_apply_shape(f: Feature, bodies: [Body], move shape: Solid, mut step: DocStep) fails { DocError } {
+    let tool = move shape
+    if tool.is_empty() { fail DocError { msg: "This step makes no shape" } }
+    tool.retag(f.id)
+    if f.op == FOP_NEW {
+        step.set.push(DocSet { id: f.id, solid: move tool })
+        return
+    }
+    let ix = doc_body_at(bodies, f.body)?
+    let op = if f.op == FOP_ADD { CSG_UNION } else if f.op == FOP_CUT { CSG_SUBTRACT } else { CSG_INTERSECT }
+    let r = doc_csg(bodies[ix].solid, tool, op)?
+    if r.is_empty() { fail DocError { msg: "Nothing is left of the body after this step" } }
+    step.set.push(DocSet { id: f.body, solid: move r })
+}
+
+priv fn doc_extrude(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocError } {
+    let profs = sk_profiles(f.sketch)
+    if profs.len() == 0 { fail DocError { msg: "The sketch has no closed shape to extrude" } }
+    let fr = doc_frame(f, bodies)
+    let d = v[0]
+    let cut = f.op == FOP_CUT || f.op == FOP_COMMON
+    let z0 = 0.0
+    let z1 = d
+    if f.flag_on(2) && f.op != FOP_NEW {
+        let ix = doc_body_at(bodies, f.body)?
+        d = bodies[ix].solid.bbox().diag() + 1.0
+        z1 = d
+    }
+    if f.flag_on(0) {
+        z0 = if cut { 0.0 - d } else { 0.0 - d * 0.5 }
+        z1 = if cut { d } else { d * 0.5 }
+    } else if cut != f.flag_on(1) {
+        // A cut goes into the material, which is behind the sketch plane.
+        z0 = 0.0 - d
+        z1 = 0.0
+    }
+    let out = Solid.new()
+    for i in 0..profs.len() {
+        let part = prim_extrude(profs[i], fr, z0, z1)
+        if part.is_empty() { continue }
+        if out.is_empty() { out = move part } else { out = doc_csg(out, part, CSG_UNION)? }
+    }
+    out
+}
+
+priv fn doc_revolve(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocError } {
+    let profs = sk_profiles(f.sketch)
+    if profs.len() == 0 { fail DocError { msg: "The sketch has no closed shape to revolve" } }
+    let fr = doc_frame(f, bodies)
+    let about_x = f.flag_on(0)
+    // The profile must be in (radius, height) about the turning axis.
+    let rf = if about_x { Frame { o: fr.o, x: fr.y, y: fr.z, z: fr.x } } else { Frame { o: fr.o, x: fr.x, y: fr.z.neg(), z: fr.y } }
+    let out = Solid.new()
+    for i in 0..profs.len() {
+        let p = Profile.new()
+        let far = 0.0
+        let side = 0.0
+        for l in 0..profs[i].loops.len() {
+            let src = profs[i].loops[l]
+            let dst = Loop2.new()
+            for k in 0..src.pts.len() {
+                let q = src.pts[k]
+                let rad = if about_x { q.y } else { q.x }
+                let hgt = if about_x { q.x } else { q.y }
+                if absf(rad) > absf(side) { side = rad }
+                dst.push(V2 { x: rad, y: hgt }, pedge_line(src.edges[k].id))
+                if absf(rad) > far { far = absf(rad) }
+            }
+            p.add(move dst)
+        }
+        // A shape on the far side of the axis is turned to the near side.
+        let flip = side < 0.0
+        let q2 = Profile.new()
+        for l in 0..p.loops.len() {
+            let lp = Loop2.new()
+            let n = p.loops[l].pts.len()
+            for k in 0..n {
+                let kk = if flip == about_x { k } else { n - 1 - k }
+                let pt = p.loops[l].pts[kk]
+                let rad = if flip { 0.0 - pt.x } else { pt.x }
+                if rad < 0.0 - 0.000001 { fail DocError { msg: "The shape crosses the turning axis. Draw it on one side of the axis." } }
+                let ek = if flip == about_x { k } else { (n + n - 2 - k) % n }
+                lp.push(V2 { x: maxf(rad, 0.0), y: pt.y }, pedge_line(p.loops[l].edges[ek].id))
+            }
+            q2.add(move lp)
+        }
+        let part = prim_revolve(q2, rf, deg(v[0]), circle_segments(maxf(far, 0.5), CHORD_TOL))
+        if part.is_empty() { continue }
+        if out.is_empty() { out = move part } else { out = doc_csg(out, part, CSG_UNION)? }
+    }
+    if !out.is_empty() && out.volume() < 0.0 { out.flip() }
+    out
+}
+
+priv fn doc_size(f: Feature) -> FsSize fails { DocError } {
+    if fs_find(f.text) is .Some(s) { return s }
+    fail DocError { msg: "Choose a thread size (M2 to M12)" }
+}
+
+priv fn doc_asset(assets: [DocAsset], key: str) -> u64 fails { DocError } {
+    for i in 0..assets.len() { if assets[i].key == key { return i } }
+    fail DocError { msg: "The imported file is missing from the project" }
+}
+
+/// Runs one step against the bodies made so far.
+priv fn doc_exec(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], mut step: DocStep) fails { DocError } {
+    let k = f.kind
+    if k == FK_BOX {
+        let s = prim_box(v3(0.0 - v[0] * 0.5, 0.0 - v[1] * 0.5, 0.0), v3(v[0] * 0.5, v[1] * 0.5, v[2]))
+        s.transform(doc_frame(f, bodies).matrix())
+        doc_apply_shape(f, bodies, move s, mut step)?
+        return
+    }
+    if k == FK_CYLINDER {
+        doc_apply_shape(f, bodies, prim_cylinder(doc_frame(f, bodies), v[0] * 0.5, v[1]), mut step)?
+        return
+    }
+    if k == FK_SPHERE {
+        let fr = doc_frame(f, bodies)
+        doc_apply_shape(f, bodies, prim_sphere(fr.at(0.0, 0.0, v[0] * 0.5), v[0] * 0.5), mut step)?
+        return
+    }
+    if k == FK_CONE {
+        if v[0] < 0.01 && v[1] < 0.01 { fail DocError { msg: "A cone needs a diameter at one end" } }
+        doc_apply_shape(f, bodies, prim_cone(doc_frame(f, bodies), v[0] * 0.5, v[1] * 0.5, v[2]), mut step)?
+        return
+    }
+    if k == FK_TORUS {
+        if v[1] >= v[0] { fail DocError { msg: "The tube must be thinner than the ring" } }
+        let fr = doc_frame(f, bodies)
+        let up = Frame { o: fr.at(0.0, 0.0, v[1] * 0.5), ..fr }
+        doc_apply_shape(f, bodies, prim_torus(up, v[0] * 0.5, v[1] * 0.5), mut step)?
+        return
+    }
+    if k == FK_EXTRUDE {
+        let s = doc_extrude(f, v, bodies)?
+        doc_apply_shape(f, bodies, move s, mut step)?
+        return
+    }
+    if k == FK_REVOLVE {
+        let s = doc_revolve(f, v, bodies)?
+        doc_apply_shape(f, bodies, move s, mut step)?
+        return
+    }
+    if k == FK_GF_BIN {
+        let spec = GfBin {
+            nx: v[0].to_u64(),
+            ny: v[1].to_u64(),
+            u: v[2].to_u64(),
+            lip: f.flag_on(0),
+            magnets: f.flag_on(1),
+            solid: f.flag_on(2),
+            wall: v[3],
+            floor: v[4],
+            div_x: v[5].to_u64(),
+            div_y: v[6].to_u64(),
+        }
+        let s = gf_bin(spec)
+        let walls = gf_dividers(spec)
+        for i in 0..walls.len() { s = doc_csg(s, walls[i], CSG_UNION)? }
+        s.transform(doc_frame(f, bodies).matrix())
+        doc_apply_shape(f, bodies, move s, mut step)?
+        return
+    }
+    if k == FK_GF_PLATE {
+        let s = gf_baseplate(v[0].to_u64(), v[1].to_u64(), v[2])
+        s.transform(doc_frame(f, bodies).matrix())
+        doc_apply_shape(f, bodies, move s, mut step)?
+        return
+    }
+    if k == FK_BOLT {
+        let z = doc_size(f)?
+        let s = th_bolt(z.d, z.pitch, v[0], z.hex_af, z.head_h)
+        s.transform(doc_frame(f, bodies).matrix())
+        doc_apply_shape(f, bodies, move s, mut step)?
+        return
+    }
+    if k == FK_NUT {
+        let z = doc_size(f)?
+        let s = th_nut(z.d, z.pitch, z.nut_h, z.hex_af, v[0])
+        s.transform(doc_frame(f, bodies).matrix())
+        doc_apply_shape(f, bodies, move s, mut step)?
+        return
+    }
+    if k == FK_IMPORT {
+        let ai = doc_asset(assets, f.text)?
+        let s = assets[ai].solid.clone()
+        let fr = doc_frame(f, bodies)
+        s.transform(fr.matrix().mul(M4.scale(v3(v[0], v[0], v[0]))))
+        doc_apply_shape(f, bodies, move s, mut step)?
+        return
+    }
+    if k == FK_COMBINE {
+        let ia = doc_body_at(bodies, f.body)?
+        let ib = doc_body_at(bodies, f.tool) catch { DocError { .. } => fail DocError { msg: "The second body is gone" } }
+        if ia == ib { fail DocError { msg: "Choose two different bodies" } }
+        let op = if f.op == FOP_CUT { CSG_SUBTRACT } else if f.op == FOP_COMMON { CSG_INTERSECT } else { CSG_UNION }
+        let r = doc_csg(bodies[ia].solid, bodies[ib].solid, op)?
+        if r.is_empty() { fail DocError { msg: "Nothing is left after combining" } }
+        step.set.push(DocSet { id: f.body, solid: move r })
+        if !f.flag_on(0) { step.del.push(f.tool) }
+        return
+    }
+    if k == FK_MOVE {
+        let ix = doc_body_at(bodies, f.body)?
+        let s = bodies[ix].solid.clone()
+        let pivot = s.bbox().center()
+        let m = M4.scale_about(pivot, v3(v[6], v[6], v[6]))
+        m = M4.rotate_about(pivot, V3.axis(0), deg(v[3])).mul(m)
+        m = M4.rotate_about(pivot, V3.axis(1), deg(v[4])).mul(m)
+        m = M4.rotate_about(pivot, V3.axis(2), deg(v[5])).mul(m)
+        m = M4.translate(v3(v[0], v[1], v[2])).mul(m)
+        s.transform(m)
+        step.set.push(DocSet { id: f.body, solid: move s })
+        return
+    }
+    if k == FK_COPY {
+        let ix = doc_body_at(bodies, f.body)?
+        step.set.push(DocSet { id: f.id, solid: bodies[ix].solid.clone() })
+        return
+    }
+    if k == FK_DELETE {
+        let _ = doc_body_at(bodies, f.body)?
+        step.del.push(f.body)
+        return
+    }
+    doc_exec_ops(f, v, bodies, mut step)?
+}
+
+priv fn doc_eval_slots(f: Feature, env: Env, mut out: Vec<f64>) fails { DocError } {
+    let defs = feat_slots(f.kind)
+    for i in 0..defs.len() {
+        let src = if i < f.x.len() { f.x[i].clone() } else { defs[i].def.clone() }
+        let label = defs[i].label.clone()
+        let x = expr_eval(src, env) catch { ExprError { msg } => fail DocError { msg: "$label: $msg" } }
+        if defs[i].unit == SLOT_COUNT { x = (x + 0.5).floor() }
+        if x != x { fail DocError { msg: "$label is not a number" } }
+        if x < defs[i].lo { fail DocError { msg: "$label is too small" } }
+        if x > defs[i].hi { fail DocError { msg: "$label is too large" } }
+        out.push(x)
+    }
+}
+
+@overflow(wrap)
+priv fn doc_hash(h0: u64, s: str) -> u64 {
+    let h = h0
+    for i in 0..s.len() { h = (h ^ s.byte(i).to_u64()) * 1099511628211 }
+    h
+}
+
+priv fn doc_step_key(h0: u64, f: Feature, v: [f64]) -> u64 {
+    // The name and the raw expressions do not change the result; the values do.
+    let g = f.clone()
+    g.name = ""
+    g.x.clear()
+    let text = std.json.encode(g)
+    for i in 0..v.len() {
+        text.push(" ")
+        std.text.push_f64_trimmed(mut text, v[i], 9)
+    }
+    doc_hash(doc_hash(h0, text), "|")
+}
+
+priv fn doc_drop_body(mut bodies: Vec<Body>, id: u64) {
+    for i in 0..bodies.len() {
+        if bodies[i].id == id {
+            let _ = bodies.remove(i) catch { _ => return }
+            return
+        }
+    }
+}
+
+priv fn doc_eval_params(d: DocData, mut err: str) -> Env {
+    let names: Vec<str> = []
+    let exprs: Vec<str> = []
+    for i in 0..d.params.len() {
+        names.push(d.params[i].name.clone())
+        exprs.push(d.params[i].expr.clone())
+    }
+    expr_eval_params(names, exprs, Env.new()) catch {
+        ExprError { msg } => {
+            err = msg.clone()
+            Env.new()
+        }
+    }
+}
+
+/// Replays the steps and rebuilds `bodies`. Steps whose inputs did not change come from the cache.
+pub fn Doc.regen(mut doc: Doc) {
+    let t0 = std.perf.now_ns()
+    doc.rev += 1
+    doc.regen_ran = 0
+    let perr = ""
+    doc.env = doc_eval_params(doc.d, mut perr)
+    doc.param_error = move perr
+    if doc.cache.len() > DOC_CACHE_MAX { doc.cache.clear() }
+    let bodies: Vec<Body> = []
+    doc.errors.clear()
+    for i in 0..doc.d.features.len() { doc.errors.push("") }
+    let n = if doc.d.cursor < doc.d.features.len() { doc.d.cursor } else { doc.d.features.len() }
+    let h: u64 = 1469598103934665603
+    for i in 0..n {
+        if doc.d.features[i].off { continue }
+        let vals: Vec<f64> = []
+        let err = ""
+        doc_eval_slots(doc.d.features[i], doc.env, mut vals) catch { DocError { msg } => { err = msg.clone() } }
+        if err != "" {
+            doc.errors[i] = move err
+            continue
+        }
+        let key = doc_step_key(h, doc.d.features[i], vals)
+        h = key
+        if !doc.cache.contains(key) {
+            let st = DocStep.new()
+            doc_exec(doc.d.features[i], vals, bodies, doc.assets, mut st) catch { DocError { msg } => { st.err = msg.clone() } }
+            if st.err != "" {
+                st.set.clear()
+                st.del.clear()
+            }
+            doc.cache.insert(key, move st)
+            doc.regen_ran += 1
+        }
+        let st = doc.cache.lookup(key) ?? DocStep.new()
+        doc.errors[i] = st.err.clone()
+        for k in 0..st.del.len() { doc_drop_body(mut bodies, st.del[k]) }
+        for k in 0..st.set.len() {
+            let id = st.set[k].id
+            let solid = std.mem.replace(mut st.set[k].solid, Solid.new())
+            let at = NONE
+            for b in 0..bodies.len() { if bodies[b].id == id { at = b } }
+            if at != NONE {
+                bodies[at].solid = move solid
+            } else {
+                let name = "Body $id"
+                if doc.index_of(id) is .Some(fi) { name = doc.d.features[fi].name.clone() }
+                bodies.push(Body { id, name, color: doc_palette(bodies.len()), hidden: false, solid: move solid })
+            }
+        }
+    }
+    for b in 0..bodies.len() {
+        for p in 0..doc.d.props.len() {
+            if doc.d.props[p].id != bodies[b].id { continue }
+            if doc.d.props[p].name != "" { bodies[b].name = doc.d.props[p].name.clone() }
+            bodies[b].color = doc.d.props[p].color
+            bodies[b].hidden = doc.d.props[p].hidden
+        }
+    }
+    doc.bodies = move bodies
+    doc.regen_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+}
+
+/// Number of steps that failed in the last replay.
+pub fn Doc.error_count(doc: Doc) -> u64 {
+    let n: u64 = 0
+    for i in 0..doc.errors.len() { if doc.errors[i] != "" { n += 1 } }
+    n
+}
+
+/// Bounding box of the bodies that are shown.
+pub fn Doc.bbox(doc: Doc) -> Aabb {
+    let b = Aabb.empty()
+    for i in 0..doc.bodies.len() { if !doc.bodies[i].hidden { b = b.join(doc.bodies[i].solid.bbox()) } }
+    b
+}
+
+/// The project file: a zip with `manifest.json`, `doc.json` and one binary STL per imported mesh.
+pub fn doc_save_bytes(doc: Doc) -> Vec<u8> fails { DocError } {
+    let a = zip.Archive.new()
+    let man = "{\"app\":\"Bendwright\",\"format\":$DOC_FORMAT}"
+    a.put("manifest.json", std.bytes.of_str(man), .Deflated) catch { _ => fail DocError { msg: "Could not write the project file" } }
+    let text = std.json.encode(doc.d)
+    a.put("doc.json", std.bytes.of_str(text), .Deflated) catch { _ => fail DocError { msg: "Could not write the project file" } }
+    for i in 0..doc.assets.len() {
+        let used = false
+        for k in 0..doc.d.features.len() { if doc.d.features[k].text == doc.assets[i].key { used = true } }
+        if !used { continue }
+        let parts: Vec<Solid> = []
+        parts.push(doc.assets[i].solid.clone())
+        let path = "assets/${doc.assets[i].key}.stl"
+        a.put(path, stl_encode(parts), .Deflated) catch { _ => fail DocError { msg: "Could not write the project file" } }
+    }
+    a.to_bytes()
+}
+
+pub fn doc_load_bytes(data: [u8]) -> Doc fails { DocError } {
+    let a = zip.Archive.from_bytes(data) catch { _ => fail DocError { msg: "This is not a Bendwright project file" } }
+    let opts = zip.Options.default()
+    let raw = a.bytes("doc.json", opts) catch { _ => fail DocError { msg: "This is not a Bendwright project file" } }
+    let text = std.text.from_utf8(raw) catch { _ => fail DocError { msg: "The project file is damaged" } }
+    let d: DocData = std.json.decode(text) catch { _ => fail DocError { msg: "The project file is damaged or from a newer version" } }
+    if d.format > DOC_FORMAT { fail DocError { msg: "This project was made by a newer Bendwright" } }
+    let doc = Doc.new()
+    doc.d = move d
+    let es = a.entries()
+    for i in 0..es.len() {
+        let path = es[i].path.clone()
+        if !path.starts_with("assets/") || !path.ends_with(".stl") { continue }
+        let bytes = a.bytes_at(i, opts) catch { _ => fail DocError { msg: "The project file is damaged" } }
+        let s = stl_decode(bytes) catch { IoError { msg } => fail DocError { msg } }
+        infer_faces(mut s, 30.0)
+        doc.assets.push(DocAsset { key: path[7..(path.len() - 4)].clone(), solid: move s })
+    }
+    doc.regen()
+    doc
+}
+
+pub fn doc_save(doc: Doc, path: str) needs { std.sys.Fs } fails { DocError } {
+    let bytes = doc_save_bytes(doc)?
+    std.sys.Fs.write(path, bytes) catch { _ => fail DocError { msg: "Could not write $path" } }
+}
+
+pub fn doc_load(path: str) -> Doc needs { std.sys.Fs } fails { DocError } {
+    let bytes = std.sys.Fs.read(path) catch { _ => fail DocError { msg: "Could not read $path" } }
+    doc_load_bytes(bytes)?
+}
+
+test "doc box, cut cylinder, undo and cache" {
+    let doc = Doc.new()
+    let b = doc.push(feat_new(FK_BOX))
+    assert doc.bodies.len() == 1
+    assert absf(doc.bodies[0].solid.volume() - 24000.0) < 0.000001
+    let c = feat_new(FK_CYLINDER)
+    c.op = FOP_CUT
+    c.body = b
+    c.x[1] = "50"
+    c.frame.o = v3(0.0, 0.0, 0.0 - 5.0)
+    let cid = doc.push(move c)
+    assert doc.error_count() == 0
+    assert doc.bodies.len() == 1
+    assert doc.bodies[0].solid.is_closed()
+    let cut = doc.bodies[0].solid.volume()
+    assert cut < 24000.0 - 6000.0 && cut > 24000.0 - 6300.0
+    assert doc.regen_ran == 1
+    // Nothing changed: a replay runs no step.
+    doc.regen()
+    assert doc.regen_ran == 0
+    assert doc.undo()
+    assert absf(doc.bodies[0].solid.volume() - 24000.0) < 0.000001
+    assert doc.regen_ran == 0
+    assert doc.redo()
+    assert absf(doc.bodies[0].solid.volume() - cut) < 0.000001
+    // Switch the cut off.
+    if doc.index_of(cid) is .Some(i) { doc.d.features[i].off = true }
+    doc.regen()
+    assert absf(doc.bodies[0].solid.volume() - 24000.0) < 0.000001
+}
+
+test "doc parameters drive sizes and errors stay on their step" {
+    let doc = Doc.new()
+    assert doc.set_param("w", "25")
+    assert doc.set_param("h", "w * 2")
+    let f = feat_new(FK_BOX)
+    f.x[0] = "w"
+    f.x[1] = "w"
+    f.x[2] = "h"
+    let id = doc.push(move f)
+    assert absf(doc.bodies[0].solid.volume() - 25.0 * 25.0 * 50.0) < 0.000001
+    assert doc.set_param("w", "10")
+    doc.regen()
+    assert absf(doc.bodies[0].solid.volume() - 10.0 * 10.0 * 20.0) < 0.000001
+    if doc.index_of(id) is .Some(i) { doc.d.features[i].x[0] = "nope + 1" }
+    doc.regen()
+    assert doc.error_count() == 1
+    assert doc.bodies.len() == 0
+    assert !doc.set_param("2bad", "1")
+}
+
+test "doc extrude a sketch with a hole, then cut a pocket on its top face" {
+    let doc = Doc.new()
+    let e = feat_new(FK_EXTRUDE)
+    let _ = e.sketch.add(sk_rect(v2(0.0, 0.0), v2(40.0, 20.0)))
+    let _ = e.sketch.add(sk_circle(v2(10.0, 10.0), 4.0))
+    e.x[0] = "8"
+    let id = doc.push(move e)
+    assert doc.error_count() == 0
+    let s = doc.bodies[0].solid.clone()
+    assert s.problem() == ""
+    let n = circle_segments(4.0, CHORD_TOL).to_f64()
+    let hole = 0.5 * n * 16.0 * (TAU / n).sin()
+    assert absf(s.volume() - (800.0 - hole) * 8.0) < 0.0001
+    // A pocket drawn on the top face (cap 1).
+    let top = s.faces_tagged(id, 1)
+    assert top.len() == 1
+    let p = feat_new(FK_EXTRUDE)
+    p.op = FOP_CUT
+    p.body = id
+    p.frame = Frame { o: v3(0.0, 0.0, 8.0), ..Frame.world() }
+    p.faces.push(doc_face_ref(doc.bodies[0], top[0], v3(30.0, 10.0, 8.0)))
+    let _ = p.sketch.add(sk_rect(v2(24.0, 4.0), v2(36.0, 16.0)))
+    p.x[0] = "3"
+    let _ = doc.push(move p)
+    assert doc.error_count() == 0
+    assert doc.bodies[0].solid.is_closed()
+    assert absf(doc.bodies[0].solid.volume() - ((800.0 - hole) * 8.0 - 12.0 * 12.0 * 3.0)) < 0.0001
+    // Make the plate thicker: the pocket follows the top face.
+    if doc.index_of(id) is .Some(i) { doc.d.features[i].x[0] = "12" }
+    doc.regen()
+    assert doc.error_count() == 0
+    assert absf(doc.bodies[0].solid.volume() - ((800.0 - hole) * 12.0 - 12.0 * 12.0 * 3.0)) < 0.0001
+}
+
+test "doc revolve, combine, move, copy, delete" {
+    let doc = Doc.new()
+    let r = feat_new(FK_REVOLVE)
+    let _ = r.sketch.add(sk_rect(v2(5.0, 0.0), v2(10.0, 4.0)))
+    let rid = doc.push(move r)
+    assert doc.error_count() == 0
+    let ring = doc.bodies[0].solid.clone()
+    assert ring.is_closed()
+    let want = PI * (100.0 - 25.0) * 4.0
+    assert absf(ring.volume() - want) < want * 0.02
+    let c = feat_new(FK_COPY)
+    c.body = rid
+    let cid = doc.push(move c)
+    assert doc.bodies.len() == 2
+    let m = feat_new(FK_MOVE)
+    m.body = cid
+    // The ring's axis is the sketch's green (Y) axis.
+    m.x[1] = "2"
+    let _ = doc.push(move m)
+    let j = feat_new(FK_COMBINE)
+    j.body = rid
+    j.tool = cid
+    j.op = FOP_ADD
+    let _ = doc.push(move j)
+    assert doc.error_count() == 0
+    assert doc.bodies.len() == 1
+    assert absf(doc.bodies[0].solid.volume() - ring.volume() * 1.5) < 0.001
+    let d = feat_new(FK_DELETE)
+    d.body = rid
+    let _ = doc.push(move d)
+    assert doc.bodies.len() == 0
+    assert doc.undo()
+    assert doc.bodies.len() == 1
+}
+
+test "doc gridfinity and fasteners replay" {
+    let doc = Doc.new()
+    let g = feat_new(FK_GF_BIN)
+    g.x[5] = "2"
+    let _ = doc.push(move g)
+    let b = feat_new(FK_BOLT)
+    b.frame.o = v3(80.0, 0.0, 0.0)
+    let _ = doc.push(move b)
+    let n = feat_new(FK_NUT)
+    n.text = "M8"
+    n.frame.o = v3(110.0, 0.0, 0.0)
+    let _ = doc.push(move n)
+    let p = feat_new(FK_GF_PLATE)
+    p.frame.o = v3(0.0, 100.0, 0.0)
+    let _ = doc.push(move p)
+    assert doc.error_count() == 0
+    assert doc.bodies.len() == 4
+    for i in 0..doc.bodies.len() { assert doc.bodies[i].solid.is_closed() }
+    assert doc.bodies[0].name == "Gridfinity bin 1"
+}
+
+test "doc project file round trip" {
+    let doc = Doc.new()
+    assert doc.set_param("t", "3")
+    let f = feat_new(FK_BOX)
+    f.x[2] = "t * 2"
+    let id = doc.push(move f)
+    doc.set_body_name(id, "Lid")
+    doc.set_body_color(id, 0x112233u32)
+    let key = doc.add_asset("part", prim_sphere(v3(0.0, 0.0, 0.0), 5.0))
+    let im = feat_new(FK_IMPORT)
+    im.text = key.clone()
+    im.frame.o = v3(100.0, 0.0, 0.0)
+    let _ = doc.push(move im)
+    assert doc.error_count() == 0
+    let bytes = doc_save_bytes(doc)?
+    let back = doc_load_bytes(bytes)?
+    assert back.error_count() == 0
+    assert back.bodies.len() == 2
+    assert back.bodies[0].name == "Lid"
+    assert back.bodies[0].color == 0x112233u32
+    assert absf(back.bodies[0].solid.volume() - 40.0 * 30.0 * 6.0) < 0.000001
+    assert absf(back.bodies[1].solid.volume() - doc.bodies[1].solid.volume()) < 0.01
+    let junk = doc_load_bytes(std.bytes.of_str("nope")) catch { DocError { .. } => Doc.new() }
+    assert junk.bodies.len() == 0
+}
