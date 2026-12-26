@@ -1,0 +1,467 @@
+/// Bodies beyond their steps: placements, groups, reference bodies, checked accept and bake.
+namespace bw
+
+/// Sixteen hex digits.
+pub fn doc_hex(x: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..16u64 {
+        let k = (x >> ((15 - i) * 4)) & 15
+        out.push(digits[k..(k + 1)].clone())
+    }
+    out
+}
+
+/// A name that is safe in a file path: letters, digits, `_` and `-`, at most 40 bytes.
+pub fn doc_safe_name(name: str) -> str {
+    let out = ""
+    let letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+    for i in 0..name.len() {
+        if out.len() >= 40 { break }
+        let c = name.byte(i)
+        let hit = false
+        for k in 0..letters.len() {
+            if letters.byte(k) == c {
+                out.push(letters[k..(k + 1)].clone())
+                hit = true
+            }
+        }
+        if !hit { out.push("_") }
+    }
+    if out == "" { out = "mesh" }
+    out
+}
+
+/// A hash of the points, triangles and face table of a mesh.
+pub fn doc_solid_stamp(s: Solid) -> u64 {
+    let h: u64 = 1469598103934665603
+    h = doc_mix(h, s.pos.len())
+    for i in 0..s.pos.len() {
+        h = doc_mix(h, std.f64.to_bits(s.pos[i].x))
+        h = doc_mix(h, std.f64.to_bits(s.pos[i].y))
+        h = doc_mix(h, std.f64.to_bits(s.pos[i].z))
+    }
+    for i in 0..s.tri.len() { h = doc_mix(h, s.tri[i]) }
+    for i in 0..s.tface.len() { h = doc_mix(h, s.tface[i]) }
+    for i in 0..s.faces.len() {
+        h = doc_mix(h, s.faces[i].feat)
+        h = doc_mix(h, s.faces[i].local)
+        h = doc_mix(h, s.faces[i].kind.to_u64())
+    }
+    if h == 0 { 1u64 } else { h }
+}
+
+pub fn doc_asset_new(key: str, move solid: Solid, baked: bool) -> DocAsset {
+    let stamp = doc_solid_stamp(solid)
+    DocAsset { key: key.clone(), solid: move solid, stamp, baked }
+}
+
+priv fn doc_frame_same(a: Frame, b: Frame) -> bool {
+    a.o.dist(b.o) < 0.000000001 && a.x.dist(b.x) < 0.000000001 && a.y.dist(b.y) < 0.000000001 && a.z.dist(b.z) < 0.000000001
+}
+
+/// True when the body is shown at another place than where its steps made it.
+pub fn Body.is_placed(b: Body) -> bool { !doc_frame_same(b.place, Frame.world()) }
+
+/// The body where it is shown: a moved copy for export and print check.
+pub fn Body.placed(b: Body) -> Solid {
+    let s = b.solid.clone()
+    if b.is_placed() { s.transform(b.place.matrix()) }
+    s
+}
+
+/// A point of the body's history, where it is shown.
+pub fn Body.to_shown(b: Body, p: V3) -> V3 { b.place.at(p.x, p.y, p.z) }
+/// A point that was picked on the shown body, where the steps see it. Store this in a step.
+pub fn Body.to_history(b: Body, p: V3) -> V3 { b.place.local(p) }
+/// A direction that was picked on the shown body, as the steps see it.
+pub fn Body.dir_to_history(b: Body, d: V3) -> V3 { V3 { x: d.dot(b.place.x), y: d.dot(b.place.y), z: d.dot(b.place.z) } }
+
+/// The box of the body where it is shown. With a placement it holds the moved corners of the body's own box.
+pub fn Body.bbox(b: Body) -> Aabb {
+    let box = b.solid.bbox()
+    if box.is_empty() || !b.is_placed() { return box }
+    let out = Aabb.empty()
+    for i in 0..8u64 {
+        let x = if i & 1 == 0 { box.lo.x } else { box.hi.x }
+        let y = if i & 2 == 0 { box.lo.y } else { box.hi.y }
+        let z = if i & 4 == 0 { box.lo.z } else { box.hi.z }
+        out = out.add(b.place.at(x, y, z))
+    }
+    out
+}
+
+/// Sets where a body is shown, printed and exported. No step is replayed: the body's mesh stays
+/// where the history made it, and steps still read it there. Call `checkpoint` first for undo.
+pub fn Doc.place(mut doc: Doc, id: u64, frame: Frame) {
+    if !doc_frame_near(frame) { return }
+    let fr = doc_square_frame(frame)
+    let i = doc_prop_index(mut doc, id)
+    doc.d.props[i].place = if doc_frame_same(fr, Frame.world()) { .None } else { .Some(fr) }
+    if doc.body_index(id) is .Some(b) { doc.bodies[b].place = fr }
+    doc.place_rev += 1
+}
+
+/// Puts a body in a group. "" takes it out.
+pub fn Doc.set_body_group(mut doc: Doc, id: u64, group: str) {
+    let g = if group.len() > 200 { "" } else { group.clone() }
+    let i = doc_prop_index(mut doc, id)
+    doc.d.props[i].group = if g == "" { .None } else { .Some(g.clone()) }
+    if doc.body_index(id) is .Some(b) { doc.bodies[b].group = g.clone() }
+}
+
+/// The names of the groups that have a body, in body order.
+pub fn Doc.groups(doc: Doc) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..doc.bodies.len() {
+        if doc.bodies[i].group == "" { continue }
+        let hit = false
+        for k in 0..out.len() { if out[k] == doc.bodies[i].group { hit = true } }
+        if !hit { out.push(doc.bodies[i].group.clone()) }
+    }
+    out
+}
+
+pub fn Doc.is_reference(doc: Doc, id: u64) -> bool {
+    if doc.d.refs is .Some(rs) {
+        for i in 0..rs.len() { if rs[i] == id { return true } }
+    }
+    false
+}
+
+/// Makes a body a reference body, or a normal one. Replay after it: steps that change a reference
+/// body then fail with a reason.
+pub fn Doc.set_body_reference(mut doc: Doc, id: u64, on: bool) {
+    let next: Vec<u64> = []
+    if doc.d.refs is .Some(rs) {
+        for i in 0..rs.len() { if rs[i] != id { next.push(rs[i]) } }
+    }
+    if on { next.push(id) }
+    doc.d.refs = if next.len() == 0 { .None } else { .Some(move next) }
+    if doc.body_index(id) is .Some(b) { doc.bodies[b].reference = on }
+}
+
+priv fn doc_body_num(x: f64) -> str {
+    let s = ""
+    std.text.push_f64_trimmed(mut s, x, 9)
+    s
+}
+
+/// The sizes of a Move step that moves a body with box centre `pivot` the way `place` does.
+pub fn doc_move_exprs(place: Frame, pivot: V3) -> Vec<str> {
+    let f = doc_square_frame(place)
+    let a = 0.0
+    let b = 0.0
+    let c = 0.0
+    if absf(f.x.z) > 0.999999 {
+        b = if f.x.z < 0.0 { PI / 2.0 } else { 0.0 - PI / 2.0 }
+        a = std.f64.atan2(0.0 - f.z.y, f.y.y)
+    } else {
+        b = std.f64.asin(clampf(0.0 - f.x.z, 0.0 - 1.0, 1.0))
+        a = std.f64.atan2(f.y.z, f.z.z)
+        c = std.f64.atan2(f.x.y, f.x.x)
+    }
+    // The step turns the body about its box centre and then moves it.
+    let t = f.at(pivot.x, pivot.y, pivot.z).sub(pivot)
+    let k = 180.0 / PI
+    [doc_body_num(t.x), doc_body_num(t.y), doc_body_num(t.z), doc_body_num(a * k), doc_body_num(b * k), doc_body_num(c * k), "1"]
+}
+
+/// A step that reads two bodies needs them in one space. When the bodies that `f` reads have
+/// different placements, each placement becomes a Move step before `f` and the placement is
+/// cleared. The face and edge points of `f` on those bodies move with them. Returns the number
+/// of Move steps. No checkpoint and no replay: the caller replays once, with the new step.
+pub fn Doc.settle(mut doc: Doc, mut f: Feature) -> u64 {
+    let ids: Vec<u64> = []
+    if feat_reads_all(f.kind) {
+        for i in 0..doc.bodies.len() { ids.push(doc.bodies[i].id) }
+    } else {
+        let rs = feat_reads(f)
+        for i in 0..rs.len() {
+            if doc.body_index(rs[i]) is .Some(_) { ids.push(rs[i]) }
+        }
+    }
+    if ids.len() < 2 { return 0 }
+    let differ = false
+    let first = Frame.world()
+    for i in 0..ids.len() {
+        if doc.body_index(ids[i]) is .Some(b) {
+            if i == 0 { first = doc.bodies[b].place } else if !doc_frame_same(first, doc.bodies[b].place) { differ = true }
+        }
+    }
+    if !differ { return 0 }
+    let made: u64 = 0
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let b = doc.body_index(id) ?? NONE
+        if b == NONE { continue }
+        if !doc.bodies[b].is_placed() { continue }
+        let place = doc.bodies[b].place
+        let m = feat_new(FK_MOVE)
+        m.body = id
+        m.name = "Placement of ${doc.bodies[b].name}"
+        m.x = doc_move_exprs(place, doc.bodies[b].solid.bbox().center())
+        let _ = doc.add(move m)
+        let pi = doc_prop_index(mut doc, id)
+        doc.d.props[pi].place = .None
+        doc.bodies[b].place = Frame.world()
+        for k in 0..f.faces.len() {
+            if f.faces[k].body != id { continue }
+            let r = f.faces[k]
+            let n = place.x.scale(r.n.x).madd(place.y, r.n.y).madd(place.z, r.n.z)
+            f.faces[k] = FRef { p: place.at(r.p.x, r.p.y, r.p.z), n, ..r }
+        }
+        for k in 0..f.edges.len() {
+            if f.edges[k].body != id { continue }
+            let r = f.edges[k]
+            f.edges[k] = ERef { p: place.at(r.p.x, r.p.y, r.p.z), ..r }
+        }
+        made += 1
+    }
+    if made > 0 { doc.place_rev += 1 }
+    made
+}
+
+/// "" when step `id` has no error and every body it set is closed (a reference body may be open).
+priv fn doc_accept_problem(doc: Doc, id: u64) -> str {
+    let i = doc.index_of(id) ?? NONE
+    if i == NONE || i >= doc.errors.len() || i >= doc.writes.len() { return "This step is gone" }
+    if doc.errors[i] != "" { return doc.errors[i].clone() }
+    for k in 0..doc.writes[i].set.len() {
+        if doc.body_index(doc.writes[i].set[k]) is .Some(b) {
+            if doc.bodies[b].reference { continue }
+            if !doc.bodies[b].solid.is_closed() { return "This step would leave a body that is not closed. It was not applied." }
+        }
+    }
+    ""
+}
+
+priv fn doc_body_restore(mut doc: Doc, move redo: Vec<DocData>, was_dirty: bool) {
+    if doc.undo_stack.len() > 0 {
+        let prev = doc.undo_stack.pop() ?? doc.d.clone()
+        doc.d = move prev
+    }
+    let r = move redo
+    doc.redo_stack = move r
+    doc.dirty = was_dirty
+    doc.regen()
+}
+
+/// Adds a step and keeps it only when it has no error and every body it set is closed. Returns ""
+/// (the new id is `doc.last_id`), or the reason; the document is then as it was. With `reference`
+/// the new body becomes a reference body, which may be open.
+pub fn Doc.try_push_as(mut doc: Doc, move f: Feature, reference: bool) -> str {
+    let was_dirty = doc.dirty
+    let redo = std.mem.replace(mut doc.redo_stack, [])
+    doc.checkpoint()
+    let g = move f
+    let _ = doc.settle(mut g)
+    let id = doc.add(move g)
+    if reference { doc.set_body_reference(id, true) }
+    doc.regen()
+    let why = doc_accept_problem(doc, id)
+    if why != "" { doc_body_restore(mut doc, move redo, was_dirty) }
+    why
+}
+
+pub fn Doc.try_push(mut doc: Doc, move f: Feature) -> str {
+    doc.try_push_as(move f, false)
+}
+
+/// Puts `f` in the place of step `id` (it keeps the id) and keeps the change only when the step has
+/// no error and every body it set is closed. Returns "" or the reason; the document is then as it was.
+pub fn Doc.try_replace(mut doc: Doc, id: u64, move f: Feature) -> str {
+    let i = doc.index_of(id) ?? NONE
+    if i == NONE { return "This step is gone" }
+    let was_dirty = doc.dirty
+    let redo = std.mem.replace(mut doc.redo_stack, [])
+    doc.checkpoint()
+    let g = move f
+    g.id = id
+    if g.name == "" { g.name = doc.d.features[i].name.clone() }
+    doc.d.features[i] = move g
+    doc.regen()
+    let why = doc_accept_problem(doc, id)
+    if why != "" { doc_body_restore(mut doc, move redo, was_dirty) }
+    why
+}
+
+/// What a bake did. `err` is "" or why nothing was changed. `id` is the id of the baked body:
+/// the old id, or a new one when `by_steps` is true. `removed` counts the steps that went away.
+pub struct DocBake { pub err: str, pub id: u64, pub removed: u64, pub by_steps: bool }
+
+priv fn doc_bake_fail(msg: str) -> DocBake { DocBake { err: msg.clone(), id: 0, removed: 0, by_steps: false } }
+
+priv fn doc_bake_made(doc: Doc, in_t: [bool], id: u64, before: u64) -> bool {
+    let n = if before < in_t.len() { before } else { in_t.len() }
+    for i in 0..n {
+        if !in_t[i] || i >= doc.writes.len() { continue }
+        for k in 0..doc.writes[i].set.len() { if doc.writes[i].set[k] == id { return true } }
+    }
+    false
+}
+
+/// Freezes a body: its mesh is stored in the project and one Import step with the same id takes the
+/// place of the steps that only this body needs. Later steps keep their face and edge references.
+/// When other bodies also need those steps, they stay: a Delete step and an Import step under a new
+/// id are added, and the new body takes over name, colour, group and placement (`by_steps`).
+/// Refused when a step of another body reads this body as it was before its last step.
+/// One undo restores all.
+pub fn Doc.bake(mut doc: Doc, id: u64) -> DocBake {
+    doc.regen()
+    let n = doc.d.features.len()
+    if doc.d.cursor < n { return doc_bake_fail("Move the history marker to the end, then bake") }
+    if doc.error_count() > 0 { return doc_bake_fail("Fix or remove the steps that have an error, then bake") }
+    let bi = doc.body_index(id) ?? NONE
+    if bi == NONE || doc.writes.len() != n { return doc_bake_fail("This body is gone") }
+    // The steps this body needs: the steps that set it, and the steps of every body those read.
+    let in_t: Vec<bool> = Vec.filled<bool>(n, false)
+    let unsafe_cut = false
+    let todo_body: Vec<u64> = [id]
+    let todo_upto: Vec<u64> = [n]
+    let guard: u64 = 0
+    while todo_body.len() > 0 {
+        let bd = todo_body.pop() ?? 0
+        let upto = todo_upto.pop() ?? 0
+        guard += 1
+        if guard > 200000 {
+            unsafe_cut = true
+            break
+        }
+        for j in 0..upto {
+            if in_t[j] { continue }
+            let hit = false
+            for k in 0..doc.writes[j].set.len() { if doc.writes[j].set[k] == bd { hit = true } }
+            for k in 0..doc.writes[j].del.len() { if doc.writes[j].del[k] == bd { hit = true } }
+            if !hit { continue }
+            in_t[j] = true
+            if feat_reads_all(doc.d.features[j].kind) {
+                unsafe_cut = true
+                continue
+            }
+            let rs = feat_reads(doc.d.features[j])
+            for r in 0..rs.len() {
+                todo_body.push(rs[r])
+                todo_upto.push(j)
+            }
+        }
+    }
+    let first = NONE
+    let last = NONE
+    let own = NONE
+    for j in 0..n {
+        if !in_t[j] { continue }
+        if doc.d.features[j].id == id { own = j }
+        for k in 0..doc.writes[j].set.len() {
+            if doc.writes[j].set[k] == id {
+                if first == NONE { first = j }
+                last = j
+            }
+        }
+    }
+    if first == NONE { return doc_bake_fail("This body is gone") }
+    if own == NONE { unsafe_cut = true }
+    // A step outside that reads something these steps made.
+    for j in 0..n {
+        if in_t[j] { continue }
+        let rs = feat_reads(doc.d.features[j])
+        if feat_reads_all(doc.d.features[j].kind) {
+            rs.clear()
+            for i in 0..j {
+                if !in_t[i] { continue }
+                for k in 0..doc.writes[i].set.len() { rs.push(doc.writes[i].set[k]) }
+            }
+        }
+        for r in 0..rs.len() {
+            if !doc_bake_made(doc, in_t, rs[r], j) { continue }
+            if rs[r] == id {
+                if j < last { return doc_bake_fail("Another step uses this body as it was before its last step. It cannot be baked.") }
+            } else {
+                unsafe_cut = true
+            }
+        }
+    }
+    // A body that stays and that these steps made.
+    for b in 0..doc.bodies.len() {
+        if doc.bodies[b].id != id && doc_bake_made(doc, in_t, doc.bodies[b].id, n) { unsafe_cut = true }
+    }
+    let others: Vec<u64> = []
+    let other_tris: Vec<u64> = []
+    let other_vols: Vec<f64> = []
+    for b in 0..doc.bodies.len() {
+        if doc.bodies[b].id == id { continue }
+        others.push(doc.bodies[b].id)
+        other_tris.push(doc.bodies[b].solid.ntri())
+        other_vols.push(doc.bodies[b].solid.volume())
+    }
+    let mesh = doc.bodies[bi].solid.clone()
+    let ntri = mesh.ntri()
+    let vol = mesh.volume()
+    let asset = doc_asset_new("", move mesh, true)
+    let key = "bake-${doc_hex(asset.stamp)}"
+    let held = false
+    for i in 0..doc.assets.len() { if doc.assets[i].key == key { held = true } }
+    if !held {
+        asset.key = key.clone()
+        doc.assets.push(move asset)
+    }
+    let was_dirty = doc.dirty
+    let redo = std.mem.replace(mut doc.redo_stack, [])
+    doc.checkpoint()
+    let im = feat_new(FK_IMPORT)
+    im.text = key.clone()
+    let new_id = id
+    let removed: u64 = 0
+    if !unsafe_cut {
+        im.id = id
+        im.name = doc.d.features[own].name.clone()
+        let old = std.mem.replace(mut doc.d.features, [])
+        let next: Vec<Feature> = []
+        for j in 0..old.len() {
+            if j == first { next.push(im.clone()) }
+            if in_t[j] {
+                removed += 1
+                continue
+            }
+            next.push(old[j].clone())
+        }
+        doc.d.features = move next
+        doc.d.cursor = doc.d.features.len()
+    } else {
+        let body = doc.bodies[bi].name.clone()
+        let color = doc.bodies[bi].color
+        let hidden = doc.bodies[bi].hidden
+        let group = doc.bodies[bi].group.clone()
+        let place = doc.bodies[bi].place
+        let placed = doc.bodies[bi].is_placed()
+        let was_ref = doc.bodies[bi].reference
+        let del = feat_new(FK_DELETE)
+        del.body = id
+        let _ = doc.add(move del)
+        im.name = body.clone()
+        new_id = doc.add(move im)
+        doc.d.props.push(DocBodyProp { id: new_id, name: body, color, hidden, group: if group == "" { .None } else { .Some(group) }, place: if placed { .Some(place) } else { .None } })
+        if was_ref { doc.set_body_reference(new_id, true) }
+    }
+    doc.regen()
+    let ok = doc.error_count() == 0
+    if doc.body_index(new_id) is .Some(b) {
+        let s = doc.bodies[b].solid
+        if s.ntri() != ntri || absf(s.volume() - vol) > 0.000001 * (1.0 + absf(vol)) { ok = false }
+    } else {
+        ok = false
+    }
+    for i in 0..others.len() {
+        let b = doc.body_index(others[i]) ?? NONE
+        if b == NONE {
+            ok = false
+        } else if doc.bodies[b].solid.ntri() != other_tris[i] || absf(doc.bodies[b].solid.volume() - other_vols[i]) > 0.000001 * (1.0 + absf(other_vols[i])) {
+            ok = false
+        }
+    }
+    if !ok {
+        doc_body_restore(mut doc, move redo, was_dirty)
+        return doc_bake_fail("Bake would change the model. Nothing was changed.")
+    }
+    DocBake { err: "", id: new_id, removed, by_steps: unsafe_cut }
+}

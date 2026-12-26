@@ -1,0 +1,167 @@
+/// The mesh file of a baked body (`.bwm`) and the journal: the document on disk after each
+/// accepted change, so that a crash costs at most the step in work.
+namespace bw
+
+/// The most bytes of `doc.json` in a journal.
+pub const DOC_JOURNAL_MAX: u64 = 67108864
+
+priv fn doc_bwm_v3(mut out: std.bytes.Bytes, p: V3) {
+    out.push_u64_le(std.f64.to_bits(p.x))
+    out.push_u64_le(std.f64.to_bits(p.y))
+    out.push_u64_le(std.f64.to_bits(p.z))
+}
+
+/// Our own mesh file: "BWM1", the counts, the points as f64, the triangles, the face per triangle
+/// and the face table. It keeps a mesh exactly, with the tags that face and edge references use.
+pub fn doc_bwm_encode(s: Solid) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(28 + s.pos.len() * 24 + s.ntri() * 16 + s.faces.len() * 73)
+    out.push_str("BWM1")
+    out.push_u64_le(s.pos.len())
+    out.push_u64_le(s.ntri())
+    out.push_u64_le(s.faces.len())
+    for i in 0..s.pos.len() { doc_bwm_v3(mut out, s.pos[i]) }
+    for i in 0..s.tri.len() { out.push_u32_le(s.tri[i].to_u32()) }
+    for i in 0..s.tface.len() { out.push_u32_le(s.tface[i].to_u32()) }
+    for i in 0..s.faces.len() {
+        let f = s.faces[i]
+        out.push_u64_le(f.feat)
+        out.push_u64_le(f.local)
+        out.push_byte(f.kind)
+        doc_bwm_v3(mut out, f.o)
+        doc_bwm_v3(mut out, f.n)
+        out.push_u64_le(std.f64.to_bits(f.r))
+    }
+    out.into_vec()
+}
+
+priv fn doc_bwm_f64(data: [u8], at: u64) -> f64 fails { DocError } {
+    let x = std.f64.from_bits(std.bytes.load_u64_le(data, at))
+    if x != x || absf(x) > DOC_REACH { fail DocError { msg: "The mesh file holds a position that is not a number or is too far away" } }
+    x
+}
+
+priv fn doc_bwm_read_v3(data: [u8], at: u64) -> V3 fails { DocError } {
+    V3 { x: doc_bwm_f64(data, at)?, y: doc_bwm_f64(data, at + 8)?, z: doc_bwm_f64(data, at + 16)? }
+}
+
+/// Reads a `.bwm` mesh. Fails with a reason when the bytes are damaged, too large, or point
+/// outside the mesh.
+pub fn doc_bwm_decode(data: [u8]) -> Solid fails { DocError } {
+    let bad = "The mesh file of a baked body is damaged"
+    if data.len() < 28 { fail DocError { msg: bad.clone() } }
+    if data[0] != 'B' || data[1] != 'W' || data[2] != 'M' || data[3] != '1' { fail DocError { msg: bad.clone() } }
+    let np = std.bytes.load_u64_le(data, 4)
+    let nt = std.bytes.load_u64_le(data, 12)
+    let nf = std.bytes.load_u64_le(data, 20)
+    if nt > DOC_MAX_TRIS { fail DocError { msg: "The mesh file of a baked body has more than 5,000,000 triangles" } }
+    if np > nt * 3 || nf > nt || np >= 4294967296 { fail DocError { msg: bad.clone() } }
+    if data.len() != 28 + np * 24 + nt * 16 + nf * 73 { fail DocError { msg: bad.clone() } }
+    let s = Solid.new()
+    let at: u64 = 28
+    for i in 0..np {
+        s.pos.push(doc_bwm_read_v3(data, at)?)
+        at += 24
+    }
+    for i in 0..(nt * 3) {
+        let v = std.bytes.load_u32_le(data, at).to_u64()
+        if v >= np { fail DocError { msg: bad.clone() } }
+        s.tri.push(v)
+        at += 4
+    }
+    for i in 0..nt {
+        let f = std.bytes.load_u32_le(data, at).to_u64()
+        if f >= nf { fail DocError { msg: bad.clone() } }
+        s.tface.push(f)
+        at += 4
+    }
+    for i in 0..nf {
+        let feat = std.bytes.load_u64_le(data, at)
+        let local = std.bytes.load_u64_le(data, at + 8)
+        let kind = data[at + 16]
+        if kind > FREE || feat >= DOC_MAX_BODY_ID { fail DocError { msg: bad.clone() } }
+        let o = doc_bwm_read_v3(data, at + 17)?
+        let n = doc_bwm_read_v3(data, at + 41)?
+        let r = doc_bwm_f64(data, at + 65)?
+        s.faces.push(Face { feat, local, kind, o, n, r })
+        at += 73
+    }
+    s
+}
+
+priv fn doc_journal_file(dir: str, a: DocAsset) -> str {
+    let tag = if a.baked { "b" } else { "m" }
+    "$dir/assets/$tag${doc_hex(doc_hash(1469598103934665603, a.key))}.bwm"
+}
+
+priv fn doc_journal_put(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { DocError } {
+    // A reader never sees half a file: the bytes go to another name first.
+    let tmp = "$path.tmp"
+    std.sys.Fs.write(tmp, bytes) catch { std.sys.IoError { .. } => fail DocError { msg: "Could not write the recovery file $path" } }
+    std.sys.Fs.rename(tmp, path) catch { std.sys.IoError { .. } => fail DocError { msg: "Could not write the recovery file $path" } }
+}
+
+/// Writes the document to the folder `dir`: `doc.json`, and each mesh a step uses once, under a
+/// name made from its key. Call it after each accepted change.
+pub fn doc_journal_write(doc: Doc, dir: str) needs { std.sys.Fs } fails { DocError } {
+    std.sys.Fs.make_dir_all("$dir/assets") catch { std.sys.IoError { .. } => fail DocError { msg: "Could not make the recovery folder $dir" } }
+    for i in 0..doc.assets.len() {
+        let used = false
+        for k in 0..doc.d.features.len() { if doc.d.features[k].text == doc.assets[i].key { used = true } }
+        if !used { continue }
+        let path = doc_journal_file(dir, doc.assets[i])
+        let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+        if there { continue }
+        doc_journal_put(path, doc_bwm_encode(doc.assets[i].solid))?
+    }
+    doc_journal_put("$dir/doc.json", std.bytes.of_str(std.json.encode(doc.d)))?
+}
+
+/// True when the folder holds a journal.
+pub fn doc_journal_exists(dir: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists("$dir/doc.json") catch { std.sys.IoError { .. } => false }
+}
+
+/// Reads the journal in `dir` and replays it. A mesh file that is missing shows as an error on its step.
+pub fn doc_journal_read(dir: str) -> Doc needs { std.sys.Fs } fails { DocError } {
+    let raw = std.sys.Fs.read("$dir/doc.json") catch { std.sys.IoError { .. } => fail DocError { msg: "There is no recovery file in $dir" } }
+    if raw.len() > DOC_JOURNAL_MAX { fail DocError { msg: "The recovery file is too large" } }
+    let text = std.text.from_utf8(raw) catch { std.Malformed { .. } => fail DocError { msg: "The recovery file is damaged" } }
+    let d: DocData = std.json.decode(text) catch { std.json.Bad { .. } => fail DocError { msg: "The recovery file is damaged or from a newer version" } }
+    if d.format > DOC_FORMAT { fail DocError { msg: "The recovery file was made by a newer Bendwright" } }
+    doc_check_data(mut d)?
+    d.format = DOC_FORMAT
+    let doc = Doc.new()
+    doc.d = move d
+    for i in 0..doc.d.features.len() {
+        let key = doc.d.features[i].text.clone()
+        if key == "" || key.len() > 200 { continue }
+        let held = false
+        for k in 0..doc.assets.len() { if doc.assets[k].key == key { held = true } }
+        if held { continue }
+        for pass in 0..2u64 {
+            let probe = DocAsset { key: key.clone(), solid: Solid.new(), stamp: 0, baked: pass == 0 }
+            let path = doc_journal_file(dir, probe)
+            let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+            if !there { continue }
+            let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail DocError { msg: "Could not read the recovery file $path" } }
+            let s = doc_bwm_decode(bytes)?
+            doc.assets.push(doc_asset_new(key, move s, pass == 0))
+            break
+        }
+    }
+    doc.regen()
+    doc
+}
+
+/// Removes the journal files from `dir` (only the files a journal writes).
+pub fn doc_journal_clear(dir: str) needs { std.sys.Fs } {
+    let es = std.sys.Fs.list("$dir/assets") catch { std.sys.IoError { .. } => [] }
+    for i in 0..es.len() {
+        let name = es[i].name.clone()
+        if name.ends_with(".bwm") || name.ends_with(".bwm.tmp") {
+            std.sys.Fs.remove("$dir/assets/$name") catch { std.sys.IoError { .. } => () }
+        }
+    }
+    std.sys.Fs.remove("$dir/doc.json") catch { std.sys.IoError { .. } => () }
+    std.sys.Fs.remove("$dir/doc.json.tmp") catch { std.sys.IoError { .. } => () }
+}
