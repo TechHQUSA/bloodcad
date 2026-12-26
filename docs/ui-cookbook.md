@@ -21,6 +21,9 @@ if !sh.is_open() { return 2u8 }
 let w = ui.Scene.open<Msg>(512, 1200.0, 800.0)
 let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
 let unused = ui.OutlineText {}   // ignored by the real window
+let app = probe_app(ui.ImageId.none())
+let px: Vec<u8> = []
+let size: (u64, u64) = (0, 0)
 let open = true
 w.invalidate()
 while open {
@@ -65,7 +68,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 ```blood
 v.stack("app", ui.Box { h: .Fill }) { mut v =>
     let root = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.text) })   // t = ui.Theme.dark()
-    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>   // bg applies; text color does not inherit
         probe_keys(mut v)
         v.row("top", ui.Box { h: .Fixed { pt: 40.0 }, gap: 4.0, align: .Center, style: bar }) { .. }
         v.row("mid", ui.Box { h: .Fill }) { mut v =>
@@ -100,11 +103,13 @@ if pw == 0 || ph == 0 || (pw == size.0 && ph == size.1 && r.w == app.vw && r.h =
 size = (pw, ph)
 app.vw = r.w
 app.vh = r.h
-probe_paint(mut px, pw, ph, 0)                  // your renderer: BGRA8, pw*ph*4 bytes
+probe_paint(mut px, pw, ph, 0)                  // your renderer: RGBA8, pw*ph*4 bytes
 app.img = sh.replace_image(app.img, px.view_of(), pw, ph)       // ImageId.none() is fine first time
 w.invalidate()
 ```
 
+- **Pixel order:** `upload_image` / `replace_image` take straight-alpha sRGB **RGBA8**.
+  `read_pixels` returns **BGRA8**. `upload_external` takes the `ui.PixelOrder` that you pass.
 - Run it after every step. The size compare makes it cheap.
 - Step and present again at once. Do not wait for the next event.
 - A user resize arrives through `poll_inputs_with` [source]. Not proven with a real drag.
@@ -286,6 +291,8 @@ ui.kit.dialog(mut v, "pal", s.palette, "Commands", ui.tokens.Theme.Dark, ProbeMs
 - Escape and a click on the dimmed area send the close message. No extra code.
 - Query id: `ui.key("app").child("pal").child("center").child("middle").child("panel").child("query")`.
 - The sample's Enter runs command 0, not the first filtered one. Fix that in the app.
+- The sample filter `name.contains(..)` is case-sensitive: "fil" does not match "Fillet".
+  No test checks the filtered rows.
 
 Toast (click-through layer, auto-clear):
 
@@ -368,6 +375,8 @@ pub fn probe_wait_ms(w: ui.Scene<ProbeMsg>, now_ns: u64, idle_ms: u64) -> u64 {
 | 1000 | 10 | 0.13 s |
 
 - Never pass 0 when idle.
+- While a `cmds.after` is pending, the loop wakes at about display rate (127 turns in 2 s).
+  The CPU table applies only with no timer pending.
 - A 2 s `cmds.after` cleared at 1993-1997 ms, even with `idle_ms` 5000 and no deadline code.
 - Progressive rendering: after a pass, re-upload, `w.invalidate()`, and use `wait = 0`
   until done. Or `cmds.send(Msg.Continue)` from `on` [not run].
@@ -382,7 +391,7 @@ pub fn probe_wait_ms(w: ui.Scene<ProbeMsg>, now_ns: u64, idle_ms: u64) -> u64 {
 | `upload_external` | 1280x800 | 1.59 ms | 0.06 | 14.77 | 16.66 |
 | `upload_external` | 2560x1600 | 3.50 ms | 0.04 | 13.23 | 16.96 |
 
-One run per row. Both hold 60 fps. **Use `replace_image`**: it was not slower, and it is simpler.
+One run per row. Both hold 60 fps. The bench sends RGBA bytes labelled `Bgra8`: timing only. **Use `replace_image`**: it was not slower, and it is simpler.
 The window draws the image at 1280x800 pt. Your own render time comes on top.
 
 External slot, if wanted [ran]:
@@ -409,7 +418,8 @@ v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_BOLD), color: .Some(ui.Colo
 
 - Faces: `FACE_REGULAR, FACE_MEDIUM, FACE_SEMIBOLD, FACE_BOLD, FACE_MONO, FACE_LIGHT`.
 - Custom face: `sh.font(face, family_or_path, weight)` with `face >= ui.FACE_USER` [source].
-- Set `color` on the root style. Children inherit it.
+- **`color` and `font` on a container do not reach its child text** [ran: status row].
+  Set them in the style of each `v.text` call. With no style, text uses the theme default.
 
 ## 13. Surprises and traps
 
@@ -419,6 +429,7 @@ v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_BOLD), color: .Some(ui.Colo
 | No right/middle mouse on macOS | modifiers + left drag, wheel |
 | No modifiers on Move/Up | latch at Down |
 | Shift+letter is uppercase | bind `'R'` + shift |
+| Container `color` / `font` does not style child text | set the style on each text node |
 | Field blur is silent | `on_input` `.Blur` |
 | `on_input` returning non-Pass for keys kills hotkeys | `_ => .Pass` |
 | `ui.Color.rgb` does not exist | `ui.Color.from_rgb(0xRRGGBB, a)` |
