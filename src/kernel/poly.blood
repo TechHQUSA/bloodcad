@@ -1,0 +1,372 @@
+/// 2D polygons: area, containment, circle tessellation and ear-clip triangulation with holes.
+namespace bw
+
+priv const POLY_TINY: f64 = 0.000000000001
+priv const POLY_SAME: f64 = 0.000000001
+
+/// Signed area: positive when counter-clockwise.
+pub fn poly_area(p: [V2]) -> f64 {
+    let n = p.len()
+    let a = 0.0
+    for i in 0..n {
+        let q = p[(i + 1) % n]
+        a = a + p[i].x * q.y - q.x * p[i].y
+    }
+    a * 0.5
+}
+
+/// Even-odd point containment.
+pub fn poly_contains(p: [V2], q: V2) -> bool {
+    let n = p.len()
+    let inside = false
+    for i in 0..n {
+        let a = p[i]
+        let b = p[(i + 1) % n]
+        if (a.y > q.y) != (b.y > q.y) {
+            let x = a.x + (q.y - a.y) * (b.x - a.x) / (b.y - a.y)
+            if q.x < x { inside = !inside }
+        }
+    }
+    inside
+}
+
+/// Segment count for a full circle of radius `r` so the chord error stays under `tol`.
+/// A multiple of 4 between 16 and 128.
+pub fn circle_segments(r: f64, tol: f64) -> u64 {
+    if r <= tol * 1.01 || r <= 0.0 { return 16 }
+    let half = std.f64.acos(1.0 - tol / r)
+    let n = (PI / half).ceil()
+    let k = if n < 16.0 { 16u64 } else if n > 128.0 { 128u64 } else { n.to_u64() }
+    (k + 3) / 4 * 4
+}
+
+/// `n + 1` points from angle `a0` to `a1` (radians) on the circle, ends included.
+pub fn arc_points(c: V2, r: f64, a0: f64, a1: f64, n: u64) -> Vec<V2> {
+    let out: Vec<V2> = []
+    for i in 0..(n + 1) {
+        let t = a0 + (a1 - a0) * i.to_f64() / n.to_f64()
+        out.push(V2 { x: c.x + r * t.cos(), y: c.y + r * t.sin() })
+    }
+    out
+}
+
+priv fn poly_orient(a: V2, b: V2, c: V2) -> f64 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+
+priv fn poly_same(a: V2, b: V2) -> bool { absf(a.x - b.x) < POLY_SAME && absf(a.y - b.y) < POLY_SAME }
+
+/// True when the two segments cross at a point interior to both.
+priv fn poly_seg_cross(p: V2, q: V2, a: V2, b: V2) -> bool {
+    let o1 = poly_orient(p, q, a)
+    let o2 = poly_orient(p, q, b)
+    let o3 = poly_orient(a, b, p)
+    let o4 = poly_orient(a, b, q)
+    let e = POLY_TINY
+    let s1 = (o1 > e && o2 < 0.0 - e) || (o1 < 0.0 - e && o2 > e)
+    let s2 = (o3 > e && o4 < 0.0 - e) || (o3 < 0.0 - e && o4 > e)
+    s1 && s2
+}
+
+/// True when `x` lies on the segment strictly between its ends.
+priv fn poly_on_open_seg(p: V2, q: V2, x: V2) -> bool {
+    if poly_same(p, x) || poly_same(q, x) { return false }
+    let d = q.sub(p)
+    let l2 = d.dot(d)
+    if l2 < POLY_TINY * POLY_TINY { return false }
+    let t = x.sub(p).dot(d) / l2
+    if t <= 0.0 || t >= 1.0 { return false }
+    absf(poly_orient(p, q, x)) / l2.sqrt() < 0.0000001
+}
+
+/// True when `h` is inside the interior angle of the ring at position `j`.
+priv fn poly_in_cone(pts: [V2], ring: [u64], j: u64, h: V2) -> bool {
+    let n = ring.len()
+    let a = pts[ring[(j + n - 1) % n]]
+    let v = pts[ring[j]]
+    let c = pts[ring[(j + 1) % n]]
+    let e = POLY_TINY
+    if poly_orient(a, v, c) >= 0.0 {
+        poly_orient(a, v, h) > e && poly_orient(v, c, h) > e
+    } else {
+        poly_orient(a, v, h) > e || poly_orient(v, c, h) > e
+    }
+}
+
+/// True when segment p-q is blocked by any edge or vertex of the loop.
+priv fn poly_blocked(pts: [V2], lp: [u64], p: V2, q: V2) -> bool {
+    let n = lp.len()
+    for i in 0..n {
+        let a = pts[lp[i]]
+        let b = pts[lp[(i + 1) % n]]
+        if poly_seg_cross(p, q, a, b) { return true }
+        if poly_on_open_seg(p, q, a) { return true }
+    }
+    false
+}
+
+/// Joins `hole` into `ring` with a two-way bridge. Returns false when no visible vertex exists.
+priv fn poly_bridge(pts: [V2], mut ring: Vec<u64>, hole: [u64], others: [Vec<u64>], skip: [bool]) -> bool {
+    let hn = hole.len()
+    let hp: u64 = 0
+    for i in 0..hn { if pts[hole[i]].x > pts[hole[hp]].x { hp = i } }
+    let h = pts[hole[hp]]
+    let best = NONE
+    let best_d = 0.0
+    for j in 0..ring.len() {
+        let v = pts[ring[j]]
+        let d = v.sub(h).dot(v.sub(h))
+        if best != NONE && d >= best_d { continue }
+        if d < POLY_TINY { continue }
+        if !poly_in_cone(pts, ring, j, h) { continue }
+        if poly_blocked(pts, ring, h, v) { continue }
+        if poly_blocked(pts, hole, h, v) { continue }
+        let hit = false
+        for k in 0..others.len() {
+            if skip[k] { continue }
+            if poly_blocked(pts, others[k], h, v) {
+                hit = true
+                break
+            }
+        }
+        if hit { continue }
+        best = j
+        best_d = d
+    }
+    if best == NONE { return false }
+    let out: Vec<u64> = Vec.with_capacity<u64>(ring.len() + hn + 2)
+    for j in 0..(best + 1) { out.push(ring[j]) }
+    for i in 0..(hn + 1) { out.push(hole[(hp + i) % hn]) }
+    for j in best..ring.len() { out.push(ring[j]) }
+    ring.clear()
+    for x in out { ring.push(x) }
+    true
+}
+
+/// True when any ring vertex other than the corners lies in or on triangle a-b-c.
+priv fn poly_ear_blocked(pts: [V2], ring: [u64], ia: u64, ib: u64, ic: u64) -> bool {
+    let a = pts[ring[ia]]
+    let b = pts[ring[ib]]
+    let c = pts[ring[ic]]
+    let e = 0.0 - 0.0000000001
+    let lox = minf(a.x, minf(b.x, c.x)) - POLY_SAME
+    let hix = maxf(a.x, maxf(b.x, c.x)) + POLY_SAME
+    let loy = minf(a.y, minf(b.y, c.y)) - POLY_SAME
+    let hiy = maxf(a.y, maxf(b.y, c.y)) + POLY_SAME
+    for k in 0..ring.len() {
+        if k == ia || k == ib || k == ic { continue }
+        let p = pts[ring[k]]
+        if p.x < lox || p.x > hix || p.y < loy || p.y > hiy { continue }
+        if poly_same(p, a) || poly_same(p, b) || poly_same(p, c) { continue }
+        if poly_orient(a, b, p) >= e && poly_orient(b, c, p) >= e && poly_orient(c, a, p) >= e { return true }
+    }
+    false
+}
+
+/// Ear-clips one counter-clockwise ring (which may contain bridge duplicates) into `out`.
+priv fn poly_clip_ring(pts: [V2], mut ring: Vec<u64>, mut out: Vec<u64>) {
+    let budget = ring.len() * ring.len() + 64
+    let start: u64 = 0
+    while ring.len() > 3 && budget > 0 {
+        budget -= 1
+        let n = ring.len()
+        let found = NONE
+        for s in 0..n {
+            let i = (start + s) % n
+            let ia = (i + n - 1) % n
+            let ic = (i + 1) % n
+            let cr = poly_orient(pts[ring[ia]], pts[ring[i]], pts[ring[ic]])
+            if cr <= 0.0000000001 { continue }
+            if poly_ear_blocked(pts, ring, ia, i, ic) { continue }
+            found = i
+            break
+        }
+        if found != NONE {
+            let ia = (found + n - 1) % n
+            let ic = (found + 1) % n
+            out.push(ring[ia])
+            out.push(ring[found])
+            out.push(ring[ic])
+            let _ = ring.remove_copy(found) ?? 0
+            start = if found == 0 { 0 } else { found - 1 }
+            continue
+        }
+        // No clean ear: drop a flat or spike vertex, else clip the most convex corner.
+        let flat = NONE
+        let best = NONE
+        let best_c = 0.0
+        for i in 0..n {
+            let ia = (i + n - 1) % n
+            let ic = (i + 1) % n
+            let cr = poly_orient(pts[ring[ia]], pts[ring[i]], pts[ring[ic]])
+            if absf(cr) <= 0.0000000001 && flat == NONE { flat = i }
+            if cr > best_c {
+                best_c = cr
+                best = i
+            }
+        }
+        if flat != NONE {
+            let _ = ring.remove_copy(flat) ?? 0
+        } else if best != NONE {
+            let ia = (best + n - 1) % n
+            let ic = (best + 1) % n
+            out.push(ring[ia])
+            out.push(ring[best])
+            out.push(ring[ic])
+            let _ = ring.remove_copy(best) ?? 0
+        } else {
+            return
+        }
+        start = 0
+    }
+    if ring.len() == 3 && poly_orient(pts[ring[0]], pts[ring[1]], pts[ring[2]]) > 0.0000000001 {
+        out.push(ring[0])
+        out.push(ring[1])
+        out.push(ring[2])
+    }
+}
+
+/// Triangulates loops given as index lists into `pts`. Counter-clockwise loops are outlines and
+/// clockwise loops are holes; a hole belongs to the smallest outline that contains it.
+/// Returns three indices per triangle, counter-clockwise. No new points are made, no zero-area
+/// triangle is emitted, and a boundary vertex never ends up inside a triangle edge.
+pub fn poly_triangulate(pts: [V2], loops: [Vec<u64>]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let nl = loops.len()
+    let areas: Vec<f64> = []
+    for l in loops {
+        let a = 0.0
+        let n = l.len()
+        if n >= 3 {
+            for i in 0..n {
+                let p = pts[l[i]]
+                let q = pts[l[(i + 1) % n]]
+                a = a + p.x * q.y - q.x * p.y
+            }
+        }
+        areas.push(a * 0.5)
+    }
+    // Owner outline of each hole.
+    let owner: Vec<u64> = Vec.filled<u64>(nl, NONE)
+    for h in 0..nl {
+        if areas[h] >= 0.0 - POLY_TINY { continue }
+        let p = pts[loops[h][0]]
+        let best_a = 0.0
+        for o in 0..nl {
+            if areas[o] <= POLY_TINY { continue }
+            if owner[h] != NONE && areas[o] >= best_a { continue }
+            let lp: Vec<V2> = []
+            for ix in loops[o] { lp.push(pts[ix]) }
+            if poly_contains(lp, p) {
+                owner[h] = o
+                best_a = areas[o]
+            }
+        }
+    }
+    for o in 0..nl {
+        if areas[o] <= POLY_TINY { continue }
+        let ring: Vec<u64> = loops[o].clone()
+        let done: Vec<bool> = Vec.filled<bool>(nl, true)
+        let left: u64 = 0
+        for h in 0..nl {
+            if owner[h] == o {
+                done[h] = false
+                left += 1
+            }
+        }
+        while left > 0 {
+            // Take the remaining hole that reaches farthest right.
+            let pick = NONE
+            let pick_x = 0.0
+            for h in 0..nl {
+                if done[h] { continue }
+                let mx = pts[loops[h][0]].x
+                for ix in loops[h] { if pts[ix].x > mx { mx = pts[ix].x } }
+                if pick == NONE || mx > pick_x {
+                    pick = h
+                    pick_x = mx
+                }
+            }
+            done[pick] = true
+            left -= 1
+            let _ = poly_bridge(pts, mut ring, loops[pick], loops, done)
+        }
+        poly_clip_ring(pts, mut ring, mut out)
+    }
+    out
+}
+
+/// Triangulates a single simple polygon given directly as points (either winding).
+pub fn poly_triangulate_simple(p: [V2]) -> Vec<u64> {
+    let idx: Vec<u64> = []
+    if poly_area(p) >= 0.0 {
+        for i in 0..p.len() { idx.push(i) }
+    } else {
+        for i in 0..p.len() { idx.push(p.len() - 1 - i) }
+    }
+    let loops: Vec<Vec<u64>> = []
+    loops.push(move idx)
+    poly_triangulate(p, loops)
+}
+
+priv fn poly_tri_area_sum(pts: [V2], tris: [u64]) -> f64 {
+    let a = 0.0
+    for t in 0..(tris.len() / 3) {
+        a = a + poly_orient(pts[tris[t * 3]], pts[tris[t * 3 + 1]], pts[tris[t * 3 + 2]]) * 0.5
+    }
+    a
+}
+
+test "area and containment" {
+    let sq: Vec<V2> = [v2(0.0, 0.0), v2(2.0, 0.0), v2(2.0, 2.0), v2(0.0, 2.0)]
+    assert absf(poly_area(sq) - 4.0) < EPS
+    assert poly_contains(sq, v2(1.0, 1.0))
+    assert !poly_contains(sq, v2(3.0, 1.0))
+}
+
+test "circle segments follow tolerance" {
+    assert circle_segments(1.0, 0.02) >= 16
+    assert circle_segments(50.0, 0.02) > circle_segments(5.0, 0.02)
+    assert circle_segments(1000.0, 0.02) == 128
+    assert circle_segments(10.0, 0.02) % 4 == 0
+}
+
+test "triangulate concave polygon" {
+    let l: Vec<V2> = [v2(0.0, 0.0), v2(4.0, 0.0), v2(4.0, 1.0), v2(1.0, 1.0), v2(1.0, 4.0), v2(0.0, 4.0)]
+    let t = poly_triangulate_simple(l)
+    assert t.len() == 12
+    assert absf(poly_tri_area_sum(l, t) - 7.0) < EPS
+}
+
+test "triangulate keeps collinear boundary vertices as corners" {
+    let l: Vec<V2> = [v2(0.0, 0.0), v2(1.0, 0.0), v2(2.0, 0.0), v2(2.0, 2.0), v2(1.0, 2.0), v2(0.0, 2.0)]
+    let t = poly_triangulate_simple(l)
+    assert t.len() == 12
+    assert absf(poly_tri_area_sum(l, t) - 4.0) < EPS
+    for k in 0..(t.len() / 3) {
+        assert poly_orient(l[t[k * 3]], l[t[k * 3 + 1]], l[t[k * 3 + 2]]) > 0.000001
+    }
+}
+
+test "triangulate square with two holes" {
+    let pts: Vec<V2> = [
+        v2(0.0, 0.0), v2(10.0, 0.0), v2(10.0, 10.0), v2(0.0, 10.0),
+        v2(2.0, 2.0), v2(2.0, 4.0), v2(4.0, 4.0), v2(4.0, 2.0),
+        v2(6.0, 6.0), v2(6.0, 8.0), v2(8.0, 8.0), v2(8.0, 6.0),
+    ]
+    let loops: Vec<Vec<u64>> = []
+    loops.push([0u64, 1, 2, 3])
+    loops.push([4u64, 5, 6, 7])
+    loops.push([8u64, 9, 10, 11])
+    let t = poly_triangulate(pts, loops)
+    assert absf(poly_tri_area_sum(pts, t) - 92.0) < EPS
+    assert t.len() / 3 == 14
+}
+
+test "triangulate clockwise input and circle" {
+    let c = arc_points(v2(0.0, 0.0), 5.0, 0.0, TAU, 32)
+    let ring: Vec<V2> = []
+    for i in 0..32u64 { ring.push(c[31 - i]) }
+    let t = poly_triangulate_simple(ring)
+    assert t.len() / 3 == 30
+    let want = 0.5 * 32.0 * 25.0 * (TAU / 32.0).sin()
+    assert absf(poly_tri_area_sum(ring, t) - want) < 0.000001
+}
