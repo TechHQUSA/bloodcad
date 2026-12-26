@@ -1,0 +1,335 @@
+/// Printable screw threads: rods, hex bolts, hex nuts and tapping tools, meshed directly with
+/// shared vertex indices so every solid is watertight by construction. All solids stand on the Z
+/// axis. Threads are right-hand, ISO metric 60 degree (simplified, flat root and crest).
+///
+/// Face tags: 0 bottom cap, 1 top cap (rod, tap; on a bolt 1 is the shank end), 2 thread,
+/// 3..8 hex sides, 9 bolt head top. A nut uses 0 bottom, 1 top, 2 thread, 3..8 sides.
+/// Hexagons have a flat facing +X and another facing -X (corners at 30, 90, .. degrees).
+namespace bw
+
+priv const TH_EXT_DEPTH: f64 = 0.6134
+priv const TH_INT_DEPTH: f64 = 0.5413
+/// How far a tap reaches past each end of the hole.
+priv const TH_TAP_OVER: f64 = 0.2
+/// Smallest material left between a thread ring and the hexagon's flats.
+priv const TH_WALL: f64 = 0.1
+
+/// Profile height 0..1 at phase `j / 8`: flat root, rising flank, flat crest, falling flank.
+priv fn th_prof(j: u64) -> f64 {
+    let k = j % 8
+    if k <= 1 { 0.0 } else if k < 4 { (k - 1).to_f64() / 3.0 } else if k <= 5 { 1.0 } else { (8 - k).to_f64() / 3.0 }
+}
+
+/// Fades the thread in over one pitch at both ends.
+priv fn th_taper(z: f64, len: f64, pitch: f64) -> f64 { clampf(minf(z, len - z) / pitch, 0.0, 1.0) }
+
+/// A point of the thread at column `i` of `n`.
+priv fn th_point(r: f64, i: u64, n: u64, z: f64) -> V3 {
+    let a = TAU * i.to_f64() / n.to_f64()
+    v3(r * a.cos(), r * a.sin(), z)
+}
+
+/// Columns around a thread of crest radius `r`: a multiple of 8 from 24 to 64.
+priv fn th_columns(r: f64) -> u64 {
+    let n = (circle_segments(r, CHORD_TOL) + 7) / 8 * 8
+    if n < 24 { 24u64 } else if n > 64 { 64u64 } else { n }
+}
+
+/// Adds a thread surface to `s`. Returns (first vertex index of the bottom ring, first vertex index
+/// of the top ring); each ring has `n` vertices in angle order starting at angle 0,
+/// counter-clockwise seen from +Z. `n` must be a multiple of 8. For `internal`, `r_root` is the
+/// large radius, `depth` goes inwards and the triangles face the axis.
+pub fn th_surface(mut s: Solid, r_root: f64, depth: f64, pitch: f64, len: f64, z0: f64, n: u64, internal: bool, face: u64) -> (u64, u64) {
+    let bot = s.pos.len()
+    for i in 0..n { let _ = s.vert(th_point(r_root, i, n, z0)) }
+    let top = s.pos.len()
+    for i in 0..n { let _ = s.vert(th_point(r_root, i, n, z0 + len)) }
+    let signed = if internal { 0.0 - depth } else { depth }
+    let step = n / 8
+    let cols: Vec<Vec<u64>> = []
+    for i in 0..n {
+        let col: Vec<u64> = []
+        col.push(bot + i)
+        // Heights are pitch * k / n with k = i (mod step), which puts a vertex on every profile break.
+        let k = i % step
+        loop (k: u64 = k) {
+            let z = pitch * k.to_f64() / n.to_f64()
+            if z >= len - 0.000001 { break }
+            if z > 0.000001 {
+                let r = r_root + signed * th_taper(z, len, pitch) * th_prof((k + n - i) / step)
+                col.push(s.vert(th_point(r, i, n, z0 + z)))
+            }
+            continue(k + step)
+        }
+        col.push(top + i)
+        cols.push(move col)
+    }
+    for i in 0..n {
+        th_zip(mut s, cols[i], cols[(i + 1) % n], internal, face)
+    }
+    (bot, top)
+}
+
+/// Joins two neighbouring columns, always advancing the one whose next vertex is lower.
+priv fn th_zip(mut s: Solid, left: [u64], right: [u64], internal: bool, face: u64) {
+    let a: u64 = 0
+    let b: u64 = 0
+    while a + 1 < left.len() || b + 1 < right.len() {
+        let go_left = if a + 1 >= left.len() {
+            false
+        } else if b + 1 >= right.len() {
+            true
+        } else {
+            s.pos[left[a + 1]].z <= s.pos[right[b + 1]].z + 0.000000001
+        }
+        let third = if go_left { left[a + 1] } else { right[b + 1] }
+        if internal {
+            s.add_tri(left[a], third, right[b], face)
+        } else {
+            s.add_tri(left[a], right[b], third, face)
+        }
+        if go_left { a += 1 } else { b += 1 }
+    }
+}
+
+/// Fills the n-gon whose vertices are `first .. first + n`; `up` picks the side it faces.
+priv fn th_disc(mut s: Solid, first: u64, n: u64, face: u64, up: bool) {
+    let pts: Vec<V2> = []
+    let idx: Vec<u64> = []
+    let vid: Vec<u64> = []
+    for i in 0..n {
+        let p = s.pos[first + i]
+        pts.push(v2(p.x, p.y))
+        idx.push(i)
+        vid.push(first + i)
+    }
+    let loops: Vec<Vec<u64>> = []
+    loops.push(move idx)
+    s.add_cap(pts, loops, vid, face, !up)
+}
+
+/// Fills the hexagon at `hex .. hex + 6` with the ring `ring .. ring + n` as a hole.
+priv fn th_annulus(mut s: Solid, hex: u64, ring: u64, n: u64, face: u64, up: bool) {
+    let pts: Vec<V2> = []
+    let vid: Vec<u64> = []
+    let outer: Vec<u64> = []
+    let hole: Vec<u64> = []
+    for i in 0..6u64 {
+        let p = s.pos[hex + i]
+        pts.push(v2(p.x, p.y))
+        vid.push(hex + i)
+        outer.push(i)
+    }
+    for i in 0..n {
+        let p = s.pos[ring + i]
+        pts.push(v2(p.x, p.y))
+        vid.push(ring + i)
+        hole.push(6 + (n - 1 - i))
+    }
+    let loops: Vec<Vec<u64>> = []
+    loops.push(move outer)
+    loops.push(move hole)
+    s.add_cap(pts, loops, vid, face, !up)
+}
+
+/// Adds six vertices of a hexagon with across-flats `af` at height `z`; returns the first.
+priv fn th_hex_ring(mut s: Solid, af: f64, z: f64) -> u64 {
+    let r = af * 0.5 / deg(30.0).cos()
+    let first = s.pos.len()
+    for i in 0..6u64 {
+        let a = deg(30.0 + 60.0 * i.to_f64())
+        let _ = s.vert(v3(r * a.cos(), r * a.sin(), z))
+    }
+    first
+}
+
+/// The six side faces between hexagon rings `lo` and `hi`, locals 3..8.
+priv fn th_hex_sides(mut s: Solid, lo: u64, hi: u64) {
+    for i in 0..6u64 {
+        let j = (i + 1) % 6
+        let a = deg(60.0 + 60.0 * i.to_f64())
+        let f = s.face(face_plane(3 + i, s.pos[lo + i], v3(a.cos(), a.sin(), 0.0)))
+        s.add_quad(lo + i, lo + j, hi + j, hi + i, f)
+    }
+}
+
+priv fn th_diameter(d: f64) -> f64 { maxf(d, 1.0) }
+priv fn th_pitch(d: f64, pitch: f64) -> f64 { clampf(pitch, 0.2, th_diameter(d) * 0.5) }
+priv fn th_length(len: f64, pitch: f64) -> f64 { maxf(len, 2.0 * pitch) }
+
+/// A threaded rod from z = 0 to z = len with flat ends.
+pub fn th_rod(d: f64, pitch: f64, len: f64) -> Solid {
+    let p = th_pitch(d, pitch)
+    let l = th_length(len, p)
+    let crest = th_diameter(d) * 0.5
+    let depth = TH_EXT_DEPTH * p
+    let n = th_columns(crest)
+    let s = Solid.new()
+    let fbot = s.face(face_plane(0, zero3(), V3.axis(2).neg()))
+    let ftop = s.face(face_plane(1, v3(0.0, 0.0, l), V3.axis(2)))
+    let fth = s.face(face_free(2))
+    let (bot, top) = th_surface(mut s, crest - depth, depth, p, l, 0.0, n, false, fth)
+    th_disc(mut s, bot, n, fbot, false)
+    th_disc(mut s, top, n, ftop, true)
+    s
+}
+
+/// A hex bolt: head from z = 0 to `head_h`, threaded shank from there to `head_h + len`.
+/// `af` is raised if needed so the head is wider than the thread root.
+pub fn th_bolt(d: f64, pitch: f64, len: f64, af: f64, head_h: f64) -> Solid {
+    let p = th_pitch(d, pitch)
+    let l = th_length(len, p)
+    let crest = th_diameter(d) * 0.5
+    let depth = TH_EXT_DEPTH * p
+    let root = crest - depth
+    let n = th_columns(crest)
+    let w = maxf(af, 2.0 * (root + TH_WALL))
+    let h = maxf(head_h, 0.2)
+    let s = Solid.new()
+    let lo = th_hex_ring(mut s, w, 0.0)
+    let hi = th_hex_ring(mut s, w, h)
+    let fbot = s.face(face_plane(0, zero3(), V3.axis(2).neg()))
+    let fend = s.face(face_plane(1, v3(0.0, 0.0, h + l), V3.axis(2)))
+    let fth = s.face(face_free(2))
+    let ftop = s.face(face_plane(9, v3(0.0, 0.0, h), V3.axis(2)))
+    th_disc(mut s, lo, 6, fbot, false)
+    th_hex_sides(mut s, lo, hi)
+    let (bot, top) = th_surface(mut s, root, depth, p, l, h, n, false, fth)
+    th_annulus(mut s, hi, bot, n, ftop, true)
+    th_disc(mut s, top, n, fend, true)
+    s
+}
+
+/// A hex nut from z = 0 to `h` with an internal thread. `clearance` (radial, mm, not below 0)
+/// enlarges the thread. `af` is raised if needed so the wall does not vanish.
+pub fn th_nut(d: f64, pitch: f64, h: f64, af: f64, clearance: f64) -> Solid {
+    let p = th_pitch(d, pitch)
+    let l = th_length(h, p)
+    let big = th_diameter(d) * 0.5 + maxf(clearance, 0.0)
+    let n = th_columns(big)
+    let w = maxf(af, 2.0 * (big + TH_WALL))
+    let s = Solid.new()
+    let lo = th_hex_ring(mut s, w, 0.0)
+    let hi = th_hex_ring(mut s, w, l)
+    let fbot = s.face(face_plane(0, zero3(), V3.axis(2).neg()))
+    let ftop = s.face(face_plane(1, v3(0.0, 0.0, l), V3.axis(2)))
+    let fth = s.face(face_free(2))
+    th_hex_sides(mut s, lo, hi)
+    let (bot, top) = th_surface(mut s, big, TH_INT_DEPTH * p, p, l, 0.0, n, true, fth)
+    th_annulus(mut s, lo, bot, n, fbot, false)
+    th_annulus(mut s, hi, top, n, ftop, true)
+    s
+}
+
+/// The cutting tool for a threaded hole of depth `len`: the shape of the nut's hole, from
+/// z = -0.2 to `len + 0.2`. Its ends are at the large radius, which gives the hole a lead-in.
+pub fn th_tap(d: f64, pitch: f64, len: f64, clearance: f64) -> Solid {
+    let p = th_pitch(d, pitch)
+    let l = th_length(len, p)
+    let big = th_diameter(d) * 0.5 + maxf(clearance, 0.0)
+    let n = th_columns(big)
+    let z0 = 0.0 - TH_TAP_OVER
+    let tall = l + 2.0 * TH_TAP_OVER
+    let s = Solid.new()
+    let fbot = s.face(face_plane(0, v3(0.0, 0.0, z0), V3.axis(2).neg()))
+    let ftop = s.face(face_plane(1, v3(0.0, 0.0, z0 + tall), V3.axis(2)))
+    let fth = s.face(face_free(2))
+    let (bot, top) = th_surface(mut s, big, TH_INT_DEPTH * p, p, tall, z0, n, true, fth)
+    // The surface has the profile of a hole; turn it outwards to make a solid of it.
+    s.flip()
+    th_disc(mut s, bot, n, fbot, false)
+    th_disc(mut s, top, n, ftop, true)
+    s
+}
+
+/// The dot product of each thread triangle's normal with the outward radial direction, at its
+/// smallest (`lowest`) or largest.
+priv fn th_radial_extreme(s: Solid, lowest: bool) -> f64 {
+    let best = if lowest { 10.0 } else { 0.0 - 10.0 }
+    for t in 0..s.ntri() {
+        if s.faces[s.tface[t]].local != 2 { continue }
+        let c = s.tri_center(t)
+        let dot = s.tri_normal(t).dot(v3(c.x, c.y, 0.0).norm())
+        best = if lowest { minf(best, dot) } else { maxf(best, dot) }
+    }
+    best
+}
+
+/// True when every planar face's triangles point the way the face says.
+priv fn th_planes_agree(s: Solid) -> bool {
+    for t in 0..s.ntri() {
+        let f = s.faces[s.tface[t]]
+        if f.kind == PLANE && s.tri_area(t) > 0.000000001 && s.tri_normal(t).dot(f.n) < 0.999 { return false }
+    }
+    true
+}
+
+priv fn th_hex_area(af: f64) -> f64 { deg(60.0).sin() * af * af }
+
+test "threaded rod M8" {
+    let s = th_rod(8.0, 1.25, 20.0)
+    assert s.problem() == ""
+    let b = s.bbox()
+    assert absf(b.lo.z) < EPS
+    assert absf(b.hi.z - 20.0) < EPS
+    let root = 4.0 - 0.6134 * 1.25
+    let wide = b.hi.x - b.lo.x
+    assert wide >= 2.0 * root - EPS && wide <= 8.0 + EPS
+    let v = s.volume()
+    assert v > PI * root * root * 20.0 * 0.97
+    assert v < PI * 16.0 * 20.0
+    assert th_radial_extreme(s, true) >= 0.0 - 0.000000001
+    assert th_planes_agree(s)
+    let at_bottom: u64 = 0
+    for p in s.pos {
+        if p.z == 0.0 {
+            assert absf(v2(p.x, p.y).len() - root) < 0.000000001
+            at_bottom += 1
+        }
+    }
+    assert at_bottom >= 24
+}
+
+test "threaded rods small, large and clamped" {
+    assert th_rod(3.0, 0.5, 6.0).problem() == ""
+    assert th_rod(20.0, 2.5, 10.0).problem() == ""
+    assert th_rod(2.0, 0.4, 3.13).problem() == ""
+    let short = th_rod(0.1, 9.0, 0.1)
+    assert short.problem() == ""
+    assert absf(short.bbox().hi.z - 1.0) < EPS
+}
+
+test "hex bolt M8" {
+    let s = th_bolt(8.0, 1.25, 20.0, 13.0, 5.3)
+    assert s.problem() == ""
+    let b = s.bbox()
+    assert absf(b.lo.z) < EPS
+    assert absf(b.hi.z - 25.3) < EPS
+    assert absf(b.hi.x - b.lo.x - 13.0) < EPS
+    assert absf(b.hi.y - b.lo.y - 13.0 / deg(30.0).cos()) < EPS
+    assert th_radial_extreme(Solid { pos: s.pos.clone(), tri: s.tri.clone(), tface: s.tface.clone(), faces: s.faces.clone() }, true) >= 0.0 - 0.000000001
+    assert th_planes_agree(s)
+    let rod = th_rod(8.0, 1.25, 20.0)
+    assert absf(s.volume() - th_hex_area(13.0) * 5.3 - rod.volume()) < 0.000001
+}
+
+test "hex nut M8" {
+    let s = th_nut(8.0, 1.25, 6.8, 13.0, 0.2)
+    assert s.problem() == ""
+    let prism = th_hex_area(13.0) * 6.8
+    assert s.volume() < prism
+    assert s.volume() > prism - PI * 4.2 * 4.2 * 6.8
+    assert th_radial_extreme(s, false) <= 0.000000001
+    assert th_planes_agree(s)
+}
+
+test "tap M8" {
+    let s = th_tap(8.0, 1.25, 10.0, 0.2)
+    assert s.problem() == ""
+    let b = s.bbox()
+    assert absf(b.lo.z + 0.2) < EPS
+    assert absf(b.hi.z - 10.2) < EPS
+    assert absf(b.hi.x - 4.2) < EPS
+    assert th_radial_extreme(s, true) >= 0.0 - 0.000000001
+    assert th_planes_agree(s)
+}
