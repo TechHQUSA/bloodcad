@@ -24,6 +24,8 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood test            # the inner loop: checks and runs tests
 blood test -k words   # only tests whose name contains "words"
 blood check           # at the end
+blood build bw.main -o out/bendwright --release
+out/bendwright --shot out/app.png --demo     # a picture of the app without a person
 ```
 
 ## House rules
@@ -94,6 +96,16 @@ blood check           # at the end
 - A test can write real files inside `provide { std.sys.Host }`; use `provide { std.sys.MemFs }` for fake files.
   A test cannot `provide { std.sys.Stdio }`. `blood test` caches passing tests.
 - Time: `std.perf.now_ns()`.
+- A `priv` name is private to its file, not to the namespace. A test that needs it goes in the same file.
+- `"""` text blocks work (source indent stripped, no trailing newline); `r"""` does not.
+- `std.sys.Fs.write(path, bytes)` borrows the bytes (no `move`). `std.bytes.of_str(s)` gives the bytes of a string.
+- A `view str` has `.to_owned()`, not `.to_str()`.
+- `catch` cannot bind a whole error enum: list each variant. Name the failure (`catch { std.NotFound { .. } => .. }`);
+  a catch-all that drops the failure is a lint warning.
+- A `///` comment inside a function body is a syntax error. Use `//` there.
+- `std.os.args()` does not include the program name.
+- `ui`: an empty container body `{}` is rejected; a node with no `on_click`/`on_input` is never hovered; there is no
+  text ellipsis (measure and cut); `Tab` in a field fires the global binding unless the field has its own `on_key`.
 
 ## Kernel map (read the file before you use it)
 
@@ -107,13 +119,15 @@ blood check           # at the end
 | `src/io/*.blood` | `stl_encode/decode`, `obj_encode`, `tmf_encode/decode` (3MF), `png_encode_rgba`, `infer_faces`, `IoError` |
 | `src/doc/expr.blood` | `expr_eval`, `Env`, `expr_fmt`, `expr_eval_params`, `ExprError` |
 | `src/kernel/csg.blood` | `csg_union/subtract/intersect/boolean(a, b, op)`, `CSG_UNION/SUBTRACT/INTERSECT`, `CsgError`; results pass `is_closed()` |
-| `src/kernel/ops.blood` | `ops_curves`, `ops_fillet/chamfer`, `ops_push_pull`, `ops_shell`, `ops_offset`, `ops_hole`, `ops_mirror`, `ops_pattern_linear/circular`, `ops_split`, `ops_face_shape`, `OpsError` |
+| `src/kernel/ops.blood` | `ops_curves` (`OPS_LINE/CIRCLE/ARC/OTHER`), `ops_fillet/chamfer`, `ops_push_pull`, `ops_shell`, `ops_offset`, `ops_hole`, `ops_mirror`, `ops_pattern_linear/circular`, `ops_split`, `ops_face_shape`, `OpsError` |
 | `src/doc/sketch.blood` | `Sketch`, `SkShape`, `sk_rect/circle/polygon/slot/rrect/path`, `sk_profiles`, `sk_snap`, `sk_pick`, `sk_dims`, `sk_set_dim`, `sk_from_drag`, `sk_segments` |
 | `src/doc/doc.blood`, `docops.blood` | `Doc` (steps, replay with cache, undo, project file), `Feature`, `FK_*`, `FOP_*`, `feat_new/slots/flags/title`, `FRef`, `ERef`, `doc_face_ref`, `doc_edge_ref`, `Body`, `DocError` |
 | `src/maker/gridfinity.blood`, `thread.blood`, `fasteners.blood` | `gf_bin`, `gf_baseplate`, `GfBin`; `th_bolt/nut/tap/rod`; `fs_table`, `fs_find`, `FsSize` |
 | `src/render/font.blood` | `Canvas.text2`, `Canvas.label2`, `font_width` |
-| `src/app/session.blood` | the contract between the session and the shell (see `docs/app-spec.md`) |
-| `src/maker/printcheck.blood` | `pc_check`, `PrinterProfile`, `MaterialProfile`, `pc_auto_orient`, `pc_raycast` |
+| `src/app/session.blood`, `ses_*.blood` | `Session`: tools as live steps, selection, sketch mode, picking, viewport drawing (see `docs/app-spec.md`) |
+| `src/app/shell.blood` | the window: panels, hotkeys, dialogs, main loop, `--shot` screenshots (`app_run`) |
+| `src/cli/cli.blood` | `cli_run(args)`, `cli_exec(args, mut out)`: the command line |
+| `src/maker/printcheck.blood` | `pc_check`, `PrinterProfile`, `MaterialProfile`, `pc_auto_orient`, `pc_raycast`, `pc_overhang_map_at` (bridges up to `PC_BRIDGE` and ledges up to `PC_LEDGE` need no support), `pc_min_wall` |
 
 A solid from a primitive passes `s.problem() == ""`; a boolean result passes the looser `s.is_closed()`.
 A valid solid passes `s.problem() == ""`: triangles counter-clockwise seen from outside, every edge shared by
