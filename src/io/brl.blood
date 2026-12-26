@@ -1,0 +1,818 @@
+/// BRL ("boundary representation, light"): the model that the STEP, BREP and IGES readers fill, with
+/// the curve and surface mathematics the tessellator needs. Faces have a surface and loops of
+/// edges; an edge has a curve and two end points and is stored once, however many faces use it.
+namespace bw
+
+pub const BRL_LINE: u8 = 1u8
+pub const BRL_ELLIPSE: u8 = 2u8
+pub const BRL_BSPLINE: u8 = 3u8
+pub const BRL_POLYLINE: u8 = 4u8
+
+pub const BRL_PLANE: u8 = 1u8
+pub const BRL_CYL: u8 = 2u8
+pub const BRL_CONE: u8 = 3u8
+pub const BRL_SPHERE: u8 = 4u8
+pub const BRL_TORUS: u8 = 5u8
+pub const BRL_BSURF: u8 = 6u8
+pub const BRL_EXTRUDE: u8 = 7u8
+pub const BRL_REVOLVE: u8 = 8u8
+
+/// Limits of the readers.
+pub const BRL_MAX_BYTES: u64 = 67108864
+pub const BRL_MAX_ENTITIES: u64 = 2000000
+pub const BRL_MAX_DEGREE: u64 = 25
+pub const BRL_MAX_POLES: u64 = 200000
+/// Largest coordinate (mm): 1 km.
+pub const BRL_MAX_COORD: f64 = 1000000.0
+
+/// True for a number that is finite and inside the coordinate limit.
+pub fn brl_fin(x: f64) -> bool { x == x && x.abs() <= BRL_MAX_COORD }
+pub fn brl_fin3(p: V3) -> bool { brl_fin(p.x) && brl_fin(p.y) && brl_fin(p.z) }
+
+/// A curve in space.
+/// LINE: `o + t * x`. ELLIPSE (a circle too): `o + cos(t) * x + sin(t) * y`, where `x` and `y`
+/// carry the radii. BSPLINE: `degree`, flat `knots`, `cps` and weights `w` (empty: not rational).
+/// POLYLINE: the points `cps`, `t` counts the segments.
+pub struct BrlCurve {
+    pub kind: u8
+    pub o: V3
+    pub x: V3
+    pub y: V3
+    pub degree: u64
+    pub knots: Vec<f64>
+    pub cps: Vec<V3>
+    pub w: Vec<f64>
+    /// The curve ends where it starts, so its parameter wraps.
+    pub closed: bool
+}
+
+pub fn brl_line(o: V3, d: V3) -> BrlCurve {
+    BrlCurve { kind: BRL_LINE, o, x: d, y: zero3(), degree: 1, knots: [], cps: [], w: [], closed: false }
+}
+
+pub fn brl_ellipse(o: V3, x: V3, y: V3) -> BrlCurve {
+    BrlCurve { kind: BRL_ELLIPSE, o, x, y, degree: 2, knots: [], cps: [], w: [], closed: true }
+}
+
+pub fn brl_polyline(move pts: Vec<V3>) -> BrlCurve {
+    BrlCurve { kind: BRL_POLYLINE, o: zero3(), x: zero3(), y: zero3(), degree: 1, knots: [], cps: move pts, w: [], closed: false }
+}
+
+/// True when the flat knot vector fits `n` control points of degree `deg`.
+priv fn brl_knots_ok(knots: [f64], deg: u64, n: u64) -> bool {
+    if deg < 1 || deg > BRL_MAX_DEGREE { return false }
+    if n < deg + 1 || n > BRL_MAX_POLES { return false }
+    if knots.len() != n + deg + 1 { return false }
+    for i in 0..knots.len() {
+        if !(knots[i] == knots[i]) || knots[i].abs() > 1.0e12 { return false }
+        if i > 0 && knots[i] < knots[i - 1] { return false }
+    }
+    knots[n] > knots[deg]
+}
+
+priv fn brl_weights_ok(w: [f64], n: u64) -> bool {
+    if w.len() == 0 { return true }
+    if w.len() != n { return false }
+    for i in 0..n { if !(w[i] > 0.000000000001) || w[i] > 1.0e12 { return false } }
+    true
+}
+
+/// A B-spline curve with a flat knot vector (`cps.len() + degree + 1` knots).
+pub fn brl_bspline(degree: u64, move knots: Vec<f64>, move cps: Vec<V3>, move w: Vec<f64>) -> BrlCurve fails { IoError } {
+    if !brl_knots_ok(knots, degree, cps.len()) { fail IoError { msg: "a B-spline curve has a wrong knot list" } }
+    if !brl_weights_ok(w, cps.len()) { fail IoError { msg: "a B-spline curve has wrong weights" } }
+    for p in cps { if !brl_fin3(p) { fail IoError { msg: "a B-spline curve has a point that is not finite or is out of range" } } }
+    let c = BrlCurve { kind: BRL_BSPLINE, o: zero3(), x: zero3(), y: zero3(), degree, knots: move knots, cps: move cps, w: move w, closed: false }
+    let a = brl_curve_at(c, brl_curve_lo(c))
+    let b = brl_curve_at(c, brl_curve_hi(c))
+    let size = brl_cloud_size(c.cps)
+    if size > 0.0 && a.dist(b) <= size * 0.00000001 { c.closed = true }
+    c
+}
+
+/// Diagonal of the box around the points.
+priv fn brl_cloud_size(pts: [V3]) -> f64 {
+    let b = Aabb.empty()
+    for p in pts { b = b.add(p) }
+    b.diag()
+}
+
+/// Index `k` with `knots[k] <= t < knots[k + 1]`, inside the spans `deg .. n - 1`.
+priv fn brl_span(knots: [f64], deg: u64, n: u64, t: f64) -> u64 {
+    if t >= knots[n] {
+        let k = n - 1
+        while k > deg && knots[k] >= knots[k + 1] { k -= 1 }
+        return k
+    }
+    let lo = deg
+    let hi = n
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if t < knots[mid] { hi = mid } else { lo = mid }
+    }
+    lo
+}
+
+/// The `deg + 1` basis functions that are not zero in span `k`.
+priv fn brl_basis(knots: [f64], deg: u64, k: u64, t: f64) -> [f64; 32] {
+    let nb: [f64; 32] = [0.0; 32]
+    let left: [f64; 32] = [0.0; 32]
+    let right: [f64; 32] = [0.0; 32]
+    nb[0] = 1.0
+    for j in 1..(deg + 1) {
+        left[j] = t - knots[k + 1 - j]
+        right[j] = knots[k + j] - t
+        let saved: f64 = 0.0
+        for r in 0..j {
+            let den = right[r + 1] + left[j - r]
+            let temp: f64 = if den > 0.0 { nb[r] / den } else { 0.0 }
+            nb[r] = saved + right[r + 1] * temp
+            saved = left[j - r] * temp
+        }
+        nb[j] = saved
+    }
+    nb
+}
+
+/// Brings `t` into `a..b`: it wraps when the curve is closed, else it stops at the ends.
+priv fn brl_fold(t: f64, a: f64, b: f64, closed: bool) -> f64 {
+    if !(t == t) { return a }
+    if closed {
+        if t >= a && t <= b { return t }
+        return a + std.f64.rem_euclid(t - a, b - a)
+    }
+    clampf(t, a, b)
+}
+
+pub fn brl_curve_lo(c: BrlCurve) -> f64 {
+    if c.kind == BRL_BSPLINE { c.knots[c.degree] } else { 0.0 }
+}
+
+pub fn brl_curve_hi(c: BrlCurve) -> f64 {
+    if c.kind == BRL_BSPLINE { return c.knots[c.cps.len()] }
+    if c.kind == BRL_ELLIPSE { return TAU }
+    if c.kind == BRL_POLYLINE { return if c.cps.len() > 1 { (c.cps.len() - 1).to_f64() } else { 1.0 } }
+    1.0
+}
+
+/// The length of the parameter range after which the curve repeats, or 0.
+pub fn brl_curve_period(c: BrlCurve) -> f64 {
+    if c.kind == BRL_ELLIPSE { return TAU }
+    if c.kind == BRL_BSPLINE && c.closed { return brl_curve_hi(c) - brl_curve_lo(c) }
+    0.0
+}
+
+pub fn brl_curve_at(c: BrlCurve, t: f64) -> V3 {
+    if c.kind == BRL_LINE { return c.o.madd(c.x, t) }
+    if c.kind == BRL_ELLIPSE { return c.o.madd(c.x, t.cos()).madd(c.y, t.sin()) }
+    if c.kind == BRL_POLYLINE {
+        let n = c.cps.len()
+        if n == 0 { return c.o }
+        if n == 1 { return c.cps[0] }
+        let top = (n - 1).to_f64()
+        let tt: f64 = if !(t == t) { 0.0 } else { clampf(t, 0.0, top) }
+        let i = tt.floor().to_u64()
+        if i >= n - 1 { return c.cps[n - 1] }
+        return c.cps[i].lerp(c.cps[i + 1], tt - i.to_f64())
+    }
+    let n = c.cps.len()
+    let deg = c.degree
+    let tt = brl_fold(t, c.knots[deg], c.knots[n], c.closed)
+    let k = brl_span(c.knots, deg, n, tt)
+    let nb = brl_basis(c.knots, deg, k, tt)
+    let acc = zero3()
+    let wsum: f64 = 0.0
+    let rational = c.w.len() == n
+    for i in 0..(deg + 1) {
+        let idx = k - deg + i
+        let wi = if rational { c.w[idx] * nb[i] } else { nb[i] }
+        acc = acc.madd(c.cps[idx], wi)
+        wsum += wi
+    }
+    if rational && wsum.abs() > 0.000000000000001 { acc.scale(1.0 / wsum) } else { acc }
+}
+
+/// The measure the searches make small. `mode` 0: distance in space. 1: distance after the
+/// direction `az` is removed (surface of extrusion). 2: distance in (height, radius) about the axis
+/// through `ao` along `az` (surface of revolution).
+priv fn brl_gap(q: V3, p: V3, mode: u8, ao: V3, az: V3) -> f64 {
+    if mode == 1u8 {
+        let d = p.sub(q)
+        return d.sub(az.scale(d.dot(az))).len2()
+    }
+    if mode == 2u8 {
+        let a = p.sub(ao)
+        let b = q.sub(ao)
+        let ha = a.dot(az)
+        let hb = b.dot(az)
+        let ra = a.sub(az.scale(ha)).len()
+        let rb = b.sub(az.scale(hb)).len()
+        return (ha - hb) * (ha - hb) + (ra - rb) * (ra - rb)
+    }
+    p.sub(q).len2()
+}
+
+priv fn brl_line_nearest(c: BrlCurve, lo: f64, hi: f64, p: V3, mode: u8, ao: V3, az: V3) -> f64 {
+    let d = c.x
+    let e = p.sub(c.o)
+    if mode == 0u8 {
+        let l = d.len2()
+        return if l > 0.0 { e.dot(d) / l } else { 0.0 }
+    }
+    if mode == 1u8 {
+        let d1 = d.sub(az.scale(d.dot(az)))
+        let e1 = e.sub(az.scale(e.dot(az)))
+        let l = d1.len2()
+        return if l > 0.0 { e1.dot(d1) / l } else { 0.0 }
+    }
+    // About an axis: the height fixes the parameter, unless the line is square to the axis.
+    let dz = d.dot(az)
+    let b = c.o.sub(ao)
+    let hp = p.sub(ao).dot(az)
+    if dz.abs() > d.len() * 0.000000001 { return (hp - b.dot(az)) / dz }
+    let pr = p.sub(ao)
+    let rp = pr.sub(az.scale(pr.dot(az))).len()
+    let bp = b.sub(az.scale(b.dot(az)))
+    let dp = d.sub(az.scale(dz))
+    // |bp + t dp| = rp
+    let qa = dp.len2()
+    if !(qa > 0.0) { return 0.0 }
+    let qb = 2.0 * bp.dot(dp)
+    let qc = bp.len2() - rp * rp
+    let disc = qb * qb - 4.0 * qa * qc
+    let root: f64 = if disc > 0.0 { disc.sqrt() } else { 0.0 }
+    let t1 = (0.0 - qb + root) / (2.0 * qa)
+    let t2 = (0.0 - qb - root) / (2.0 * qa)
+    let in1 = t1 >= lo - 0.000001 && t1 <= hi + 0.000001
+    let in2 = t2 >= lo - 0.000001 && t2 <= hi + 0.000001
+    if in2 && !in1 { t2 } else { t1 }
+}
+
+/// The parameter in `lo..hi` whose point is nearest to `p` (see `brl_gap` for `mode`). A closed
+/// curve may answer a little outside the range.
+pub fn brl_curve_nearest(c: BrlCurve, lo: f64, hi: f64, p: V3, mode: u8, ao: V3, az: V3) -> f64 {
+    if c.kind == BRL_LINE { return brl_line_nearest(c, lo, hi, p, mode, ao, az) }
+    if !(hi > lo) { return lo }
+    let n: u64 = 64
+    if c.kind == BRL_BSPLINE {
+        let spans = c.cps.len() - c.degree
+        n = spans * (c.degree + 1) * 2
+    }
+    if c.kind == BRL_POLYLINE { n = c.cps.len() * 4 }
+    if n < 16 { n = 16 }
+    if n > 2000 { n = 2000 }
+    let step = (hi - lo) / n.to_f64()
+    let best: f64 = lo
+    let best_g: f64 = 1.0e300
+    for i in 0..(n + 1) {
+        let t = lo + step * i.to_f64()
+        let g = brl_gap(brl_curve_at(c, t), p, mode, ao, az)
+        if g < best_g {
+            best_g = g
+            best = t
+        }
+    }
+    let wraps = brl_curve_period(c) > 0.0
+    let a = best - step
+    let b = best + step
+    if !wraps {
+        a = maxf(a, lo)
+        b = minf(b, hi)
+    }
+    let gold: f64 = 0.6180339887498949
+    let x1 = b - gold * (b - a)
+    let x2 = a + gold * (b - a)
+    let f1 = brl_gap(brl_curve_at(c, x1), p, mode, ao, az)
+    let f2 = brl_gap(brl_curve_at(c, x2), p, mode, ao, az)
+    for it in 0..56u64 {
+        if f1 < f2 {
+            b = x2
+            x2 = x1
+            f2 = f1
+            x1 = b - gold * (b - a)
+            f1 = brl_gap(brl_curve_at(c, x1), p, mode, ao, az)
+        } else {
+            a = x1
+            x1 = x2
+            f1 = f2
+            x2 = a + gold * (b - a)
+            f2 = brl_gap(brl_curve_at(c, x2), p, mode, ao, az)
+        }
+    }
+    (a + b) * 0.5
+}
+
+/// The parameter of a point that lies on the curve (within the file's tolerance).
+pub fn brl_curve_param(c: BrlCurve, p: V3) -> f64 {
+    if c.kind == BRL_ELLIPSE {
+        let d = p.sub(c.o)
+        let lx = c.x.len2()
+        let ly = c.y.len2()
+        if lx > 0.0 && ly > 0.0 {
+            let t = std.f64.atan2(d.dot(c.y) / ly, d.dot(c.x) / lx)
+            return if t < 0.0 { t + TAU } else { t }
+        }
+        return 0.0
+    }
+    brl_curve_nearest(c, brl_curve_lo(c), brl_curve_hi(c), p, 0u8, zero3(), V3.axis(2))
+}
+
+/// The curve moved by `m`.
+pub fn brl_curve_xf(c: BrlCurve, m: M4) -> BrlCurve {
+    let cps: Vec<V3> = Vec.with_capacity<V3>(c.cps.len())
+    for p in c.cps { cps.push(m.point(p)) }
+    BrlCurve { kind: c.kind, o: m.point(c.o), x: m.dir(c.x), y: m.dir(c.y), degree: c.degree, knots: c.knots.clone(), cps: move cps, w: c.w.clone(), closed: c.closed }
+}
+
+/// A surface with its own (u, v).
+/// PLANE: `o + u x + v y`. CYL: `o + r (cos u x + sin u y) + v z`. CONE: as the cylinder with the
+/// radius `r + v * r2` (`r2` is the tangent of the half angle). SPHERE: `u` is the longitude and
+/// `v` the latitude. TORUS: `r` is the large and `r2` the small radius, `u` goes around the axis.
+/// BSURF: `nu` x `nv` control points, `cps[i * nv + j]`. EXTRUDE: `curve(u) + v z`.
+/// REVOLVE: `curve(v)` turned by `u` about the axis through `o` along `z`.
+pub struct BrlSurf {
+    pub kind: u8
+    pub o: V3
+    pub x: V3
+    pub y: V3
+    pub z: V3
+    pub r: f64
+    pub r2: f64
+    pub udeg: u64
+    pub vdeg: u64
+    pub nu: u64
+    pub nv: u64
+    pub uknots: Vec<f64>
+    pub vknots: Vec<f64>
+    pub cps: Vec<V3>
+    pub w: Vec<f64>
+    pub uclosed: bool
+    pub vclosed: bool
+    /// The curve of an EXTRUDE or REVOLVE surface (index in the model) and the part of it in use.
+    pub curve: u64
+    pub t0: f64
+    pub t1: f64
+}
+
+priv fn brl_surf_blank(kind: u8) -> BrlSurf {
+    BrlSurf {
+        kind, o: zero3(), x: V3.axis(0), y: V3.axis(1), z: V3.axis(2), r: 0.0, r2: 0.0,
+        udeg: 1, vdeg: 1, nu: 0, nv: 0, uknots: [], vknots: [], cps: [], w: [],
+        uclosed: false, vclosed: false, curve: NONE, t0: 0.0, t1: 1.0,
+    }
+}
+
+/// A plane, cylinder, cone, sphere or torus on the frame `o`, `x`, `y`, `z`. The axes are made
+/// square to each other; a left-handed frame stays left-handed.
+pub fn brl_surf_frame(kind: u8, o: V3, x: V3, y: V3, z: V3, r: f64, r2: f64) -> BrlSurf {
+    let zn = z.norm()
+    if zn.len2() < 0.5 { zn = V3.axis(2) }
+    let xn = x.sub(zn.scale(x.dot(zn))).norm()
+    if xn.len2() < 0.5 { xn = zn.any_perp() }
+    let yn = y.sub(zn.scale(y.dot(zn))).sub(xn.scale(y.dot(xn))).norm()
+    if yn.len2() < 0.5 { yn = zn.cross(xn) }
+    BrlSurf { o, x: xn, y: yn, z: zn, r, r2, ..brl_surf_blank(kind) }
+}
+
+/// A B-spline surface with flat knot vectors. `cps[i * nv + j]`, `i` along u.
+pub fn brl_bsurf(udeg: u64, vdeg: u64, nu: u64, nv: u64, move uknots: Vec<f64>, move vknots: Vec<f64>, move cps: Vec<V3>, move w: Vec<f64>) -> BrlSurf fails { IoError } {
+    if nu > BRL_MAX_POLES || nv > BRL_MAX_POLES || nu * nv > BRL_MAX_POLES { fail IoError { msg: "a B-spline surface has too many points" } }
+    if cps.len() != nu * nv { fail IoError { msg: "a B-spline surface has a wrong point count" } }
+    if !brl_knots_ok(uknots, udeg, nu) || !brl_knots_ok(vknots, vdeg, nv) { fail IoError { msg: "a B-spline surface has a wrong knot list" } }
+    if !brl_weights_ok(w, cps.len()) { fail IoError { msg: "a B-spline surface has wrong weights" } }
+    for p in cps { if !brl_fin3(p) { fail IoError { msg: "a B-spline surface has a point that is not finite or is out of range" } } }
+    let size = brl_cloud_size(cps)
+    let s = BrlSurf { udeg, vdeg, nu, nv, uknots: move uknots, vknots: move vknots, cps: move cps, w: move w, ..brl_surf_blank(BRL_BSURF) }
+    let none: Vec<BrlCurve> = []
+    let ua = s.uknots[udeg]
+    let ub = s.uknots[nu]
+    let va = s.vknots[vdeg]
+    let vb = s.vknots[nv]
+    let ugap: f64 = 0.0
+    let vgap: f64 = 0.0
+    for i in 0..5u64 {
+        let f = i.to_f64() / 4.0
+        let v = va + (vb - va) * f
+        let u = ua + (ub - ua) * f
+        ugap = maxf(ugap, brl_surf_at(s, none, ua, v).dist(brl_surf_at(s, none, ub, v)))
+        vgap = maxf(vgap, brl_surf_at(s, none, u, va).dist(brl_surf_at(s, none, u, vb)))
+    }
+    if size > 0.0 {
+        s.uclosed = ugap <= size * 0.00000001
+        s.vclosed = vgap <= size * 0.00000001
+    }
+    s
+}
+
+/// The part `t0..t1` of curve `curve`, swept along `dir`.
+pub fn brl_extrude(curve: u64, t0: f64, t1: f64, dir: V3) -> BrlSurf {
+    let z = dir.norm()
+    if z.len2() < 0.5 { z = V3.axis(2) }
+    let x = z.any_perp()
+    BrlSurf { x, y: z.cross(x), z, curve, t0, t1, ..brl_surf_blank(BRL_EXTRUDE) }
+}
+
+/// The part `t0..t1` of curve `curve`, turned about the axis through `o` along `axis`.
+pub fn brl_revolve(curve: u64, t0: f64, t1: f64, o: V3, axis: V3) -> BrlSurf {
+    let z = axis.norm()
+    if z.len2() < 0.5 { z = V3.axis(2) }
+    let x = z.any_perp()
+    BrlSurf { o, x, y: z.cross(x), z, curve, t0, t1, ..brl_surf_blank(BRL_REVOLVE) }
+}
+
+/// `p` turned by `ang` about the axis of `s`.
+priv fn brl_turn(s: BrlSurf, p: V3, ang: f64) -> V3 {
+    let d = p.sub(s.o)
+    let h = d.dot(s.z)
+    let px = d.dot(s.x)
+    let py = d.dot(s.y)
+    let c = ang.cos()
+    let sn = ang.sin()
+    s.o.madd(s.z, h).madd(s.x, px * c - py * sn).madd(s.y, px * sn + py * c)
+}
+
+pub fn brl_surf_at(s: BrlSurf, curves: [BrlCurve], u: f64, v: f64) -> V3 {
+    if s.kind == BRL_PLANE { return s.o.madd(s.x, u).madd(s.y, v) }
+    if s.kind == BRL_CYL { return s.o.madd(s.x, s.r * u.cos()).madd(s.y, s.r * u.sin()).madd(s.z, v) }
+    if s.kind == BRL_CONE {
+        let rad = s.r + v * s.r2
+        return s.o.madd(s.x, rad * u.cos()).madd(s.y, rad * u.sin()).madd(s.z, v)
+    }
+    if s.kind == BRL_SPHERE {
+        let rad = s.r * v.cos()
+        return s.o.madd(s.x, rad * u.cos()).madd(s.y, rad * u.sin()).madd(s.z, s.r * v.sin())
+    }
+    if s.kind == BRL_TORUS {
+        let rad = s.r + s.r2 * v.cos()
+        return s.o.madd(s.x, rad * u.cos()).madd(s.y, rad * u.sin()).madd(s.z, s.r2 * v.sin())
+    }
+    if s.kind == BRL_EXTRUDE {
+        if s.curve >= curves.len() { return s.o }
+        return brl_curve_at(curves[s.curve], u).madd(s.z, v)
+    }
+    if s.kind == BRL_REVOLVE {
+        if s.curve >= curves.len() { return s.o }
+        return brl_turn(s, brl_curve_at(curves[s.curve], v), u)
+    }
+    if s.kind != BRL_BSURF || s.cps.len() == 0 { return s.o }
+    let uu = brl_fold(u, s.uknots[s.udeg], s.uknots[s.nu], s.uclosed)
+    let vv = brl_fold(v, s.vknots[s.vdeg], s.vknots[s.nv], s.vclosed)
+    let ku = brl_span(s.uknots, s.udeg, s.nu, uu)
+    let kv = brl_span(s.vknots, s.vdeg, s.nv, vv)
+    let bu = brl_basis(s.uknots, s.udeg, ku, uu)
+    let bv = brl_basis(s.vknots, s.vdeg, kv, vv)
+    let rational = s.w.len() == s.cps.len()
+    let acc = zero3()
+    let wsum: f64 = 0.0
+    for i in 0..(s.udeg + 1) {
+        let row = (ku - s.udeg + i) * s.nv
+        for j in 0..(s.vdeg + 1) {
+            let idx = row + kv - s.vdeg + j
+            let wi = if rational { bu[i] * bv[j] * s.w[idx] } else { bu[i] * bv[j] }
+            acc = acc.madd(s.cps[idx], wi)
+            wsum += wi
+        }
+    }
+    if rational && wsum.abs() > 0.000000000000001 { acc.scale(1.0 / wsum) } else { acc }
+}
+
+/// The period of the curve of an EXTRUDE or REVOLVE surface when the whole curve is in use.
+priv fn brl_surf_curve_period(s: BrlSurf, curves: [BrlCurve]) -> f64 {
+    if s.curve >= curves.len() { return 0.0 }
+    let p = brl_curve_period(curves[s.curve])
+    if p > 0.0 && (s.t1 - s.t0).abs() >= p * 0.999999 { p } else { 0.0 }
+}
+
+/// After this much u the surface repeats, or 0.
+pub fn brl_surf_pu(s: BrlSurf, curves: [BrlCurve]) -> f64 {
+    if s.kind == BRL_CYL || s.kind == BRL_CONE || s.kind == BRL_SPHERE || s.kind == BRL_TORUS || s.kind == BRL_REVOLVE { return TAU }
+    if s.kind == BRL_BSURF && s.uclosed { return s.uknots[s.nu] - s.uknots[s.udeg] }
+    if s.kind == BRL_EXTRUDE { return brl_surf_curve_period(s, curves) }
+    0.0
+}
+
+/// After this much v the surface repeats, or 0.
+pub fn brl_surf_pv(s: BrlSurf, curves: [BrlCurve]) -> f64 {
+    if s.kind == BRL_TORUS { return TAU }
+    if s.kind == BRL_BSURF && s.vclosed { return s.vknots[s.nv] - s.vknots[s.vdeg] }
+    if s.kind == BRL_REVOLVE { return brl_surf_curve_period(s, curves) }
+    0.0
+}
+
+/// Change of a B-spline surface per unit of u (`along_u`) or v, by differences.
+priv fn brl_bsurf_d(s: BrlSurf, u: f64, v: f64, along_u: bool) -> V3 {
+    let none: Vec<BrlCurve> = []
+    if along_u {
+        let a = s.uknots[s.udeg]
+        let b = s.uknots[s.nu]
+        let h = (b - a) * 0.000001
+        let lo = if s.uclosed { u - h } else { maxf(a, u - h) }
+        let hi = if s.uclosed { u + h } else { minf(b, u + h) }
+        if !(hi > lo) { return zero3() }
+        return brl_surf_at(s, none, hi, v).sub(brl_surf_at(s, none, lo, v)).scale(1.0 / (hi - lo))
+    }
+    let a = s.vknots[s.vdeg]
+    let b = s.vknots[s.nv]
+    let h = (b - a) * 0.000001
+    let lo = if s.vclosed { v - h } else { maxf(a, v - h) }
+    let hi = if s.vclosed { v + h } else { minf(b, v + h) }
+    if !(hi > lo) { return zero3() }
+    brl_surf_at(s, none, u, hi).sub(brl_surf_at(s, none, u, lo)).scale(1.0 / (hi - lo))
+}
+
+/// Newton steps from `seed` toward the (u, v) of `p` on a B-spline surface.
+pub fn brl_bsurf_newton(s: BrlSurf, p: V3, seed: V2) -> V2 {
+    let none: Vec<BrlCurve> = []
+    let ua = s.uknots[s.udeg]
+    let ub = s.uknots[s.nu]
+    let va = s.vknots[s.vdeg]
+    let vb = s.vknots[s.nv]
+    let u: f64 = if seed.x == seed.x { seed.x } else { ua }
+    let v: f64 = if seed.y == seed.y { seed.y } else { va }
+    for it in 0..40u64 {
+        let q = brl_surf_at(s, none, u, v)
+        let r = q.sub(p)
+        let su = brl_bsurf_d(s, u, v, true)
+        let sv = brl_bsurf_d(s, u, v, false)
+        let a = su.dot(su)
+        let b = su.dot(sv)
+        let c = sv.dot(sv)
+        let e = 0.0 - r.dot(su)
+        let f = 0.0 - r.dot(sv)
+        let det = a * c - b * b
+        let du: f64 = 0.0
+        let dv: f64 = 0.0
+        if det > a * c * 0.000000000001 && det > 0.0 {
+            du = (e * c - b * f) / det
+            dv = (a * f - b * e) / det
+        } else if a >= c && a > 0.0 {
+            du = e / a
+        } else if c > 0.0 {
+            dv = f / c
+        }
+        // No step longer than a quarter of the range: a far seed must not jump out.
+        du = clampf(du, 0.0 - (ub - ua) * 0.25, (ub - ua) * 0.25)
+        dv = clampf(dv, 0.0 - (vb - va) * 0.25, (vb - va) * 0.25)
+        u = u + du
+        v = v + dv
+        if !s.uclosed { u = clampf(u, ua, ub) }
+        if !s.vclosed { v = clampf(v, va, vb) }
+        if du.abs() <= (ub - ua) * 0.0000000000001 && dv.abs() <= (vb - va) * 0.0000000000001 { break }
+    }
+    V2 { x: u, y: v }
+}
+
+/// The (u, v) of a point that lies on the surface. A periodic value comes back in its base range;
+/// the caller unwraps it. `seed` is used by B-spline surfaces only.
+pub fn brl_surf_uv(s: BrlSurf, curves: [BrlCurve], p: V3, seed: V2) -> V2 {
+    let d = p.sub(s.o)
+    if s.kind == BRL_PLANE { return V2 { x: d.dot(s.x), y: d.dot(s.y) } }
+    let dx = d.dot(s.x)
+    let dy = d.dot(s.y)
+    let dz = d.dot(s.z)
+    if s.kind == BRL_CYL || s.kind == BRL_CONE { return V2 { x: std.f64.atan2(dy, dx), y: dz } }
+    if s.kind == BRL_SPHERE {
+        let rho = (dx * dx + dy * dy).sqrt()
+        return V2 { x: std.f64.atan2(dy, dx), y: std.f64.atan2(dz, rho) }
+    }
+    if s.kind == BRL_TORUS {
+        let rho = (dx * dx + dy * dy).sqrt() - s.r
+        return V2 { x: std.f64.atan2(dy, dx), y: std.f64.atan2(dz, rho) }
+    }
+    if s.kind == BRL_EXTRUDE {
+        if s.curve >= curves.len() { return V2 { x: 0.0, y: 0.0 } }
+        let u = brl_curve_nearest(curves[s.curve], minf(s.t0, s.t1), maxf(s.t0, s.t1), p, 1u8, s.o, s.z)
+        return V2 { x: u, y: p.sub(brl_curve_at(curves[s.curve], u)).dot(s.z) }
+    }
+    if s.kind == BRL_REVOLVE {
+        if s.curve >= curves.len() { return V2 { x: 0.0, y: 0.0 } }
+        let v = brl_curve_nearest(curves[s.curve], minf(s.t0, s.t1), maxf(s.t0, s.t1), p, 2u8, s.o, s.z)
+        let q = brl_curve_at(curves[s.curve], v).sub(s.o)
+        let qx = q.dot(s.x)
+        let qy = q.dot(s.y)
+        if dx * dx + dy * dy < 0.000000000001 || qx * qx + qy * qy < 0.000000000001 { return V2 { x: 0.0, y: v } }
+        return V2 { x: std.f64.atan2(dy, dx) - std.f64.atan2(qy, qx), y: v }
+    }
+    if s.kind == BRL_BSURF && s.cps.len() > 0 { return brl_bsurf_newton(s, p, seed) }
+    V2 { x: 0.0, y: 0.0 }
+}
+
+/// Which of (u, v) has no meaning at the point `p` = surface(uv): 1 for u (a pole of a sphere,
+/// the tip of a cone, a point on the axis of a turned curve), 2 for v, 0 for neither.
+pub fn brl_surf_pole(s: BrlSurf, p: V3, uv: V2) -> u8 {
+    if s.kind == BRL_SPHERE || s.kind == BRL_CONE || s.kind == BRL_REVOLVE {
+        let d = p.sub(s.o)
+        let rho = d.sub(s.z.scale(d.dot(s.z))).len()
+        return if rho <= 0.000001 { 1u8 } else { 0u8 }
+    }
+    if s.kind == BRL_BSURF && s.cps.len() > 0 {
+        let su = brl_bsurf_d(s, uv.x, uv.y, true).len() * (s.uknots[s.nu] - s.uknots[s.udeg])
+        if su <= 0.000001 { return 1u8 }
+        let sv = brl_bsurf_d(s, uv.x, uv.y, false).len() * (s.vknots[s.nv] - s.vknots[s.vdeg])
+        if sv <= 0.000001 { return 2u8 }
+    }
+    0u8
+}
+
+/// The surface moved by `m` (a rigid move, a mirror or an even scale). `curve` stays as it is.
+pub fn brl_surf_xf(s: BrlSurf, m: M4) -> BrlSurf {
+    let k = std.f64.cbrt(m.det().abs())
+    let cps: Vec<V3> = Vec.with_capacity<V3>(s.cps.len())
+    for p in s.cps { cps.push(m.point(p)) }
+    let out = BrlSurf {
+        kind: s.kind, o: m.point(s.o), x: m.dir(s.x).norm(), y: m.dir(s.y).norm(), z: m.dir(s.z).norm(),
+        r: s.r * k, r2: if s.kind == BRL_CONE { s.r2 } else { s.r2 * k },
+        udeg: s.udeg, vdeg: s.vdeg, nu: s.nu, nv: s.nv, uknots: s.uknots.clone(), vknots: s.vknots.clone(),
+        cps: move cps, w: s.w.clone(), uclosed: s.uclosed, vclosed: s.vclosed, curve: s.curve, t0: s.t0, t1: s.t1,
+    }
+    out
+}
+
+/// An edge: the part `t0..t1` of curve `curve` from point `a` to point `b`. `curve` is `NONE`
+/// for a straight edge.
+@derive(Copy)
+pub struct BrlEdge { pub curve: u64, pub t0: f64, pub t1: f64, pub a: u64, pub b: u64 }
+
+/// One edge of a loop. `rev`: the loop runs from `b` to `a`.
+@derive(Copy)
+pub struct BrlUse { pub edge: u64, pub rev: bool }
+
+/// A face. `sense` 1: the face is on the left of its loops when seen against the surface normal
+/// (`du x dv`), so the outer loop is counter-clockwise in (u, v). 2: on the right. 0: not known.
+pub struct BrlFace { pub surf: u64, pub sense: u8, pub loops: Vec<Vec<BrlUse>> }
+
+/// A body: its shells, each a list of face indices. The largest shell is the outside, any other
+/// shell is a cavity.
+pub struct BrlBody { pub shells: Vec<Vec<u64>> }
+
+pub struct BrlModel {
+    pub points: Vec<V3>
+    pub curves: Vec<BrlCurve>
+    pub surfs: Vec<BrlSurf>
+    pub edges: Vec<BrlEdge>
+    pub faces: Vec<BrlFace>
+    pub bodies: Vec<BrlBody>
+    /// What the reader left out, one sentence each.
+    pub skipped: Vec<str>
+}
+
+pub fn brl_model_new() -> BrlModel {
+    BrlModel { points: [], curves: [], surfs: [], edges: [], faces: [], bodies: [], skipped: [] }
+}
+
+/// Notes one thing that was left out. The list stays short.
+pub fn brl_skip(mut m: BrlModel, what: str) {
+    if m.skipped.len() < 200 { m.skipped.push(what.clone()) }
+}
+
+priv fn brl_curve_ok(c: BrlCurve) -> bool {
+    if !brl_fin3(c.o) || !brl_fin3(c.x) || !brl_fin3(c.y) { return false }
+    if c.kind == BRL_LINE || c.kind == BRL_ELLIPSE { return true }
+    for p in c.cps { if !brl_fin3(p) { return false } }
+    if c.kind == BRL_POLYLINE { return c.cps.len() <= BRL_MAX_POLES }
+    if c.kind != BRL_BSPLINE { return false }
+    brl_knots_ok(c.knots, c.degree, c.cps.len()) && brl_weights_ok(c.w, c.cps.len())
+}
+
+priv fn brl_surf_ok(s: BrlSurf, ncurves: u64) -> bool {
+    if !brl_fin3(s.o) || !brl_fin3(s.x) || !brl_fin3(s.y) || !brl_fin3(s.z) { return false }
+    if !brl_fin(s.r) || !brl_fin(s.r2) || !brl_fin(s.t0) || !brl_fin(s.t1) { return false }
+    if s.kind == BRL_PLANE { return true }
+    if s.kind == BRL_CYL || s.kind == BRL_SPHERE { return s.r > 0.0 }
+    if s.kind == BRL_CONE { return s.r >= 0.0 }
+    if s.kind == BRL_TORUS { return s.r > 0.0 && s.r2 > 0.0 }
+    if s.kind == BRL_EXTRUDE || s.kind == BRL_REVOLVE { return s.curve < ncurves }
+    if s.kind != BRL_BSURF { return false }
+    if s.nu > BRL_MAX_POLES || s.nv > BRL_MAX_POLES || s.cps.len() != s.nu * s.nv { return false }
+    for p in s.cps { if !brl_fin3(p) { return false } }
+    brl_knots_ok(s.uknots, s.udeg, s.nu) && brl_knots_ok(s.vknots, s.vdeg, s.nv) && brl_weights_ok(s.w, s.cps.len())
+}
+
+/// Fails unless every index of the model is in range and every number is finite and inside 1 km.
+/// After this check the tessellator cannot trap on the model.
+pub fn brl_model_check(m: BrlModel) fails { IoError } {
+    for p in m.points { if !brl_fin3(p) { fail IoError { msg: "the model has a point that is not finite or is farther than 1 km" } } }
+    for i in 0..m.curves.len() { if !brl_curve_ok(m.curves[i]) { fail IoError { msg: "the model has a curve with wrong data" } } }
+    for i in 0..m.surfs.len() { if !brl_surf_ok(m.surfs[i], m.curves.len()) { fail IoError { msg: "the model has a surface with wrong data" } } }
+    for e in m.edges {
+        let ok = (e.curve == NONE || e.curve < m.curves.len()) && e.a < m.points.len() && e.b < m.points.len() && brl_fin(e.t0) && brl_fin(e.t1)
+        if !ok { fail IoError { msg: "the model has an edge with wrong data" } }
+    }
+    for i in 0..m.faces.len() {
+        if m.faces[i].surf >= m.surfs.len() { fail IoError { msg: "the model has a face without a surface" } }
+        for j in 0..m.faces[i].loops.len() {
+            for k in 0..m.faces[i].loops[j].len() {
+                if m.faces[i].loops[j][k].edge >= m.edges.len() { fail IoError { msg: "the model has a loop without an edge" } }
+            }
+        }
+    }
+    for i in 0..m.bodies.len() {
+        for j in 0..m.bodies[i].shells.len() {
+            for k in 0..m.bodies[i].shells[j].len() {
+                if m.bodies[i].shells[j][k] >= m.faces.len() { fail IoError { msg: "the model has a shell without a face" } }
+            }
+        }
+    }
+}
+
+/// Multiplies every length of the model by `k` (a file in inches or metres).
+pub fn brl_model_scale(mut m: BrlModel, k: f64) {
+    let sc = M4.scale(v3(k, k, k))
+    for i in 0..m.points.len() { m.points[i] = m.points[i].scale(k) }
+    for i in 0..m.curves.len() {
+        let c = brl_curve_xf(m.curves[i], sc)
+        m.curves[i] = move c
+    }
+    for i in 0..m.surfs.len() {
+        let s = brl_surf_xf(m.surfs[i], sc)
+        m.surfs[i] = move s
+    }
+}
+
+test "a B-spline curve of degree 2 follows its points" {
+    // One Bezier arc: (0,0) (1,1) (2,0). The middle is (1, 0.5).
+    let c = brl_bspline(2, [0.0f64, 0.0, 0.0, 1.0, 1.0, 1.0], [v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 0.0), v3(2.0, 0.0, 0.0)], [])?
+    let p = brl_curve_at(c, 0.5)
+    assert absf(p.x - 1.0) < EPS && absf(p.y - 0.5) < EPS
+    assert brl_curve_at(c, 0.0).dist(v3(0.0, 0.0, 0.0)) < EPS
+    assert brl_curve_at(c, 1.0).dist(v3(2.0, 0.0, 0.0)) < EPS
+    assert !c.closed
+    let t = brl_curve_param(c, v3(1.5, 0.375, 0.0))
+    assert absf(t - 0.75) < 0.000001
+}
+
+test "a rational B-spline curve makes an exact quarter circle" {
+    let h: f64 = 0.7071067811865476
+    let c = brl_bspline(2, [0.0f64, 0.0, 0.0, 1.0, 1.0, 1.0], [v3(1.0, 0.0, 0.0), v3(1.0, 1.0, 0.0), v3(0.0, 1.0, 0.0)], [1.0f64, h, 1.0])?
+    for i in 0..9u64 {
+        let p = brl_curve_at(c, i.to_f64() / 8.0)
+        assert absf(p.len() - 1.0) < 0.000000001
+    }
+}
+
+test "a wrong knot list is refused and a parameter outside the range is safe" {
+    let bad = try brl_bspline(3, [0.0f64, 0.0, 1.0, 1.0], [v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 0.0)], [])
+    assert bad.is_err()
+    let c = brl_bspline(1, [0.0f64, 0.0, 1.0, 1.0], [v3(0.0, 0.0, 0.0), v3(2.0, 0.0, 0.0)], [])?
+    let zero: f64 = 0.0
+    assert brl_curve_at(c, 5.0).dist(v3(2.0, 0.0, 0.0)) < EPS
+    assert brl_curve_at(c, 0.0 - 5.0).dist(v3(0.0, 0.0, 0.0)) < EPS
+    assert brl_curve_at(c, zero / zero).dist(v3(0.0, 0.0, 0.0)) < EPS
+}
+
+test "surface points map back to their (u, v)" {
+    let none: Vec<BrlCurve> = []
+    let o = v3(1.0, 2.0, 3.0)
+    let kinds: Vec<u8> = [BRL_PLANE, BRL_CYL, BRL_CONE, BRL_SPHERE, BRL_TORUS]
+    for kind in kinds {
+        let s = brl_surf_frame(kind, o, v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0), v3(1.0, 0.0, 0.0), 7.0, if kind == BRL_CONE { 0.3 } else { 2.0 })
+        let p = brl_surf_at(s, none, 0.6, 0.4)
+        let uv = brl_surf_uv(s, none, p, v2(0.0, 0.0))
+        assert absf(uv.x - 0.6) < 0.000000001 && absf(uv.y - 0.4) < 0.000000001
+    }
+    let sph = brl_surf_frame(BRL_SPHERE, o, V3.axis(0), V3.axis(1), V3.axis(2), 5.0, 0.0)
+    assert brl_surf_pole(sph, v3(1.0, 2.0, 8.0), v2(0.0, PI / 2.0)) == 1u8
+    assert brl_surf_pole(sph, v3(6.0, 2.0, 3.0), v2(0.0, 0.0)) == 0u8
+}
+
+test "a B-spline surface, an extrusion and a revolution map back" {
+    // A bilinear patch lifted at one corner.
+    let s = brl_bsurf(1, 1, 2, 2, [0.0f64, 0.0, 1.0, 1.0], [0.0f64, 0.0, 1.0, 1.0], [v3(0.0, 0.0, 0.0), v3(0.0, 10.0, 0.0), v3(10.0, 0.0, 0.0), v3(10.0, 10.0, 4.0)], [])?
+    let none: Vec<BrlCurve> = []
+    let p = brl_surf_at(s, none, 0.3, 0.8)
+    assert absf(p.x - 3.0) < EPS && absf(p.y - 8.0) < EPS && absf(p.z - 0.96) < EPS
+    let uv = brl_surf_uv(s, none, p, v2(0.5, 0.5))
+    assert absf(uv.x - 0.3) < 0.0000001 && absf(uv.y - 0.8) < 0.0000001
+    assert !s.uclosed && !s.vclosed
+
+    let curves: Vec<BrlCurve> = []
+    curves.push(brl_ellipse(v3(0.0, 0.0, 0.0), v3(5.0, 0.0, 0.0), v3(0.0, 5.0, 0.0)))
+    curves.push(brl_line(v3(4.0, 0.0, 0.0), v3(2.0, 0.0, 10.0)))
+    let ex = brl_extrude(0, 0.0, TAU, v3(0.0, 0.0, 2.0))
+    let q = brl_surf_at(ex, curves, 1.2, 3.0)
+    let quv = brl_surf_uv(ex, curves, q, v2(0.0, 0.0))
+    assert absf(quv.x - 1.2) < 0.000001 && absf(quv.y - 3.0) < 0.000001
+    assert absf(brl_surf_pu(ex, curves) - TAU) < EPS
+    let rv = brl_revolve(1, 0.0, 1.0, v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0))
+    let w = brl_surf_at(rv, curves, 2.0, 0.25)
+    assert absf(w.z - 2.5) < EPS && absf((w.x * w.x + w.y * w.y).sqrt() - 4.5) < EPS
+    let wuv = brl_surf_uv(rv, curves, w, v2(0.0, 0.0))
+    assert absf(wuv.x - 2.0) < 0.000001 && absf(wuv.y - 0.25) < 0.000001
+}
+
+test "the model check finds a wrong index and a far point" {
+    let m = brl_model_new()
+    m.points.push(v3(0.0, 0.0, 0.0))
+    m.edges.push(BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a: 0, b: 7 })
+    let r = try brl_model_check(m)
+    assert r.is_err()
+    let m2 = brl_model_new()
+    m2.points.push(v3(0.0, 2000000.0, 0.0))
+    let r2 = try brl_model_check(m2)
+    assert r2.is_err()
+    let m3 = brl_model_new()
+    m3.points.push(v3(1.0, 2.0, 3.0))
+    brl_model_scale(mut m3, 25.4)
+    assert absf(m3.points[0].y - 50.8) < EPS
+    brl_model_check(m3)?
+}
