@@ -1,0 +1,378 @@
+/// The session's picture: scene, highlights, sketch, handles and print-check tints.
+namespace bw
+
+/// Screen position in pixels for the canvas at `q` pixels per point.
+priv fn ses_px(s: Session, q: f64, p: V3) -> Option<V2> { ses_screen(s.cam, s.vw * q, s.vh * q, p) }
+
+priv fn ses_stroke3(mut s: Session, a: V3, b: V3, color: u32, alpha: u8, width: f64) {
+    s.canvas.line3(s.cam, a, b, color, alpha, width, false)
+}
+
+/// Per body: which faces are hovered (1) or selected (2), and whole-body selection.
+priv fn ses_tints(s: Session) -> Vec<RsTint> {
+    let out: Vec<RsTint> = []
+    for i in 0..s.doc.bodies.len() {
+        let t = RsTint.none()
+        t.faces = Vec.filled<u8>(s.doc.bodies[i].solid.faces.len(), 0u8)
+        let id = s.doc.bodies[i].id
+        if s.hover.kind == SES_FACE && s.hover.body == id && !s.live.on {
+            if doc_find_face(s.doc.bodies[i].solid, s.hover.fr) is .Some(f) { t.faces[f] = 1 }
+        }
+        for k in 0..s.sel.len() {
+            if s.sel[k].body != id { continue }
+            if s.sel[k].kind == SES_BODY && !s.live.on { t.body = 2 }
+            if s.sel[k].kind == SES_FACE {
+                if doc_find_face(s.doc.bodies[i].solid, s.sel[k].fr) is .Some(f) { t.faces[f] = 2 }
+            }
+        }
+        out.push(move t)
+    }
+    out
+}
+
+priv fn ses_draw_curve(mut s: Session, bodies_are_base: bool, sel: SesSel, color: u32, width: f64) {
+    let pts: Vec<V3> = []
+    let closed = false
+    let found = if bodies_are_base {
+        ses_resolve_edge(s.live.base, s.live.base_meshes, sel.er)
+    } else {
+        ses_resolve_edge(s.doc.bodies, s.meshes, sel.er)
+    }
+    if found is .Some(r) {
+        if bodies_are_base {
+            pts = s.live.base_meshes[r.0].curves[r.1].pts.clone()
+            closed = s.live.base_meshes[r.0].curves[r.1].closed
+        } else {
+            pts = s.meshes[r.0].curves[r.1].pts.clone()
+            closed = s.meshes[r.0].curves[r.1].closed
+        }
+    }
+    if pts.len() < 2 { return }
+    let segs = if closed { pts.len() } else { pts.len() - 1 }
+    for k in 0..segs { ses_stroke3(mut s, pts[k], pts[(k + 1) % pts.len()], color, 255, width) }
+}
+
+/// A see-through tint over one face of a solid.
+priv fn ses_tint_face(mut s: Session, solid: Solid, face: u64, color: u32, alpha: u8) {
+    for t in 0..solid.ntri() {
+        if solid.tface[t] != face { continue }
+        s.canvas.tri3(s.cam, solid.pos[solid.tri[t * 3]], solid.pos[solid.tri[t * 3 + 1]], solid.pos[solid.tri[t * 3 + 2]], color, alpha)
+    }
+}
+
+/// The same for a face of the bodies before the live step.
+priv fn ses_tint_base_face(mut s: Session, r: FRef, color: u32, alpha: u8) {
+    if ses_resolve_face(s.live.base, r) is .Some(at) {
+        let solid = s.live.base[at.0].solid.clone()
+        ses_tint_face(mut s, solid, at.1, color, alpha)
+    }
+}
+
+/// Faces and edges the open step uses, and what the pointer is over.
+priv fn ses_draw_live_marks(mut s: Session, q: f64) {
+    if ses_step_index(s) is .Some(i) {
+        let kind = s.doc.d.features[i].kind
+        if kind == FK_FILLET || kind == FK_CHAMFER {
+            for k in 0..s.doc.d.features[i].edges.len() {
+                let r = s.doc.d.features[i].edges[k]
+                ses_draw_curve(mut s, true, SesSel { kind: SES_EDGE, body: r.body, er: r, ..ses_sel_none() }, SES_ORANGE, 2.0 * q)
+            }
+        } else if kind == FK_SHELL || kind == FK_PUSHPULL {
+            for k in 0..s.doc.d.features[i].faces.len() {
+                ses_tint_base_face(mut s, s.doc.d.features[i].faces[k], SES_ORANGE, 70)
+            }
+        }
+    }
+    if s.hover.kind == SES_EDGE { ses_draw_curve(mut s, true, s.hover, SES_BLUE, 3.0 * q) }
+    if s.hover.kind == SES_FACE { ses_tint_base_face(mut s, s.hover.fr, 0xFFFFFF, 55) }
+}
+
+priv fn ses_draw_selected_edges(mut s: Session, q: f64) {
+    if s.hover.kind == SES_FACE && ses_resolve_face(s.doc.bodies, s.hover.fr) is .Some(r) {
+        let solid = s.doc.bodies[r.0].solid.clone()
+        ses_tint_face(mut s, solid, r.1, 0xFFFFFF, 45)
+    }
+    for i in 0..s.sel.len() {
+        if s.sel[i].kind == SES_EDGE { ses_draw_curve(mut s, false, s.sel[i], SES_ORANGE, 3.0 * q) }
+    }
+    if s.hover.kind == SES_EDGE { ses_draw_curve(mut s, false, s.hover, 0xA8D4FF, 2.0 * q) }
+    // A selected body also gets an orange outline.
+    for k in 0..s.sel.len() {
+        if s.sel[k].kind != SES_BODY { continue }
+        if ses_find_body(s.doc.bodies, s.sel[k].body) is .Some(bi) {
+            if bi < s.meshes.len() && !s.doc.bodies[bi].hidden {
+                s.canvas.draw_edges(s.meshes[bi].mesh, M4.identity(), s.cam, SES_ORANGE, 1.5 * q)
+            }
+        }
+    }
+}
+
+/// Red over faces that need support.
+priv fn ses_draw_overhang(mut s: Session) {
+    let mat = ses_material_of(s.doc.d.material)
+    let limit = deg(mat.max_overhang).sin()
+    for i in 0..s.doc.bodies.len() {
+        if s.doc.bodies[i].hidden { continue }
+        let solid = s.doc.bodies[i].solid.clone()
+        let low = solid.bbox().lo.z
+        // A floating part rests on nothing, so its bottom needs support too.
+        let bed = if low > 0.01 { 0.0 } else { low }
+        for t in 0..solid.ntri() {
+            let n = solid.tri_normal(t)
+            if !(n.z < 0.0 - limit - EPS) { continue }
+            let a = solid.pos[solid.tri[t * 3]]
+            let b = solid.pos[solid.tri[t * 3 + 1]]
+            let c = solid.pos[solid.tri[t * 3 + 2]]
+            if absf(a.z - bed) <= 0.01 && absf(b.z - bed) <= 0.01 && absf(c.z - bed) <= 0.01 { continue }
+            s.canvas.tri3(s.cam, a, b, c, 0xFF3B30, 150)
+        }
+    }
+}
+
+priv fn ses_draw_bed_warning(mut s: Session, q: f64) {
+    let box = s.doc.bbox()
+    if box.is_empty() { return }
+    let p = ses_printer_of(s.doc.d.printer)
+    let hx = p.bed_x * 0.5
+    let hy = p.bed_y * 0.5
+    let out = box.hi.x > hx + EPS || box.lo.x < 0.0 - hx - EPS || box.hi.y > hy + EPS || box.lo.y < 0.0 - hy - EPS || box.hi.z > p.bed_z + EPS
+    if !out { return }
+    let a = v3(0.0 - hx, 0.0 - hy, 0.0)
+    let b = v3(hx, 0.0 - hy, 0.0)
+    let c = v3(hx, hy, 0.0)
+    let d = v3(0.0 - hx, hy, 0.0)
+    ses_stroke3(mut s, a, b, 0xFF3B30, 255, 2.0 * q)
+    ses_stroke3(mut s, b, c, 0xFF3B30, 255, 2.0 * q)
+    ses_stroke3(mut s, c, d, 0xFF3B30, 255, 2.0 * q)
+    ses_stroke3(mut s, d, a, 0xFF3B30, 255, 2.0 * q)
+}
+
+// ---------------- sketch ----------------
+
+priv fn ses_loop_world(f: Frame, pts: [V2]) -> Vec<V3> {
+    let out: Vec<V3> = []
+    for p in pts { out.push(f.at2(p)) }
+    out
+}
+
+priv fn ses_draw_outline(mut s: Session, pts: [V3], closed: bool, color: u32, width: f64) {
+    let n = pts.len()
+    if n < 2 { return }
+    let segs = if closed { n } else { n - 1 }
+    for k in 0..segs { ses_stroke3(mut s, pts[k], pts[(k + 1) % n], color, 255, width) }
+}
+
+/// Faint fill of the closed areas (outlines minus their holes).
+priv fn ses_fill_areas(mut s: Session) {
+    let profs = sk_profiles(s.sk.sk)
+    for i in 0..profs.len() {
+        let pts: Vec<V2> = []
+        let loops: Vec<Vec<u64>> = []
+        for l in 0..profs[i].loops.len() {
+            let n = profs[i].loops[l].pts.len()
+            if n < 3 { continue }
+            let base = pts.len()
+            let ccw = poly_area(profs[i].loops[l].pts) > 0.0
+            // The first loop is the outline (counter-clockwise), the rest are holes (clockwise).
+            let keep = ccw == (l == 0)
+            let idx: Vec<u64> = []
+            for k in 0..n {
+                pts.push(profs[i].loops[l].pts[k])
+                idx.push(if keep { base + k } else { base + n - 1 - k })
+            }
+            loops.push(move idx)
+        }
+        let tris = poly_triangulate(pts, loops)
+        for t in 0..tris.len() / 3 {
+            s.canvas.tri3(s.cam, s.sk.frame.at2(pts[tris[t * 3]]), s.sk.frame.at2(pts[tris[t * 3 + 1]]), s.sk.frame.at2(pts[tris[t * 3 + 2]]), SES_BLUE, 60)
+        }
+    }
+}
+
+priv fn ses_shape_size(sh: SkShape) -> str {
+    if sh.kind == SK_CIRCLE { return "⌀${ses_num(sh.r * 2.0)}" }
+    if sh.kind == SK_POLYGON { return "${sh.n} sides, ⌀${ses_num(sh.r * 2.0)}" }
+    if sh.kind == SK_SLOT { return "${ses_num(sh.a.dist(sh.b))} x ${ses_num(sh.r * 2.0)}" }
+    let (lo, hi) = sk_shape_bbox(sh)
+    "${ses_num(hi.x - lo.x)} x ${ses_num(hi.y - lo.y)}"
+}
+
+priv fn ses_draw_sketch(mut s: Session, q: f64) {
+    let f = s.sk.frame
+    let step = ses_grid_step(s) * 5.0
+    let reach: f64 = 60.0
+    // On a face the grid is only a little larger than the face.
+    if s.sk.has_face && ses_resolve_face(s.doc.bodies, s.sk.face) is .Some(r) {
+        reach = 5.0
+        for t in 0..s.doc.bodies[r.0].solid.ntri() {
+            if s.doc.bodies[r.0].solid.tface[t] != r.1 { continue }
+            for k in 0..3u64 {
+                let p = f.local2(s.doc.bodies[r.0].solid.pos[s.doc.bodies[r.0].solid.tri[t * 3 + k]])
+                reach = maxf(reach, maxf(absf(p.x), absf(p.y)))
+            }
+        }
+    }
+    let (lo, hi) = sk_bbox(s.sk.sk)
+    reach = maxf(reach, maxf(maxf(absf(lo.x), absf(hi.x)), maxf(absf(lo.y), absf(hi.y))) + 10.0)
+    reach = (reach / step).ceil() * step
+    let n = (reach / step).to_u64()
+    for i in 0..(2 * n + 1) {
+        let c = i.to_f64() * step - reach
+        s.canvas.line3(s.cam, f.at(c, 0.0 - reach, 0.0), f.at(c, reach, 0.0), 0x9DB4D4, 70, q, true)
+        s.canvas.line3(s.cam, f.at(0.0 - reach, c, 0.0), f.at(reach, c, 0.0), 0x9DB4D4, 70, q, true)
+    }
+    s.canvas.line3(s.cam, f.at(0.0 - reach, 0.0, 0.0), f.at(reach, 0.0, 0.0), SES_X, 160, q, true)
+    s.canvas.line3(s.cam, f.at(0.0, 0.0 - reach, 0.0), f.at(0.0, reach, 0.0), SES_Y, 160, q, true)
+    ses_fill_areas(mut s)
+    for i in 0..s.sk.sk.shapes.len() {
+        if !sk_valid(s.sk.sk.shapes[i]) { continue }
+        let l = sk_loop(s.sk.sk.shapes[i])
+        let picked = s.sk.tool == CMD_SK_PICK && s.sk.sk.shapes[i].id == s.sk.pick
+        ses_draw_outline(mut s, ses_loop_world(f, l.pts), true, if picked { SES_ORANGE } else { 0xFFFFFF }, if picked { 2.5 * q } else { 1.5 * q })
+    }
+    // Size labels on the shapes already drawn.
+    if s.sk.sk.shapes.len() <= 12 {
+        for i in 0..s.sk.sk.shapes.len() {
+            if !sk_valid(s.sk.sk.shapes[i]) { continue }
+            let (a, b) = sk_shape_bbox(s.sk.sk.shapes[i])
+            if ses_px(s, q, f.at2(v2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5))) is .Some(at) {
+                let text = ses_shape_size(s.sk.sk.shapes[i])
+                ses_tag(mut s.canvas, at.x, at.y, text, q)
+            }
+        }
+    }
+    let label = ""
+    if ses_preview_shape(s) is .Some(sh) {
+        let l = sk_loop(sh)
+        ses_draw_outline(mut s, ses_loop_world(f, l.pts), true, SES_ORANGE, 2.0 * q)
+        label = ses_shape_size(sh)
+    }
+    if s.sk.tool == CMD_SK_LINE && s.sk.pts.len() > 0 {
+        let path: Vec<V2> = s.sk.pts.clone()
+        if s.sk.have_cur { path.push(s.sk.cur) }
+        ses_draw_outline(mut s, ses_loop_world(f, path), false, SES_ORANGE, 2.0 * q)
+        for p in s.sk.pts {
+            if ses_px(s, q, f.at2(p)) is .Some(at) { s.canvas.disc2(at.x, at.y, 3.5 * q, SES_ORANGE, 255) }
+        }
+        if s.sk.have_cur { label = "${ses_num(s.sk.cur.dist(s.sk.pts[s.sk.pts.len() - 1]))} mm" }
+    }
+    if s.typed != "" { label = "${s.typed}_" }
+    if s.sk.have_cur && s.sk.tool != CMD_SK_PICK {
+        if ses_px(s, q, f.at2(s.sk.cur)) is .Some(at) {
+            let col: u32 = if s.sk.snap == SK_SNAP_GRID || s.sk.snap == SK_SNAP_NONE { 0xFFFFFF } else { 0x7CFFB2 }
+            s.canvas.ring2(at.x, at.y, 5.0 * q, col, 255, 1.5 * q)
+            if label != "" { ses_tag(mut s.canvas, at.x + 20.0 * q + font_width(label, ses_text_scale(q)) * 0.5, at.y - 16.0 * q, label, q) }
+        }
+    }
+}
+
+// ---------------- handles ----------------
+
+priv fn ses_draw_arrow(mut s: Session, q: f64) {
+    if ses_arrow(s) is .Some(a) {
+        let tip = ses_arrow_tip(s, a)
+        if ses_px(s, q, a.o) is .Some(p0) {
+            if ses_px(s, q, tip) is .Some(p1) {
+                s.canvas.line2(p0.x, p0.y, p1.x, p1.y, SES_ORANGE, 255, 3.0 * q)
+                let d = p1.sub(p0).norm()
+                let side = d.perp()
+                let back = p1.sub(d.scale(11.0 * q))
+                let l = back.add(side.scale(6.0 * q))
+                let r = back.sub(side.scale(6.0 * q))
+                s.canvas.line2(p1.x, p1.y, l.x, l.y, SES_ORANGE, 255, 3.0 * q)
+                s.canvas.line2(p1.x, p1.y, r.x, r.y, SES_ORANGE, 255, 3.0 * q)
+                s.canvas.disc2(p1.x, p1.y, 5.0 * q, 0xFFFFFF, 255)
+                s.canvas.disc2(p0.x, p0.y, 3.0 * q, SES_ORANGE, 255)
+                let text = if s.typed != "" { "${s.typed}_" } else { "${ses_num(a.value)} mm" }
+                ses_tag(mut s.canvas, p1.x + 16.0 * q + font_width(text, ses_text_scale(q)) * 0.5, p1.y - 14.0 * q, text, q)
+            }
+        }
+    }
+}
+
+/// Axis lines of Move/Turn/Scale and the centre cross of a hole.
+priv fn ses_draw_gizmo(mut s: Session, q: f64) {
+    if ses_step_index(s) is .Some(i) {
+        let kind = s.doc.d.features[i].kind
+        if kind == FK_MOVE && s.live.grab != 0 {
+            let box = ses_body_box(s.doc.bodies, s.doc.d.features[i].body)
+            if box.is_empty() { return }
+            let c = box.center()
+            let px = rs_view(s.cam, s.vw, s.vh).pixel_mm(s.cam.dist)
+            for k in 0..3u64 {
+                let col = if k == 0 { SES_X } else if k == 1 { SES_Y } else { SES_Z }
+                let a = V3.axis(k)
+                if s.live.axis == k {
+                    ses_stroke3(mut s, c.madd(a, 0.0 - 600.0 * px), c.madd(a, 600.0 * px), col, 255, 2.0 * q)
+                } else {
+                    ses_stroke3(mut s, c, c.madd(a, 50.0 * px), col, if s.live.axis == 3 { 255u8 } else { 90u8 }, 2.0 * q)
+                }
+            }
+            // The outline of the body's box, also shown while a slow replay is waiting.
+            ses_draw_box(mut s, box, q)
+            if ses_px(s, q, v3(c.x, c.y, box.hi.z)) is .Some(at) {
+                let text = if s.typed != "" {
+                    "${s.typed}_"
+                } else if s.live.grab == 1 {
+                    "X ${ses_num(ses_slot_value(s, i, 0))}  Y ${ses_num(ses_slot_value(s, i, 1))}  Z ${ses_num(ses_slot_value(s, i, 2))}"
+                } else if s.live.grab == 2 {
+                    let axis = if s.live.axis < 3 { s.live.axis } else { 2u64 }
+                    "${ses_num(ses_slot_value(s, i, 3 + axis))} deg"
+                } else {
+                    "${ses_num(ses_slot_value(s, i, 6))} x"
+                }
+                ses_tag(mut s.canvas, at.x, at.y - 24.0 * q, text, q)
+            }
+        }
+        if (kind == FK_HOLE || kind == FK_THREAD_HOLE) && s.doc.d.features[i].faces.len() > 0 {
+            let fr = doc_frame(s.doc.d.features[i], s.live.base)
+            if ses_px(s, q, fr.o) is .Some(at) {
+                s.canvas.line2(at.x - 8.0 * q, at.y, at.x + 8.0 * q, at.y, SES_ORANGE, 255, 2.0 * q)
+                s.canvas.line2(at.x, at.y - 8.0 * q, at.x, at.y + 8.0 * q, SES_ORANGE, 255, 2.0 * q)
+            }
+        }
+    }
+}
+
+priv fn ses_draw_box(mut s: Session, b: Aabb, q: f64) {
+    for k in 0..12u64 {
+        let axis = k / 4
+        let u = (k % 4) % 2
+        let w = (k % 4) / 2
+        let a = v3(
+            if axis == 0 { b.lo.x } else if u == 0 { b.lo.x } else { b.hi.x },
+            if axis == 1 { b.lo.y } else if axis == 0 { if u == 0 { b.lo.y } else { b.hi.y } } else if w == 0 { b.lo.y } else { b.hi.y },
+            if axis == 2 { b.lo.z } else if w == 0 { b.lo.z } else { b.hi.z },
+        )
+        let e = v3(
+            if axis == 0 { b.hi.x } else { a.x },
+            if axis == 1 { b.hi.y } else { a.y },
+            if axis == 2 { b.hi.z } else { a.z },
+        )
+        ses_stroke3(mut s, a, e, SES_ORANGE, 110, q)
+    }
+}
+
+/// Draws the whole viewport at `q` pixels per point.
+pub fn ses_draw(mut s: Session, q: f64) {
+    let w = (s.vw * q).round().to_u64()
+    let h = (s.vh * q).round().to_u64()
+    if s.canvas.w != w || s.canvas.h != h { s.canvas.resize(w, h) }
+    ses_draw_bed(mut s.canvas, s.cam, s.doc.d.printer, q)
+    let tints = ses_tints(s)
+    ses_draw_bodies(mut s.canvas, s.cam, s.doc.bodies, s.meshes, tints, s.show_edges, q)
+    if s.check_on {
+        ses_draw_overhang(mut s)
+        ses_draw_bed_warning(mut s, q)
+    }
+    if s.sketching {
+        ses_draw_sketch(mut s, q)
+    } else if s.live.on {
+        ses_draw_live_marks(mut s, q)
+        ses_draw_gizmo(mut s, q)
+        ses_draw_arrow(mut s, q)
+    } else {
+        ses_draw_selected_edges(mut s, q)
+    }
+    ses_draw_triad(mut s.canvas, s.cam, q)
+}

@@ -1,0 +1,665 @@
+/// Headless tests of the session: pictures are drawn, clicks are projected 3D points.
+namespace bw
+
+priv fn ses_t_new() -> Session {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    let _ = s.render(false)
+    s
+}
+
+priv fn ses_t_at(s: Session, p: V3) -> V2 {
+    let q = s.cam.project(p, s.vw, s.vh)
+    v2(q.x, q.y)
+}
+
+priv fn ses_t_click_mods(mut s: Session, p: V3, mods: SesMods, clicks: u64) {
+    let q = ses_t_at(s, p)
+    s.pointer_move(q.x, q.y)
+    s.pointer_down(q.x, q.y, mods, clicks)
+    s.pointer_up(q.x, q.y)
+    let _ = s.render(false)
+}
+
+priv fn ses_t_click(mut s: Session, p: V3) { ses_t_click_mods(mut s, p, SesMods.none(), 1) }
+
+priv fn ses_t_shift(mut s: Session, p: V3) { ses_t_click_mods(mut s, p, SesMods { shift: true, cmd: false, opt: false, ctrl: false }, 1) }
+
+priv fn ses_t_move(mut s: Session, p: V3) {
+    let q = ses_t_at(s, p)
+    s.pointer_move(q.x, q.y)
+}
+
+priv fn ses_t_type(mut s: Session, text: str) {
+    for i in 0..text.len() { s.type_char(text.byte(i).to_u32()) }
+}
+
+priv fn ses_t_vol(s: Session) -> f64 {
+    let v: f64 = 0.0
+    for i in 0..s.doc.bodies.len() { v += s.doc.bodies[i].solid.volume() }
+    v
+}
+
+priv fn ses_t_box() -> Session {
+    let s = ses_t_new()
+    s.command(CMD_BOX)
+    s.command(CMD_ACCEPT)
+    let _ = s.render(false)
+    s
+}
+
+priv fn ses_t_near(a: f64, b: f64, tol: f64) -> bool {
+    let ok = absf(a - b) <= tol
+    if !ok {
+        let _ = dbg(a)
+        let _ = dbg(b)
+    }
+    ok
+}
+
+test "session: box tool makes a step and Cancel removes it" {
+    let s = ses_t_new()
+    s.command(CMD_BOX)
+    assert s.tool == CMD_BOX
+    assert s.doc.d.features.len() == 1
+    assert ses_t_near(ses_t_vol(s), 24000.0, 0.001)
+    let p = s.panel()
+    assert p.title == "Box"
+    assert p.fields.len() == 3
+    s.command(CMD_CANCEL)
+    assert s.doc.d.features.len() == 0
+    assert s.doc.bodies.len() == 0
+    assert s.tool == CMD_SELECT
+    assert !s.doc.can_redo()
+    assert !s.doc.dirty
+}
+
+test "session: field edit changes the volume, a bad expression keeps the shape" {
+    let s = ses_t_new()
+    s.command(CMD_BOX)
+    let rev = s.panel_rev
+    s.set_field(0, "20 * 3")
+    assert ses_t_near(ses_t_vol(s), 36000.0, 0.001)
+    assert s.panel_rev > rev
+    s.set_field(1, "nonsense +")
+    assert ses_t_near(ses_t_vol(s), 36000.0, 0.001)
+    let p = s.panel()
+    assert p.fields[1].value == "nonsense +"
+    assert p.fields[1].error != ""
+    s.set_field(2, "-4")
+    let q = s.panel()
+    assert q.fields[2].error == "Too small"
+    s.set_field(1, "30")
+    let r = s.panel()
+    assert r.fields[1].error == ""
+}
+
+test "session: click selects a face, Shift adds, double-click takes the body" {
+    let s = ses_t_box()
+    ses_t_click(mut s, v3(0.0, 0.0, 20.0))
+    assert s.sel.len() == 1
+    assert s.sel[0].kind == SES_FACE
+    assert s.readout == "Flat face, 40 x 30 mm, 1200 mm2"
+    ses_t_shift(mut s, v3(0.0, 0.0 - 15.0, 8.0))
+    assert s.sel.len() == 2
+    assert s.readout == "Angle 90 deg"
+    ses_t_click_mods(mut s, v3(0.0, 0.0, 20.0), SesMods.none(), 2)
+    assert s.sel.len() == 1
+    assert s.sel[0].kind == SES_BODY
+    assert s.body_selected(s.doc.bodies[0].id)
+    assert s.readout.starts_with("Body Box 1: 40 x 30 x 20 mm, 24 cm3")
+    ses_t_click(mut s, v3(100.0, 90.0, 0.0))
+    assert s.sel.len() == 0
+    assert s.readout == "Everything: 40 x 30 x 20 mm"
+}
+
+test "session: an edge near the pointer wins over the face" {
+    let s = ses_t_box()
+    ses_t_click(mut s, v3(0.0, 0.0 - 14.8, 20.0))
+    assert s.sel.len() == 1
+    assert s.sel[0].kind == SES_EDGE
+    assert s.readout == "Edge, 40 mm"
+}
+
+test "session: sketch on the bed, two clicks and Finish make an Extrude" {
+    let s = ses_t_new()
+    s.command(CMD_SKETCH)
+    assert !s.sketching
+    assert s.hint == "Click a flat face or the bed to draw on it"
+    ses_t_click(mut s, v3(50.0, 40.0, 0.0))
+    assert s.sketching
+    assert s.toolbar().len() == 2
+    ses_t_click(mut s, v3(0.0 - 20.0, 0.0 - 10.0, 0.0))
+    ses_t_click(mut s, v3(20.0, 10.0, 0.0))
+    assert s.sk.sk.shapes.len() == 1
+    s.command(CMD_SK_FINISH)
+    assert !s.sketching
+    assert s.doc.d.features.len() == 1
+    assert s.doc.d.features[0].kind == FK_EXTRUDE
+    assert s.doc.error_count() == 0
+    assert ses_t_near(ses_t_vol(s), 8000.0, 0.001)
+    s.set_field(0, "5")
+    assert ses_t_near(ses_t_vol(s), 4000.0, 0.001)
+    s.command(CMD_CANCEL)
+    assert s.doc.d.features.len() == 0
+}
+
+test "session: a drag draws a shape and sketch undo stays in the sketch" {
+    let s = ses_t_new()
+    s.command(CMD_SKETCH)
+    ses_t_click(mut s, v3(50.0, 40.0, 0.0))
+    let a = ses_t_at(s, v3(0.0 - 10.0, 0.0 - 10.0, 0.0))
+    let b = ses_t_at(s, v3(10.0, 10.0, 0.0))
+    s.pointer_down(a.x, a.y, SesMods.none(), 1)
+    s.pointer_move(b.x, b.y)
+    s.pointer_up(b.x, b.y)
+    assert s.sk.sk.shapes.len() == 1
+    s.command(CMD_UNDO)
+    assert s.sk.sk.shapes.len() == 0
+    s.command(CMD_REDO)
+    assert s.sk.sk.shapes.len() == 1
+    s.command(CMD_DELETE)
+    assert s.sk.sk.shapes.len() == 0
+    assert s.sketching
+    s.command(CMD_CANCEL)
+    assert !s.sketching
+}
+
+test "session: circle with a typed size" {
+    let s = ses_t_new()
+    s.command(CMD_SKETCH)
+    ses_t_click(mut s, v3(50.0, 40.0, 0.0))
+    s.command(CMD_SK_CIRCLE)
+    ses_t_click(mut s, v3(0.0, 0.0, 0.0))
+    let yaw = s.cam.yaw
+    ses_t_type(mut s, "13")
+    assert s.typed == "13"
+    assert s.cam.yaw == yaw
+    s.command(CMD_DELETE)
+    ses_t_type(mut s, "2")
+    s.command(CMD_ACCEPT)
+    assert s.sk.sk.shapes.len() == 1
+    assert ses_t_near(s.sk.sk.shapes[0].r, 6.0, 0.0001)
+    assert s.sketching
+    s.command(CMD_SK_PICK)
+    ses_t_click(mut s, v3(6.0, 0.0, 0.0))
+    let p = s.panel()
+    assert p.fields[0].label == "Diameter"
+    s.set_field(0, "20")
+    assert ses_t_near(s.sk.sk.shapes[0].r, 10.0, 0.0001)
+}
+
+test "session: sketch on a box top adds to that body, Edit sketch reopens it" {
+    let s = ses_t_box()
+    ses_t_click(mut s, v3(0.0, 0.0, 20.0))
+    s.command(CMD_SKETCH)
+    assert s.sketching
+    ses_t_click(mut s, v3(0.0 - 5.0, 0.0 - 5.0, 20.0))
+    ses_t_click(mut s, v3(5.0, 5.0, 20.0))
+    s.command(CMD_SK_FINISH)
+    assert s.doc.bodies.len() == 1
+    assert s.doc.error_count() == 0
+    assert s.doc.d.features[1].op == FOP_ADD
+    assert ses_t_near(ses_t_vol(s), 25000.0, 0.01)
+    s.command(CMD_EDIT_SKETCH)
+    assert s.sketching
+    assert s.sk.sk.shapes.len() == 1
+    s.command(CMD_SK_FINISH)
+    assert s.live.on
+    assert s.live.step == s.doc.d.features[1].id
+    assert ses_t_near(ses_t_vol(s), 25000.0, 0.01)
+    // Turning it over cuts into the box once the result is Cut.
+    s.choose(0, FOP_CUT)
+    assert ses_t_near(ses_t_vol(s), 23000.0, 0.01)
+}
+
+test "session: the arrow drags the extrude distance" {
+    let s = ses_t_new()
+    s.command(CMD_SKETCH)
+    ses_t_click(mut s, v3(50.0, 40.0, 0.0))
+    ses_t_click(mut s, v3(0.0 - 10.0, 0.0 - 10.0, 0.0))
+    ses_t_click(mut s, v3(10.0, 10.0, 0.0))
+    s.command(CMD_EXTRUDE)
+    let _ = s.render(false)
+    let tip = ses_t_at(s, v3(0.0, 0.0, 10.0))
+    let to = ses_t_at(s, v3(0.0, 0.0, 30.0))
+    s.pointer_down(tip.x, tip.y, SesMods.none(), 1)
+    s.pointer_move(to.x, to.y)
+    s.pointer_up(to.x, to.y)
+    let h = s.doc.bodies[0].solid.bbox().hi.z
+    assert h > 27.0 && h < 33.0
+    ses_t_type(mut s, "7.5")
+    assert ses_t_near(ses_t_vol(s), 3000.0, 0.001)
+}
+
+test "session: hole tool makes a hole on the clicked face" {
+    let s = ses_t_box()
+    s.command(CMD_HOLE)
+    assert s.doc.d.features.len() == 1
+    ses_t_click(mut s, v3(8.0, 6.0, 20.0))
+    assert s.doc.d.features.len() == 2
+    assert s.doc.d.features[1].kind == FK_HOLE
+    assert s.doc.error_count() == 0
+    let fr = s.doc.d.features[1].frame
+    assert fr.z.dot(V3.axis(2)) > 0.999
+    assert fr.o.dist(v3(8.0, 6.0, 20.0)) < 0.6
+    assert s.doc.d.features[1].faces.len() == 1
+    // A second click moves it; near the middle it snaps to the middle.
+    ses_t_click(mut s, v3(0.5, 0.5, 20.0))
+    assert s.doc.d.features.len() == 2
+    assert s.doc.d.features[1].frame.o.dist(v3(0.0, 0.0, 20.0)) < 0.001
+    // Choice 9 is "M3 cap screw (counterbore)".
+    s.choose(0, 5 * 2 + 4)
+    assert s.doc.d.features[1].text == "M3 cap screw (counterbore)"
+    assert s.doc.d.features[1].x[2] == "5.9"
+    assert s.doc.error_count() == 0
+    s.command(CMD_ACCEPT)
+    assert ses_t_vol(s) < 24000.0
+}
+
+test "session: round a selected edge, click its face to take it off again" {
+    let s = ses_t_box()
+    ses_t_click(mut s, v3(0.0, 0.0 - 15.0, 20.0))
+    assert s.sel[0].kind == SES_EDGE
+    s.command(CMD_FILLET)
+    assert s.doc.d.features[1].kind == FK_FILLET
+    assert s.doc.d.features[1].edges.len() == 1
+    assert s.doc.error_count() == 0
+    assert ses_t_vol(s) < 24000.0
+    // Add the top right edge, then remove it by clicking the edge again.
+    ses_t_click(mut s, v3(20.0, 0.0, 20.0))
+    assert s.doc.d.features[1].edges.len() == 2
+    ses_t_click(mut s, v3(20.0, 0.0, 20.0))
+    assert s.doc.d.features[1].edges.len() == 1
+    assert s.doc.error_count() == 0
+}
+
+test "session: shell and push/pull take clicked faces" {
+    let s = ses_t_box()
+    s.command(CMD_SHELL)
+    assert s.doc.d.features[1].faces.len() == 0
+    ses_t_click(mut s, v3(0.0, 0.0, 20.0))
+    assert s.doc.d.features[1].faces.len() == 1
+    assert s.doc.error_count() == 0
+    assert ses_t_vol(s) < 12000.0
+    s.command(CMD_CANCEL)
+    assert ses_t_near(ses_t_vol(s), 24000.0, 0.001)
+    s.command(CMD_PUSHPULL)
+    ses_t_click(mut s, v3(0.0, 0.0, 20.0))
+    assert s.doc.d.features[1].kind == FK_PUSHPULL
+    assert ses_t_near(ses_t_vol(s), 30000.0, 0.001)
+}
+
+test "session: G follows the mouse, X locks, typed distance, undo and redo" {
+    let s = ses_t_box()
+    ses_t_click_mods(mut s, v3(0.0, 0.0, 20.0), SesMods.none(), 2)
+    ses_t_move(mut s, v3(0.0, 0.0, 10.0))
+    s.command(CMD_MOVE)
+    assert s.doc.d.features.len() == 2
+    ses_t_move(mut s, v3(30.0, 20.0, 10.0))
+    let c = s.doc.bodies[0].solid.bbox().center()
+    assert ses_t_near(c.x, 30.0, 1.0) && ses_t_near(c.y, 20.0, 1.0)
+    ses_t_click(mut s, v3(30.0, 20.0, 10.0))
+    assert !s.live.on
+    assert s.doc.d.features.len() == 2
+    // G again edits the same step.
+    s.command(CMD_MOVE)
+    assert s.doc.d.features.len() == 2
+    s.command(CMD_AXIS_X)
+    ses_t_move(mut s, v3(50.0, 40.0, 10.0))
+    let d = s.doc.bodies[0].solid.bbox().center()
+    assert d.x > c.x + 3.0 && ses_t_near(d.y, c.y, 0.001)
+    ses_t_type(mut s, "15")
+    let e = s.doc.bodies[0].solid.bbox().center()
+    assert ses_t_near(e.x, c.x + 15.0, 0.001)
+    s.command(CMD_ACCEPT)
+    s.command(CMD_UNDO)
+    let u = s.doc.bodies[0].solid.bbox().center()
+    assert ses_t_near(u.x, c.x, 0.001)
+    s.command(CMD_REDO)
+    let r = s.doc.bodies[0].solid.bbox().center()
+    assert ses_t_near(r.x, c.x + 15.0, 0.001)
+}
+
+test "session: turn and scale" {
+    let s = ses_t_box()
+    s.command(CMD_ROTATE)
+    ses_t_type(mut s, "90")
+    s.command(CMD_ACCEPT)
+    let size = s.doc.bodies[0].solid.bbox().size()
+    assert ses_t_near(size.x, 30.0, 0.001) && ses_t_near(size.y, 40.0, 0.001)
+    s.command(CMD_SCALE)
+    ses_t_type(mut s, "2")
+    s.command(CMD_ACCEPT)
+    assert ses_t_near(ses_t_vol(s), 192000.0, 0.01)
+}
+
+test "session: delete body, hide body, step list and history marker" {
+    let s = ses_t_box()
+    s.command(CMD_CYLINDER)
+    s.command(CMD_ACCEPT)
+    assert s.doc.bodies.len() == 2
+    let box = s.doc.d.features[0].id
+    s.click_step(box)
+    assert s.step_selected(box)
+    assert s.panel().title == "Box 1"
+    s.set_field(0, "80")
+    assert ses_t_near(s.doc.bodies[0].solid.bbox().size().x, 80.0, 0.001)
+    s.command(CMD_CANCEL)
+    assert ses_t_near(s.doc.bodies[0].solid.bbox().size().x, 40.0, 0.001)
+    assert s.doc.d.features.len() == 2
+    // Opening a step and closing it unchanged adds no undo point.
+    let undos = s.doc.undo_stack.len()
+    s.click_step(box)
+    s.command(CMD_CANCEL)
+    assert s.doc.undo_stack.len() == undos
+    s.set_marker(1)
+    assert s.doc.bodies.len() == 1
+    s.set_marker(2)
+    assert s.doc.bodies.len() == 2
+    s.toggle_body_hidden(box)
+    assert s.doc.bodies[0].hidden
+    assert s.export_parts().len() == 1
+    s.command(CMD_SHOW_ALL)
+    assert s.export_parts().len() == 2
+    s.click_body(box, false)
+    s.command(CMD_DELETE)
+    assert s.doc.bodies.len() == 1
+    s.delete_step(s.doc.d.features[s.doc.d.features.len() - 1].id)
+    assert s.doc.bodies.len() == 2
+    s.toggle_step(box)
+    assert s.doc.bodies.len() == 1
+    s.rename_step(box, "Lid")
+    assert s.doc.d.features[0].name == "Lid"
+}
+
+test "session: combine, mirror, patterns, split, grow and copies" {
+    let s = ses_t_box()
+    ses_t_click_mods(mut s, v3(0.0, 0.0, 20.0), SesMods.none(), 2)
+    s.command(CMD_PATTERN)
+    assert s.doc.error_count() == 0
+    assert ses_t_near(ses_t_vol(s), 72000.0, 0.01)
+    s.command(CMD_CANCEL)
+    s.command(CMD_MIRROR)
+    assert s.doc.error_count() == 0
+    s.command(CMD_CANCEL)
+    s.command(CMD_SPLIT)
+    assert s.doc.error_count() == 0
+    assert ses_t_near(ses_t_vol(s), 12000.0, 0.01)
+    s.command(CMD_CANCEL)
+    s.command(CMD_OFFSET)
+    assert s.doc.error_count() == 0
+    assert ses_t_vol(s) < 24000.0
+    s.command(CMD_CANCEL)
+    s.command(CMD_CIRCULAR)
+    assert s.panel().fields.len() == 2
+    s.command(CMD_CANCEL)
+    s.command(CMD_DUPLICATE)
+    assert s.doc.bodies.len() == 2
+    ses_t_type(mut s, "20")
+    s.command(CMD_ACCEPT)
+    s.click_body(s.doc.bodies[0].id, false)
+    s.command(CMD_COMBINE)
+    s.click_body(s.doc.bodies[1].id, false)
+    assert s.doc.error_count() == 0
+    assert s.doc.bodies.len() == 1
+    assert ses_t_near(ses_t_vol(s), 36000.0, 0.01)
+}
+
+test "session: maker parts stand beside each other, drop and lay flat" {
+    let s = ses_t_box()
+    s.command(CMD_GF_BIN)
+    s.command(CMD_ACCEPT)
+    s.command(CMD_BOLT)
+    s.command(CMD_ACCEPT)
+    assert s.doc.bodies.len() == 3
+    assert s.doc.error_count() == 0
+    for i in 1..3u64 {
+        let a = s.doc.bodies[i - 1].solid.bbox()
+        let b = s.doc.bodies[i].solid.bbox()
+        assert b.lo.x > a.hi.x + 8.0
+    }
+    let t = ses_t_new()
+    t.command(CMD_BOX)
+    t.set_field(0, "2")
+    t.set_field(1, "30")
+    t.set_field(2, "40")
+    t.command(CMD_ACCEPT)
+    t.command(CMD_ORIENT)
+    assert ses_t_near(t.doc.bodies[0].solid.bbox().size().z, 2.0, 0.00001)
+    assert ses_t_near(t.doc.bodies[0].solid.bbox().lo.z, 0.0, 0.00001)
+    t.command(CMD_ROTATE)
+    ses_t_type(mut t, "0")
+    t.command(CMD_CANCEL)
+    t.command(CMD_MOVE)
+    s.command(CMD_CANCEL)
+}
+
+test "session: orbit drag turns the view and selects nothing; wheel zooms" {
+    let s = ses_t_box()
+    let yaw = s.cam.yaw
+    let p = ses_t_at(s, v3(0.0, 0.0, 20.0))
+    s.pointer_down(p.x, p.y, SesMods.none(), 1)
+    s.pointer_move(p.x + 60.0, p.y)
+    s.pointer_up(p.x + 60.0, p.y)
+    assert s.cam.yaw != yaw
+    assert s.sel.len() == 0
+    let d = s.cam.dist
+    s.wheel(450.0, 300.0, 0.0, 1.0, false, SesMods.none())
+    assert s.cam.dist < d
+    s.wheel(450.0, 300.0, 5.0, 5.0, true, SesMods.none())
+    assert s.view_dirty
+    assert s.render(false)
+    assert !s.render(false)
+}
+
+test "session: render only when something changed" {
+    let s = ses_t_box()
+    s.set_viewport(900.0, 600.0, 2.0)
+    assert s.render(false)
+    assert s.canvas.w == 900
+    assert s.render(true)
+    assert s.canvas.w == 1800
+    assert !s.render(false)
+    s.pointer_move(5.0, 5.0)
+    s.pointer_move(6.0, 6.0)
+    assert !s.render(true)
+}
+
+test "session: print check lines, choices and named values" {
+    let s = ses_t_box()
+    assert s.check_lines().len() == 0
+    s.command(CMD_CHECK)
+    assert s.check_lines().len() >= 5
+    let p = s.panel()
+    assert p.title == "Print check"
+    assert p.choices.len() == 2
+    s.choose(1, 1)
+    assert s.doc.d.material == "PETG"
+    assert s.printers().len() > 3
+    assert s.materials().len() > 3
+    assert s.set_param("tall", "12")
+    assert !s.set_param("tall", "tall + 1")
+    assert !s.set_param("2x", "1")
+    s.click_step(s.doc.d.features[0].id)
+    s.set_field(2, "tall")
+    assert ses_t_near(ses_t_vol(s), 14400.0, 0.01)
+    s.command(CMD_ACCEPT)
+    assert s.set_param("tall", "10")
+    assert ses_t_near(ses_t_vol(s), 12000.0, 0.01)
+}
+
+test "session: the example replays without errors" {
+    let doc = ses_demo_doc()
+    for i in 0..doc.errors.len() {
+        if doc.errors[i] != "" {
+            let _ = dbg(doc.d.features[i].name.clone())
+            let _ = dbg(doc.errors[i].clone())
+        }
+    }
+    assert doc.error_count() == 0
+    assert doc.bodies.len() == 3
+    assert !doc.dirty
+    for i in 0..doc.bodies.len() { assert doc.bodies[i].solid.is_closed() }
+    let s = ses_t_new()
+    s.command(CMD_EXAMPLE)
+    assert s.doc.bodies.len() == 3
+    assert s.request == 0
+}
+
+test "session: every command runs on an empty document" {
+    let all = ses_commands()
+    assert all.len() > 60
+    let one = ses_t_new()
+    for i in 0..all.len() {
+        assert all[i].title != ""
+        let s = ses_t_new()
+        s.command(all[i].id)
+        let _ = s.render(false)
+        ses_t_click(mut s, v3(10.0, 10.0, 0.0))
+        s.type_char('1')
+        s.command(CMD_ACCEPT)
+        s.command(CMD_CANCEL)
+        one.command(all[i].id)
+        let _ = one.render(false)
+        ses_t_click(mut one, v3(0.0, 0.0, 0.0))
+    }
+}
+
+test "session: every command runs with a selected body, hotkeys are unique" {
+    let all = ses_commands()
+    for i in 0..all.len() {
+        for k in 0..i {
+            assert all[i].id != all[k].id
+            if all[i].ch != 0 { assert !(all[i].ch == all[k].ch && all[i].shift == all[k].shift && all[i].cmd == all[k].cmd) }
+        }
+        let s = ses_t_box()
+        ses_t_click_mods(mut s, v3(0.0, 0.0, 20.0), SesMods.none(), 2)
+        s.command(all[i].id)
+        let _ = s.render(false)
+        s.command(CMD_CANCEL)
+    }
+}
+
+test "session: files, requests and import" {
+    let s = ses_t_box()
+    s.command(CMD_SAVE)
+    assert s.request == CMD_SAVE_AS
+    s.request = 0
+    s.saved("/tmp/x/part.bwproj")
+    assert !s.doc.dirty
+    assert s.title() == "part.bwproj - Bendwright"
+    s.command(CMD_SAVE)
+    assert s.request == CMD_SAVE
+    s.command(CMD_NEW)
+    assert s.request == CMD_NEW
+    s.import_mesh("cube", prim_box(v3(10.0, 10.0, 5.0), v3(20.0, 20.0, 15.0)))
+    assert s.doc.bodies.len() == 2
+    assert ses_t_near(s.doc.bodies[1].solid.bbox().lo.z, 0.0, 0.0001)
+    s.reset()
+    assert s.doc.bodies.len() == 0
+    assert s.path == ""
+}
+
+priv fn ses_t_write(name: str, mut s: Session) needs { std.sys.Fs } fails { std.sys.IoError, IoError } {
+    let _ = s.render(true)
+    let _ = s.render(false)
+    std.sys.Fs.write("out/$name.png", png_encode_rgba(s.canvas.rgba, s.canvas.w, s.canvas.h)?)?
+}
+
+priv fn ses_t_picture() -> Session {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    let _ = s.render(true)
+    s
+}
+
+test "session: write the pictures" {
+    provide { std.sys.Host } {
+        std.sys.Fs.make_dir_all("out")?
+        let s = ses_t_picture()
+        ses_t_write("ses_empty", mut s)?
+
+        s.open_doc(ses_demo_doc(), "")
+        ses_t_write("ses_demo", mut s)?
+
+        // A face and an edge selected, the pointer on another face.
+        let t = ses_t_picture()
+        t.command(CMD_BOX)
+        t.command(CMD_ACCEPT)
+        t.command(CMD_CYLINDER)
+        t.command(CMD_ACCEPT)
+        t.click_body(t.doc.bodies[1].id, false)
+        t.command(CMD_MOVE)
+        ses_t_type(mut t, "45,0")
+        t.command(CMD_ACCEPT)
+        t.command(CMD_CANCEL)
+        t.cam.frame(t.doc.bbox().grow(10.0))
+        t.view_dirty = true
+        ses_t_click(mut t, v3(14.0, 0.0 - 10.0, 20.0))
+        ses_t_shift(mut t, v3(20.0, 0.0 - 15.0, 8.0))
+        ses_t_move(mut t, v3(0.0, 0.0 - 15.0, 6.0))
+        ses_t_write("ses_select", mut t)?
+
+        let k = ses_t_picture()
+        k.command(CMD_BOX)
+        k.set_field(0, "70")
+        k.set_field(1, "50")
+        k.command(CMD_ACCEPT)
+        k.cam.frame(k.doc.bbox().grow(8.0))
+        k.view_dirty = true
+        ses_t_click(mut k, v3(0.0, 0.0, 20.0))
+        k.command(CMD_SKETCH)
+        ses_t_click(mut k, v3(0.0 - 28.0, 0.0 - 18.0, 20.0))
+        ses_t_click(mut k, v3(0.0 - 4.0, 2.0, 20.0))
+        k.command(CMD_SK_CIRCLE)
+        ses_t_click(mut k, v3(17.0, 8.0, 20.0))
+        ses_t_click(mut k, v3(25.0, 8.0, 20.0))
+        k.command(CMD_SK_RRECT)
+        ses_t_click(mut k, v3(2.0, 0.0 - 20.0, 20.0))
+        ses_t_move(mut k, v3(28.0, 0.0 - 6.0, 20.0))
+        ses_t_write("ses_sketch", mut k)?
+
+        // A mushroom: the cap needs support.
+        let m = ses_t_picture()
+        m.command(CMD_CYLINDER)
+        m.set_field(0, "14")
+        m.set_field(1, "30")
+        m.command(CMD_ACCEPT)
+        m.command(CMD_BOX)
+        m.set_field(0, "50")
+        m.set_field(1, "40")
+        m.set_field(2, "8")
+        m.click_body(m.doc.bodies[1].id, false)
+        m.command(CMD_MOVE)
+        ses_t_type(mut m, "0,0,30")
+        m.command(CMD_ACCEPT)
+        m.command(CMD_CHECK)
+        m.cam.pitch = 0.0 - 0.35
+        m.cam.frame(m.doc.bbox().grow(10.0))
+        m.view_dirty = true
+        ses_t_write("ses_check", mut m)?
+
+        let g = ses_t_picture()
+        g.command(CMD_BOX)
+        g.command(CMD_ACCEPT)
+        g.cam.frame(g.doc.bbox().grow(30.0))
+        g.view_dirty = true
+        ses_t_move(mut g, v3(0.0, 0.0, 10.0))
+        g.command(CMD_MOVE)
+        g.command(CMD_AXIS_X)
+        ses_t_move(mut g, v3(25.0, 0.0, 10.0))
+        ses_t_write("ses_move", mut g)?
+
+        let e = ses_t_picture()
+        e.command(CMD_SKETCH)
+        ses_t_click(mut e, v3(50.0, 40.0, 0.0))
+        ses_t_click(mut e, v3(0.0 - 20.0, 0.0 - 15.0, 0.0))
+        ses_t_click(mut e, v3(20.0, 15.0, 0.0))
+        e.command(CMD_EXTRUDE)
+        e.set_field(0, "25")
+        e.cam.frame(e.doc.bbox().grow(20.0))
+        e.view_dirty = true
+        ses_t_write("ses_extrude", mut e)?
+    }
+}

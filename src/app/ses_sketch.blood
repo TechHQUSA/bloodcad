@@ -1,0 +1,526 @@
+/// Sketch mode: drawing closed shapes on a plane, then extruding them.
+namespace bw
+
+pub struct SesSketchState {
+    pub sk: Sketch
+    pub frame: Frame
+    pub has_face: bool
+    pub face: FRef
+    pub body: u64
+    /// The step whose sketch is being edited, 0 for a new sketch.
+    pub edit_step: u64
+    pub tool: u64
+    /// Points clicked so far for the shape being drawn.
+    pub pts: Vec<V2>
+    /// The first point was placed by the press that is still held.
+    pub fresh: bool
+    pub cur: V2
+    pub have_cur: bool
+    pub snap: u8
+    pub undo: Vec<Sketch>
+    pub redo: Vec<Sketch>
+    /// Selected shape id, 0 = none.
+    pub pick: u64
+    pub sides: u64
+    pub slot_w: f64
+    /// Turn the finished sketch instead of extruding it.
+    pub revolve: bool
+    pub grab: V2
+    pub moved_once: bool
+}
+
+pub fn ses_sketch_none() -> SesSketchState {
+    SesSketchState {
+        sk: Sketch.new(), frame: Frame.world(), has_face: false, face: FRef { body: 0, feat: 0, local: 0, p: zero3(), n: zero3() },
+        body: 0, edit_step: 0, tool: CMD_SK_RECT, pts: [], fresh: false, cur: v2(0.0, 0.0), have_cur: false, snap: SK_SNAP_NONE,
+        undo: [], redo: [], pick: 0, sides: 6, slot_w: 8.0, revolve: false, grab: v2(0.0, 0.0), moved_once: false,
+    }
+}
+
+priv fn ses_is_draw_tool(t: u64) -> bool { t >= CMD_SK_RECT && t <= CMD_SK_LINE }
+
+/// True while a shape is half drawn (typed digits are then its size).
+pub fn ses_sketch_drawing(s: Session) -> bool { s.sketching && ses_is_draw_tool(s.sk.tool) && s.sk.pts.len() > 0 }
+
+priv fn ses_kind_of_draw(t: u64) -> u8 {
+    if t == CMD_SK_CIRCLE { return SK_CIRCLE }
+    if t == CMD_SK_POLYGON { return SK_POLYGON }
+    if t == CMD_SK_SLOT { return SK_SLOT }
+    if t == CMD_SK_RRECT { return SK_RRECT }
+    if t == CMD_SK_LINE { return SK_PATH }
+    SK_RECT
+}
+
+// ---------------- entering and leaving ----------------
+
+priv fn ses_sketch_enter(mut s: Session) {
+    s.sketching = true
+    s.tool = s.sk.tool
+    s.sel.clear()
+    s.hover = ses_sel_none()
+    s.typed = ""
+    s.view_dirty = true
+}
+
+/// Opens an empty sketch on a flat face of a body.
+pub fn ses_sketch_on_face(mut s: Session, bi: u64, face: u64) {
+    let revolve = s.sk.revolve
+    let tool = s.sk.tool
+    s.sk = ses_sketch_none()
+    s.sk.revolve = revolve
+    s.sk.tool = tool
+    let b = s.doc.bodies[bi].clone()
+    s.sk.frame = ses_face_frame(b.solid, face)
+    s.sk.has_face = true
+    s.sk.face = doc_face_ref(b, face, s.sk.frame.o)
+    s.sk.body = b.id
+    ses_sketch_enter(mut s)
+}
+
+pub fn ses_sketch_on_bed(mut s: Session) {
+    let revolve = s.sk.revolve
+    let tool = s.sk.tool
+    s.sk = ses_sketch_none()
+    s.sk.revolve = revolve
+    s.sk.tool = tool
+    ses_sketch_enter(mut s)
+}
+
+/// The Sketch button: on the selected flat face at once, else waits for a click.
+pub fn ses_sketch_start(mut s: Session, tool: u64, revolve: bool) {
+    if s.sketching { return }
+    ses_accept(mut s)
+    s.sk = ses_sketch_none()
+    s.sk.tool = tool
+    s.sk.revolve = revolve
+    if ses_selected_flat(s) is .Some(r) {
+        ses_sketch_on_face(mut s, r.0, r.1)
+        return
+    }
+    s.tool = CMD_SKETCH
+    s.sel.clear()
+    s.view_dirty = true
+}
+
+/// The click that chooses where to draw.
+pub fn ses_sketch_pick_plane(mut s: Session, x: f64, y: f64) {
+    if ses_pick_face(s.doc.bodies, s.cam, s.vw, s.vh, x, y) is .Some(h) {
+        if s.doc.bodies[h.bi].solid.faces[h.face].kind != PLANE {
+            s.say("That face is curved. Click a flat face or the bed")
+            return
+        }
+        ses_sketch_on_face(mut s, h.bi, h.face)
+        return
+    }
+    let (ro, rd) = s.cam.ray(x, y, s.vw, s.vh)
+    if rs_ray_plane(ro, rd, zero3(), V3.axis(2)) is .Some(_) { ses_sketch_on_bed(mut s) }
+}
+
+/// Reopens the sketch of an Extrude or Revolve step.
+pub fn ses_sketch_edit(mut s: Session, id: u64) {
+    ses_accept(mut s)
+    if s.doc.index_of(id) is .Some(i) {
+        let f = s.doc.d.features[i].clone()
+        s.sk = ses_sketch_none()
+        s.sk.sk = f.sketch.clone()
+        s.sk.frame = doc_frame(f, s.doc.bodies)
+        s.sk.edit_step = id
+        s.sk.tool = CMD_SK_PICK
+        s.sk.revolve = f.kind == FK_REVOLVE
+        ses_sketch_enter(mut s)
+    }
+}
+
+/// Closes the sketch and drops what was drawn in it.
+pub fn ses_sketch_leave(mut s: Session) {
+    s.sketching = false
+    s.sk = ses_sketch_none()
+    s.tool = CMD_SELECT
+    s.typed = ""
+    s.view_dirty = true
+}
+
+/// Finish sketch: on to Extrude (or Revolve).
+pub fn ses_sketch_finish(mut s: Session, revolve: bool) {
+    if !s.sketching { return }
+    // A path with three or more points closes itself.
+    if s.sk.tool == CMD_SK_LINE && s.sk.pts.len() >= 3 { ses_close_path(mut s) }
+    if sk_profiles(s.sk.sk).len() == 0 {
+        s.say("Draw a closed shape first")
+        return
+    }
+    let sk = s.sk.sk.clone()
+    let edit = s.sk.edit_step
+    let frame = s.sk.frame
+    let has_face = s.sk.has_face
+    let face = s.sk.face
+    let body = s.sk.body
+    ses_sketch_leave(mut s)
+    if edit != 0 {
+        if s.doc.index_of(edit) is .Some(i) {
+            let dirty = s.doc.dirty
+            s.doc.checkpoint()
+            s.doc.d.features[i].sketch = move sk
+            s.doc.regen()
+            ses_open_step(mut s, edit)
+            s.live.checkpointed = true
+            s.live.was_dirty = dirty
+        }
+        return
+    }
+    let kind = if revolve { FK_REVOLVE } else { FK_EXTRUDE }
+    s.live = ses_live_none()
+    s.live.on = true
+    s.live.tool = if revolve { CMD_REVOLVE } else { CMD_EXTRUDE }
+    s.live.is_new = true
+    s.live.was_dirty = s.doc.dirty
+    s.live.base = s.doc.bodies.clone()
+    s.live.base_meshes = ses_build_meshes(s.live.base)
+    s.tool = s.live.tool
+    let f = feat_new(kind)
+    f.sketch = move sk
+    f.frame = frame
+    if has_face {
+        f.faces.push(face)
+        f.body = body
+        f.op = FOP_ADD
+    }
+    let _ = ses_add_step(mut s, move f)
+}
+
+/// Switches the open step between Extrude and Revolve.
+pub fn ses_switch_kind(mut s: Session, kind: u64) {
+    if ses_step_index(s) is .Some(i) {
+        let now = s.doc.d.features[i].kind
+        if now == kind || (now != FK_EXTRUDE && now != FK_REVOLVE) { return }
+        ses_touch(mut s)
+        let f = feat_new(kind)
+        s.doc.d.features[i].kind = kind
+        s.doc.d.features[i].x = f.x.clone()
+        s.doc.d.features[i].flag = f.flag.clone()
+        if s.doc.d.features[i].name.starts_with(feat_title(now)) {
+            s.doc.d.features[i].name = s.doc.d.features[i].name.replace(feat_title(now), feat_title(kind))
+        }
+        s.live.tool = if kind == FK_REVOLVE { CMD_REVOLVE } else { CMD_EXTRUDE }
+        s.tool = s.live.tool
+        s.live.bad.clear()
+        s.live.errs.clear()
+        s.doc.regen()
+        s.view_dirty = true
+    }
+}
+
+pub fn ses_sketch_set_tool(mut s: Session, tool: u64) {
+    s.sk.tool = tool
+    s.sk.pts.clear()
+    s.typed = ""
+    if tool != CMD_SK_PICK { s.sk.pick = 0 }
+    if s.sketching { s.tool = tool }
+    s.view_dirty = true
+}
+
+// ---------------- editing ----------------
+
+priv fn ses_sketch_mark(mut s: Session) {
+    s.sk.undo.push(s.sk.sk.clone())
+    s.sk.redo.clear()
+}
+
+pub fn ses_sketch_undo(mut s: Session, redo: bool) {
+    s.sk.pts.clear()
+    s.typed = ""
+    if redo {
+        if s.sk.redo.len() == 0 { return }
+        let next = s.sk.redo.pop() ?? s.sk.sk.clone()
+        s.sk.undo.push(s.sk.sk.clone())
+        s.sk.sk = move next
+    } else {
+        if s.sk.undo.len() == 0 { return }
+        let prev = s.sk.undo.pop() ?? s.sk.sk.clone()
+        s.sk.redo.push(s.sk.sk.clone())
+        s.sk.sk = move prev
+    }
+    s.view_dirty = true
+}
+
+/// Delete/Backspace in a sketch: a typed digit, the last path point, or the selected shape.
+pub fn ses_sketch_delete(mut s: Session) {
+    s.view_dirty = true
+    if s.sk.pts.len() > 0 {
+        let _ = s.sk.pts.pop() ?? v2(0.0, 0.0)
+        return
+    }
+    if s.sk.pick != 0 && s.sk.sk.index_of(s.sk.pick) is .Some(_) {
+        ses_sketch_mark(mut s)
+        let _ = s.sk.sk.remove(s.sk.pick)
+        s.sk.pick = 0
+        return
+    }
+    s.say("Pick a shape to delete it")
+}
+
+/// Esc: drops the half-drawn shape first, then the sketch.
+pub fn ses_sketch_cancel(mut s: Session) {
+    if s.sk.pts.len() > 0 || s.typed != "" {
+        s.sk.pts.clear()
+        s.typed = ""
+        s.view_dirty = true
+        return
+    }
+    ses_sketch_leave(mut s)
+}
+
+priv fn ses_add_shape(mut s: Session, move sh: SkShape) {
+    let shape = move sh
+    s.sk.pts.clear()
+    s.typed = ""
+    s.view_dirty = true
+    if !sk_valid(shape) { return }
+    ses_sketch_mark(mut s)
+    s.sk.pick = s.sk.sk.add(move shape)
+}
+
+priv fn ses_close_path(mut s: Session) {
+    if s.sk.pts.len() < 3 { return }
+    ses_add_shape(mut s, sk_path(s.sk.pts))
+}
+
+/// The shape that the clicked points, the pointer and the typed numbers make now.
+pub fn ses_preview_shape(s: Session) -> Option<SkShape> {
+    if !ses_sketch_drawing(s) || s.sk.tool == CMD_SK_LINE { return .None }
+    let p0 = s.sk.pts[0]
+    let p1 = if s.sk.have_cur { s.sk.cur } else { p0 }
+    let kind = ses_kind_of_draw(s.sk.tool)
+    let slot_w = s.sk.slot_w
+    if s.typed != "" {
+        let vals = ses_typed_values(s.typed)
+        let d = p1.sub(p0)
+        let dir = if d.len() > 0.001 { d.norm() } else { v2(1.0, 0.0) }
+        let a: Option<f64> = if vals.len() > 0 { vals[0] } else { .None }
+        let b: Option<f64> = if vals.len() > 1 { vals[1] } else { .None }
+        if kind == SK_RECT || kind == SK_RRECT {
+            let w = a ?? absf(d.x)
+            let h = b ?? (if absf(d.y) > 0.001 { absf(d.y) } else { w })
+            let sx = if d.x < 0.0 { 0.0 - 1.0 } else { 1.0 }
+            let sy = if d.y < 0.0 { 0.0 - 1.0 } else { 1.0 }
+            p1 = v2(p0.x + w * sx, p0.y + h * sy)
+        } else if kind == SK_CIRCLE {
+            p1 = p0.add(dir.scale((a ?? d.len() * 2.0) * 0.5))
+        } else if kind == SK_POLYGON {
+            p1 = p0.add(dir.scale(a ?? d.len()))
+        } else {
+            p1 = p0.add(dir.scale(a ?? d.len()))
+            slot_w = b ?? slot_w
+        }
+    }
+    let sh = sk_from_drag(kind, p0, p1, s.sk.sides, slot_w * 0.5, false)
+    if sk_valid(sh) { .Some(move sh) } else { .None }
+}
+
+/// Enter in a sketch: places a typed shape or closes a path; with nothing half drawn, finishes.
+pub fn ses_sketch_enter_key(mut s: Session) {
+    if s.sk.tool == CMD_SK_LINE && s.sk.pts.len() > 0 {
+        if s.typed != "" {
+            let vals = ses_typed_values(s.typed)
+            if vals.len() > 0 && vals[0] is .Some(len) {
+                let last = s.sk.pts[s.sk.pts.len() - 1]
+                let d = if s.sk.have_cur { s.sk.cur.sub(last) } else { v2(1.0, 0.0) }
+                let dir = if d.len() > 0.001 { d.norm() } else { v2(1.0, 0.0) }
+                s.sk.pts.push(last.add(dir.scale(len)))
+            }
+            s.typed = ""
+            s.view_dirty = true
+            return
+        }
+        ses_close_path(mut s)
+        return
+    }
+    if ses_sketch_drawing(s) {
+        if ses_preview_shape(s) is .Some(sh) { ses_add_shape(mut s, move sh) }
+        return
+    }
+    ses_sketch_finish(mut s, s.sk.revolve)
+}
+
+// ---------------- pointer ----------------
+
+/// The point of the sketch plane under the pointer, before snapping.
+priv fn ses_plane_point(s: Session, x: f64, y: f64) -> Option<V2> {
+    let (ro, rd) = s.cam.ray(x, y, s.vw, s.vh)
+    if rs_ray_plane(ro, rd, s.sk.frame.o, s.sk.frame.z) is .Some(p) { return .Some(s.sk.frame.local2(p)) }
+    .None
+}
+
+priv fn ses_tolerance(s: Session) -> f64 { 8.0 * rs_view(s.cam, s.vw, s.vh).pixel_mm(s.cam.dist) }
+
+/// Moves the sketch cursor to the pointer, with snapping.
+priv fn ses_cursor_to(mut s: Session, x: f64, y: f64) {
+    if ses_plane_point(s, x, y) is .Some(p) {
+        let q = p
+        let snap = SK_SNAP_NONE
+        if s.snap_on {
+            let r = sk_snap(s.sk.sk, p, ses_grid_step(s), ses_tolerance(s), 0)
+            q = r.0
+            snap = r.1
+        }
+        if !s.sk.have_cur || q.dist(s.sk.cur) > 0.000001 {
+            s.sk.cur = q
+            s.sk.snap = snap
+            s.sk.have_cur = true
+            s.view_dirty = true
+        }
+    }
+}
+
+pub fn ses_sketch_hover(mut s: Session, x: f64, y: f64) {
+    if ses_is_draw_tool(s.sk.tool) { ses_cursor_to(mut s, x, y) }
+}
+
+pub fn ses_sketch_down(mut s: Session, x: f64, y: f64) {
+    if s.ptr.shift { return }
+    if s.sk.tool == CMD_SK_PICK {
+        if ses_plane_point(s, x, y) is .Some(p) {
+            if sk_pick(s.sk.sk, p, ses_tolerance(s)) is .Some(id) {
+                s.sk.pick = id
+                s.sk.grab = p
+                s.sk.moved_once = false
+                s.ptr.mode = 6
+            } else {
+                s.sk.pick = 0
+            }
+            s.view_dirty = true
+        }
+        return
+    }
+    ses_cursor_to(mut s, x, y)
+    s.ptr.mode = 5
+    s.sk.fresh = false
+    if s.sk.tool != CMD_SK_LINE && s.sk.pts.len() == 0 && s.sk.have_cur {
+        s.sk.pts.push(s.sk.cur)
+        s.sk.fresh = true
+    }
+}
+
+pub fn ses_sketch_drag(mut s: Session, x: f64, y: f64) {
+    if s.ptr.mode == 5 {
+        ses_cursor_to(mut s, x, y)
+        return
+    }
+    if ses_plane_point(s, x, y) is .Some(p) {
+        let d = p.sub(s.sk.grab)
+        if s.snap_on {
+            let g = ses_grid_step(s)
+            d = v2(std.f64.round(d.x / g) * g, std.f64.round(d.y / g) * g)
+        }
+        if d.len() < 0.000001 { return }
+        if s.sk.sk.index_of(s.sk.pick) is .Some(i) {
+            if !s.sk.moved_once {
+                ses_sketch_mark(mut s)
+                s.sk.moved_once = true
+            }
+            sk_move(mut s.sk.sk.shapes[i], d)
+            s.sk.grab = s.sk.grab.add(d)
+            s.view_dirty = true
+        }
+    }
+}
+
+pub fn ses_sketch_up(mut s: Session, x: f64, y: f64) {
+    if s.ptr.mode != 5 { return }
+    ses_cursor_to(mut s, x, y)
+    if !s.sk.have_cur { return }
+    if s.sk.tool == CMD_SK_LINE {
+        if s.sk.pts.len() >= 3 && s.sk.cur.dist(s.sk.pts[0]) <= ses_tolerance(s) {
+            ses_close_path(mut s)
+        } else if s.sk.pts.len() == 0 || s.sk.cur.dist(s.sk.pts[s.sk.pts.len() - 1]) > 0.001 {
+            s.sk.pts.push(s.sk.cur)
+            s.typed = ""
+            s.view_dirty = true
+        }
+        return
+    }
+    // A click places the first corner and waits; a drag or the second click places the shape.
+    if s.sk.fresh && !s.ptr.moved { return }
+    if ses_preview_shape(s) is .Some(sh) { ses_add_shape(mut s, move sh) }
+}
+
+// ---------------- panel ----------------
+
+pub fn ses_sketch_title(s: Session) -> str {
+    if s.sk.tool == CMD_SK_PICK && s.sk.pick != 0 {
+        if s.sk.sk.index_of(s.sk.pick) is .Some(i) { return sk_describe(s.sk.sk.shapes[i]) }
+    }
+    "Sketch"
+}
+
+pub fn ses_sketch_hint(s: Session) -> str {
+    let t = s.sk.tool
+    if t == CMD_SK_PICK { return "Click a shape to change it, drag to move it" }
+    let first = s.sk.pts.len() == 0
+    if t == CMD_SK_LINE {
+        return if first { "Click to place the first point" } else { "Click more points. Click the first one, or press Enter, to close" }
+    }
+    if !first { return "Click to place the shape, or type a size and press Enter" }
+    if s.sk.sk.is_empty() {
+        return "Click and drag to draw a shape"
+    }
+    "Draw more shapes (a shape inside another makes a hole), or press Finish sketch"
+}
+
+/// The editable numbers: the picked shape's sizes, else the settings of the drawing tool.
+pub fn ses_sketch_fields(s: Session) -> Vec<SesField> {
+    let out: Vec<SesField> = []
+    if s.sk.tool == CMD_SK_PICK {
+        if s.sk.sk.index_of(s.sk.pick) is .Some(i) {
+            let dims = sk_dims(s.sk.sk.shapes[i])
+            for k in 0..dims.len() {
+                let label = dims[k].label.clone()
+                let suffix = if label == "Sides" { "" } else if label == "Angle" { "deg" } else { "mm" }
+                out.push(SesField { label: move label, value: expr_fmt(dims[k].value), suffix, error: "" })
+            }
+        }
+    } else if s.sk.tool == CMD_SK_POLYGON {
+        out.push(SesField { label: "Sides", value: "${s.sk.sides}", suffix: "", error: "" })
+    } else if s.sk.tool == CMD_SK_SLOT {
+        out.push(SesField { label: "Slot width", value: expr_fmt(s.sk.slot_w), suffix: "mm", error: "" })
+    }
+    out
+}
+
+pub fn ses_sketch_set_field(mut s: Session, i: u64, text: str) {
+    let bad = false
+    let x = expr_eval(text, s.doc.env) catch {
+        ExprError { msg } => {
+            s.say(msg)
+            bad = true
+            0.0
+        }
+    }
+    if bad { return }
+    if s.sk.tool == CMD_SK_PICK {
+        if s.sk.sk.index_of(s.sk.pick) is .Some(at) {
+            let dims = sk_dims(s.sk.sk.shapes[at])
+            if i >= dims.len() || absf(dims[i].value - x) < 0.00001 { return }
+            let sh = s.sk.sk.shapes[at].clone()
+            if !sk_set_dim(mut sh, i, x) {
+                s.say("That size does not work")
+                return
+            }
+            ses_sketch_mark(mut s)
+            s.sk.sk.shapes[at] = move sh
+        }
+    } else if s.sk.tool == CMD_SK_POLYGON && i == 0 {
+        if x < 3.0 || x > 64.0 {
+            s.say("Use 3 to 64 sides")
+            return
+        }
+        s.sk.sides = (x + 0.5).to_u64()
+    } else if s.sk.tool == CMD_SK_SLOT && i == 0 {
+        if x <= 0.0 {
+            s.say("The width must be more than 0")
+            return
+        }
+        s.sk.slot_w = x
+    }
+    s.view_dirty = true
+}
