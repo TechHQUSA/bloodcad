@@ -105,8 +105,9 @@ Tests: fixed cases with exact volumes, and random pairs and chains of boxes, cyl
 ### Fillet, chamfer, shell
 
 - Fillet and chamfer subtract (convex edge) or add (concave edge) a cutter built along the edge.
-  Supported edges: straight edges between flat faces, and full circles between a flat face and a
-  cylinder. Other edges are refused with a reason.
+  Supported edges: straight edges between flat faces, and circles or arcs between a flat face and a
+  cylinder (so the top of a box with rounded corners works all the way round). Other edges are
+  refused with a reason.
 - Shell subtracts an inward vertex-offset copy. Each vertex moves so that it stays on every moved
   face plane. Open faces are pushed outward so the cavity opens. A wall that is too thick for the
   shape is refused.

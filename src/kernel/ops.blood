@@ -6,6 +6,8 @@ pub struct OpsError { pub msg: str }
 pub const OPS_LINE: u8 = 0u8
 pub const OPS_CIRCLE: u8 = 1u8
 pub const OPS_OTHER: u8 = 2u8
+/// Part of a circle where a flat face meets a round one, for example the top of a rounded corner.
+pub const OPS_ARC: u8 = 3u8
 
 /// How far cutters stick out into air (or fillers reach into material).
 priv const OPS_MARGIN: f64 = 0.05
@@ -131,6 +133,18 @@ priv fn ops_classify(s: Solid, f: u64, g: u64, move pts: Vec<V3>, closed: bool) 
             }
         }
     }
+    if !closed && n >= 3 && ((fa.kind == PLANE && fb.kind == CYL) || (fa.kind == CYL && fb.kind == PLANE)) {
+        let pl = if fa.kind == PLANE { fa } else { fb }
+        let cy = if fa.kind == CYL { fa } else { fb }
+        if absf(pl.n.dot(cy.n)) > 0.9999 {
+            let c = cy.o.madd(pl.n, pl.o.sub(cy.o).dot(pl.n))
+            let round = true
+            for p in pts { if absf(p.dist(c) - cy.r) > 0.001 { round = false } }
+            if round {
+                return OpsCurve { f, g, kind: OPS_ARC, closed: false, pts, c, axis: pl.n, r: cy.r }
+            }
+        }
+    }
     OpsCurve { f, g, kind: OPS_OTHER, closed, pts, c: zero3(), axis: zero3(), r: 0.0 }
 }
 
@@ -237,7 +251,7 @@ priv fn ops_line_tool(s: Solid, c: OpsCurve, size: f64, fillet: bool) -> OpsTool
     let fa = s.faces[c.f]
     let fb = s.faces[c.g]
     if fa.kind != PLANE || fb.kind != PLANE {
-        fail OpsError { msg: "This edge cannot be rounded yet. Straight edges and full-circle edges work." }
+        fail OpsError { msg: "This edge cannot be rounded yet. Straight edges, arcs and circles work." }
     }
     let p0 = c.pts[0]
     let p1 = c.pts[1]
@@ -342,6 +356,79 @@ priv fn ops_circle_tool(s: Solid, c: OpsCurve, size: f64, fillet: bool) -> OpsTo
     OpsTool { solid: move solid, add: !convex }
 }
 
+/// The cutter or filler for an arc edge: the same section as a circle edge, swept over the arc only.
+/// Both ends must run on into material (a rounded corner between two straight edges does).
+priv fn ops_arc_tool(s: Solid, c: OpsCurve, size: f64, fillet: bool) -> OpsTool fails { OpsError } {
+    let pf = if s.faces[c.f].kind == PLANE { c.f } else { c.g }
+    let qf = if pf == c.f { c.g } else { c.f }
+    let z = c.axis
+    let n = c.pts.len()
+    let e = c.pts[1].sub(c.pts[0]).norm()
+    let np = s.faces[pf].n
+    let inplane = if pf == c.f { np.cross(e) } else { e.cross(np) }
+    let mid = c.pts[0].add(c.pts[1]).scale(0.5).sub(c.c)
+    // +1 when the flat face lies outside the circle.
+    let sr: f64 = if inplane.dot(mid) > 0.0 { 1.0 } else { 0.0 - 1.0 }
+    // +1 when the round face's normal points away from the axis.
+    let nq: f64 = 1.0
+    for t in 0..s.ntri() {
+        if s.tface[t] != qf { continue }
+        let d = s.tri_center(t).sub(c.c)
+        let radial = d.madd(z, 0.0 - d.dot(z))
+        let dot = s.tri_normal(t).dot(radial.norm())
+        if absf(dot) < 0.5 { continue }
+        if dot < 0.0 { nq = 0.0 - 1.0 }
+        break
+    }
+    let sh = nq * sr
+    let convex = sh < 0.0
+    let side: f64 = if convex { 1.0 } else { 0.0 - 1.0 }
+    if sr < 0.0 && size > c.r - 0.000001 { fail OpsError { msg: "The size is larger than the radius of this corner" } }
+    if ops_face_extent(s, qf, c.c, z.scale(sh)) < size + 0.000001 { fail OpsError { msg: "The size is too large for this edge" } }
+    // The signed turn from the first point to the last, about the axis.
+    let sweep: f64 = 0.0
+    for i in 0..(n - 1) {
+        let a = c.pts[i].sub(c.c)
+        let b = c.pts[i + 1].sub(c.c)
+        sweep += std.f64.atan2(z.dot(a.cross(b)), a.dot(b))
+    }
+    let ang = absf(sweep)
+    let cannot = OpsError { msg: "This edge cannot be rounded yet. Straight edges, arcs and circles work." }
+    if ang < 0.001 || ang > TAU - 0.001 { fail cannot }
+    // Past each end the edge must go on into material; a cut that ends in air is not handled.
+    for k in 0..2u64 {
+        let at = if k == 0 { c.pts[0] } else { c.pts[n - 1] }
+        let radial = at.sub(c.c).madd(z, 0.0 - at.sub(c.c).dot(z)).norm()
+        let along = z.cross(radial).scale(if (k == 0) == (sweep > 0.0) { 0.0 - 1.0 } else { 1.0 })
+        let inward = z.add(radial.scale(nq)).norm().scale(0.0 - 0.01 * side)
+        if s.contains_point(at.madd(along, 0.01).add(inward)) != convex { fail cannot }
+    }
+    let first = if sweep > 0.0 { c.pts[0] } else { c.pts[n - 1] }
+    let x0 = first.sub(c.c)
+    let x = x0.madd(z, 0.0 - x0.dot(z)).norm()
+    let frame = Frame { o: c.c, x, y: z.cross(x), z }
+    let corner = OpsCorner {
+        at: v2(c.r, 0.0),
+        u1: v2(sr, 0.0),
+        n1: v2(0.0, 1.0),
+        u2: v2(0.0, sh),
+        n2: v2(nq, 0.0),
+        side,
+        m2: minf(OPS_MARGIN, c.r * 0.5),
+    }
+    // Match the facets of the round face when they are evenly spaced.
+    let segs = n - 1
+    let chord = 2.0 * c.r * (ang / (2.0 * segs.to_f64())).sin()
+    for i in 0..(n - 1) {
+        if absf(c.pts[i].dist(c.pts[i + 1]) - chord) > 0.001 {
+            segs = maxf(1.0, (circle_segments(c.r, CHORD_TOL).to_f64() * ang / TAU).round()).to_u64()
+            break
+        }
+    }
+    let solid = prim_revolve(Profile.of(ops_section(corner, size, size, fillet)), frame, ang, segs)
+    OpsTool { solid: move solid, add: !convex }
+}
+
 priv fn ops_edge_treat(s: Solid, edges: [OpsEdge], size: f64, fillet: bool, feat: u64) -> Solid fails { OpsError } {
     if size <= 0.000001 { fail OpsError { msg: "The size must be more than zero" } }
     let curves = ops_curves(s)
@@ -360,8 +447,11 @@ priv fn ops_edge_treat(s: Solid, edges: [OpsEdge], size: f64, fillet: bool, feat
         } else if curves[k].kind == OPS_CIRCLE {
             let t = ops_circle_tool(s, curves[k], size, fillet)?
             tools.push(move t)
+        } else if curves[k].kind == OPS_ARC {
+            let t = ops_arc_tool(s, curves[k], size, fillet)?
+            tools.push(move t)
         } else {
-            fail OpsError { msg: "This edge cannot be rounded yet. Straight edges and full-circle edges work." }
+            fail OpsError { msg: "This edge cannot be rounded yet. Straight edges, arcs and circles work." }
         }
     }
     let out = s.clone()
@@ -1151,4 +1241,82 @@ test "ops pattern of a hundred overlapping copies" {
     let row = ops_pattern_linear(cube, v3(5.0, 0.0, 0.0), 100)?
     assert row.is_closed()
     assert ops_test_near(row.volume(), 50500.0, 0.0001)
+}
+
+/// Every edge of the curves that touch the plane z = `z`.
+priv fn ops_test_loop_at(s: Solid, z: f64) -> Vec<OpsEdge> {
+    let out: Vec<OpsEdge> = []
+    let curves = ops_curves(s)
+    for i in 0..curves.len() {
+        let flat = true
+        for p in curves[i].pts { if absf(p.z - z) > 0.000001 { flat = false } }
+        if !flat { continue }
+        let mid = curves[i].pts[0].lerp(curves[i].pts[1], 0.5)
+        out.push(OpsEdge { f: curves[i].f, g: curves[i].g, p: mid })
+    }
+    out
+}
+
+test "the top of a box with rounded corners can be chamfered and rounded all the way round" {
+    let box = prim_box(v3(0.0, 0.0, 0.0), v3(40.0, 30.0, 20.0))
+    let upright: Vec<OpsEdge> = []
+    for c in ops_curves(box) {
+        if c.kind == OPS_LINE && absf(c.pts[0].z - c.pts[1].z) > 1.0 { upright.push(OpsEdge { f: c.f, g: c.g, p: c.pts[0].lerp(c.pts[1], 0.5) }) }
+    }
+    assert upright.len() == 4
+    let rounded = ops_fillet(box, upright, 5.0, 7)?
+    let top = ops_test_loop_at(rounded, 20.0)
+    assert top.len() == 8
+    let arcs: u64 = 0
+    for c in ops_curves(rounded) { if c.kind == OPS_ARC { arcs += 1 } }
+    assert arcs == 8
+    let v0 = rounded.volume()
+    // Chamfer: straight parts lose d*d/2 per mm; the four corners together are one turn about r - d/3.
+    let ch = ops_chamfer(rounded, top, 1.0, 8)?
+    assert ch.closed_problem() == ""
+    let cut = 0.5 * (2.0 * 30.0 + 2.0 * 20.0) + 0.5 * TAU * (5.0 - 1.0 / 3.0)
+    assert absf(v0 - ch.volume() - cut) < cut * 0.02
+    let fl = ops_fillet(rounded, top, 2.0, 8)?
+    assert fl.closed_problem() == ""
+    assert fl.volume() < v0 && fl.volume() > ch.volume() - 60.0
+    // Larger than the corner radius: a plain message.
+    let why = ""
+    let _ = ops_chamfer(rounded, top, 6.0, 8) catch { OpsError { msg } => { why = msg.clone()
+        Solid.new() } }
+    assert why == "The size is larger than the radius of this corner"
+    // The bottom loop too, in one go with the top.
+    let both = ops_test_loop_at(rounded, 0.0)
+    for e in top { both.push(e) }
+    let all = ops_chamfer(rounded, both, 1.0, 9)?
+    assert all.closed_problem() == ""
+    assert absf(v0 - all.volume() - 2.0 * cut) < cut * 0.04
+}
+
+test "a slot-shaped pocket and a slot-shaped boss take a chamfer on their arcs" {
+    let plate = prim_box(v3(0.0, 0.0, 0.0), v3(60.0, 40.0, 10.0))
+    let f = Frame { o: v3(30.0, 20.0, 10.0), ..Frame.world() }
+    let slot = Profile.of(loop_slot(v2(0.0 - 10.0, 0.0), v2(10.0, 0.0), 5.0, 0))
+    let pocket_tool = prim_extrude(slot, f, 0.0 - 4.0, 1.0)
+    pocket_tool.retag(3)
+    let pocket = csg_subtract(plate, pocket_tool)?
+    let rim = ops_test_loop_at(pocket, 10.0)
+    // Four plate edges, two straight slot edges, two half circles.
+    assert rim.len() == 8
+    let inner: Vec<OpsEdge> = []
+    for e in rim { if e.p.x > 5.0 && e.p.x < 55.0 && e.p.y > 5.0 && e.p.y < 35.0 { inner.push(e) } }
+    assert inner.len() == 4
+    let ch = ops_chamfer(pocket, inner, 1.0, 5)?
+    assert ch.closed_problem() == ""
+    let cut = 0.5 * 40.0 + 0.5 * TAU * (5.0 + 1.0 / 3.0)
+    assert absf(pocket.volume() - ch.volume() - cut) < cut * 0.02
+    // A boss: the same outline standing on the plate. Its foot is an inner corner, so it is filled.
+    let boss_tool = prim_extrude(Profile.of(loop_slot(v2(0.0 - 10.0, 0.0), v2(10.0, 0.0), 5.0, 0)), f, 0.0 - 1.0, 6.0)
+    boss_tool.retag(4)
+    let boss = csg_union(plate, boss_tool)?
+    let foot: Vec<OpsEdge> = []
+    for e in ops_test_loop_at(boss, 10.0) { if e.p.x > 5.0 && e.p.x < 55.0 && e.p.y > 5.0 && e.p.y < 35.0 { foot.push(e) } }
+    assert foot.len() == 4
+    let fl = ops_fillet(boss, foot, 1.5, 6)?
+    assert fl.closed_problem() == ""
+    assert fl.volume() > boss.volume()
 }

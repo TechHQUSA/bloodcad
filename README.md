@@ -105,7 +105,7 @@ Read `AGENTS.md` before you write Blood. The design is in
 ## Limits (v0.1)
 
 - Shapes are triangle meshes. There is no STEP or IGES. Old `.flexproj` files do not open.
-- Round and chamfer work on straight edges between flat faces and on full circle edges. Other edges are refused with a reason.
+- Round and chamfer work on straight edges, on circles, and on arcs where a flat face meets a rounded corner. Other edges are refused with a reason.
 - Shell refuses a wall that is thicker than the shape allows.
 - Sketches have shapes and snapping, not constraints.
 - macOS gives the app no right or middle mouse button, so navigation uses left drag, Shift and scroll.
