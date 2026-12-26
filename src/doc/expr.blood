@@ -1,0 +1,599 @@
+/// Expressions for numeric fields: `wall * 1.5`, `2in + 5mm`, `max(a, printer.nozzle)`.
+namespace bw
+
+pub struct ExprError { pub msg: str }
+
+const EXPR_MAX_BYTES: u64 = 512
+const EXPR_MAX_DEPTH: u64 = 32
+
+/// Named values. Names may contain dots (`printer.nozzle`).
+pub struct Env { pub names: Vec<str>, pub vals: Vec<f64> }
+
+pub fn Env.new() -> Env { Env { names: [], vals: [] } }
+
+/// Adds a name, or replaces the value of an existing one.
+pub fn Env.set(mut e: Env, name: str, v: f64) {
+    for i in 0..e.names.len() {
+        if e.names[i] == name {
+            e.vals[i] = v
+            return
+        }
+    }
+    e.names.push(name.clone())
+    e.vals.push(v)
+}
+
+pub fn Env.get(e: Env, name: str) -> Option<f64> {
+    for i in 0..e.names.len() {
+        if e.names[i] == name { return .Some(e.vals[i]) }
+    }
+    .None
+}
+
+/// Parse state. With `live` false only the syntax is checked and names are collected.
+priv struct ExprParser { pos: u64, depth: u64, live: bool, names: Vec<str> }
+
+priv fn expr_is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn expr_is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+priv fn expr_is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// The byte at `i`, or 0 past the end.
+priv fn expr_at(src: str, i: u64) -> u8 { if i < src.len() { src.byte(i) } else { 0 } }
+
+priv fn expr_skip(src: str, mut p: ExprParser) {
+    while p.pos < src.len() && expr_is_space(src.byte(p.pos)) { p.pos += 1 }
+}
+
+/// Consumes `c` when it is the next non-blank byte.
+priv fn expr_eat(src: str, mut p: ExprParser, c: u8) -> bool {
+    expr_skip(src, mut p)
+    if p.pos < src.len() && src.byte(p.pos) == c {
+        p.pos += 1
+        true
+    } else {
+        false
+    }
+}
+
+/// The end of the name that starts at `from`, or `from` when no name starts there.
+priv fn expr_name_end(src: str, from: u64) -> u64 {
+    if !expr_is_alpha(expr_at(src, from)) { return from }
+    let i = from + 1
+    while i < src.len() {
+        let c = src.byte(i)
+        if expr_is_alpha(c) || expr_is_digit(c) {
+            i += 1
+        } else if c == '.' && expr_is_alpha(expr_at(src, i + 1)) {
+            i += 2
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn expr_unexpected(src: str, at: u64) -> ExprError {
+    if at >= src.len() { return ExprError { msg: "unexpected end of expression" } }
+    let end = expr_name_end(src, at)
+    if end == at { end = at + std.text.decode_char(src, at).len }
+    let found: view str = src[at..end]
+    ExprError { msg: "unexpected '$found'" }
+}
+
+priv fn expr_expect_close(src: str, mut p: ExprParser) fails { ExprError } {
+    if expr_eat(src, mut p, ')') { return }
+    if p.pos >= src.len() { fail ExprError { msg: "missing ')'" } }
+    fail expr_unexpected(src, p.pos)
+}
+
+priv fn expr_enter(mut p: ExprParser) fails { ExprError } {
+    p.depth += 1
+    if p.depth > EXPR_MAX_DEPTH { fail ExprError { msg: "expression is nested too deeply" } }
+}
+
+priv fn expr_finite(p: ExprParser, x: f64) -> f64 fails { ExprError } {
+    if p.live && !std.f64.is_finite(x) { fail ExprError { msg: "result is not a finite number" } }
+    x
+}
+
+priv fn expr_sum(src: str, env: Env, mut p: ExprParser) -> f64 fails { ExprError } {
+    let acc = expr_product(src, env, mut p)?
+    loop {
+        if expr_eat(src, mut p, '+') {
+            let rhs = expr_product(src, env, mut p)?
+            acc = expr_finite(p, acc + rhs)?
+        } else if expr_eat(src, mut p, '-') {
+            let rhs = expr_product(src, env, mut p)?
+            acc = expr_finite(p, acc - rhs)?
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+priv fn expr_product(src: str, env: Env, mut p: ExprParser) -> f64 fails { ExprError } {
+    let acc = expr_unary(src, env, mut p)?
+    loop {
+        if expr_eat(src, mut p, '*') {
+            let rhs = expr_unary(src, env, mut p)?
+            acc = expr_finite(p, acc * rhs)?
+        } else if expr_eat(src, mut p, '/') {
+            let rhs = expr_unary(src, env, mut p)?
+            if p.live && rhs == 0.0 { fail ExprError { msg: "division by zero" } }
+            acc = expr_finite(p, acc / rhs)?
+        } else {
+            break
+        }
+    }
+    acc
+}
+
+/// Signs, then a power. `^` binds tighter than a sign and groups to the right.
+priv fn expr_unary(src: str, env: Env, mut p: ExprParser) -> f64 fails { ExprError } {
+    let neg = false
+    loop {
+        if expr_eat(src, mut p, '-') {
+            neg = !neg
+        } else if !expr_eat(src, mut p, '+') {
+            break
+        }
+    }
+    let x = expr_postfix(src, env, mut p)?
+    if expr_eat(src, mut p, '^') {
+        expr_enter(mut p)?
+        let n = expr_unary(src, env, mut p)?
+        p.depth -= 1
+        x = expr_finite(p, std.f64.pow(x, n))?
+    }
+    if neg { 0.0 - x } else { x }
+}
+
+/// The factor of a unit name, or `.None` when `name` is not a unit.
+priv fn expr_unit(name: str) -> Option<f64> {
+    if name == "mm" || name == "deg" { .Some(1.0) }
+    else if name == "cm" { .Some(10.0) }
+    else if name == "m" { .Some(1000.0) }
+    else if name == "in" { .Some(25.4) }
+    else { .None }
+}
+
+/// Applies an optional unit suffix to a number or a closing parenthesis.
+priv fn expr_suffix(src: str, mut p: ExprParser, x: f64) -> f64 fails { ExprError } {
+    let start = p.pos
+    expr_skip(src, mut p)
+    let end = expr_name_end(src, p.pos)
+    let word: view str = src[p.pos..end]
+    if expr_unit(word) is .Some(k) {
+        p.pos = end
+        return expr_finite(p, x * k)?
+    }
+    p.pos = start
+    x
+}
+
+priv fn expr_digits(src: str, from: u64) -> u64 {
+    let i = from
+    while expr_is_digit(expr_at(src, i)) { i += 1 }
+    i
+}
+
+priv fn expr_number(src: str, mut p: ExprParser) -> f64 fails { ExprError } {
+    let start = p.pos
+    let i = expr_digits(src, start)
+    if expr_at(src, i) == '.' && expr_is_digit(expr_at(src, i + 1)) { i = expr_digits(src, i + 1) }
+    if expr_at(src, i) == 'e' || expr_at(src, i) == 'E' {
+        let j = i + 1
+        if expr_at(src, j) == '+' || expr_at(src, j) == '-' { j += 1 }
+        if expr_is_digit(expr_at(src, j)) { i = expr_digits(src, j) }
+    }
+    p.pos = i
+    let text: str = if expr_at(src, start) == '.' { "0" } else { "" }
+    let body: view str = src[start..i]
+    text.push(body)
+    let x = std.num.parse_f64(text) catch { std.Malformed => fail ExprError { msg: "bad number '$body'" } }
+    if !std.f64.is_finite(x) { fail ExprError { msg: "number '$body' is too large" } }
+    x
+}
+
+priv fn expr_is_function(name: str) -> bool {
+    name == "min" || name == "max" || name == "abs" || name == "sqrt" || name == "floor" || name == "ceil"
+        || name == "round" || name == "sin" || name == "cos" || name == "tan" || name == "asin"
+        || name == "acos" || name == "atan" || name == "atan2"
+}
+
+/// Parses the arguments after `name(` and applies the function.
+priv fn expr_call(src: str, env: Env, mut p: ExprParser, name: str) -> f64 fails { ExprError } {
+    if !expr_is_function(name) { fail ExprError { msg: "unknown function '$name'" } }
+    expr_enter(mut p)?
+    let args: Vec<f64> = []
+    loop {
+        let v = expr_sum(src, env, mut p)?
+        args.push(v)
+        if !expr_eat(src, mut p, ',') { break }
+    }
+    expr_expect_close(src, mut p)?
+    p.depth -= 1
+    let x = args[0]
+    if name == "min" || name == "max" {
+        let low = name == "min"
+        for v in args {
+            if (low && v < x) || (!low && v > x) { x = v }
+        }
+        return x
+    }
+    if name == "atan2" {
+        if args.len() != 2 { fail ExprError { msg: "'atan2' takes 2 values" } }
+        return expr_finite(p, to_deg(std.f64.atan2(args[0], args[1])))?
+    }
+    if args.len() != 1 { fail ExprError { msg: "'$name' takes 1 value" } }
+    let y = if name == "abs" { x.abs() }
+        else if name == "sqrt" { x.sqrt() }
+        else if name == "floor" { x.floor() }
+        else if name == "ceil" { x.ceil() }
+        else if name == "round" { std.f64.round(x) }
+        else if name == "sin" { deg(x).sin() }
+        else if name == "cos" { deg(x).cos() }
+        else if name == "tan" { std.f64.tan(deg(x)) }
+        else if name == "asin" { to_deg(std.f64.asin(x)) }
+        else if name == "acos" { to_deg(std.f64.acos(x)) }
+        else { to_deg(std.f64.atan(x)) }
+    expr_finite(p, y)?
+}
+
+/// A number, a parenthesised expression, a call, a constant or a name.
+priv fn expr_postfix(src: str, env: Env, mut p: ExprParser) -> f64 fails { ExprError } {
+    expr_skip(src, mut p)
+    let c = expr_at(src, p.pos)
+    if expr_is_digit(c) || (c == '.' && expr_is_digit(expr_at(src, p.pos + 1))) {
+        let x = expr_number(src, mut p)?
+        return expr_suffix(src, mut p, x)?
+    }
+    if c == '(' {
+        p.pos += 1
+        expr_enter(mut p)?
+        let x = expr_sum(src, env, mut p)?
+        expr_expect_close(src, mut p)?
+        p.depth -= 1
+        return expr_suffix(src, mut p, x)?
+    }
+    let end = expr_name_end(src, p.pos)
+    if end == p.pos { fail expr_unexpected(src, p.pos) }
+    let part: view str = src[p.pos..end]
+    let name: str = ""
+    name.push(part)
+    p.pos = end
+    if expr_at(src, end) == '(' {
+        p.pos += 1
+        let x = expr_call(src, env, mut p, name)?
+        return expr_suffix(src, mut p, x)?
+    }
+    if name == "pi" { return PI }
+    if !p.names.contains(name) { p.names.push(name.clone()) }
+    if !p.live { return 0.0 }
+    let .Some(v) = env.get(name) else { fail ExprError { msg: "unknown name '$name'" } }
+    expr_finite(p, v)?
+}
+
+/// Parses all of `src`.
+priv fn expr_run(src: str, env: Env, mut p: ExprParser) -> f64 fails { ExprError } {
+    if src.len() > EXPR_MAX_BYTES { fail ExprError { msg: "expression is too long" } }
+    expr_skip(src, mut p)
+    if p.pos >= src.len() { fail ExprError { msg: "expression is empty" } }
+    let x = expr_sum(src, env, mut p)?
+    expr_skip(src, mut p)
+    if p.pos < src.len() { fail expr_unexpected(src, p.pos) }
+    x
+}
+
+/// Evaluates `src`. Fails on syntax errors, unknown names, division by zero, non-finite results.
+pub fn expr_eval(src: str, env: Env) -> f64 fails { ExprError } {
+    let p = ExprParser { pos: 0, depth: 0, live: true, names: [] }
+    expr_run(src, env, mut p)?
+}
+
+/// The distinct names `src` refers to (not functions, not units), in first-use order.
+pub fn expr_names(src: str) -> Vec<str> fails { ExprError } {
+    let env = Env.new()
+    let p = ExprParser { pos: 0, depth: 0, live: false, names: [] }
+    let _ = expr_run(src, env, mut p)?
+    p.names.clone()
+}
+
+priv fn expr_prefixed(name: str, msg: str) -> ExprError { ExprError { msg: "$name: $msg" } }
+
+/// Evaluates named parameters that may refer to each other and to `base`, in dependency order.
+/// Returns `base` plus every parameter. A parameter hides a `base` entry of the same name.
+pub fn expr_eval_params(names: [str], exprs: [str], base: Env) -> Env fails { ExprError } {
+    let n = names.len()
+    if exprs.len() != n { fail ExprError { msg: "parameter names and expressions differ in count" } }
+
+    // deps[i] holds the indexes of the parameters that parameter i refers to.
+    let deps: Vec<Vec<u64>> = []
+    for i in 0..n {
+        for j in 0..i {
+            if names[i] == names[j] { fail expr_prefixed(names[i], "defined twice") }
+        }
+        let used = expr_names(exprs[i]) catch { ExprError { msg } => fail expr_prefixed(names[i], msg) }
+        let own: Vec<u64> = []
+        for u in used {
+            for j in 0..n {
+                if names[j] == u { own.push(j) }
+            }
+        }
+        deps.push(move own)
+    }
+
+    let env = base.clone()
+    let done: Vec<bool> = Vec.filled<bool>(n, false)
+    let left = n
+    while left > 0 {
+        let before = left
+        for i in 0..n {
+            if done[i] { continue }
+            let ready = true
+            for j in deps[i] {
+                if !done[j] { ready = false }
+            }
+            if !ready { continue }
+            let v = expr_eval(exprs[i], env) catch { ExprError { msg } => fail expr_prefixed(names[i], msg) }
+            env.set(names[i], v)
+            done[i] = true
+            left -= 1
+        }
+        if left == before {
+            // Every unfinished parameter waits on another one. n steps along them ends on the cycle.
+            let at: u64 = 0
+            while done[at] { at += 1 }
+            for _ in 0..n {
+                let next = at
+                for j in deps[at] {
+                    if !done[j] { next = j }
+                }
+                at = next
+            }
+            fail expr_prefixed(names[at], "refers to itself through a cycle")
+        }
+    }
+    env
+}
+
+/// Formats a number for the UI: up to 4 decimals, no trailing zeros, never "-0".
+pub fn expr_fmt(x: f64) -> str {
+    // Past this size the scaled value does not fit a u64, and 4 decimals mean nothing.
+    if !std.f64.is_finite(x) || x.abs() >= 100000000000000.0 { return "$x" }
+    let scaled = std.f64.round(x.abs() * 10000.0).to_u64()
+    let out: str = ""
+    if scaled == 0 { return "0" }
+    if x < 0.0 { out.push("-") }
+    std.text.push_u64(mut out, scaled / 10000)
+    let frac = scaled % 10000
+    if frac != 0 {
+        out.push(".")
+        let place: u64 = 1000
+        while frac != 0 {
+            std.text.push_u64(mut out, frac / place)
+            frac %= place
+            place /= 10
+        }
+    }
+    out
+}
+
+/// True when `name` is a legal parameter name and not a function, constant or unit name.
+pub fn expr_valid_name(name: str) -> bool {
+    if name.is_empty() || !expr_is_alpha(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if !expr_is_alpha(c) && !expr_is_digit(c) { return false }
+    }
+    !expr_is_function(name) && name != "pi" && expr_unit(name).is_none()
+}
+
+priv fn expr_test_env() -> Env {
+    let e = Env.new()
+    e.set("wall", 2.0)
+    e.set("printer.nozzle", 0.4)
+    e.set("in", 7.0)
+    e.set("m", 3.0)
+    e
+}
+
+/// True when `src` evaluates to `want`. Prints what it got otherwise.
+priv fn expr_check(src: str, want: f64) -> bool {
+    let got = expr_eval(src, expr_test_env()) catch {
+        ExprError { msg } => {
+            let _ = dbg(msg.clone())
+            return false
+        }
+    }
+    let ok = (got - want).abs() < 0.000000001
+    if !ok { let _ = dbg(got) }
+    ok
+}
+
+/// The error message `src` produces, or "" when it evaluates.
+priv fn expr_check_error(src: str) -> str {
+    let _ = expr_eval(src, expr_test_env()) catch { ExprError { msg } => return msg.clone() }
+    ""
+}
+
+priv fn expr_check_params_error(names: [str], exprs: [str], base: Env) -> str {
+    let _ = expr_eval_params(names, exprs, base) catch { ExprError { msg } => return msg.clone() }
+    ""
+}
+
+priv fn expr_check_nested(levels: u64) -> str {
+    let s: str = ""
+    for _ in 0..levels { s.push("(") }
+    s.push("1")
+    for _ in 0..levels { s.push(")") }
+    s
+}
+
+test "expr arithmetic and precedence" {
+    assert expr_check("1+2*3", 7.0)
+    assert expr_check("(1+2)*3", 9.0)
+    assert expr_check("10 - 4 - 3", 3.0)
+    assert expr_check("100 / 5 / 2", 10.0)
+    assert expr_check(" \t2 *\n( 3 + 4 ) ", 14.0)
+    assert expr_check(".5 + 12.5", 13.0)
+    assert expr_check("1e3", 1000.0)
+    assert expr_check("2.5e-2", 0.025)
+    assert expr_check("2E+2", 200.0)
+}
+
+test "expr power groups right and binds tighter than minus" {
+    assert expr_check("2^3^2", 512.0)
+    assert expr_check("-2^2", -4.0)
+    assert expr_check("(-2)^2", 4.0)
+    assert expr_check("2^-1", 0.5)
+    assert expr_check("2*3^2", 18.0)
+}
+
+test "expr unary signs" {
+    assert expr_check("-3", -3.0)
+    assert expr_check("--3", 3.0)
+    assert expr_check("+-+3", -3.0)
+    assert expr_check("5 - -2", 7.0)
+    assert expr_check("-wall*3", -6.0)
+}
+
+test "expr functions and pi" {
+    assert expr_check("min(3, 1, 2)", 1.0)
+    assert expr_check("max(3, 1, 9)", 9.0)
+    assert expr_check("min(4)", 4.0)
+    assert expr_check("abs(-4)", 4.0)
+    assert expr_check("sqrt(16)", 4.0)
+    assert expr_check("floor(-1.5)", -2.0)
+    assert expr_check("ceil(-1.5)", -1.0)
+    assert expr_check("round(2.5)", 3.0)
+    assert expr_check("sin(30)", 0.5)
+    assert expr_check("cos(60)", 0.5)
+    assert expr_check("tan(45)", 1.0)
+    assert expr_check("asin(0.5)", 30.0)
+    assert expr_check("acos(0.5)", 60.0)
+    assert expr_check("atan(1)", 45.0)
+    assert expr_check("atan2(1, -1)", 135.0)
+    assert expr_check("cos(pi - pi)", 1.0)
+    assert expr_check("pi", 3.141592653589793)
+}
+
+test "expr units and dotted names" {
+    assert expr_check("2in + 5mm", 55.8)
+    assert expr_check("2 cm", 20.0)
+    assert expr_check("1.5m", 1500.0)
+    assert expr_check("90deg", 90.0)
+    assert expr_check("(1+1) in", 50.8)
+    assert expr_check("abs(-2)cm", 20.0)
+    assert expr_check("in + m", 10.0)
+    assert expr_check("2 * in", 14.0)
+    assert expr_check("printer.nozzle * 2 + 0.4", 1.2)
+    assert expr_check("wall * 1.5", 3.0)
+}
+
+test "expr syntax errors" {
+    assert expr_check_error("") == "expression is empty"
+    assert expr_check_error("   ") == "expression is empty"
+    assert expr_check_error("10+5x") == "unexpected 'x'"
+    assert expr_check_error("10 5") == "unexpected '5'"
+    assert expr_check_error("3)") == "unexpected ')'"
+    assert expr_check_error(")") == "unexpected ')'"
+    assert expr_check_error("(1+2") == "missing ')'"
+    assert expr_check_error("min(1, 2") == "missing ')'"
+    assert expr_check_error("(1 2)") == "unexpected '2'"
+    assert expr_check_error("1+") == "unexpected end of expression"
+    assert expr_check_error("min()") == "unexpected ')'"
+    assert expr_check_error("5mmx") == "unexpected 'mmx'"
+    assert expr_check_error("5 m.x") == "unexpected 'm.x'"
+    assert expr_check_error("2.") == "unexpected '.'"
+    assert expr_check_error("wall.") == "unexpected '.'"
+    assert expr_check_error("wall mm") == "unexpected 'mm'"
+    assert expr_check_error("2×3") == "unexpected '×'"
+    assert expr_check_error("90°") == "unexpected '°'"
+}
+
+test "expr evaluation errors" {
+    assert expr_check_error("wal + 1") == "unknown name 'wal'"
+    assert expr_check_error("foo(1)") == "unknown function 'foo'"
+    assert expr_check_error("abs(1, 2)") == "'abs' takes 1 value"
+    assert expr_check_error("atan2(1)") == "'atan2' takes 2 values"
+    assert expr_check_error("1/0") == "division by zero"
+    assert expr_check_error("1/(wall-2)") == "division by zero"
+    assert expr_check_error("sqrt(-1)") == "result is not a finite number"
+    assert expr_check_error("max(asin(2), 1)") == "result is not a finite number"
+    assert expr_check_error("10^400") == "result is not a finite number"
+    assert expr_check_error("1e999") != ""
+}
+
+test "expr length and nesting limits" {
+    assert expr_check(expr_check_nested(32), 1.0)
+    assert expr_check_error(expr_check_nested(33)) == "expression is nested too deeply"
+    let siblings: str = "0"
+    for _ in 0..40u64 { siblings.push("+(1)") }
+    assert expr_check(siblings, 40.0)
+    let powers: str = "1"
+    for _ in 0..40u64 { powers.push("^1") }
+    assert expr_check_error(powers) == "expression is nested too deeply"
+    let long: str = "1"
+    for _ in 0..256u64 { long.push("+1") }
+    assert expr_check_error(long) == "expression is too long"
+}
+
+test "expr names in first-use order" {
+    let got = expr_names("a*b + min(a, c.d)")?
+    assert got.len() == 3 && got[0] == "a" && got[1] == "b" && got[2] == "c.d"
+    // Names are collected without evaluating, so 1/0 is not an error here.
+    let more = expr_names("2in + pi*m + sqrt(1/0)")?
+    assert more.len() == 1 && more[0] == "m"
+}
+
+test "expr params in reverse dependency order" {
+    let names: Vec<str> = ["c", "b", "a"]
+    let exprs: Vec<str> = ["b * 2", "a + printer.nozzle", "wall + 1"]
+    let out = expr_eval_params(names, exprs, expr_test_env())?
+    assert (out.get("a") ?? 0.0) == 3.0
+    assert ((out.get("b") ?? 0.0) - 3.4).abs() < 0.000000001
+    assert ((out.get("c") ?? 0.0) - 6.8).abs() < 0.000000001
+    assert (out.get("wall") ?? 0.0) == 2.0
+}
+
+test "expr params cycles and errors name the parameter" {
+    let env = expr_test_env()
+    let two: Vec<str> = ["a", "b"]
+    let loop2: Vec<str> = ["b + 1", "a + 1"]
+    assert expr_check_params_error(two, loop2, env) == "a: refers to itself through a cycle"
+    let one: Vec<str> = ["wall"]
+    let self1: Vec<str> = ["wall * 2"]
+    assert expr_check_params_error(one, self1, env) == "wall: refers to itself through a cycle"
+    let three: Vec<str> = ["d", "a", "b"]
+    let tail: Vec<str> = ["a", "b", "a"]
+    let msg = expr_check_params_error(three, tail, env)
+    assert msg.starts_with("a:") || msg.starts_with("b:")
+    let bad: Vec<str> = ["1", "nope + a"]
+    assert expr_check_params_error(two, bad, env) == "b: unknown name 'nope'"
+    let syntax: Vec<str> = ["1", "1 +"]
+    assert expr_check_params_error(two, syntax, env) == "b: unexpected end of expression"
+}
+
+test "expr number formatting" {
+    assert expr_fmt(12.5) == "12.5"
+    assert expr_fmt(3.0) == "3"
+    assert expr_fmt(100.0) == "100"
+    assert expr_fmt(0.0) == "0"
+    assert expr_fmt(0.05) == "0.05"
+    assert expr_fmt(0.12345) == "0.1235"
+    assert expr_fmt(-12.5) == "-12.5"
+    assert expr_fmt(-0.05) == "-0.05"
+    assert expr_fmt(-0.00001) == "0"
+    assert expr_fmt(0.0000001) == "0"
+    assert expr_fmt(0.99999) == "1"
+}
+
+test "expr legal parameter names" {
+    assert expr_valid_name("wall") && expr_valid_name("_a1") && expr_valid_name("mms")
+    assert !expr_valid_name("") && !expr_valid_name("1a") && !expr_valid_name("a.b")
+    assert !expr_valid_name("a b") && !expr_valid_name("é")
+    assert !expr_valid_name("in") && !expr_valid_name("m") && !expr_valid_name("deg")
+    assert !expr_valid_name("pi") && !expr_valid_name("min") && !expr_valid_name("atan2")
+}
