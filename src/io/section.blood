@@ -1,0 +1,631 @@
+/// Sections and outlines of a body, and the outline helpers that the 2D file formats share:
+/// limits, curve flattening, joining loose ends, tidying and orientation.
+namespace bw
+
+/// Largest 2D text file a reader accepts.
+pub const SEC_MAX_BYTES: u64 = 8388608
+/// Most closed outlines a reader returns.
+pub const SEC_MAX_LOOPS: u64 = 20000
+/// Most points a reader makes.
+pub const SEC_MAX_POINTS: u64 = 200000
+/// Largest coordinate (mm) a reader accepts: 1 km.
+pub const SEC_MAX_COORD: f64 = 1000000.0
+/// Loose ends closer than this (mm) are joined.
+pub const SEC_JOIN_TOL: f64 = 0.01
+
+priv const SEC_SAME: f64 = 0.000000001
+priv const SEC_MIN_AREA: f64 = 0.000000001
+priv const SEC_LINE: f64 = 0.0000001
+
+/// Sum of the signed areas. With outlines counter-clockwise and holes clockwise this is the area of the material.
+pub fn sec_area(loops: [Vec<V2>]) -> f64 {
+    let a: f64 = 0.0
+    for i in 0..loops.len() { a = a + poly_area(loops[i]) }
+    a
+}
+
+/// True when `p` lies on the straight piece from `a` to `b`.
+priv fn sec_on_line(a: V2, p: V2, b: V2) -> bool {
+    let d = b.sub(a)
+    let l = d.len()
+    if l < SEC_SAME { return false }
+    absf(d.cross(p.sub(a))) / l < SEC_LINE && p.sub(a).dot(b.sub(p)) >= 0.0
+}
+
+/// A clean closed loop from `pts`: no repeated point and no closing copy of the first point. With
+/// `straight`, points inside a straight run go too. Empty when fewer than 3 points or no area remain.
+pub fn sec_tidy(pts: [V2], straight: bool) -> Vec<V2> {
+    let out: Vec<V2> = []
+    for i in 0..pts.len() {
+        let p = pts[i]
+        if out.len() > 0 && out[out.len() - 1].dist(p) < SEC_SAME { continue }
+        out.push(p)
+    }
+    while out.len() > 1 && out[0].dist(out[out.len() - 1]) < SEC_SAME { out.truncate(out.len() - 1) }
+    if straight {
+        let changed = true
+        let pass: u64 = 0
+        while changed && pass < 4 && out.len() > 3 {
+            changed = false
+            pass += 1
+            let n = out.len()
+            let kept: Vec<V2> = []
+            for i in 0..n {
+                let a = if kept.len() > 0 { kept[kept.len() - 1] } else { out[n - 1] }
+                if sec_on_line(a, out[i], out[(i + 1) % n]) {
+                    changed = true
+                    continue
+                }
+                kept.push(out[i])
+            }
+            out = move kept
+        }
+    }
+    if out.len() < 3 || absf(poly_area(out)) < SEC_MIN_AREA { return [] }
+    out
+}
+
+/// Turns the loops so that an outline is counter-clockwise and a hole is clockwise. A loop inside
+/// an odd number of other loops is a hole.
+pub fn sec_orient(mut loops: Vec<Vec<V2>>) {
+    let n = loops.len()
+    let area: Vec<f64> = Vec.with_capacity<f64>(n)
+    let lo: Vec<V2> = Vec.with_capacity<V2>(n)
+    let hi: Vec<V2> = Vec.with_capacity<V2>(n)
+    for i in 0..n {
+        area.push(poly_area(loops[i]))
+        let a = v2(1.0e300, 1.0e300)
+        let b = v2(-1.0e300, -1.0e300)
+        for j in 0..loops[i].len() {
+            let p = loops[i][j]
+            a = v2(minf(a.x, p.x), minf(a.y, p.y))
+            b = v2(maxf(b.x, p.x), maxf(b.y, p.y))
+        }
+        lo.push(a)
+        hi.push(b)
+    }
+    for i in 0..n {
+        if loops[i].len() == 0 { continue }
+        let p = loops[i][0]
+        let depth: u64 = 0
+        for j in 0..n {
+            if j == i || absf(area[j]) <= absf(area[i]) { continue }
+            if p.x < lo[j].x || p.x > hi[j].x || p.y < lo[j].y || p.y > hi[j].y { continue }
+            if poly_contains(loops[j], p) { depth += 1 }
+        }
+        let hole = depth % 2 == 1
+        if (area[i] < 0.0) != hole { loops[i].reverse() }
+    }
+}
+
+priv fn sec_cell(x: f64, cell: f64) -> i64 {
+    let c = (x / cell).floor()
+    if !(c == c) { return 0 }
+    clampf(c, -4.0e18, 4.0e18).to_i64()
+}
+
+/// The unused chain end nearest to `p` within `tol`: chain index times 2, plus 1 for the last point. `NONE` when there is none.
+priv fn sec_near_end(grid: Map<u64, Vec<u64>>, chains: [Vec<V2>], used: [bool], p: V2, cell: f64, tol: f64) -> u64 {
+    let cx = sec_cell(p.x, cell)
+    let cy = sec_cell(p.y, cell)
+    let best = NONE
+    let best_d = tol
+    for dx in 0..3i64 {
+        for dy in 0..3i64 {
+            if grid.get_view(hash3(cx + dx - 1, cy + dy - 1, 0)) is .Some(lst) {
+                for m in 0..lst.len() {
+                    let e = lst[m]
+                    let j = e / 2
+                    if used[j] { continue }
+                    let q = if e % 2 == 0 { chains[j][0] } else { chains[j][chains[j].len() - 1] }
+                    let d = q.dist(p)
+                    if d <= best_d {
+                        best_d = d
+                        best = e
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn sec_grid_add(mut grid: Map<u64, Vec<u64>>, p: V2, cell: f64, id: u64) {
+    let k = hash3(sec_cell(p.x, cell), sec_cell(p.y, cell), 0)
+    let lst: Vec<u64> = grid.remove(k) ?? []
+    lst.push(id)
+    grid.insert(k, move lst)
+}
+
+/// Joins open point chains whose ends are within `tol` into closed loops. A chain whose own ends
+/// meet is a loop too. Chains that do not close are left out. A loop has no closing copy of its first point.
+pub fn sec_join(chains: [Vec<V2>], tol: f64) -> Vec<Vec<V2>> {
+    let out: Vec<Vec<V2>> = []
+    if !(tol > 0.0) { return out }
+    let n = chains.len()
+    let cell = tol * 4.0
+    let grid: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..n {
+        let m = chains[i].len()
+        if m < 2 { continue }
+        sec_grid_add(mut grid, chains[i][0], cell, i * 2)
+        sec_grid_add(mut grid, chains[i][m - 1], cell, i * 2 + 1)
+    }
+    let used: Vec<bool> = Vec.filled<bool>(n, false)
+    for i in 0..n {
+        if used[i] || chains[i].len() < 2 { continue }
+        used[i] = true
+        let pts: Vec<V2> = []
+        for k in 0..chains[i].len() { pts.push(chains[i][k]) }
+        let closed = false
+        loop {
+            let tail = pts[pts.len() - 1]
+            if pts.len() > 2 && pts[0].dist(tail) <= tol {
+                closed = true
+                break
+            }
+            let e = sec_near_end(grid, chains, used, tail, cell, tol)
+            if e == NONE { break }
+            let j = e / 2
+            used[j] = true
+            let m = chains[j].len()
+            for k in 1..m { pts.push(if e % 2 == 0 { chains[j][k] } else { chains[j][m - 1 - k] }) }
+        }
+        if closed {
+            pts.truncate(pts.len() - 1)
+            out.push(move pts)
+        }
+    }
+    out
+}
+
+/// Collects the outlines that a reader finds and holds the limits. Add points with `pt`, `bezier`
+/// and `arc`, close each run with `end`, and take the loops with `finish`.
+pub struct SecSink {
+    pub closed: Vec<Vec<V2>>
+    pub open: Vec<Vec<V2>>
+    pub cur: Vec<V2>
+    pub points: u64
+}
+
+pub fn SecSink.new() -> SecSink { SecSink { closed: [], open: [], cur: [], points: 0 } }
+
+/// Adds one point (mm) to the current run.
+pub fn SecSink.pt(mut k: SecSink, p: V2) fails { IoError } {
+    if !(absf(p.x) <= SEC_MAX_COORD && absf(p.y) <= SEC_MAX_COORD) {
+        fail IoError { msg: "a coordinate is not a number or is more than 1 km from the origin" }
+    }
+    if k.points >= SEC_MAX_POINTS { fail IoError { msg: "the file has more than 200,000 points" } }
+    k.points += 1
+    k.cur.push(p)
+}
+
+/// Adds a cubic curve from `p0` (already added) to `p3`.
+pub fn SecSink.bezier(mut k: SecSink, p0: V2, p1: V2, p2: V2, p3: V2) fails { IoError } {
+    let d1 = p0.sub(p1.scale(2.0)).add(p2).len()
+    let d2 = p1.sub(p2.scale(2.0)).add(p3).len()
+    let nf = (0.75 * maxf(d1, d2) / CHORD_TOL).sqrt().ceil()
+    let n: u64 = if !(nf >= 1.0) { 1u64 } else if nf > 4096.0 { 4096u64 } else { nf.to_u64() }
+    for i in 1..(n + 1) {
+        let t = i.to_f64() / n.to_f64()
+        let s = 1.0 - t
+        k.pt(p0.scale(s * s * s).add(p1.scale(3.0 * s * s * t)).add(p2.scale(3.0 * s * t * t)).add(p3.scale(t * t * t)))?
+    }
+}
+
+priv fn sec_arc_steps(r: f64, sweep: f64) -> u64 {
+    let a = absf(sweep)
+    if !(a > 0.0) { return 1 }
+    let half = if r > CHORD_TOL * 1.01 { std.f64.acos(1.0 - CHORD_TOL / r) } else { PI / 4.0 }
+    let n = (a / (2.0 * half)).ceil()
+    if !(n >= 1.0) { return 1 }
+    if n > 4096.0 { return 4096 }
+    n.to_u64()
+}
+
+/// Adds an arc of the ellipse `c + u cos(a) + v sin(a)` from angle `a0` over `sweep` radians.
+/// `skip_first` leaves the start point out (it is already there). `skip_last` leaves the end point out (a full turn).
+pub fn SecSink.arc(mut k: SecSink, c: V2, u: V2, v: V2, a0: f64, sweep: f64, skip_first: bool, skip_last: bool) fails { IoError } {
+    let n = sec_arc_steps(maxf(u.len(), v.len()), sweep)
+    let from: u64 = if skip_first { 1u64 } else { 0u64 }
+    let to: u64 = if skip_last { n } else { n + 1 }
+    for i in from..to {
+        let a = a0 + sweep * i.to_f64() / n.to_f64()
+        k.pt(c.add(u.scale(a.cos())).add(v.scale(a.sin())))?
+    }
+}
+
+/// Ends the current run. A run of fewer than 2 points is dropped.
+pub fn SecSink.end(mut k: SecSink, closed: bool) fails { IoError } {
+    let run = std.mem.take(mut k.cur)
+    if run.len() < 2 { return }
+    if closed {
+        if k.closed.len() >= SEC_MAX_LOOPS { fail IoError { msg: "the file has more than 20,000 outlines" } }
+        k.closed.push(move run)
+    } else {
+        k.open.push(move run)
+    }
+}
+
+/// The closed loops: the closed runs, plus the open runs whose ends meet within `SEC_JOIN_TOL`.
+/// Outlines are counter-clockwise and holes clockwise. `what` names the file kind in the message.
+pub fn SecSink.finish(mut k: SecSink, what: str) -> Vec<Vec<V2>> fails { IoError } {
+    let loops: Vec<Vec<V2>> = []
+    for i in 0..k.closed.len() {
+        let t = sec_tidy(k.closed[i], false)
+        if t.len() >= 3 { loops.push(move t) }
+    }
+    let joined = sec_join(k.open, SEC_JOIN_TOL)
+    for i in 0..joined.len() {
+        let t = sec_tidy(joined[i], false)
+        if t.len() >= 3 { loops.push(move t) }
+    }
+    if loops.len() == 0 { fail IoError { msg: "the $what has no closed outline" } }
+    if loops.len() > SEC_MAX_LOOPS { fail IoError { msg: "the $what has more than 20,000 outlines" } }
+    sec_orient(mut loops)
+    loops
+}
+
+/// Follows directed pieces (`seg` holds a from and a to index into `pts` for each) into closed loops.
+priv fn sec_walk(pts: [V2], seg: [u64]) -> Vec<Vec<V2>> {
+    let np = pts.len()
+    let ns = seg.len() / 2
+    let out: Vec<Vec<V2>> = []
+    let start: Vec<u64> = Vec.filled<u64>(np + 1, 0u64)
+    for i in 0..ns { start[seg[i * 2] + 1] = start[seg[i * 2] + 1] + 1 }
+    for i in 0..np { start[i + 1] = start[i + 1] + start[i] }
+    let cur: Vec<u64> = Vec.with_capacity<u64>(np)
+    for i in 0..np { cur.push(start[i]) }
+    let order: Vec<u64> = Vec.filled<u64>(ns, 0u64)
+    for i in 0..ns {
+        let a = seg[i * 2]
+        order[cur[a]] = i
+        cur[a] = cur[a] + 1
+    }
+    for i in 0..np { cur[i] = start[i] }
+    let used: Vec<bool> = Vec.filled<bool>(ns, false)
+    for i in 0..ns {
+        if used[i] { continue }
+        let ring: Vec<V2> = []
+        let first = seg[i * 2]
+        let at = i
+        let closed = false
+        loop {
+            used[at] = true
+            ring.push(pts[seg[at * 2]])
+            let b = seg[at * 2 + 1]
+            if b == first {
+                closed = true
+                break
+            }
+            let next = NONE
+            while cur[b] < start[b + 1] {
+                let cand = order[cur[b]]
+                cur[b] = cur[b] + 1
+                if !used[cand] {
+                    next = cand
+                    break
+                }
+            }
+            if next == NONE { break }
+            at = next
+        }
+        if closed {
+            let t = sec_tidy(ring, true)
+            if t.len() >= 3 { out.push(move t) }
+        }
+    }
+    out
+}
+
+/// The point where the mesh edge between vertices `a` and `b` meets the plane, as an index into `pts`.
+priv fn sec_edge_point(s: Solid, f: Frame, h: [f64], mut ids: Map<u64, u64>, mut pts: Vec<V2>, a: u64, b: u64) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    let key = lo * s.pos.len() + hi
+    if ids.lookup(key) is .Some(id) { return id }
+    let d = h[lo] - h[hi]
+    let t = if d == 0.0 { 0.5 } else { clampf(h[lo] / d, 0.0, 1.0) }
+    let id = pts.len()
+    pts.push(f.local2(s.pos[lo].lerp(s.pos[hi], t)))
+    ids.insert(key, id)
+    id
+}
+
+/// The section of a body in the plane of the frame (its z = 0), as closed loops in the frame's x
+/// and y. Outlines are counter-clockwise and holes clockwise. A face that lies in the plane counts
+/// as above it. Empty when the plane misses the body.
+pub fn sec_cut(s: Solid, f: Frame) -> Vec<Vec<V2>> {
+    let nv = s.pos.len()
+    let nt = s.ntri()
+    if nv == 0 || nt == 0 || s.tri.len() < nt * 3 { return [] }
+    let h: Vec<f64> = Vec.with_capacity<f64>(nv)
+    for i in 0..nv { h.push(s.pos[i].sub(f.o).dot(f.z)) }
+    let ids: Map<u64, u64> = Map.new()
+    let pts: Vec<V2> = []
+    let seg: Vec<u64> = []
+    for t in 0..nt {
+        let a = s.tri[t * 3]
+        let b = s.tri[t * 3 + 1]
+        let c = s.tri[t * 3 + 2]
+        if a >= nv || b >= nv || c >= nv { continue }
+        let ua = h[a] >= 0.0
+        let ub = h[b] >= 0.0
+        let uc = h[c] >= 0.0
+        if ua == ub && ub == uc { continue }
+        // `v` is the corner that is alone on its side; `n1` and `n2` follow it round the triangle.
+        let v = if ua != ub && ua != uc { a } else if ub != ua && ub != uc { b } else { c }
+        let n1 = if v == a { b } else if v == b { c } else { a }
+        let n2 = if v == a { c } else if v == b { a } else { b }
+        let p1 = sec_edge_point(s, f, h, mut ids, mut pts, v, n1)
+        let p2 = sec_edge_point(s, f, h, mut ids, mut pts, n2, v)
+        if h[v] >= 0.0 {
+            seg.push(p1)
+            seg.push(p2)
+        } else {
+            seg.push(p2)
+            seg.push(p1)
+        }
+    }
+    sec_walk(pts, seg)
+}
+
+/// A uniform grid over boxes. `start` and `items` list the boxes that touch each cell.
+priv struct SecGrid { lo: V2, cell: f64, nx: u64, ny: u64, start: Vec<u64>, items: Vec<u64> }
+
+priv fn SecGrid.col(g: SecGrid, x: f64) -> u64 {
+    let c = ((x - g.lo.x) / g.cell).floor()
+    if !(c >= 0.0) { return 0 }
+    if c >= g.nx.to_f64() { return g.nx - 1 }
+    c.to_u64()
+}
+
+priv fn SecGrid.row(g: SecGrid, y: f64) -> u64 {
+    let c = ((y - g.lo.y) / g.cell).floor()
+    if !(c >= 0.0) { return 0 }
+    if c >= g.ny.to_f64() { return g.ny - 1 }
+    c.to_u64()
+}
+
+/// A grid over the boxes `blo[i]`..`bhi[i]`. The cell count is kept so that the lists stay small.
+priv fn sec_grid(blo: [V2], bhi: [V2]) -> SecGrid {
+    let n = blo.len()
+    let lo = v2(0.0, 0.0)
+    let hi = v2(0.0, 0.0)
+    for i in 0..n {
+        if i == 0 {
+            lo = blo[0]
+            hi = bhi[0]
+        }
+        lo = v2(minf(lo.x, blo[i].x), minf(lo.y, blo[i].y))
+        hi = v2(maxf(hi.x, bhi[i].x), maxf(hi.y, bhi[i].y))
+    }
+    let size = maxf(maxf(hi.x - lo.x, hi.y - lo.y), 0.000001)
+    let res: u64 = 1
+    while res < 512 && res * res < n { res = res * 2 }
+    let g = SecGrid { lo, cell: size, nx: 1, ny: 1, start: [], items: [] }
+    loop {
+        g.cell = size / res.to_f64()
+        g.nx = g.col(hi.x) + 1
+        g.ny = g.row(hi.y) + 1
+        let total: u64 = 0
+        for i in 0..n { total = total + (g.col(bhi[i].x) - g.col(blo[i].x) + 1) * (g.row(bhi[i].y) - g.row(blo[i].y) + 1) }
+        if res == 1 || total <= n * 8 + 100000 { break }
+        res = res / 2
+    }
+    let cells = g.nx * g.ny
+    let start: Vec<u64> = Vec.filled<u64>(cells + 1, 0u64)
+    for i in 0..n {
+        for cy in g.row(blo[i].y)..(g.row(bhi[i].y) + 1) {
+            for cx in g.col(blo[i].x)..(g.col(bhi[i].x) + 1) { start[cy * g.nx + cx + 1] = start[cy * g.nx + cx + 1] + 1 }
+        }
+    }
+    for c in 0..cells { start[c + 1] = start[c + 1] + start[c] }
+    let fill: Vec<u64> = Vec.with_capacity<u64>(cells)
+    for c in 0..cells { fill.push(start[c]) }
+    let items: Vec<u64> = Vec.filled<u64>(start[cells], 0u64)
+    for i in 0..n {
+        for cy in g.row(blo[i].y)..(g.row(bhi[i].y) + 1) {
+            for cx in g.col(blo[i].x)..(g.col(bhi[i].x) + 1) {
+                let c = cy * g.nx + cx
+                items[fill[c]] = i
+                fill[c] = fill[c] + 1
+            }
+        }
+    }
+    g.start = move start
+    g.items = move items
+    g
+}
+
+priv fn sec_orient2(a: V2, b: V2, c: V2) -> f64 { b.sub(a).cross(c.sub(a)) }
+
+/// Adds to `cuts` the places (0..1 along each piece) where pieces `i` and `j` cross or touch.
+priv fn sec_split_pair(sa: [V2], sb: [V2], i: u64, j: u64, mut cuts: Vec<Vec<f64>>) {
+    let a = sa[i]
+    let r = sb[i].sub(a)
+    let c = sa[j]
+    let q = sb[j].sub(c)
+    let lr = r.len()
+    let lq = q.len()
+    if lr < SEC_LINE || lq < SEC_LINE { return }
+    let er = SEC_LINE / lr
+    let eq = SEC_LINE / lq
+    let den = r.cross(q)
+    let w = c.sub(a)
+    if absf(den) > 0.000000000001 * lr * lq {
+        let t = w.cross(q) / den
+        let u = w.cross(r) / den
+        if t < 0.0 - er || t > 1.0 + er || u < 0.0 - eq || u > 1.0 + eq { return }
+        if t > er && t < 1.0 - er { cuts[i].push(t) }
+        if u > eq && u < 1.0 - eq { cuts[j].push(u) }
+        return
+    }
+    // Parallel. Only pieces on one line cut each other, at their ends.
+    if absf(r.cross(w)) / lr > SEC_LINE { return }
+    let tc = w.dot(r) / (lr * lr)
+    let td = sb[j].sub(a).dot(r) / (lr * lr)
+    if tc > er && tc < 1.0 - er { cuts[i].push(tc) }
+    if td > er && td < 1.0 - er { cuts[i].push(td) }
+    let ua = a.sub(c).dot(q) / (lq * lq)
+    let ub = sb[i].sub(c).dot(q) / (lq * lq)
+    if ua > eq && ua < 1.0 - eq { cuts[j].push(ua) }
+    if ub > eq && ub < 1.0 - eq { cuts[j].push(ub) }
+}
+
+/// True when a front triangle of the grid covers `p`.
+priv fn sec_covered(g: SecGrid, p2: [V2], tris: [u64], p: V2) -> bool {
+    if p.x < g.lo.x || p.y < g.lo.y { return false }
+    let c = g.row(p.y) * g.nx + g.col(p.x)
+    for m in g.start[c]..g.start[c + 1] {
+        let t = g.items[m]
+        let a = p2[tris[t * 3]]
+        let b = p2[tris[t * 3 + 1]]
+        let d = p2[tris[t * 3 + 2]]
+        if sec_orient2(a, b, p) >= 0.0 && sec_orient2(b, d, p) >= 0.0 && sec_orient2(d, a, p) >= 0.0 { return true }
+    }
+    false
+}
+
+/// The shadow of a body along the frame's z, as closed loops in the frame's x and y. Outlines are
+/// counter-clockwise and holes (places the light passes through) clockwise.
+pub fn sec_outline(s: Solid, f: Frame) -> Vec<Vec<V2>> {
+    let nv = s.pos.len()
+    let nt = s.ntri()
+    if nv == 0 || nt == 0 || s.tri.len() < nt * 3 { return [] }
+    let p2: Vec<V2> = Vec.with_capacity<V2>(nv)
+    let size: f64 = 0.0
+    for i in 0..nv {
+        let p = f.local2(s.pos[i])
+        if !(absf(p.x) <= IO_MAX_COORD && absf(p.y) <= IO_MAX_COORD) { return [] }
+        size = maxf(size, maxf(absf(p.x), absf(p.y)))
+        p2.push(p)
+    }
+    // The triangles that face the light, and the box of each.
+    let tiny = 0.000000000001 * maxf(1.0, size * size)
+    let tris: Vec<u64> = []
+    let tlo: Vec<V2> = []
+    let thi: Vec<V2> = []
+    let edges: Map<u64, u64> = Map.new()
+    for t in 0..nt {
+        let a = s.tri[t * 3]
+        let b = s.tri[t * 3 + 1]
+        let c = s.tri[t * 3 + 2]
+        if a >= nv || b >= nv || c >= nv { continue }
+        if !(sec_orient2(p2[a], p2[b], p2[c]) > tiny) { continue }
+        tris.push(a)
+        tris.push(b)
+        tris.push(c)
+        tlo.push(v2(minf(minf(p2[a].x, p2[b].x), p2[c].x), minf(minf(p2[a].y, p2[b].y), p2[c].y)))
+        thi.push(v2(maxf(maxf(p2[a].x, p2[b].x), p2[c].x), maxf(maxf(p2[a].y, p2[b].y), p2[c].y)))
+        edges.insert(a * nv + b, t)
+        edges.insert(b * nv + c, t)
+        edges.insert(c * nv + a, t)
+    }
+    // The rim pieces: an edge of a front triangle with no front triangle on its other side.
+    let sa: Vec<V2> = []
+    let sb: Vec<V2> = []
+    let slo: Vec<V2> = []
+    let shi: Vec<V2> = []
+    for t in 0..(tris.len() / 3) {
+        for e in 0..3u64 {
+            let a = tris[t * 3 + e]
+            let b = tris[t * 3 + (e + 1) % 3]
+            if edges.contains(b * nv + a) { continue }
+            sa.push(p2[a])
+            sb.push(p2[b])
+            slo.push(v2(minf(p2[a].x, p2[b].x) - SEC_LINE, minf(p2[a].y, p2[b].y) - SEC_LINE))
+            shi.push(v2(maxf(p2[a].x, p2[b].x) + SEC_LINE, maxf(p2[a].y, p2[b].y) + SEC_LINE))
+        }
+    }
+    let ns = sa.len()
+    if ns == 0 { return [] }
+    // Cut the rim pieces where they cross or touch.
+    let cuts: Vec<Vec<f64>> = []
+    for i in 0..ns { cuts.push([]) }
+    let sg = sec_grid(slo, shi)
+    for c in 0..(sg.nx * sg.ny) {
+        for m in sg.start[c]..sg.start[c + 1] {
+            let i = sg.items[m]
+            for m2 in (m + 1)..sg.start[c + 1] {
+                let j = sg.items[m2]
+                let ox = maxf(slo[i].x, slo[j].x)
+                let oy = maxf(slo[i].y, slo[j].y)
+                if ox > minf(shi[i].x, shi[j].x) || oy > minf(shi[i].y, shi[j].y) { continue }
+                // A pair that shares several cells is done in the cell of the corner of its common box.
+                if sg.row(oy) * sg.nx + sg.col(ox) != c { continue }
+                sec_split_pair(sa, sb, i, j, mut cuts)
+            }
+        }
+    }
+    let w = Welder.new(0.0000002)
+    let raw: Vec<u64> = []
+    for i in 0..ns {
+        cuts[i].sort()
+        let prev = w.add(v3(sa[i].x, sa[i].y, 0.0))
+        for m in 0..(cuts[i].len() + 1) {
+            let q = if m < cuts[i].len() { sa[i].add(sb[i].sub(sa[i]).scale(cuts[i][m])) } else { sb[i] }
+            let id = w.add(v3(q.x, q.y, 0.0))
+            if id != prev {
+                raw.push(prev)
+                raw.push(id)
+            }
+            prev = id
+        }
+    }
+    let np = w.pts.len()
+    let pts: Vec<V2> = Vec.with_capacity<V2>(np)
+    for i in 0..np { pts.push(v2(w.pts[i].x, w.pts[i].y)) }
+    // Keep each piece once, and only when no front triangle covers the ground on its right.
+    let tg = sec_grid(tlo, thi)
+    let side = maxf(0.00001, size * 0.000000001)
+    let seen: Map<u64, bool> = Map.new()
+    let seg: Vec<u64> = []
+    for m in 0..(raw.len() / 2) {
+        let ia = raw[m * 2]
+        let ib = raw[m * 2 + 1]
+        if seen.contains(ia * np + ib) { continue }
+        seen.insert(ia * np + ib, true)
+        let a = pts[ia]
+        let b = pts[ib]
+        let right = b.sub(a).perp().norm().scale(0.0 - side)
+        if sec_covered(tg, p2, tris, a.add(b).scale(0.5).add(right)) { continue }
+        seg.push(ia)
+        seg.push(ib)
+    }
+    sec_walk(pts, seg)
+}
+
+test "tidy drops repeats, the closing copy and points on a straight run" {
+    let raw = [v2(0.0, 0.0), v2(0.0, 0.0), v2(5.0, 0.0), v2(10.0, 0.0), v2(10.0, 10.0), v2(0.0, 10.0), v2(0.0, 0.0)]
+    assert sec_tidy(raw, false).len() == 5
+    let t = sec_tidy(raw, true)
+    assert t.len() == 4
+    assert absf(poly_area(t) - 100.0) < 0.000000001
+    assert sec_tidy([v2(0.0, 0.0), v2(1.0, 0.0), v2(2.0, 0.0)], false).len() == 0
+    assert sec_tidy([v2(0.0, 0.0), v2(1.0, 0.0)], true).len() == 0
+}
+
+test "the walk follows pieces into loops and drops a piece that leads nowhere" {
+    let pts = [v2(0.0, 0.0), v2(4.0, 0.0), v2(4.0, 4.0), v2(0.0, 4.0), v2(9.0, 9.0)]
+    let loops = sec_walk(pts, [2u64, 3u64, 0u64, 1u64, 3u64, 0u64, 1u64, 2u64, 1u64, 4u64])
+    assert loops.len() == 1
+    assert absf(poly_area(loops[0]) - 16.0) < 0.000000001
+}
+
+test "the grid lists every box in the cells it touches" {
+    let lo: Vec<V2> = []
+    let hi: Vec<V2> = []
+    for i in 0..100u64 {
+        lo.push(v2(i.to_f64(), 0.0))
+        hi.push(v2(i.to_f64() + 0.5, 100.0))
+    }
+    let g = sec_grid(lo, hi)
+    assert g.nx >= 1 && g.ny >= 1
+    assert g.start.len() == g.nx * g.ny + 1
+    let c = g.row(50.0) * g.nx + g.col(42.2)
+    let found = false
+    for m in g.start[c]..g.start[c + 1] { if g.items[m] == 42 { found = true } }
+    assert found
+    assert g.col(-5.0) == 0 && g.col(1.0e30) == g.nx - 1
+}
