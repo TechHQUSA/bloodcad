@@ -1,0 +1,450 @@
+/// Gridfinity bins and baseplates, meshed directly: rounded-rectangle rings joined by bands, plus
+/// flat caps with holes. Vertices are shared by index, so every solid is watertight as built.
+///
+/// Walking a profile bottom -> outside -> rim -> down the inside, `add_band(previous, next)` always
+/// faces out of the material, for outer and inner walls alike.
+///
+/// Bin face locals: 0 foot bottoms, 1 top, 2 outer wall, 3 foot sides, 4 underside between feet,
+/// 5 cavity wall, 6 cavity floor, 7 lip, 8 magnet walls, 9 magnet ceilings, 10 ledge under the lip
+/// (only when `wall` > 2.6).
+/// Baseplate face locals: 0 bottom, 1 top, 2 outer wall, 3 pocket walls, 4 pocket floors.
+namespace bw
+
+pub const GF_PITCH: f64 = 42.0
+
+priv const GF_SEG: u64 = 8
+priv const GF_CORNER: f64 = 3.75
+/// Height of the foot: where the body starts.
+priv const GF_FOOT: f64 = 4.75
+priv const GF_LIP: f64 = 4.4
+/// Inset of the narrowest part of the lip.
+priv const GF_LIP_INSET: f64 = 2.6
+priv const GF_DIV_T: f64 = 1.2
+priv const GF_MAG_R: f64 = 3.25
+priv const GF_MAG_DEPTH: f64 = 2.4
+priv const GF_MAG_SEG: u64 = 24
+
+@derive(Copy, std.Json)
+pub struct GfBin {
+    pub nx: u64,
+    pub ny: u64,
+    pub u: u64,
+    pub lip: bool,
+    pub magnets: bool,
+    pub solid: bool,
+    pub wall: f64,
+    pub floor: f64,
+    /// Compartments along X; 1 means no dividers.
+    pub div_x: u64,
+    /// Compartments along Y; 1 means no dividers.
+    pub div_y: u64,
+}
+
+/// 1 x 1 x 3, stacking lip, no magnets, hollow.
+pub fn gf_bin_default() -> GfBin {
+    GfBin { nx: 1, ny: 1, u: 3, lip: true, magnets: false, solid: false, wall: 0.95, floor: 2.25, div_x: 1, div_y: 1 }
+}
+
+/// "2x1x3 bin" style label for the feature list.
+pub fn gf_bin_label(spec: GfBin) -> str { "${spec.nx}x${spec.ny}x${spec.u} bin" }
+
+priv fn gf_count(x: u64, lo: u64, hi: u64) -> u64 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+/// A clamped spec and the heights that follow from it.
+@derive(Copy)
+priv struct GfPlan {
+    spec: GfBin
+    /// Outer half sizes.
+    hw: f64
+    hh: f64
+    z_body: f64
+    z_floor: f64
+    z_top: f64
+    /// Height of the 45 degree support under the lip.
+    chamfer: f64
+    hollow: bool
+    lip: bool
+}
+
+priv fn gf_plan(spec: GfBin) -> GfPlan {
+    let c = GfBin {
+        nx: gf_count(spec.nx, 1, 12),
+        ny: gf_count(spec.ny, 1, 12),
+        u: gf_count(spec.u, 1, 30),
+        wall: clampf(spec.wall, 0.6, 5.0),
+        floor: clampf(spec.floor, 0.6, 20.0),
+        div_x: gf_count(spec.div_x, 1, 12),
+        div_y: gf_count(spec.div_y, 1, 12),
+        ..spec
+    }
+    let z_body = 7.0 * c.u.to_f64()
+    let z_floor = GF_FOOT + c.floor
+    let chamfer = if c.lip { maxf(0.0, GF_LIP_INSET - c.wall) } else { 0.0 }
+    let short = z_body - chamfer <= z_floor + 0.5
+    // A bin too short to hollow loses its lip, unless a solid block was asked for.
+    let lip = c.lip && (c.solid || !short)
+    GfPlan {
+        spec: c,
+        hw: c.nx.to_f64() * GF_PITCH * 0.5 - 0.25,
+        hh: c.ny.to_f64() * GF_PITCH * 0.5 - 0.25,
+        z_body,
+        z_floor,
+        z_top: if lip { z_body + GF_LIP } else { z_body },
+        chamfer,
+        hollow: !c.solid && !short,
+        lip,
+    }
+}
+
+/// A rounded rectangle of exactly `4 * (seg + 1)` points, counter-clockwise, starting where the
+/// bottom-right corner starts.
+priv fn gf_ring(cx: f64, cy: f64, hw: f64, hh: f64, r: f64, seg: u64) -> Vec<V2> {
+    let rr = maxf(r, 0.05)
+    let out: Vec<V2> = []
+    for k in 0..4u64 {
+        let ox = if k == 0 || k == 1 { cx + hw - rr } else { cx - hw + rr }
+        let oy = if k == 1 || k == 2 { cy + hh - rr } else { cy - hh + rr }
+        for i in 0..(seg + 1) {
+            let t = PI * 0.5 * i.to_f64() / seg.to_f64()
+            // Exact arc ends keep the straight sides straight.
+            let c = if i == 0 { 1.0 } else if i == seg { 0.0 } else { t.cos() }
+            let s = if i == 0 { 0.0 } else if i == seg { 1.0 } else { t.sin() }
+            let dx = if k == 0 { s } else if k == 1 { c } else if k == 2 { 0.0 - s } else { 0.0 - c }
+            let dy = if k == 0 { 0.0 - c } else if k == 1 { s } else if k == 2 { c } else { 0.0 - s }
+            out.push(V2 { x: ox + rr * dx, y: oy + rr * dy })
+        }
+    }
+    out
+}
+
+/// A loop already in the solid: its points and the index of its first vertex.
+priv struct GfRing { pts: Vec<V2>, at: u64 }
+
+priv fn gf_put(mut s: Solid, move pts: Vec<V2>, z: f64) -> GfRing {
+    let at = s.pos.len()
+    for p in pts { s.pos.push(V3 { x: p.x, y: p.y, z }) }
+    GfRing { pts, at }
+}
+
+priv fn gf_band(mut s: Solid, a: GfRing, b: GfRing, face: u64) { s.add_band(a.at, b.at, a.pts.len(), face) }
+
+/// A flat face bounded by `outer` with `holes`; `down` makes it face -Z.
+priv fn gf_cap(mut s: Solid, outer: GfRing, holes: [GfRing], face: u64, down: bool) {
+    let pts: Vec<V2> = []
+    let vid: Vec<u64> = []
+    let loops: Vec<Vec<u64>> = []
+    let idx: Vec<u64> = []
+    for i in 0..outer.pts.len() {
+        idx.push(pts.len())
+        pts.push(outer.pts[i])
+        vid.push(outer.at + i)
+    }
+    loops.push(move idx)
+    for h in 0..holes.len() {
+        let base = pts.len()
+        let n = holes[h].pts.len()
+        let back: Vec<u64> = []
+        for i in 0..n {
+            pts.push(holes[h].pts[i])
+            vid.push(holes[h].at + i)
+            back.push(base + n - 1 - i)
+        }
+        loops.push(move back)
+    }
+    s.add_cap(pts, loops, vid, face, down)
+}
+
+priv fn gf_flat(mut s: Solid, local: u64, z: f64, up: bool) -> u64 {
+    let n = if up { V3.axis(2) } else { V3.axis(2).neg() }
+    s.face(face_plane(local, V3 { x: 0.0, y: 0.0, z }, n))
+}
+
+/// The bin outline inset by `d`.
+priv fn gf_outline(mut s: Solid, p: GfPlan, d: f64, z: f64) -> GfRing {
+    gf_put(mut s, gf_ring(0.0, 0.0, p.hw - d, p.hh - d, maxf(GF_CORNER - d, 0.5), GF_SEG), z)
+}
+
+/// Everything below z = 4.75: one foot per cell, the underside, and returns the body's bottom ring.
+priv fn gf_feet(mut s: Solid, p: GfPlan) -> GfRing {
+    let nx = p.spec.nx
+    let ny = p.spec.ny
+    let single = nx == 1 && ny == 1
+    // With several cells the foot tops stop 0.1 mm inside the 41.5 mm cell outline (half 20.65,
+    // not 20.75), so that no hole in the underside touches the body outline.
+    let top_half = if single { 20.75 } else { 20.65 }
+    let top_r = if single { GF_CORNER } else { 3.65 }
+    let fbot = gf_flat(mut s, 0, 0.0, false)
+    let fside = s.face(face_free(3))
+    let mag_wall = if p.spec.magnets { s.face(face_free(8)) } else { NONE }
+    let mag_top = if p.spec.magnets { gf_flat(mut s, 9, GF_MAG_DEPTH, false) } else { NONE }
+    let tops: Vec<GfRing> = []
+    for j in 0..ny {
+        for i in 0..nx {
+            let cx = (i.to_f64() - (nx.to_f64() - 1.0) * 0.5) * GF_PITCH
+            let cy = (j.to_f64() - (ny.to_f64() - 1.0) * 0.5) * GF_PITCH
+            let r0 = gf_put(mut s, gf_ring(cx, cy, 17.8, 17.8, 0.8, GF_SEG), 0.0)
+            let r1 = gf_put(mut s, gf_ring(cx, cy, 18.6, 18.6, 1.6, GF_SEG), 0.8)
+            let r2 = gf_put(mut s, gf_ring(cx, cy, 18.6, 18.6, 1.6, GF_SEG), 2.6)
+            let r3 = gf_put(mut s, gf_ring(cx, cy, top_half, top_half, top_r, GF_SEG), GF_FOOT)
+            let holes: Vec<GfRing> = []
+            if p.spec.magnets {
+                for k in 0..4u64 {
+                    let c = V2 { x: cx + (if k == 1 || k == 2 { 13.0 } else { 0.0 - 13.0 }), y: cy + (if k >= 2 { 13.0 } else { 0.0 - 13.0 }) }
+                    let low = gf_put(mut s, loop_circle_n(c, GF_MAG_R, 0, GF_MAG_SEG).pts.clone(), 0.0)
+                    let high = gf_put(mut s, loop_circle_n(c, GF_MAG_R, 0, GF_MAG_SEG).pts.clone(), GF_MAG_DEPTH)
+                    gf_band(mut s, high, low, mag_wall)
+                    let none: Vec<GfRing> = []
+                    gf_cap(mut s, high, none, mag_top, true)
+                    holes.push(move low)
+                }
+            }
+            gf_cap(mut s, r0, holes, fbot, true)
+            gf_band(mut s, r0, r1, fside)
+            gf_band(mut s, r1, r2, fside)
+            gf_band(mut s, r2, r3, fside)
+            tops.push(move r3)
+        }
+    }
+    if single { return tops.pop() ?? gf_outline(mut s, p, 0.0, GF_FOOT) }
+    let body = gf_outline(mut s, p, 0.0, GF_FOOT)
+    let under = gf_flat(mut s, 4, GF_FOOT, false)
+    gf_cap(mut s, body, tops, under, true)
+    body
+}
+
+/// One Gridfinity bin standing on z = 0, centred in X and Y. Out-of-range sizes are clamped.
+pub fn gf_bin(spec: GfBin) -> Solid {
+    let p = gf_plan(spec)
+    let s = Solid.new()
+    let body = gf_feet(mut s, p)
+    let fwall = s.face(face_free(2))
+    let rim = gf_outline(mut s, p, 0.0, p.z_top)
+    gf_band(mut s, body, rim, fwall)
+    let ftop = gf_flat(mut s, 1, p.z_top, true)
+    let none: Vec<GfRing> = []
+    if !p.hollow && !p.lip {
+        gf_cap(mut s, rim, none, ftop, false)
+        return s
+    }
+    let wall = p.spec.wall
+    let last = gf_outline(mut s, p, if p.lip { 0.4 } else { wall }, p.z_top)
+    gf_band(mut s, rim, last, ftop)
+    if p.lip {
+        let flip = s.face(face_free(7))
+        let steps: [V2; 4] = [
+            V2 { x: 0.4, y: 4.0 }, V2 { x: 1.9, y: 2.5 }, V2 { x: 1.9, y: 0.7 }, V2 { x: GF_LIP_INSET, y: 0.0 },
+        ]
+        // `x` is the inset, `y` the height above the body.
+        for k in 0..4u64 {
+            let next = gf_outline(mut s, p, steps[k].x, p.z_body + steps[k].y)
+            gf_band(mut s, last, next, flip)
+            last = move next
+        }
+        if p.hollow {
+            if p.chamfer > 0.000001 {
+                let next = gf_outline(mut s, p, wall, p.z_body - p.chamfer)
+                gf_band(mut s, last, next, flip)
+                last = move next
+            } else if wall > GF_LIP_INSET + 0.000001 {
+                let ledge = gf_flat(mut s, 10, p.z_body, true)
+                let next = gf_outline(mut s, p, wall, p.z_body)
+                gf_band(mut s, last, next, ledge)
+                last = move next
+            }
+        }
+    }
+    let z_end = if p.hollow { p.z_floor } else { p.z_body }
+    if p.hollow {
+        let fcav = s.face(face_free(5))
+        // With a wall of exactly 2.6 the lip already ends at the wall inset.
+        let inset = if p.lip && absf(wall - GF_LIP_INSET) <= 0.000001 { GF_LIP_INSET } else { wall }
+        let next = gf_outline(mut s, p, inset, z_end)
+        gf_band(mut s, last, next, fcav)
+        last = move next
+    }
+    let ffloor = gf_flat(mut s, 6, z_end, true)
+    gf_cap(mut s, last, none, ffloor, false)
+    s
+}
+
+/// Divider walls as separate boxes, sunk 0.3 mm into the floor and side walls so a boolean union
+/// can join them to the bin. Empty when the bin has no cavity.
+pub fn gf_dividers(spec: GfBin) -> Vec<Solid> {
+    let p = gf_plan(spec)
+    let out: Vec<Solid> = []
+    if !p.hollow { return out }
+    let iw = p.hw - p.spec.wall
+    let ih = p.hh - p.spec.wall
+    let lo = p.z_floor - 0.3
+    let hi = if p.lip { p.z_body - p.chamfer - 0.2 } else { p.z_body }
+    let half = GF_DIV_T * 0.5
+    for k in 1..p.spec.div_x {
+        let x = 2.0 * iw * k.to_f64() / p.spec.div_x.to_f64() - iw
+        out.push(prim_box(v3(x - half, 0.0 - ih - 0.3, lo), v3(x + half, ih + 0.3, hi)))
+    }
+    for k in 1..p.spec.div_y {
+        let y = 2.0 * ih * k.to_f64() / p.spec.div_y.to_f64() - ih
+        out.push(prim_box(v3(0.0 - iw - 0.3, y - half, lo), v3(iw + 0.3, y + half, hi)))
+    }
+    out
+}
+
+/// A baseplate of `nx` by `ny` cells standing on z = 0. `base` is the thickness under the pockets;
+/// at 0 the pockets go right through.
+pub fn gf_baseplate(nx: u64, ny: u64, base: f64) -> Solid {
+    let cx_n = gf_count(nx, 1, 12)
+    let cy_n = gf_count(ny, 1, 12)
+    let under = if base <= 0.01 { 0.0 } else { minf(base, 20.0) }
+    let through = under == 0.0
+    let z_top = under + 4.65
+    let hw = cx_n.to_f64() * GF_PITCH * 0.5
+    let hh = cy_n.to_f64() * GF_PITCH * 0.5
+    let s = Solid.new()
+    let fbot = gf_flat(mut s, 0, 0.0, false)
+    let ftop = gf_flat(mut s, 1, z_top, true)
+    let fwall = s.face(face_free(2))
+    let fpocket = s.face(face_free(3))
+    let ffloor = if through { NONE } else { gf_flat(mut s, 4, under, true) }
+    let low = gf_put(mut s, gf_ring(0.0, 0.0, hw, hh, 4.0, GF_SEG), 0.0)
+    let high = gf_put(mut s, gf_ring(0.0, 0.0, hw, hh, 4.0, GF_SEG), z_top)
+    gf_band(mut s, low, high, fwall)
+    let tops: Vec<GfRing> = []
+    let bottoms: Vec<GfRing> = []
+    let none: Vec<GfRing> = []
+    for j in 0..cy_n {
+        for i in 0..cx_n {
+            let cx = (i.to_f64() - (cx_n.to_f64() - 1.0) * 0.5) * GF_PITCH
+            let cy = (j.to_f64() - (cy_n.to_f64() - 1.0) * 0.5) * GF_PITCH
+            let r0 = gf_put(mut s, gf_ring(cx, cy, 20.8, 20.8, 3.8, GF_SEG), z_top)
+            let r1 = gf_put(mut s, gf_ring(cx, cy, 18.65, 18.65, 1.65, GF_SEG), under + 2.5)
+            let r2 = gf_put(mut s, gf_ring(cx, cy, 18.65, 18.65, 1.65, GF_SEG), under + 0.7)
+            let r3 = gf_put(mut s, gf_ring(cx, cy, 17.95, 17.95, 0.95, GF_SEG), under)
+            gf_band(mut s, r0, r1, fpocket)
+            gf_band(mut s, r1, r2, fpocket)
+            gf_band(mut s, r2, r3, fpocket)
+            tops.push(move r0)
+            if through { bottoms.push(move r3) } else { gf_cap(mut s, r3, none, ffloor, false) }
+        }
+    }
+    gf_cap(mut s, high, tops, ftop, false)
+    gf_cap(mut s, low, bottoms, fbot, true)
+    s
+}
+
+/// Closed, and every triangle of a flat face points the way the face says.
+priv fn gf_check(s: Solid) {
+    assert s.problem() == ""
+    for t in 0..s.ntri() {
+        let f = s.faces[s.tface[t]]
+        if f.kind == PLANE { assert s.tri_normal(t).dot(f.n) > 0.999999 }
+    }
+}
+
+priv fn gf_near(a: f64, b: f64) -> bool { absf(a - b) < 0.000001 }
+
+test "gridfinity default bin size and volume" {
+    let s = gf_bin(gf_bin_default())
+    gf_check(s)
+    let d = s.bbox().size()
+    assert gf_near(d.x, 41.5) && gf_near(d.y, 41.5) && gf_near(d.z, 25.4)
+    assert gf_near(s.bbox().lo.z, 0.0)
+    assert s.volume() > 0.0 && s.volume() < d.x * d.y * d.z * 0.5
+}
+
+test "gridfinity bin without lip is 21 high" {
+    let s = gf_bin(GfBin { lip: false, ..gf_bin_default() })
+    gf_check(s)
+    assert gf_near(s.bbox().size().z, 21.0)
+}
+
+test "gridfinity multi cell bins are valid" {
+    let a = gf_bin(GfBin { nx: 2, ..gf_bin_default() })
+    gf_check(a)
+    assert gf_near(a.bbox().size().x, 83.5) && gf_near(a.bbox().size().y, 41.5)
+    let b = gf_bin(GfBin { nx: 3, ny: 2, u: 6, ..gf_bin_default() })
+    gf_check(b)
+    assert gf_near(b.bbox().size().x, 125.5) && gf_near(b.bbox().size().y, 83.5)
+    let c = gf_bin(GfBin { nx: 4, ny: 4, magnets: true, ..gf_bin_default() })
+    gf_check(c)
+}
+
+test "gridfinity magnet holes remove their volume" {
+    let spec = GfBin { nx: 2, ny: 2, ..gf_bin_default() }
+    let plain = gf_bin(spec)
+    let mag = gf_bin(GfBin { magnets: true, ..spec })
+    gf_check(plain)
+    gf_check(mag)
+    let hole = 0.5 * 24.0 * GF_MAG_R * GF_MAG_R * (TAU / 24.0).sin() * GF_MAG_DEPTH
+    let want = 16.0 * hole
+    assert absf(plain.volume() - mag.volume() - want) < want * 0.01
+    let one = gf_bin(GfBin { magnets: true, ..gf_bin_default() })
+    gf_check(one)
+}
+
+test "gridfinity solid bin is heavier and has no dividers" {
+    let spec = GfBin { solid: true, div_x: 3, ..gf_bin_default() }
+    let full = gf_bin(spec)
+    gf_check(full)
+    assert full.volume() > gf_bin(gf_bin_default()).volume()
+    assert gf_near(full.bbox().size().z, 25.4)
+    assert gf_dividers(spec).len() == 0
+    let flat = gf_bin(GfBin { lip: false, ..spec })
+    gf_check(flat)
+    assert gf_near(flat.bbox().size().z, 21.0)
+    let low = gf_bin(GfBin { u: 1, ..spec })
+    gf_check(low)
+    assert gf_near(low.bbox().size().z, 11.4)
+}
+
+test "gridfinity too short bin is solid without lip" {
+    let spec = GfBin { u: 1, div_x: 2, ..gf_bin_default() }
+    let s = gf_bin(spec)
+    gf_check(s)
+    assert gf_near(s.bbox().size().z, 7.0)
+    assert gf_dividers(spec).len() == 0
+}
+
+test "gridfinity thick walls under the lip stay valid" {
+    let walls: Vec<f64> = [0.6, 2.6, 4.0, 5.0]
+    for w in walls {
+        let spec = GfBin { nx: 2, wall: w, ..gf_bin_default() }
+        let s = gf_bin(spec)
+        gf_check(s)
+        assert s.volume() < gf_bin(GfBin { solid: true, ..spec }).volume()
+    }
+}
+
+test "gridfinity baseplates" {
+    let thin = gf_baseplate(1, 1, 0.0)
+    let solid = gf_baseplate(1, 1, 2.0)
+    gf_check(thin)
+    gf_check(solid)
+    assert gf_near(thin.bbox().size().x, 42.0) && gf_near(thin.bbox().size().z, 4.65)
+    assert gf_near(solid.bbox().size().z, 6.65)
+    assert thin.volume() < solid.volume()
+    let big = gf_baseplate(3, 2, 0.0)
+    let deep = gf_baseplate(3, 2, 2.0)
+    gf_check(big)
+    gf_check(deep)
+    assert gf_near(big.bbox().size().x, 126.0) && gf_near(big.bbox().size().y, 84.0)
+    assert gf_near(deep.bbox().size().z, 6.65)
+    assert big.volume() < deep.volume()
+    let tiny = gf_baseplate(2, 2, 0.005)
+    gf_check(tiny)
+    assert gf_near(tiny.bbox().size().z, 4.65)
+}
+
+test "gridfinity dividers sit inside the bin" {
+    let spec = GfBin { div_x: 3, ..gf_bin_default() }
+    let walls = gf_dividers(spec)
+    assert walls.len() == 2
+    let outer = gf_bin(spec).bbox()
+    for w in walls {
+        assert w.problem() == ""
+        let b = w.bbox()
+        assert b.lo.x > outer.lo.x && b.hi.x < outer.hi.x && b.lo.y > outer.lo.y && b.hi.y < outer.hi.y
+        assert b.lo.z > outer.lo.z && b.hi.z < outer.hi.z
+    }
+    assert gf_dividers(GfBin { div_x: 2, div_y: 4, ..gf_bin_default() }).len() == 4
+    assert gf_bin_label(GfBin { nx: 2, ..gf_bin_default() }) == "2x1x3 bin"
+}
