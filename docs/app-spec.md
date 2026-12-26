@@ -1,0 +1,132 @@
+# Bendwright app spec (session + shell)
+
+The app has two layers. They talk only through the API in `src/app/session.blood`.
+
+| Layer | Files | Knows about |
+|---|---|---|
+| **Session** (pure Blood, no `ui`) | `src/app/session.blood`, other `src/app/ses_*.blood` | document, camera, tools, picking, drawing the viewport into a `Canvas` |
+| **Shell** (`ui` package) | `src/app/shell.blood`, `src/app/shell_tests.blood`, `src/main.blood` | window, panels, text fields, hotkeys, file dialogs, main loop |
+
+The shell is a generic renderer of the session's view-model (`toolbar()`, `panel()`, lists, `hint`, `readout`).
+It holds no modeling logic. Every user action is `Session.command(cmd)` or one of the pointer/field calls.
+The session never touches files or the window. For file work it sets `request`; the shell does the IO.
+
+Goals, in order: **approachable** (a beginner makes a printable part in a minute, every tool says what to do next),
+**fast on old hardware** (software rendering; render only when something changed; half resolution while moving),
+**3D-print forward** (bed, print check, holes that print, threads, Gridfinity, STL/3MF export).
+
+## Screen
+
+```
++--------------------------------------------------------------------------------------------+
+| Bendwright  [New][Open][Save][Export v] | [Undo][Redo] | [Fit][Front][Right][Top][Iso][Ortho] | [Print check] [Commands] |
++-----------+----------------------------------------------------------+---------------------+
+| ADD       |                                                          | BODIES              |
+| Sketch    |                                                          |  (eye)(color) name  |
+| Box  Cyl  |                    3D viewport (image)                   | STEPS               |
+| Sphere .. |                                                          |  Box 1              |
+| CHANGE    |                                                          |  Round edge 1   (!) |
+| Extrude.. |                                                          | --- history marker  |
+| MAKER     |                                                          | <panel title>       |
+| Gridfinity|                                                          |  fields / options   |
+| Bolt Nut  |                                                          |  [OK] [Cancel]      |
+|           |                                                          | VALUES (parameters) |
++-----------+----------------------------------------------------------+---------------------+
+| hint: what to do next                              | readout: measurement | 12 ms  2,340 triangles |
++--------------------------------------------------------------------------------------------+
+```
+Left 210 pt, right 290 pt, top bar 44 pt, status 26 pt. Dark theme. Minimum window 1000 x 640.
+
+## Mouse and keys (macOS sends no right or middle button)
+
+| Input | Effect |
+|---|---|
+| Left click | pick / place, by tool |
+| Left drag (more than 4 pt) in Select, or starting on empty space in any tool | orbit |
+| Shift + left drag | pan |
+| Two-finger scroll (`precise`) | orbit. With Shift: pan. With Cmd, Opt or Ctrl: zoom |
+| Mouse wheel (not `precise`) | zoom at the cursor |
+| `F` fit, `1` front, `3` right, `7` top, `0` iso, `5` ortho on/off, `+` `-` zoom | views |
+| `Esc` cancel the tool, `Enter` accept, `Delete`/`Backspace` delete | |
+| `Cmd+Z`, `Shift+Cmd+Z` undo, redo. `Cmd+S` save, `Cmd+O` open, `Cmd+N` new, `Cmd+E` export STL | |
+| `Space` or `Cmd+K` | command palette (shell) |
+| `G` move, `R` turn, `S` scale; then `X` `Y` `Z` lock an axis; digits type an exact value | on the selected body |
+| `K` sketch, `B` box, `C` cylinder, `E` extrude, `P` push/pull, `H` hole, `V` select | tools |
+
+Modifiers arrive only on `pointer_down` and `wheel`; the session latches them for the drag.
+
+## Tools = live steps
+
+Starting a tool that makes a step: `doc.checkpoint()`, `doc.add(step)`, `doc.regen()`. The step is real at once, so
+the preview is the real result. The panel shows the step's fields (`feat_slots`), options (`feat_flags`), and for
+shape steps the choice **New body / Add / Cut / Intersect** (`op`). Each change: write the slot, `doc.regen()`.
+`CMD_ACCEPT` keeps it. `CMD_CANCEL` does `doc.undo()` and drops the redo entry. Starting another tool accepts the current one.
+Clicking a step in the list opens the same panel on that step (one checkpoint for the whole edit; Cancel restores).
+If the last regen took more than 60 ms, drags update a cheap ghost (lines) and regen on release.
+
+| Tool | Flow | Step |
+|---|---|---|
+| Box, Cylinder, Sphere, Cone, Ring | placed on the bed at the origin, or on the selected flat face (frame on the face at its centre, `faces[0]` set). After that a click on a flat face or on the bed moves it there. If a body is selected the choice starts at New; the user can switch to Add/Cut on that body (the body under the placement face, else the selected one). | `FK_BOX` ... |
+| Sketch | Click a flat face or the bed. Camera keeps its angle. Left panel switches to sketch tools. Draw with two clicks or click-drag: Rectangle, Circle, Polygon (sides field), Slot, Rounded rectangle, Line path (clicks; click the first point or Enter closes). Snap: grid (1 mm; 5 mm when zoomed out; 0.5 when zoomed in), points, centres, midpoints, axes (`sk_snap`). Live size labels beside the cursor. The Pick tool selects and drags shapes; the panel shows the selected shape's sizes (`sk_dims` / `sk_set_dim`); Delete removes it. **Finish sketch** goes straight to Extrude with this sketch. Typing digits while drawing sets the first size, `Tab`/`,` the second, Enter places the shape. | (none yet) |
+| Extrude | From a finished sketch: op = Add on the body under the sketch face, else New. Drag the arrow handle at the sketch centroid along the normal, or type. Panel button **Revolve instead** switches kind to `FK_REVOLVE`; **Edit sketch** reopens the sketch. Started with `E` and no sketch: says "Draw a sketch first" and starts Sketch. | `FK_EXTRUDE` |
+| Push/Pull | Needs one flat face (selected, or the next click). Drag along the normal, or type. | `FK_PUSHPULL` |
+| Round edge, Chamfer | Uses the selected edges; more clicks add or remove edges while the tool is open. | `FK_FILLET`, `FK_CHAMFER` |
+| Shell | Selected faces become openings; more clicks toggle faces. | `FK_SHELL` |
+| Hole | Click a flat face: the hole goes at that point (snapped to 0.5 mm in the face frame; snaps to the face centre and to circle centres within 8 px). Choice **Size**: Custom, then for M2..M12: "M3 clearance", "M3 tap drill", "M3 heat-set insert", "M3 cap screw (counterbore)", "M3 countersunk" filled from `fs_table()`. More clicks move the hole. | `FK_HOLE` |
+| Threaded hole | Like Hole; choice of thread size. | `FK_THREAD_HOLE` |
+| Move (G), Turn (R), Scale (S) | On the selected body. One `FK_MOVE` step; reopening G/R/S on a body whose last step is its own Move edits that step. G: the body follows the cursor on the horizontal plane through its centre; X/Y/Z lock to an axis. R: turns about Z (or the locked axis) by the cursor angle about the body centre on screen, snapped to 5 degrees (Shift latched at start: free). S: scale by cursor distance ratio. Click accepts. | `FK_MOVE` |
+| Combine | Body A selected, then click body B. Choice Join / Cut / Keep overlap. | `FK_COMBINE` |
+| Mirror | Choice of plane: Left-right (YZ), Front-back (XZ), Top-bottom (XY) through the body centre, or the selected flat face. | `FK_MIRROR` |
+| Row pattern, Circle pattern | Fields only. Circle axis = vertical through the origin, or the normal of the selected flat face through its centre. | `FK_PATTERN`, `FK_CIRCULAR` |
+| Split | Plane choice like Mirror, plus Offset. | `FK_SPLIT` |
+| Grow/Shrink | Field only. Hint explains print clearance. | `FK_OFFSET` |
+| Gridfinity bin / baseplate, Bolt, Nut | Placed on the bed, 10 mm to the right of everything else (bounding box), so they do not overlap. | `FK_GF_BIN` ... |
+| Duplicate | `FK_COPY` then starts Move on the copy. | |
+| Delete | Selected body: `FK_DELETE` step. Selected step (from the list): removes the step. In a sketch: the selected shape. | |
+| Drop to bed | `FK_MOVE` with Move Z so the body's lowest point is at 0. | |
+| Lay flat for printing | `pc_auto_orient` gives a matrix; turn it into Turn X/Y/Z + Move of an `FK_MOVE` step (if that is not exact, add the step only when the result matches within 1e-6; else toast "Could not find a better way up"). | |
+| Import mesh | shell reads the file and calls `Session.import_mesh`; adds `FK_IMPORT` on the bed. | `FK_IMPORT` |
+
+Until the kernel `ops` module is merged, the steps Round, Chamfer, Shell, Push/Pull, Hole, Grow/Shrink, Mirror,
+patterns, Split and Threaded hole fail with "This step is not available yet". The tools must still create them correctly.
+
+## Selection, hover, readout
+
+Select tool: hover tints the face under the cursor; an edge within 6 px wins over the face. Click selects one;
+Shift+click adds or removes; double-click selects the whole body; click on nothing clears. Selection stays when a tool starts.
+`readout` describes the selection in plain words:
+face "Flat face, 40 x 30 mm, 1200 mm2" or "Round face, diameter 8 mm"; edge "Edge, 40 mm" or "Circle edge, diameter 8 mm";
+body "Body Lid: 40 x 30 x 20 mm, 24.0 cm3, about 30 g PLA"; two parallel flat faces or two edges "Distance 12.5 mm"; two faces at an angle "Angle 90 deg".
+Nothing selected: the size of everything.
+
+## Viewport drawing (session, into `canvas`)
+
+Order: background gradient (dark grey-blue, lighter at the bottom); bed: the printer's rectangle on z = 0 centred on the
+origin with a 10 mm grid, darker outside the bed, X axis red, Y axis green, Z axis blue through the origin; bodies (hidden ones skipped) with their colour
+and hover/selection tints; feature edges (dark, 1 px; selected edges orange 3 px; hover edge light 2 px); the active sketch
+(plane grid, shapes in white, the shape being drawn in orange, closed areas with a faint fill, snap marker, size labels);
+tool handles (arrow for extrude / push-pull, axis lines for G/R/S, hole centre cross); view cube stand-in: a small XYZ triad
+bottom-left; print check overlay when on (faces needing support tinted red from `pc_overhang_map`, bed-fit warning outline).
+Labels use `Canvas.label2`. `set_viewport(w, h, scale)` gives the size in points and the pixel scale; `render(full)`
+draws at 1 x points while `full` is false and at `scale` when true. Coordinates in all pointer calls are points.
+`RenderMesh` per body is rebuilt only when `doc.rev` changes.
+
+## Print check
+
+`CMD_CHECK` toggles it. `check_lines()` returns lines with a level (0 good, 1 note, 2 warning, 3 problem) from
+`pc_check` on the visible bodies with the chosen printer and material: size and fit on the bed, volume, mass, layers,
+support area, thinnest wall, plus each `PcIssue`. Printer and material are choices in the print-check panel and are saved in the document.
+
+## Shell duties
+
+- Panels as drawn above, from `toolbar()`, `doc.bodies`, `doc.d.features` + `doc.errors` + `doc.d.cursor`, `panel()`, `doc.d.params`.
+- Step row: click = `click_step`; small buttons: on/off (`toggle_step`), delete (`delete_step`); a (!) with the error text under the row when `doc.errors[i] != ""`. A thin "history marker" row can be clicked into any position (`set_marker`).
+- Body row: eye (`toggle_body_hidden`), colour chip cycling 8 colours (`set_body_color`), click = `click_body`, double-click to rename.
+- Panel: one text field per `SesField` (commit on Enter, Tab or blur with `set_field`; Esc reverts), a checkbox per `SesFlag`, a segmented control or select per `SesChoice`, buttons per `SesButton` (`command(cmd)`). Re-sync the field texts whenever `panel_rev` changes. Field error text in red under the field.
+- Values section: rows "name = expression -> value"; add row; uses `set_param` / `remove_param`.
+- Command palette: all `ses_commands()` filtered by a case-insensitive substring; Enter runs the first match.
+- Toast when `toast_seq` changes (2.5 s).
+- `request != 0`: run the file dialog / IO in the main loop (not in `on`), then call the matching session function and clear it. New/Open with unsaved changes: ask Save / Discard / Cancel.
+- Recovery: every 30 s when the document is dirty, write `~/.bendwright/recover.bwproj`; delete it on save, new and clean quit; on start, if it exists, open it and toast "Recovered unsaved work".
+- Rendering: after each event, `if ses.render(false)` upload with `replace_image` and invalidate. When nothing happened for 200 ms and `scale > 1`, `render(true)` once.
+- `bendwright --shot out.png [--demo] [--run "cmd,cmd,..."] [--size 1280x800]`: offscreen window, optional demo document, run command ids, write the PNG. This is how the app is checked without a person.
