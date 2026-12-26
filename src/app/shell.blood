@@ -192,6 +192,10 @@ pub enum ShellMsg {
     NewName { change: ui.FieldChange }
     NewExpr { change: ui.FieldChange }
     ValueAdd
+    ValueTab { ix: u64 }
+    /// Tab in the add row: from the name to the value, or back.
+    AddTab { to_value: bool }
+    AddClear
     BodyDown { id: u64, clicks: u64, shift: bool }
     BodyEye { id: u64 }
     BodyColor { id: u64 }
@@ -289,8 +293,9 @@ fn shell_sync_check(mut s: Shell) {
         s.check_key = ""
         return
     }
-    // The print check measures walls, so run it only when its inputs change.
-    let key = "${s.ses.doc.rev}/${s.ses.panel_rev}/${s.view.printer}/${s.view.material}/"
+    // The print check measures walls: run it only when its inputs change, and not during a drag.
+    if s.held { return }
+    let key = "${s.ses.doc.rev}/${s.view.printer}/${s.view.material}/"
     for i in 0..s.ses.doc.bodies.len() {
         key.push(if s.ses.doc.bodies[i].hidden { "h" } else { "v" })
     }
@@ -638,6 +643,25 @@ pub fn shell_on(mut s: Shell, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) 
             shell_add_value(mut s)
             cmds.focus(shell_vp_id())
         }
+        .ValueTab { ix } => {
+            shell_commit_value(mut s, ix)
+            shell_sync(mut s)
+            let next = ix + 1
+            if next < s.value_fields.len() {
+                s.value_fields[next].select_all()
+                cmds.focus(shell_value_id(next))
+            } else {
+                cmds.focus(shell_new_name_id())
+            }
+        }
+        .AddTab { to_value } => {
+            cmds.focus(if to_value { shell_new_expr_id() } else { shell_new_name_id() })
+        }
+        .AddClear => {
+            s.new_name.set("")
+            s.new_expr.set("")
+            cmds.focus(shell_vp_id())
+        }
         .BodyDown { id, clicks, shift } => {
             shell_flush(mut s)
             if clicks >= 2 {
@@ -737,6 +761,16 @@ fn shell_lower(text: str) -> str {
     done
 }
 
+fn shell_upper(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        out.push_byte(if c >= 97u8 && c <= 122u8 { c - 32u8 } else { c })
+    }
+    let done = out.to_str() catch { _ => text.clone() }
+    done
+}
+
 /// Indexes of the commands whose title contains `query`, ignoring case.
 fn shell_matches(commands: Vec<SesCmd>, query: str) -> Vec<u64> {
     let want = shell_lower(query.trim())
@@ -754,6 +788,10 @@ pub fn shell_vp_id() -> ui.Id { shell_root_id().child("mid").child("vp") }
 fn shell_right_id() -> ui.Id { shell_root_id().child("mid").child("right") }
 fn shell_body_id() -> ui.Id { shell_right_id().child("body") }
 pub fn shell_field_id(ix: u64) -> ui.Id { shell_body_id().child("panel").child("f").index(ix).child("line").child("box").child("expr") }
+fn shell_values_id() -> ui.Id { shell_body_id().child("values") }
+pub fn shell_value_id(ix: u64) -> ui.Id { shell_values_id().child("v").index(ix).child("box").child("expr") }
+pub fn shell_new_name_id() -> ui.Id { shell_values_id().child("add").child("n").child("name") }
+pub fn shell_new_expr_id() -> ui.Id { shell_values_id().child("add").child("e").child("expr") }
 pub fn shell_body_rename_id(id: u64) -> ui.Id { shell_right_id().child("bodies").child("b").index(id).child("name").child("rename") }
 pub fn shell_step_rename_id(id: u64) -> ui.Id { shell_right_id().child("steps").child("s").index(id).child("line").child("name").child("rename") }
 pub fn shell_query_id() -> ui.Id { ui.key("app").child("pal").child("center").child("middle").child("panel").child("query") }
@@ -856,7 +894,8 @@ fn shell_button(mut v: ui.View<ShellMsg>, key: str, label: str, primary: bool, w
     }
 }
 
-fn shell_field_spec(mut v: ui.View<ShellMsg>) -> ui.FieldSpec {
+/// `value` is the field's text: an empty field shows its label, in a quieter ink.
+fn shell_field_spec(mut v: ui.View<ShellMsg>, value: str) -> ui.FieldSpec {
     let t = ui.Theme.dark()
     let box = v.style(ui.Style {
         bg: .Some(t.bg),
@@ -864,7 +903,7 @@ fn shell_field_spec(mut v: ui.View<ShellMsg>) -> ui.FieldSpec {
         border_w: 1.0,
         radius: 5.0,
         pad: ui.Insets.xy(7.0, 4.0),
-        color: .Some(t.text),
+        color: .Some(if value.is_empty() { t.subtle } else { t.text }),
         font: shell_font(13.0, ui.FACE_REGULAR),
     })
     ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: box }
@@ -961,6 +1000,12 @@ fn shell_tool_button(mut v: ui.View<ShellMsg>, tool: SesTool) {
         if !tool.icon.is_empty() { shell_symbol(mut v, "i", tool.icon, 10.0, ink) }
         shell_line(mut v, "l", tool.label, 11.0, ui.FACE_MEDIUM, ink, if tool.icon.is_empty() { 88.0 } else { 74.0 })
     }
+    // A disabled tool takes the click, so that the pointer finds it and its tooltip can show.
+    if !tool.enabled {
+        v.on_input { move e =>
+            if e.kind is .Down { .. } { .Take } else { .Pass }
+        }
+    }
 }
 
 fn shell_draw_toolbar(mut v: ui.View<ShellMsg>, groups: Vec<SesGroup>) {
@@ -971,7 +1016,7 @@ fn shell_draw_toolbar(mut v: ui.View<ShellMsg>, groups: Vec<SesGroup>) {
             if groups.is_empty() { shell_heading(mut v, "none", "NO TOOLS YET") }
             for gi in 0..groups.len() {
                 v.col_at("g", gi, ui.Box { gap: 4.0 }) { mut v =>
-                    shell_heading(mut v, "h", groups[gi].title)
+                    shell_heading(mut v, "h", shell_upper(groups[gi].title))
                     let n = groups[gi].tools.len()
                     for p in 0..(n + 1) / 2 {
                         v.row_at("pair", p, ui.Box { gap: 4.0 }) { mut v =>
@@ -1005,10 +1050,11 @@ fn shell_draw_viewport(s: Shell, mut v: ui.View<ShellMsg>) {
 // ---- lists -------------------------------------------------------------------
 
 fn shell_rename_field(s: Shell, mut v: ui.View<ShellMsg>) {
-    let spec = shell_field_spec(mut v)
+    let spec = shell_field_spec(mut v, s.rename.value)
     v.text_field("rename", "Name", s.rename, spec, { move c => ShellMsg.Rename { change: move c } })
     v.on_key(ui.KeyIn.Enter, ui.Mods {}, ShellMsg.RenameCommit)
     v.on_key(ui.KeyIn.Escape, ui.Mods {}, ShellMsg.RenameCancel)
+    v.on_key(ui.KeyIn.Tab, ui.Mods {}, ShellMsg.RenameCommit)
     v.on_input { move e =>
         if e.kind is .Blur { .Send(ShellMsg.RenameCommit) } else { .Pass }
     }
@@ -1200,7 +1246,7 @@ fn shell_draw_field(s: Shell, mut v: ui.View<ShellMsg>, i: u64, f: SesField) {
             }
             v.col("box", ui.Box { w: .Fill }) { mut v =>
                 if i < s.fields.len() {
-                    let spec = shell_field_spec(mut v)
+                    let spec = shell_field_spec(mut v, s.fields[i].value)
                     v.text_field("expr", f.label, s.fields[i], spec, { move c => ShellMsg.Field { ix: i, change: move c } })
                     v.on_key(ui.KeyIn.Enter, ui.Mods {}, ShellMsg.FieldCommit { ix: i })
                     v.on_key(ui.KeyIn.Escape, ui.Mods {}, ShellMsg.FieldRevert { ix: i })
@@ -1313,10 +1359,11 @@ fn shell_draw_values(s: Shell, mut v: ui.View<ShellMsg>, values: Vec<ShellValueR
                 }
                 v.col("box", ui.Box { w: .Fill }) { mut v =>
                     if i < s.value_fields.len() {
-                        let spec = shell_field_spec(mut v)
+                        let spec = shell_field_spec(mut v, s.value_fields[i].value)
                         v.text_field("expr", values[i].name, s.value_fields[i], spec, { move c => ShellMsg.Value { ix: i, change: move c } })
                         v.on_key(ui.KeyIn.Enter, ui.Mods {}, ShellMsg.ValueCommit { ix: i })
                         v.on_key(ui.KeyIn.Escape, ui.Mods {}, ShellMsg.ValueRevert { ix: i })
+                        v.on_key(ui.KeyIn.Tab, ui.Mods {}, ShellMsg.ValueTab { ix: i })
                         v.on_input { move e =>
                             if e.kind is .Blur { .Send(ShellMsg.ValueBlur { ix: i }) } else { .Pass }
                         }
@@ -1330,14 +1377,18 @@ fn shell_draw_values(s: Shell, mut v: ui.View<ShellMsg>, values: Vec<ShellValueR
         }
         v.row("add", ui.Box { gap: 5.0, align: .Center }) { mut v =>
             v.col("n", ui.Box { w: .Fixed { pt: 90.0 } }) { mut v =>
-                let spec = shell_field_spec(mut v)
+                let spec = shell_field_spec(mut v, s.new_name.value)
                 v.text_field("name", "Name", s.new_name, spec, { move c => ShellMsg.NewName { change: move c } })
                 v.on_key(ui.KeyIn.Enter, ui.Mods {}, ShellMsg.ValueAdd)
+                v.on_key(ui.KeyIn.Escape, ui.Mods {}, ShellMsg.AddClear)
+                v.on_key(ui.KeyIn.Tab, ui.Mods {}, ShellMsg.AddTab { to_value: true })
             }
             v.col("e", ui.Box { w: .Fill }) { mut v =>
-                let spec = shell_field_spec(mut v)
+                let spec = shell_field_spec(mut v, s.new_expr.value)
                 v.text_field("expr", "Value", s.new_expr, spec, { move c => ShellMsg.NewExpr { change: move c } })
                 v.on_key(ui.KeyIn.Enter, ui.Mods {}, ShellMsg.ValueAdd)
+                v.on_key(ui.KeyIn.Escape, ui.Mods {}, ShellMsg.AddClear)
+                v.on_key(ui.KeyIn.Tab, ui.Mods {}, ShellMsg.AddTab { to_value: false })
             }
             shell_button(mut v, "go", "Add", false, .Hug, ShellMsg.ValueAdd)
         }
@@ -1386,7 +1437,7 @@ fn shell_draw_status(s: Shell, mut v: ui.View<ShellMsg>) {
 fn shell_draw_palette(s: Shell, mut v: ui.View<ShellMsg>) {
     ui.kit.dialog(mut v, "pal", s.palette, "Commands", ui.tokens.Theme.Dark, ShellMsg.Palette { open: false }) { mut v =>
         let t = ui.Theme.dark()
-        let spec = shell_field_spec(mut v)
+        let spec = shell_field_spec(mut v, s.query.value)
         v.text_field("query", "Search commands", s.query, spec, { move c => ShellMsg.Query { change: move c } })
         v.on_key(ui.KeyIn.Enter, ui.Mods {}, ShellMsg.PaletteFirst)
         let found = shell_matches(s.commands, s.query.value)
@@ -1899,12 +1950,13 @@ fn shell_frame(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, now_n
     w.input_with(mut s, .Tick { now_ns }, shell_draw, shell_on)
     let kind = w.step_host_with(s, mut sh, shell_draw)
     if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present_offscreen(mut w, kind, false) }
-    if shell_fit_viewport(mut s, mut w, sh) {
-        if s.fake {
-            shell_fake_paint(mut s, mut sh)
-        } else if s.ses.render(true) {
-            shell_upload(mut s, mut sh)
-        }
+    let changed = shell_fit_viewport(mut s, mut w, sh)
+    if changed && s.fake { shell_fake_paint(mut s, mut sh) }
+    if !s.fake && s.ses.render(true) {
+        shell_upload(mut s, mut sh)
+        changed = true
+    }
+    if changed {
         w.invalidate()
         let again = w.step_host_with(s, mut sh, shell_draw)
         if !(again is ui.engine.FrameKind.Idle) { let _ = sh.present_offscreen(mut w, again, false) }
@@ -1953,8 +2005,11 @@ fn shell_shot(args: [str]) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdi
     let s = shell_new(Session.new())
     s.win_w = o.width
     s.win_h = o.height
-    if o.demo { s.ses.open_doc(ses_demo_doc(), "") }
     if o.fake { shell_fake(mut s) }
+    let w = ui.Scene.open<ShellMsg>(2048, o.width, o.height)
+    // The first frame lays out the window, so the session knows its viewport size before it frames a view.
+    shell_frame(mut s, mut w, mut sh, 100_000_000)
+    if o.demo { s.ses.open_doc(ses_demo_doc(), "") }
     for part in o.run.split(",") {
         let text = part.trim()
         if text.is_empty() { continue }
@@ -1967,7 +2022,7 @@ fn shell_shot(args: [str]) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdi
     s.palette = o.palette
     if o.confirm { s.confirm = CMD_NEW }
     if s.fake { s.toast = "Saved lid.bwproj" }
-    let w = ui.Scene.open<ShellMsg>(2048, o.width, o.height)
+    w.invalidate()
     // Ticks 200 ms apart let enter animations finish before the capture.
     for i in 0..6u64 { shell_frame(mut s, mut w, mut sh, (i + 1) * 200_000_000) }
     let at = o.hover.split(",")
@@ -2006,6 +2061,10 @@ fn shell_live() -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.s
     if !sh.is_open() { return 2u8 }
     let _ = sh.set_min_size(1000.0, 640.0)
     let s = shell_new(Session.new())
+    // An estimate until the first layout: the window without the side panels and bars.
+    let ps = sh.pixel_size()
+    let scale = ps.w.to_f64() / 1280.0
+    s.ses.set_viewport(780.0, 730.0, if scale > 0.0 { scale } else { 1.0 })
     let dir = shell_recovery_dir()
     let recovery = if dir.is_empty() { "" } else { "$dir/recover.bwproj" }
     shell_recover(mut s, recovery)
