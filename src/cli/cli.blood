@@ -1,7 +1,788 @@
-/// The command line. Placeholder until the real one lands.
+/// The command line: `bendwright info`, `export`, `render`, `check`, the maker shortcuts and `set`.
 namespace bw
 
-/// Runs one command line. `args[0]` is the program name. Returns the exit code.
+priv const CLI_VERSION: str = "0.1.0"
+priv const CLI_PART_COLOR: u32 = 0x4C9BE8
+priv const CLI_MAX_SIDE: u64 = 8192
+priv const CLI_MODEL_EXTS: str = ".stl, .3mf or .obj"
+
+/// Why a command stopped. Code 1: it failed. Code 2: the command line is wrong.
+struct CliError { pub code: u8, pub msg: str }
+
+/// A command line split into plain words and options. A switch has the value "".
+struct CliArgs { pub pos: Vec<str>, pub keys: Vec<str>, pub vals: Vec<str> }
+
+priv fn cli_usage(msg: str) -> CliError { CliError { code: 2u8, msg: msg.clone() } }
+priv fn cli_failed(msg: str) -> CliError { CliError { code: 1u8, msg: msg.clone() } }
+
+/// The help text.
+pub fn cli_help() -> str {
+    """
+    Bendwright, a CAD program for makers.
+
+      bendwright                      open the app
+      bendwright help                 show this text (also --help, -h)
+      bendwright version              show the version
+
+    Look at a model (.bwproj, .stl or .3mf)
+      bendwright info FILE            bodies, sizes, volume, triangles, steps and named values
+      bendwright export FILE -o OUT   convert to .stl, .3mf or .obj
+      bendwright render FILE -o OUT.png [--size 1280x800]
+                 [--view iso|front|back|left|right|top|bottom]
+      bendwright check FILE [--printer NAME] [--material NAME]
+                                      is it ready to print?
+
+    Make a part (OUT is .bwproj to keep it editable, or .stl, .3mf, .obj)
+      bendwright gridfinity [--x 2] [--y 1] [--u 3] [--magnets] [--no-lip] [--solid]
+                 [--div-x 1] [--div-y 1] [--baseplate] -o OUT
+      bendwright bolt M5 [--length 20] -o OUT
+      bendwright nut M5 [--clearance 0.15] -o OUT
+      bendwright box W D H -o OUT     width, depth and height in mm
+
+    Lists and projects
+      bendwright printers             the printer profiles
+      bendwright materials            the material profiles
+      bendwright set FILE.bwproj NAME=EXPR [NAME=EXPR ...] [-o OUT.bwproj]
+                                      change named values and rebuild
+    """
+}
+
+// ---------------- small helpers ----------------
+
+priv fn cli_same(a: str, b: str) -> bool {
+    a.len() == b.len() && std.bytes.eq_ignore_ascii_case(std.bytes.of_str(a), 0, a.len(), b)
+}
+
+/// True when `path` ends with `ext`, ignoring case.
+priv fn cli_ends(path: str, ext: str) -> bool {
+    path.len() >= ext.len() && std.bytes.eq_ignore_ascii_case(std.bytes.of_str(path), path.len() - ext.len(), path.len(), ext)
+}
+
+priv fn cli_is_model(path: str) -> bool { cli_ends(path, ".stl") || cli_ends(path, ".3mf") || cli_ends(path, ".obj") }
+
+/// At most 2 decimals, trailing zeros trimmed.
+priv fn cli_num(x: f64) -> str {
+    let s = ""
+    std.text.push_f64_trimmed(mut s, x, 2u8)
+    s
+}
+
+priv fn cli_line(mut out: str, text: str) {
+    out.push(text)
+    out.push("\n")
+}
+
+priv fn cli_size_text(b: Aabb) -> str {
+    let s = b.size()
+    "${cli_num(s.x)} x ${cli_num(s.y)} x ${cli_num(s.z)} mm"
+}
+
+/// The file name without folders and without the extension.
+priv fn cli_stem(path: str) -> str {
+    let from: u64 = 0
+    let to = path.len()
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '/' || c == '\\' {
+            from = i + 1
+            to = path.len()
+        } else if c == '.' {
+            to = i
+        }
+    }
+    if to <= from { return "Part" }
+    let s: view str = path[from..to]
+    s.to_owned()
+}
+
+priv fn cli_solids(parts: [TmfPart]) -> Vec<Solid> {
+    let out: Vec<Solid> = []
+    for i in 0..parts.len() { out.push(parts[i].solid.clone()) }
+    out
+}
+
+priv fn cli_bbox(parts: [TmfPart]) -> Aabb {
+    let b = Aabb.empty()
+    for i in 0..parts.len() { b = b.join(parts[i].solid.bbox()) }
+    b
+}
+
+priv fn cli_doc_parts(doc: Doc) -> Vec<TmfPart> {
+    let out: Vec<TmfPart> = []
+    for i in 0..doc.bodies.len() {
+        if doc.bodies[i].hidden { continue }
+        out.push(TmfPart { name: doc.bodies[i].name.clone(), color: doc.bodies[i].color, solid: doc.bodies[i].solid.clone() })
+    }
+    out
+}
+
+/// Appends one line per failed step and per bad named value. Returns how many there are.
+priv fn cli_problems(doc: Doc, mut out: str) -> u64 {
+    let n: u64 = 0
+    if doc.param_error != "" {
+        cli_line(mut out, "Named values: ${doc.param_error}")
+        n += 1
+    }
+    for i in 0..doc.errors.len() {
+        if doc.errors[i] == "" { continue }
+        cli_line(mut out, "Step '${doc.d.features[i].name}': ${doc.errors[i]}")
+        n += 1
+    }
+    n
+}
+
+// ---------------- arguments ----------------
+
+priv fn cli_is_number(s: str) -> bool {
+    let v = std.num.parse_f64(s) catch { _ => return false }
+    v == v
+}
+
+/// Splits `args` from index `from`. `valued` options take the next word; `switches` take none.
+priv fn cli_parse(args: [str], from: u64, valued: [str], switches: [str]) -> CliArgs fails { CliError } {
+    let a = CliArgs { pos: [], keys: [], vals: [] }
+    let i = from
+    while i < args.len() {
+        let w = args[i].clone()
+        let takes = false
+        let known = false
+        for k in 0..valued.len() {
+            if valued[k] == w {
+                takes = true
+                known = true
+            }
+        }
+        for k in 0..switches.len() { if switches[k] == w { known = true } }
+        if known {
+            let v = ""
+            if takes {
+                if i + 1 >= args.len() || args[i + 1].starts_with("--") || args[i + 1] == "-o" {
+                    fail cli_usage("The option $w needs a value")
+                }
+                v = args[i + 1].clone()
+                i += 1
+            }
+            a.keys.push(move w)
+            a.vals.push(move v)
+        } else if w.starts_with("-") && w.len() > 1 && !cli_is_number(w) {
+            fail cli_usage("Unknown option '$w'")
+        } else {
+            a.pos.push(move w)
+        }
+        i += 1
+    }
+    a
+}
+
+/// The last value given for an option.
+priv fn CliArgs.value(a: CliArgs, key: str) -> Option<str> {
+    let out: Option<str> = .None
+    for i in 0..a.keys.len() { if a.keys[i] == key { out = .Some(a.vals[i].clone()) } }
+    out
+}
+
+priv fn CliArgs.has(a: CliArgs, key: str) -> bool {
+    for i in 0..a.keys.len() { if a.keys[i] == key { return true } }
+    false
+}
+
+/// Checks the number of plain words; `what` names them for the message.
+priv fn cli_need(a: CliArgs, n: u64, what: str) fails { CliError } {
+    if a.pos.len() < n { fail cli_usage("Missing $what") }
+    if a.pos.len() > n { fail cli_usage("Unexpected word '${a.pos[n]}'") }
+}
+
+priv fn cli_out_path(a: CliArgs) -> str fails { CliError } {
+    if a.value("-o") is .Some(p) { return p.clone() }
+    fail cli_usage("Missing -o OUT (the file to write)")
+}
+
+/// A number from `lo` to `hi`; `label` names it for the message.
+priv fn cli_number(text: str, label: str, lo: f64, hi: f64) -> f64 fails { CliError } {
+    let v = std.num.parse_f64(text) catch { _ => fail cli_usage("$label must be a number, not '$text'") }
+    if !(v >= lo && v <= hi) { fail cli_usage("$label must be from ${cli_num(lo)} to ${cli_num(hi)}, not '$text'") }
+    v
+}
+
+/// Stores the option into size slot `slot` of the step, after checking it against the slot's limits.
+priv fn cli_slot(mut f: Feature, a: CliArgs, key: str, slot: u64) fails { CliError } {
+    if a.value(key) is .Some(text) {
+        let defs = feat_slots(f.kind)
+        let v = cli_number(text, key, defs[slot].lo, defs[slot].hi)?
+        if defs[slot].unit == SLOT_COUNT && v != v.floor() { fail cli_usage("$key must be a whole number, not '$text'") }
+        f.x[slot] = text.clone()
+    }
+}
+
+// ---------------- files ----------------
+
+priv fn cli_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { DocError } {
+    std.sys.Fs.read(path) catch { _ => fail DocError { msg: "Could not read $path" } }
+}
+
+priv fn cli_write(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { CliError } {
+    std.sys.Fs.write(path, bytes) catch { _ => fail cli_failed("Could not write $path") }
+}
+
+/// Loads any supported model file as solids with names: .bwproj (document, visible bodies), .stl, .3mf.
+pub fn cli_load(path: str) -> Vec<TmfPart> needs { std.sys.Fs } fails { DocError } {
+    if cli_ends(path, ".bwproj") { return cli_doc_parts(doc_load(path)?) }
+    let parts: Vec<TmfPart> = []
+    if cli_ends(path, ".stl") {
+        let bytes = cli_read(path)?
+        let s = stl_decode(bytes) catch { IoError { msg } => fail DocError { msg } }
+        infer_faces(mut s, 30.0)
+        parts.push(TmfPart { name: cli_stem(path), color: CLI_PART_COLOR, solid: move s })
+        return parts
+    }
+    if cli_ends(path, ".3mf") {
+        let bytes = cli_read(path)?
+        let solids = tmf_decode(bytes) catch { IoError { msg } => fail DocError { msg } }
+        for i in 0..solids.len() {
+            parts.push(TmfPart { name: "Part ${i + 1}", color: CLI_PART_COLOR, solid: solids[i].clone() })
+        }
+        return parts
+    }
+    fail DocError { msg: "$path is not a .bwproj, .stl or .3mf file" }
+}
+
+/// Loads a model that must have something in it.
+priv fn cli_load_shown(path: str) -> Vec<TmfPart> needs { std.sys.Fs } fails { CliError } {
+    let parts = cli_load(path) catch { DocError { msg } => fail cli_failed(msg) }
+    if parts.len() == 0 { fail cli_failed("$path has no visible bodies") }
+    parts
+}
+
+/// Writes the parts in the format named by the extension of `path` (already checked by the caller).
+priv fn cli_write_model(parts: [TmfPart], path: str, mut out: str) needs { std.sys.Fs } fails { CliError } {
+    let bytes: Vec<u8> = []
+    if cli_ends(path, ".stl") {
+        bytes = stl_encode(cli_solids(parts))
+    } else if cli_ends(path, ".obj") {
+        let names: Vec<str> = []
+        for i in 0..parts.len() { names.push(parts[i].name.clone()) }
+        bytes = obj_encode(cli_solids(parts), names)
+    } else {
+        bytes = tmf_encode(parts, cli_stem(path)) catch { IoError { msg } => fail cli_failed(msg) }
+    }
+    cli_write(path, bytes)?
+    cli_line(mut out, "Wrote $path")
+}
+
+// ---------------- render ----------------
+
+/// Renders parts to PNG bytes: gradient background, bed grid, shaded bodies, edges. view: 0 front .. 6 isometric (as Camera.set_view).
+pub fn cli_render(parts: [TmfPart], w: u64, h: u64, view: u8) -> Vec<u8> fails { DocError } {
+    if w == 0 || h == 0 || w > CLI_MAX_SIDE || h > CLI_MAX_SIDE { fail DocError { msg: "The picture size is out of range" } }
+    let b = cli_bbox(parts)
+    let cam = Camera.default()
+    cam.set_view(view)
+    cam.frame(b)
+    // `frame` fits the height; a tall picture needs more distance to fit the width.
+    if w < h { cam.dist = cam.dist * (h.to_f64() / w.to_f64()) }
+    let cv = Canvas.new(w, h)
+    cv.clear(0x333F4Fu32, 0x171C24u32)
+    let reach: f64 = 25.0
+    if !b.is_empty() {
+        reach = maxf(reach, maxf(absf(b.lo.x), absf(b.hi.x)))
+        reach = maxf(reach, maxf(absf(b.lo.y), absf(b.hi.y)))
+    }
+    let extent = (reach * 2.0 / 10.0).ceil() * 10.0
+    cv.grid(cam, zero3(), V3.axis(0), V3.axis(1), 10.0, extent, true)
+    let meshes: Vec<RenderMesh> = []
+    for i in 0..parts.len() { meshes.push(RenderMesh.build(parts[i].solid)) }
+    for i in 0..parts.len() { cv.draw_mesh(meshes[i], M4.identity(), cam, parts[i].color, i % 4000, RsTint.none()) }
+    for i in 0..parts.len() { cv.draw_edges(meshes[i], M4.identity(), cam, 0x101820u32, 1.0) }
+    png_encode_rgba(cv.rgba, w, h) catch { IoError { msg } => fail DocError { msg } }
+}
+
+priv fn cli_view(name: str) -> u8 fails { CliError } {
+    let names = ["front", "back", "left", "right", "top", "bottom", "iso"]
+    for i in 0..names.len() { if cli_same(name, names[i]) { return i.to_u8() } }
+    fail cli_usage("Unknown view '$name' (use iso, front, back, left, right, top or bottom)")
+}
+
+/// "1280x800" as width and height.
+priv fn cli_size_arg(text: str) -> (u64, u64) fails { CliError } {
+    let pieces = text.split("x")
+    if pieces.len() == 2 {
+        let w = std.num.parse_u64(pieces[0]) catch { _ => 0u64 }
+        let h = std.num.parse_u64(pieces[1]) catch { _ => 0u64 }
+        if w >= 1 && h >= 1 && w <= CLI_MAX_SIDE && h <= CLI_MAX_SIDE { return (w, h) }
+    }
+    fail cli_usage("--size must be like 1280x800, each side from 1 to $CLI_MAX_SIDE")
+}
+
+// ---------------- commands ----------------
+
+priv fn cli_cmd_info(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+    let a = cli_parse(args, 2, [], [])?
+    cli_need(a, 1, "FILE")?
+    let path = a.pos[0].clone()
+    let project = cli_ends(path, ".bwproj")
+    let doc = Doc.new()
+    let parts: Vec<TmfPart> = []
+    let hidden: u64 = 0
+    if project {
+        doc = doc_load(path) catch { DocError { msg } => fail cli_failed(msg) }
+        parts = cli_doc_parts(doc)
+        hidden = doc.bodies.len() - parts.len()
+    } else {
+        parts = cli_load(path) catch { DocError { msg } => fail cli_failed(msg) }
+    }
+    cli_line(mut out, path)
+    cli_line(mut out, "Bodies: ${parts.len()}")
+    let volume: f64 = 0.0
+    let tris: u64 = 0
+    for i in 0..parts.len() {
+        let v = parts[i].solid.volume() / 1000.0
+        volume = volume + v
+        tris += parts[i].solid.ntri()
+        cli_line(mut out, "  ${parts[i].name}: ${cli_size_text(parts[i].solid.bbox())}, ${cli_num(v)} cm3, ${parts[i].solid.ntri()} triangles")
+    }
+    if hidden > 0 { cli_line(mut out, "Hidden bodies (not counted): $hidden") }
+    if parts.len() > 0 {
+        cli_line(mut out, "Total: ${cli_size_text(cli_bbox(parts))}, ${cli_num(volume)} cm3, $tris triangles")
+    }
+    if !project { return 0u8 }
+    cli_line(mut out, "Steps: ${doc.d.features.len()}")
+    for i in 0..doc.d.features.len() {
+        let state = "ok"
+        if doc.d.features[i].off {
+            state = "switched off"
+        } else if i >= doc.d.cursor {
+            state = "after the history marker"
+        } else if doc.errors[i] != "" {
+            state = "error: ${doc.errors[i]}"
+        }
+        cli_line(mut out, "  ${i + 1}. ${doc.d.features[i].name} (${feat_title(doc.d.features[i].kind)}): $state")
+    }
+    if doc.d.params.len() > 0 {
+        cli_line(mut out, "Values:")
+        for i in 0..doc.d.params.len() {
+            let name = doc.d.params[i].name.clone()
+            let now = if doc.env.get(name) is .Some(v) { expr_fmt(v) } else { "?" }
+            cli_line(mut out, "  $name = ${doc.d.params[i].expr}  (now $now)")
+        }
+    }
+    if doc.param_error != "" { cli_line(mut out, "Named values: ${doc.param_error}") }
+    0u8
+}
+
+priv fn cli_cmd_export(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+    let a = cli_parse(args, 2, ["-o"], [])?
+    cli_need(a, 1, "FILE")?
+    let to = cli_out_path(a)?
+    if !cli_is_model(to) { fail cli_usage("Unknown output format for '$to' (use $CLI_MODEL_EXTS)") }
+    let parts = cli_load_shown(a.pos[0])?
+    cli_write_model(parts, to, mut out)?
+    0u8
+}
+
+priv fn cli_cmd_render(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+    let a = cli_parse(args, 2, ["-o", "--size", "--view"], [])?
+    cli_need(a, 1, "FILE")?
+    let to = cli_out_path(a)?
+    if !cli_ends(to, ".png") { fail cli_usage("Unknown output format for '$to' (use .png)") }
+    let size = cli_size_arg(a.value("--size") ?? "1280x800")?
+    let view = cli_view(a.value("--view") ?? "iso")?
+    let parts = cli_load_shown(a.pos[0])?
+    let png = cli_render(parts, size.0, size.1, view) catch { DocError { msg } => fail cli_failed(msg) }
+    cli_write(to, png)?
+    cli_line(mut out, "Wrote $to (${size.0} x ${size.1} pixels)")
+    0u8
+}
+
+priv fn cli_printer_index(name: str) -> Option<u64> {
+    let list = pc_printers()
+    for i in 0..list.len() { if cli_same(list[i].name, name) { return .Some(i) } }
+    .None
+}
+
+priv fn cli_material_index(name: str) -> Option<u64> {
+    let list = pc_materials()
+    for i in 0..list.len() { if cli_same(list[i].name, name) { return .Some(i) } }
+    .None
+}
+
+priv fn cli_cmd_check(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+    let a = cli_parse(args, 2, ["--printer", "--material"], [])?
+    cli_need(a, 1, "FILE")?
+    let path = a.pos[0].clone()
+    let asked_printer: Option<u64> = .None
+    if a.value("--printer") is .Some(n) {
+        asked_printer = cli_printer_index(n)
+        if asked_printer.is_none() { fail cli_usage("Unknown printer '$n' (see 'bendwright printers')") }
+    }
+    let asked_material: Option<u64> = .None
+    if a.value("--material") is .Some(n) {
+        asked_material = cli_material_index(n)
+        if asked_material.is_none() { fail cli_usage("Unknown material '$n' (see 'bendwright materials')") }
+    }
+    let printer: u64 = 0
+    let material: u64 = 0
+    let parts: Vec<TmfPart> = []
+    let broken: u64 = 0
+    if cli_ends(path, ".bwproj") {
+        // A project remembers its printer and material.
+        let doc = doc_load(path) catch { DocError { msg } => fail cli_failed(msg) }
+        printer = cli_printer_index(doc.d.printer) ?? 0u64
+        material = cli_material_index(doc.d.material) ?? 0u64
+        parts = cli_doc_parts(doc)
+        broken = cli_problems(doc, mut out)
+        if parts.len() == 0 { fail cli_failed("$path has no visible bodies") }
+    } else {
+        parts = cli_load_shown(path)?
+    }
+    printer = asked_printer ?? printer
+    material = asked_material ?? material
+    let printers = pc_printers()
+    let materials = pc_materials()
+    let r = pc_check(cli_solids(parts), printers[printer].p, materials[material].m)
+    cli_line(mut out, "Printer: ${printers[printer].name}, material: ${materials[material].name}")
+    cli_line(mut out, "Size: ${cli_num(r.size.x)} x ${cli_num(r.size.y)} x ${cli_num(r.size.z)} mm")
+    cli_line(mut out, pc_summary(r, materials[material].name))
+    let code = if broken > 0 { 1u8 } else { 0u8 }
+    for i in 0..r.issues.len() {
+        let word = "Note"
+        if r.issues[i].level == 1 { word = "Warning" }
+        if r.issues[i].level >= 2 {
+            word = "Problem"
+            code = 1u8
+        }
+        cli_line(mut out, "$word: ${r.issues[i].msg}")
+    }
+    code
+}
+
+/// Builds a project with this one step and writes it (or its body) to `to`.
+priv fn cli_make(move f: Feature, to: str, mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+    let doc = Doc.new()
+    let _ = doc.push(move f)
+    if cli_problems(doc, mut out) > 0 { return 1u8 }
+    if cli_ends(to, ".bwproj") {
+        let bytes = doc_save_bytes(doc) catch { DocError { msg } => fail cli_failed(msg) }
+        cli_write(to, bytes)?
+        cli_line(mut out, "Wrote $to")
+    } else {
+        cli_write_model(cli_doc_parts(doc), to, mut out)?
+    }
+    0u8
+}
+
+priv fn cli_make_target(a: CliArgs) -> str fails { CliError } {
+    let to = cli_out_path(a)?
+    if !cli_is_model(to) && !cli_ends(to, ".bwproj") {
+        fail cli_usage("Unknown output format for '$to' (use .bwproj, $CLI_MODEL_EXTS)")
+    }
+    to
+}
+
+priv fn cli_cmd_gridfinity(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+    let a = cli_parse(args, 2, ["-o", "--x", "--y", "--u", "--div-x", "--div-y"], ["--magnets", "--no-lip", "--solid", "--baseplate"])?
+    cli_need(a, 0, "nothing")?
+    let to = cli_make_target(a)?
+    if a.has("--baseplate") {
+        let only_bin = ["--u", "--div-x", "--div-y", "--magnets", "--no-lip", "--solid"]
+        for i in 0..only_bin.len() {
+            if a.has(only_bin[i]) { fail cli_usage("The option ${only_bin[i]} does not apply to a baseplate") }
+        }
+        let p = feat_new(FK_GF_PLATE)
+        p.x[1] = "1"
+        cli_slot(mut p, a, "--x", 0)?
+        cli_slot(mut p, a, "--y", 1)?
+        return cli_make(move p, to, mut out)?
+    }
+    let f = feat_new(FK_GF_BIN)
+    cli_slot(mut f, a, "--x", 0)?
+    cli_slot(mut f, a, "--y", 1)?
+    cli_slot(mut f, a, "--u", 2)?
+    cli_slot(mut f, a, "--div-x", 5)?
+    cli_slot(mut f, a, "--div-y", 6)?
+    f.flag[0] = !a.has("--no-lip")
+    f.flag[1] = a.has("--magnets")
+    f.flag[2] = a.has("--solid")
+    cli_make(move f, to, mut out)?
+}
+
+/// The table's spelling of a thread size.
+priv fn cli_thread(name: str) -> str fails { CliError } {
+    let t = fs_table()
+    let all = ""
+    for i in 0..t.len() {
+        if cli_same(t[i].name, name) { return t[i].name.clone() }
+        if i > 0 { all.push(", ") }
+        all.push(t[i].name)
+    }
+    fail cli_usage("Unknown thread size '$name' (use $all)")
+}
+
+/// `bolt` and `nut`: a thread size and one optional number.
+priv fn cli_cmd_thread(args: [str], kind: u64, option: str, mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+    let a = cli_parse(args, 2, ["-o", option.clone()], [])?
+    cli_need(a, 1, "thread size (for example M5)")?
+    let f = feat_new(kind)
+    f.text = cli_thread(a.pos[0])?
+    cli_slot(mut f, a, option, 0)?
+    let to = cli_make_target(a)?
+    cli_make(move f, to, mut out)?
+}
+
+priv fn cli_cmd_box(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+    let a = cli_parse(args, 2, ["-o"], [])?
+    cli_need(a, 3, "size: give width, depth and height")?
+    let f = feat_new(FK_BOX)
+    let defs = feat_slots(FK_BOX)
+    for i in 0..3u64 {
+        let _ = cli_number(a.pos[i], defs[i].label, defs[i].lo, defs[i].hi)?
+        f.x[i] = a.pos[i].clone()
+    }
+    let to = cli_make_target(a)?
+    cli_make(move f, to, mut out)?
+}
+
+priv fn cli_cmd_set(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+    let a = cli_parse(args, 2, ["-o"], [])?
+    if a.pos.len() < 2 { fail cli_usage("Missing FILE.bwproj and NAME=EXPR") }
+    let path = a.pos[0].clone()
+    let to = a.value("-o") ?? path.clone()
+    if !cli_ends(path, ".bwproj") { fail cli_usage("'set' only works on a .bwproj project") }
+    if !cli_ends(to, ".bwproj") { fail cli_usage("Unknown output format for '$to' (use .bwproj)") }
+    let names: Vec<str> = []
+    let exprs: Vec<str> = []
+    for i in 1..a.pos.len() {
+        let pair = a.pos[i].clone()
+        let eq = pair.find("=") catch { _ => fail cli_usage("'$pair' is not NAME=EXPR") }
+        let name: view str = pair[0..eq]
+        let expr: view str = pair[(eq + 1)..]
+        if name.trim() == "" || expr.trim() == "" { fail cli_usage("'$pair' is not NAME=EXPR") }
+        names.push(name.trim())
+        exprs.push(expr.trim())
+    }
+    let doc = doc_load(path) catch { DocError { msg } => fail cli_failed(msg) }
+    // `set_param` adds unknown names, so a typing mistake would change nothing without a word.
+    let have = ""
+    for i in 0..doc.d.params.len() {
+        if i > 0 { have.push(", ") }
+        have.push(doc.d.params[i].name)
+    }
+    if have == "" { have = "none" }
+    for i in 0..names.len() {
+        let found = false
+        for k in 0..doc.d.params.len() { if doc.d.params[k].name == names[i] { found = true } }
+        if !found { fail cli_failed("There is no named value '${names[i]}' (this project has: $have)") }
+        let _ = doc.set_param(names[i], exprs[i])
+    }
+    doc.regen()
+    if doc.param_error != "" { fail cli_failed("Nothing was saved. ${doc.param_error}") }
+    let bytes = doc_save_bytes(doc) catch { DocError { msg } => fail cli_failed(msg) }
+    cli_write(to, bytes)?
+    cli_line(mut out, "Wrote $to")
+    if cli_problems(doc, mut out) > 0 { return 1u8 }
+    0u8
+}
+
+priv fn cli_cmd_list(args: [str], printers: bool, mut out: str) -> u8 fails { CliError } {
+    let a = cli_parse(args, 2, [], [])?
+    cli_need(a, 0, "nothing")?
+    if printers {
+        let list = pc_printers()
+        for i in 0..list.len() {
+            let p = list[i].p
+            cli_line(mut out, "${list[i].name}: bed ${cli_num(p.bed_x)} x ${cli_num(p.bed_y)} x ${cli_num(p.bed_z)} mm, nozzle ${cli_num(p.nozzle)} mm")
+        }
+    } else {
+        let list = pc_materials()
+        for i in 0..list.len() {
+            let m = list[i].m
+            cli_line(mut out, "${list[i].name}: ${cli_num(m.density)} g/cm3, overhang up to ${cli_num(m.max_overhang)} degrees")
+        }
+    }
+    0u8
+}
+
+priv fn cli_dispatch(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+    if args.len() < 2 {
+        cli_line(mut out, cli_help())
+        return 0u8
+    }
+    let cmd = args[1].clone()
+    if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        cli_line(mut out, cli_help())
+        return 0u8
+    }
+    if cmd == "version" {
+        cli_line(mut out, "bendwright $CLI_VERSION")
+        return 0u8
+    }
+    if cmd == "info" { return cli_cmd_info(args, mut out)? }
+    if cmd == "export" { return cli_cmd_export(args, mut out)? }
+    if cmd == "render" { return cli_cmd_render(args, mut out)? }
+    if cmd == "check" { return cli_cmd_check(args, mut out)? }
+    if cmd == "gridfinity" { return cli_cmd_gridfinity(args, mut out)? }
+    if cmd == "bolt" { return cli_cmd_thread(args, FK_BOLT, "--length", mut out)? }
+    if cmd == "nut" { return cli_cmd_thread(args, FK_NUT, "--clearance", mut out)? }
+    if cmd == "box" { return cli_cmd_box(args, mut out)? }
+    if cmd == "set" { return cli_cmd_set(args, mut out)? }
+    if cmd == "printers" { return cli_cmd_list(args, true, mut out)? }
+    if cmd == "materials" { return cli_cmd_list(args, false, mut out)? }
+    fail cli_usage("Unknown command '$cmd'")
+}
+
+/// Runs one command line and collects what it prints. `args[0]` is the program name. Returns the exit code
+/// (0 ok, 1 the command failed, 2 bad usage). Testable: no Stdio.
+pub fn cli_exec(args: [str], mut out: str) -> u8 needs { std.sys.Fs } {
+    cli_dispatch(args, mut out) catch {
+        CliError { code, msg } => {
+            cli_line(mut out, msg)
+            if code == 2 { cli_line(mut out, "Run 'bendwright help' for the list of commands.") }
+            code
+        }
+    }
+}
+
+/// Calls cli_exec and prints `out` (to stdout when the code is 0, else to stderr with `eprintln`).
 pub fn cli_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    2u8
+    let out = ""
+    let code = cli_exec(args, mut out)
+    if code == 0 {
+        std.sys.Stdio.write_out(std.bytes.of_str(out)) catch { _ => return 1u8 }
+    } else {
+        std.sys.Stdio.eprintln(out.trim())
+    }
+    code
+}
+
+// ---------------- tests ----------------
+
+priv fn cli_t(args: [str]) -> (u8, str) needs { std.sys.Fs } {
+    let out = ""
+    let code = cli_exec(args, mut out)
+    (code, move out)
+}
+
+test "cli help names every command and bad usage returns 2" {
+    provide { std.sys.MemFs } {
+        for h in ["help", "--help", "-h"] {
+            let r = cli_t(["bendwright", h.clone()])
+            assert r.0 == 0u8
+            for c in ["help", "version", "info", "export", "render", "check", "gridfinity", "bolt", "nut", "box", "printers", "materials", "set"] {
+                assert r.1.contains("bendwright $c")
+            }
+        }
+        assert cli_t(["bendwright"]).0 == 0u8
+        assert cli_t([]).0 == 0u8
+        let bad = cli_t(["bendwright", "frobnicate"])
+        assert bad.0 == 2u8
+        assert bad.1.contains("Unknown command 'frobnicate'")
+        assert bad.1.contains("Run 'bendwright help' for the list of commands.")
+        assert cli_t(["bendwright", "info"]).0 == 2u8
+        assert cli_t(["bendwright", "export", "/a.stl"]).0 == 2u8
+        assert cli_t(["bendwright", "export", "/a.stl", "-o", "/a.step"]).0 == 2u8
+        assert cli_t(["bendwright", "box", "1", "2", "-o", "/b.stl"]).0 == 2u8
+        assert cli_t(["bendwright", "box", "1", "-2", "3", "-o", "/b.stl"]).0 == 2u8
+        assert cli_t(["bendwright", "box", "1", "nan", "3", "-o", "/b.stl"]).0 == 2u8
+        assert cli_t(["bendwright", "gridfinity", "--x", "2.5", "-o", "/b.stl"]).0 == 2u8
+        assert cli_t(["bendwright", "gridfinity", "--baseplate", "--magnets", "-o", "/b.stl"]).0 == 2u8
+        assert cli_t(["bendwright", "bolt", "M7", "-o", "/b.stl"]).0 == 2u8
+        assert cli_t(["bendwright", "nut", "M5", "--clearance", "-o", "/b.stl"]).0 == 2u8
+        for size in ["0x200", "320", "axb", "320x200x2", "100000x10"] {
+            assert cli_t(["bendwright", "render", "/a.stl", "-o", "/a.png", "--size", size.clone()]).0 == 2u8
+        }
+        assert cli_t(["bendwright", "render", "/a.stl", "-o", "/a.png", "--view", "under"]).0 == 2u8
+        assert cli_t(["bendwright", "check", "/a.stl", "--printer", "toaster"]).0 == 2u8
+        let gone = cli_t(["bendwright", "info", "/gone.stl"])
+        assert gone.0 == 1u8
+        assert gone.1.contains("Could not read /gone.stl")
+        assert cli_t(["bendwright", "version"]).1.contains("0.1.0")
+        assert cli_t(["bendwright", "printers"]).1.contains("Prusa MK4")
+        assert cli_t(["bendwright", "materials"]).1.contains("PETG")
+    }
+}
+
+test "cli makes gridfinity parts, bolts and nuts" {
+    provide { std.sys.MemFs } {
+        assert cli_t(["bendwright", "gridfinity", "--x", "2", "--y", "1", "-o", "/bin.stl"]).0 == 0u8
+        let bin = stl_decode(std.sys.Fs.read("/bin.stl")?)?
+        assert bin.volume() > 0.0
+        assert cli_t(["bendwright", "gridfinity", "--x", "2", "--y", "1", "--magnets", "-o", "/bin.bwproj"]).0 == 0u8
+        let info = cli_t(["bendwright", "info", "/bin.bwproj"])
+        assert info.0 == 0u8
+        assert info.1.contains("Gridfinity")
+        assert info.1.contains("Steps: 1")
+        assert cli_t(["bendwright", "gridfinity", "--baseplate", "-o", "/plate.stl"]).0 == 0u8
+        let plate = stl_decode(std.sys.Fs.read("/plate.stl")?)?
+        assert plate.bbox().size().x > 80.0
+        assert plate.bbox().size().y < 43.0
+        assert cli_t(["bendwright", "bolt", "m5", "--length", "12", "-o", "/bolt.STL"]).0 == 0u8
+        let bolt = stl_decode(std.sys.Fs.read("/bolt.STL")?)?
+        assert bolt.volume() > 0.0
+        assert cli_t(["bendwright", "nut", "M5", "-o", "/nut.3mf"]).0 == 0u8
+        assert cli_load("/nut.3mf")?.len() == 1
+    }
+}
+
+test "cli box, export, render and check" {
+    provide { std.sys.MemFs } {
+        assert cli_t(["bendwright", "box", "10", "20", "30", "-o", "/b.3mf"]).0 == 0u8
+        assert cli_t(["bendwright", "export", "/b.3mf", "-o", "/b.obj"]).0 == 0u8
+        assert std.text.from_utf8(std.sys.Fs.read("/b.obj")?)?.contains("\nf ")
+        assert cli_t(["bendwright", "render", "/b.3mf", "-o", "/b.png", "--size", "320x200", "--view", "top"]).0 == 0u8
+        let png = std.sys.Fs.read("/b.png")?
+        assert png[0] == 137u8 && png[1] == 80u8 && png[2] == 78u8 && png[3] == 71u8
+        let c = cli_t(["bendwright", "check", "/b.3mf", "--printer", "prusa mk4", "--material", "petg"])
+        assert c.0 == 0u8
+        assert c.1.contains("Size: 10 x 20 x 30 mm")
+        assert c.1.contains("Prusa MK4")
+        assert cli_t(["bendwright", "box", "400", "20", "30", "-o", "/big.stl"]).0 == 0u8
+        let big = cli_t(["bendwright", "check", "/big.stl"])
+        assert big.0 == 1u8
+        assert big.1.contains("Problem:")
+        let info = cli_t(["bendwright", "info", "/b.3mf"])
+        assert info.1.contains("10 x 20 x 30 mm, 6 cm3, 12 triangles")
+    }
+}
+
+test "cli set changes a named value and rebuilds" {
+    provide { std.sys.MemFs } {
+        let doc = Doc.new()
+        assert doc.set_param("w", "10")
+        let f = feat_new(FK_BOX)
+        f.x[0] = "w"
+        let _ = doc.push(move f)
+        doc_save(doc, "/p.bwproj")?
+        let before = cli_t(["bendwright", "info", "/p.bwproj"])
+        assert before.0 == 0u8
+        assert before.1.contains("6 cm3")
+        assert before.1.contains("w = 10")
+        assert cli_t(["bendwright", "set", "/p.bwproj", "w=25"]).0 == 0u8
+        assert cli_t(["bendwright", "info", "/p.bwproj"]).1.contains("15 cm3")
+        let typo = cli_t(["bendwright", "set", "/p.bwproj", "widht=20"])
+        assert typo.0 == 1u8
+        assert typo.1.contains("this project has: w")
+        let kept = std.sys.Fs.read("/p.bwproj")?
+        assert cli_t(["bendwright", "set", "/p.bwproj", "w=nope+1"]).0 == 1u8
+        let after = std.sys.Fs.read("/p.bwproj")?
+        assert after.len() == kept.len()
+        for i in 0..kept.len() { assert after[i] == kept[i] }
+        // A value that breaks a step is saved, and the step's error is reported.
+        let broke = cli_t(["bendwright", "set", "/p.bwproj", "w=0-5", "-o", "/q.bwproj"])
+        assert broke.0 == 1u8
+        assert broke.1.contains("Width is too small")
+        assert cli_t(["bendwright", "info", "/q.bwproj"]).1.contains("error: Width is too small")
+        assert cli_t(["bendwright", "set", "/p.bwproj", "w"]).0 == 2u8
+        let checked = cli_t(["bendwright", "check", "/q.bwproj"])
+        assert checked.0 == 1u8
+        assert checked.1.split("Width is too small").len() == 2
+    }
+}
+
+test "cli render picture for a visual check" {
+    provide { std.sys.Host } {
+        let doc = Doc.new()
+        let _ = doc.push(feat_new(FK_GF_BIN))
+        let png = cli_render(cli_doc_parts(doc), 800, 500, 6u8)?
+        std.sys.Fs.make_dir_all("out")?
+        std.sys.Fs.write("out/cli_render.png", png)?
+    }
 }
