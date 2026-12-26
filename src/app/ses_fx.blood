@@ -1,0 +1,494 @@
+/// The look of the still view (floor shadow, ambient occlusion, smoothing) and Photo mode.
+///
+/// Settle: 200 ms after the last change the shell calls `Session.settle`. It computes one mask
+/// (shadow and occlusion) for the camera and the bodies that show, and keeps it until one of them
+/// changes. A redraw with the same camera and bodies (a hover, a selection) uses the mask again.
+/// While the camera moves there is no mask, so a drag costs what it did before.
+///
+/// Photo mode: `Session.photo_step` traces the scene a slice at a time. A small preview film
+/// comes first, so a picture shows at once; then the film of the view size gets sharper with
+/// every pass.
+namespace bw
+
+/// Strength of the ambient occlusion and of the floor shadow, 0..1, on a dark and on a light floor.
+const SES_FX_AO: f64 = 0.85
+const SES_FX_SHADOW_DARK: f64 = 1.0
+const SES_FX_SHADOW_LIGHT: f64 = 0.55
+/// Photo mode stops after this many passes.
+pub const SES_PHOTO_PASSES: u64 = 256
+/// The largest film of the view, in pixels. A larger view gets a film scaled down to this.
+const SES_PHOTO_PIXELS: f64 = 2400000.0
+/// The picture goes to the window at most once in this time.
+const SES_PHOTO_SHOW_NS: u64 = 125000000
+
+pub struct SesFx {
+    /// Shadow and occlusion of the still view: one byte per pixel, `mask_w` x `mask_h`.
+    pub mask: Vec<u8>
+    pub mask_w: u64
+    pub mask_h: u64
+    /// Camera, view size and bodies the mask was made for. "" = no mask.
+    pub mask_key: str
+    /// True while `settle` draws: the draw computes the mask.
+    pub settling: bool
+    /// True when the last draw was smoothed.
+    pub smoothed: bool
+    /// Cost of the last mask, ms.
+    pub mask_ms: f64
+
+    pub photo: bool
+    /// Index into `rt_studio_names()` and `rt_finish_names()`.
+    pub studio: u64
+    pub finish: u64
+    /// Layer lines as on a real print.
+    pub printed: bool
+    pub scene: RtScene
+    /// The bodies `scene` was built from. "" = no scene.
+    pub scene_key: str
+    /// Per body of the scene: its index in `doc.bodies`.
+    pub scene_bodies: Vec<u64>
+    /// The preview film (one third of the size) and its picture.
+    pub pre: RtFilm
+    pub pre_rgba: Vec<u8>
+    pub film: RtFilm
+    /// Everything the picture depends on. A new key starts the picture again.
+    pub film_key: str
+    /// True when the picture has all its passes.
+    pub done: bool
+    pub shown_ns: u64
+    /// Time one row of the film takes, ns (0 = not known yet).
+    pub row_ns: f64
+    /// Time spent on the film since it started, and the rows that made.
+    pub trace_ns: u64
+    pub trace_rows: u64
+}
+
+pub fn ses_fx_new() -> SesFx {
+    SesFx {
+        mask: [], mask_w: 0, mask_h: 0, mask_key: "", settling: false, smoothed: false, mask_ms: 0.0,
+        photo: false, studio: 0, finish: 1, printed: false,
+        scene: rt_scene_new(rt_look_default()), scene_key: "", scene_bodies: [],
+        pre: rt_film(0, 0), pre_rgba: [], film: rt_film(0, 0), film_key: "", done: false, shown_ns: 0,
+        row_ns: 0.0, trace_ns: 0, trace_rows: 0,
+    }
+}
+
+// ---------------- keys ----------------
+
+priv fn ses_fx_num(mut t: str, x: f64) {
+    if x == x && absf(x) < 1.0e15 { std.text.push_f64_trimmed(mut t, x, 6) } else { t.push("?") }
+    t.push(",")
+}
+
+priv fn ses_fx_cam_key(mut t: str, cam: Camera) {
+    ses_fx_num(mut t, cam.target.x)
+    ses_fx_num(mut t, cam.target.y)
+    ses_fx_num(mut t, cam.target.z)
+    ses_fx_num(mut t, cam.yaw)
+    ses_fx_num(mut t, cam.pitch)
+    ses_fx_num(mut t, cam.dist)
+    ses_fx_num(mut t, cam.fov)
+    t.push(if cam.ortho { "o|" } else { "p|" })
+}
+
+/// The bodies that show, by the tag of their geometry.
+priv fn ses_fx_geo_key(s: Session) -> str {
+    let t = "g:"
+    for i in 0..s.doc.bodies.len() {
+        if s.doc.bodies[i].hidden || i >= s.meshes.len() { continue }
+        let tag = if i < s.mesh_tags.len() { s.mesh_tags[i] } else { 0u64 }
+        if tag != 0 { t.push("t$tag;") } else { t.push("r${s.doc.rev}i$i;") }
+    }
+    t
+}
+
+priv fn ses_fx_settle_key(s: Session) -> str {
+    let t = ""
+    ses_fx_cam_key(mut t, s.cam)
+    ses_fx_num(mut t, s.vw)
+    ses_fx_num(mut t, s.vh)
+    ses_fx_num(mut t, s.scale)
+    t.push(ses_fx_geo_key(s))
+    t
+}
+
+// ---------------- the still view ----------------
+
+/// Smoothing waits while a tool or a sketch draws with every pointer move.
+priv fn ses_fx_smooth_ok(s: Session) -> bool { !s.sketching && !s.live.on && !s.ptr.down }
+
+/// Multiplies the picture by a mask of another size (the nearest mask pixel).
+priv fn ses_fx_apply_scaled(mut cv: Canvas, mask: [u8], mw: u64, mh: u64) {
+    let n = cv.w * cv.h
+    if n == 0 || mw == 0 || mh == 0 || mask.len() != mw * mh || cv.rgba.len() < n * 4 { return }
+    let col: Vec<u64> = Vec.with_capacity<u64>(cv.w)
+    for x in 0..cv.w { col.push(x * mw / cv.w) }
+    for y in 0..cv.h {
+        let from = (y * mh / cv.h) * mw
+        let to = y * cv.w
+        for x in 0..cv.w {
+            let m = mask[from + col[x]]
+            if m == 255 { continue }
+            let f = m.to_u32() + 1
+            let k = (to + x) * 4
+            cv.rgba[k] = ((cv.rgba[k].to_u32() * f) >> 8).to_u8()
+            cv.rgba[k + 1] = ((cv.rgba[k + 1].to_u32() * f) >> 8).to_u8()
+            cv.rgba[k + 2] = ((cv.rgba[k + 2].to_u32() * f) >> 8).to_u8()
+        }
+    }
+}
+
+/// A pool of light on the bed under the parts. On a dark bed it gives the floor shadow something
+/// to darken. Drawn before the bodies, in every draw.
+pub fn ses_fx_floor_light(mut s: Session) {
+    let box = Aabb.empty()
+    for i in 0..s.doc.bodies.len() {
+        if s.doc.bodies[i].hidden || i >= s.meshes.len() { continue }
+        box = box.join(s.meshes[i].mesh.bbox)
+    }
+    let bed = ses_bed_box(s.doc.d.printer)
+    let c = if box.is_empty() { zero3() } else { v3(box.center().x, box.center().y, 0.0) }
+    let reach = if box.is_empty() { 0.0 } else { box.diag() }
+    let radius = clampf(reach * 1.15, 0.45 * minf(bed.size().x, bed.size().y), 100000.0)
+    let light = if thm_is_light(s.theme) { 0x0C0C0C } else { thm_mix(0x000000, thm_mix(s.theme.accent, s.theme.text, 0.25), 0.2) }
+    s.canvas.glow3(s.cam, c, V3.axis(0), V3.axis(1), radius, light)
+}
+
+/// The view passes on the shaded bodies, before the edges: called by `ses_draw`.
+/// `q` is the pixel scale of this draw.
+pub fn ses_fx_passes(mut s: Session, q: f64) {
+    s.fx.smoothed = false
+    if s.canvas.w < 8 || s.canvas.h < 8 { return }
+    let key = ses_fx_settle_key(s)
+    let full = q >= s.scale
+    if s.fx.settling && full && key != s.fx.mask_key {
+        let t0 = std.perf.now_ns()
+        post_ao_mask(s.canvas, s.cam, SES_FX_AO, mut s.fx.mask)
+        let sh = post_shadow_begin(s.canvas, s.cam, 0.0)
+        for i in 0..s.doc.bodies.len() {
+            if s.doc.bodies[i].hidden || i >= s.meshes.len() { continue }
+            sh.add(s.meshes[i].mesh, M4.identity())
+        }
+        let floor: Vec<u8> = []
+        let strength = if thm_is_light(s.theme) { SES_FX_SHADOW_LIGHT } else { SES_FX_SHADOW_DARK }
+        sh.finish(s.canvas, s.cam, strength, mut floor)
+        post_mask_join(mut s.fx.mask, floor)
+        s.fx.mask_w = s.canvas.w
+        s.fx.mask_h = s.canvas.h
+        s.fx.mask_key = key.clone()
+        s.fx.mask_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+    }
+    if key != s.fx.mask_key { return }
+    if s.canvas.w == s.fx.mask_w && s.canvas.h == s.fx.mask_h {
+        post_apply(mut s.canvas, s.fx.mask)
+    } else {
+        ses_fx_apply_scaled(mut s.canvas, s.fx.mask, s.fx.mask_w, s.fx.mask_h)
+    }
+    if full && ses_fx_smooth_ok(s) {
+        post_smooth(mut s.canvas)
+        s.fx.smoothed = true
+    }
+}
+
+/// The darkening of the corners, after the HUD.
+pub fn ses_fx_vignette(mut s: Session) {
+    post_vignette(mut s.canvas, if thm_is_light(s.theme) { 0.10 } else { 0.34 })
+}
+
+pub fn ses_settle(mut s: Session) -> bool {
+    if s.fx.photo { return false }
+    ses_meshes(mut s)
+    let have = ses_fx_settle_key(s) == s.fx.mask_key
+    if have && !s.view_dirty && s.drawn_q >= s.scale && (s.fx.smoothed || !ses_fx_smooth_ok(s)) { return false }
+    s.fx.settling = true
+    ses_draw(mut s, s.scale)
+    s.fx.settling = false
+    s.drawn_q = s.scale
+    s.view_dirty = false
+    true
+}
+
+// ---------------- Photo mode: settings ----------------
+
+priv fn ses_fx_index(names: [str], name: str) -> Option<u64> {
+    let want = ses_upper(name.trim())
+    for i in 0..names.len() {
+        if ses_upper(names[i]) == want { return .Some(i) }
+    }
+    .None
+}
+
+pub fn ses_fx_set_studio(mut s: Session, name: str) {
+    if ses_fx_index(rt_studio_names(), name) is .Some(i) {
+        if s.fx.studio != i {
+            s.fx.studio = i
+            s.view_dirty = true
+        }
+    }
+}
+
+pub fn ses_fx_set_finish(mut s: Session, name: str) {
+    if ses_fx_index(rt_finish_names(), name) is .Some(i) {
+        if s.fx.finish != i {
+            s.fx.finish = i
+            s.view_dirty = true
+        }
+    }
+}
+
+pub fn ses_fx_studio_name(s: Session) -> str {
+    let names = rt_studio_names()
+    if s.fx.studio < names.len() { names[s.fx.studio].clone() } else { "" }
+}
+
+pub fn ses_fx_finish_name(s: Session) -> str {
+    let names = rt_finish_names()
+    if s.fx.finish < names.len() { names[s.fx.finish].clone() } else { "" }
+}
+
+/// Turns Photo mode on or off. Off frees the films and the scene.
+pub fn ses_photo_set(mut s: Session, on: bool) {
+    if on == s.fx.photo { return }
+    s.fx.photo = on
+    s.fx.film_key = ""
+    s.fx.done = false
+    if on {
+        s.hover = ses_sel_none()
+    } else {
+        s.fx.film = rt_film(0, 0)
+        s.fx.pre = rt_film(0, 0)
+        s.fx.pre_rgba = []
+        s.fx.scene = rt_scene_new(rt_look_default())
+        s.fx.scene_key = ""
+        s.fx.scene_bodies = []
+        s.drawn_q = 0.0
+    }
+    s.view_dirty = true
+}
+
+/// True for a command that works in Photo mode. Every other command leaves it first.
+pub fn ses_photo_keeps(cmd: u64) -> bool {
+    cmd >= CMD_NEW && cmd != CMD_DELETE && cmd != CMD_DUPLICATE && cmd != CMD_CANCEL
+}
+
+// ---------------- Photo mode: the picture ----------------
+
+/// The film size for the view: the pixels of the screen, or fewer in a very large view.
+priv fn ses_photo_size(s: Session) -> (u64, u64) {
+    let q = clampf(s.scale, 1.0, 4.0)
+    let px = s.vw * s.vh * q * q
+    if px > SES_PHOTO_PIXELS { q = q * (SES_PHOTO_PIXELS / px).sqrt() }
+    let w = clampf((s.vw * q).round(), 16.0, 8192.0).to_u64()
+    let h = clampf((s.vh * q).round(), 16.0, 8192.0).to_u64()
+    (w, h)
+}
+
+/// The lens radius of a photo, mm: a soft blur in front of and behind the model, as a real lens gives.
+pub fn ses_photo_lens(cam: Camera) -> f64 {
+    if cam.ortho { 0.0 } else { clampf(cam.dist * 0.004, 0.0, 1000.0) }
+}
+
+priv fn ses_photo_look(s: Session) -> RtLook {
+    let layer = if s.fx.printed { ses_printer_of(s.doc.d.printer).layer } else { 0.0 }
+    RtLook { studio: s.fx.studio, layer_mm: layer, aperture: ses_photo_lens(s.cam), ..rt_look_default() }
+}
+
+priv fn ses_photo_key(s: Session, w: u64, h: u64) -> str {
+    let t = "$w x $h|${s.fx.studio}|${s.fx.finish}|"
+    if s.fx.printed { ses_fx_num(mut t, ses_printer_of(s.doc.d.printer).layer) }
+    ses_fx_cam_key(mut t, s.cam)
+    t.push(s.fx.scene_key)
+    for k in 0..s.fx.scene_bodies.len() {
+        let i = s.fx.scene_bodies[k]
+        if i < s.doc.bodies.len() { t.push("c${s.doc.bodies[i].color};") }
+    }
+    t
+}
+
+/// Builds the ray scene from the bodies that show. False (with a message) when they do not fit.
+priv fn ses_photo_scene(mut s: Session) -> bool {
+    let sc = rt_scene_new(ses_photo_look(s))
+    let ids: Vec<u64> = []
+    let finish = ses_fx_finish_name(s)
+    let bad = ""
+    for i in 0..s.doc.bodies.len() {
+        if s.doc.bodies[i].hidden || i >= s.meshes.len() { continue }
+        let mat = rt_finish(finish, s.doc.bodies[i].color)
+        let _ = sc.add(s.meshes[i].mesh, M4.identity(), mat) catch {
+            RtError { msg } => {
+                bad = msg.clone()
+                0u64
+            }
+        }
+        if bad != "" { break }
+        ids.push(i)
+    }
+    if bad != "" {
+        s.say(bad)
+        return false
+    }
+    sc.build()
+    s.fx.scene = move sc
+    s.fx.scene_bodies = move ids
+    true
+}
+
+/// `src` (`sw` x `sh`, RGBA) stretched over `dst` (`dw` x `dh`) with smooth blending.
+priv fn ses_photo_enlarge(src: [u8], sw: u64, sh: u64, mut dst: Vec<u8>, dw: u64, dh: u64) {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh * 4 || dst.len() < dw * dh * 4 { return }
+    // Per column: the left source pixel and the weight of its right neighbour, 0..256.
+    let x0: Vec<u64> = Vec.with_capacity<u64>(dw)
+    let wx: Vec<u32> = Vec.with_capacity<u32>(dw)
+    for x in 0..dw {
+        let f = clampf((x.to_f64() + 0.5) * sw.to_f64() / dw.to_f64() - 0.5, 0.0, (sw - 1).to_f64())
+        let i = f.floor()
+        x0.push(i.to_u64())
+        wx.push(((f - i) * 256.0).to_u32())
+    }
+    for y in 0..dh {
+        let f = clampf((y.to_f64() + 0.5) * sh.to_f64() / dh.to_f64() - 0.5, 0.0, (sh - 1).to_f64())
+        let i = f.floor()
+        let ya = i.to_u64()
+        let yb = if ya + 1 < sh { ya + 1 } else { ya }
+        let wy = ((f - i) * 256.0).to_u32()
+        for x in 0..dw {
+            let xa = x0[x]
+            let xb = if xa + 1 < sw { xa + 1 } else { xa }
+            let a = (ya * sw + xa) * 4
+            let b = (ya * sw + xb) * 4
+            let c = (yb * sw + xa) * 4
+            let d = (yb * sw + xb) * 4
+            let o = (y * dw + x) * 4
+            let kx = wx[x]
+            for ch in 0..3u64 {
+                let top = src[a + ch].to_u32() * (256 - kx) + src[b + ch].to_u32() * kx
+                let low = src[c + ch].to_u32() * (256 - kx) + src[d + ch].to_u32() * kx
+                dst[o + ch] = ((top * (256 - wy) + low * wy + 32768) >> 16).to_u8()
+            }
+            dst[o + 3] = 255
+        }
+    }
+}
+
+/// Puts the picture as it is now into the canvas, with the HUD on it.
+priv fn ses_photo_show(mut s: Session) {
+    let w = s.fx.film.w
+    let h = s.fx.film.h
+    if w == 0 || h == 0 { return }
+    if s.canvas.w != w || s.canvas.h != h { s.canvas.resize(w, h) }
+    if s.fx.film.passes == 0 {
+        // The preview lies under the rows of the first pass that are done.
+        ses_photo_enlarge(s.fx.pre_rgba, s.fx.pre.w, s.fx.pre.h, mut s.canvas.rgba, w, h)
+        if s.fx.film.next_row > 0 { rt_resolve_rows(s.fx.film, mut s.canvas.rgba, 0, s.fx.film.next_row) }
+    } else {
+        rt_resolve(s.fx.film, mut s.canvas.rgba)
+    }
+    let q = maxf(w.to_f64() / maxf(s.vw, 1.0), 0.25)
+    let hud = ses_hud_info(s)
+    hud.hint = ""
+    ses_hud(mut s.canvas, s.cam, hud, q, s.theme)
+    // The canvas is not at the scale of a normal draw: the next normal draw starts fresh.
+    s.drawn_q = 0.0
+}
+
+/// What the HUD chip says in Photo mode.
+pub fn ses_photo_note(s: Session) -> str {
+    if !s.fx.photo { return "" }
+    let n = s.fx.film.passes
+    if n == 0 { return "Photo preview" }
+    if n == 1 { return "Photo 1 pass" }
+    "Photo $n passes"
+}
+
+pub fn ses_photo_step(mut s: Session, budget_ns: u64) -> bool needs { std.tasks.Tasks } {
+    if !s.fx.photo { return false }
+    ses_meshes(mut s)
+    let t0 = std.perf.now_ns()
+    let geo = ses_fx_geo_key(s)
+    if s.fx.scene_key == "" || geo != s.fx.scene_key {
+        if !ses_photo_scene(mut s) {
+            ses_photo_set(mut s, false)
+            return false
+        }
+        s.fx.scene_key = move geo
+        s.fx.film_key = ""
+    }
+    let (w, h) = ses_photo_size(s)
+    let key = ses_photo_key(s, w, h)
+    if key != s.fx.film_key {
+        let finish = ses_fx_finish_name(s)
+        for k in 0..s.fx.scene_bodies.len() {
+            let i = s.fx.scene_bodies[k]
+            if i < s.doc.bodies.len() { s.fx.scene.set_mat(k, rt_finish(finish, s.doc.bodies[i].color)) }
+        }
+        s.fx.scene.set_look(ses_photo_look(s))
+        if s.fx.film.w != w || s.fx.film.h != h {
+            s.fx.film = rt_film(w, h)
+            s.fx.pre = rt_film(maxf(1.0, (w / 3).to_f64()).to_u64(), maxf(1.0, (h / 3).to_f64()).to_u64())
+        } else {
+            // A film with no passes and no rows starts clean at its next row.
+            s.fx.film.passes = 0
+            s.fx.film.next_row = 0
+            s.fx.pre.passes = 0
+            s.fx.pre.next_row = 0
+        }
+        s.fx.film_key = move key
+        s.fx.trace_ns = 0
+        s.fx.trace_rows = 0
+    }
+    let cam = s.cam
+    // A budget of at most a minute, so that the sums below cannot overflow.
+    let budget = if budget_ns > 60000000000 { 60000000000u64 } else { budget_ns }
+    let fresh = false
+    let worked = false
+    if s.fx.pre.passes == 0 {
+        rt_pass(s.fx.scene, cam, mut s.fx.pre)
+        rt_resolve(s.fx.pre, mut s.fx.pre_rgba)
+        fresh = true
+    } else {
+        while s.fx.film.passes < SES_PHOTO_PASSES {
+            let r0 = std.perf.now_ns()
+            let left = if t0 + budget > r0 { (t0 + budget - r0).to_f64() } else { 0.0 }
+            let rows = if s.fx.row_ns > 0.0 { clampf(left / s.fx.row_ns, 16.0, 4096.0).to_u64() } else { 16u64 }
+            // Never past the end of the pass in work: the pass count is checked after each pass.
+            let rest = if s.fx.film.next_row < s.fx.film.h { s.fx.film.h - s.fx.film.next_row } else { s.fx.film.h }
+            if rows > rest { rows = rest }
+            if rows == 0 { break }
+            rt_rows(s.fx.scene, cam, mut s.fx.film, rows)
+            let r1 = std.perf.now_ns()
+            let took = if r1 > r0 { r1 - r0 } else { 0u64 }
+            s.fx.row_ns = maxf(took.to_f64() / rows.to_f64(), 1.0)
+            s.fx.trace_ns += took
+            s.fx.trace_rows += rows
+            worked = true
+            if r1 >= t0 + budget { break }
+        }
+    }
+    s.fx.done = s.fx.film.passes >= SES_PHOTO_PASSES
+    let now = std.perf.now_ns()
+    let due = now >= s.fx.shown_ns + SES_PHOTO_SHOW_NS
+    if fresh || s.view_dirty || (worked && (due || s.fx.done)) {
+        ses_photo_show(mut s)
+        s.fx.shown_ns = now
+        s.view_dirty = false
+        return true
+    }
+    false
+}
+
+/// Time of one whole pass of the film, ms, from the work done so far (0 = not known).
+pub fn ses_photo_pass_ms(s: Session) -> f64 {
+    if s.fx.trace_rows == 0 { return 0.0 }
+    s.fx.trace_ns.to_f64() / s.fx.trace_rows.to_f64() * s.fx.film.h.to_f64() / 1000000.0
+}
+
+pub fn ses_photo_png(s: Session) -> Vec<u8> {
+    if !s.fx.photo { return [] }
+    let rgba: Vec<u8> = []
+    if s.fx.film.passes > 0 {
+        rt_resolve(s.fx.film, mut rgba)
+        return png_encode_rgba(rgba, s.fx.film.w, s.fx.film.h) ?? []
+    }
+    if s.fx.pre.passes == 0 { return [] }
+    rt_resolve(s.fx.pre, mut rgba)
+    png_encode_rgba(rgba, s.fx.pre.w, s.fx.pre.h) ?? []
+}

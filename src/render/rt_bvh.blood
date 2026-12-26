@@ -1,0 +1,408 @@
+/// The ray tree of Photo mode: a bounding volume hierarchy over world-space triangles, built once
+/// per scene by binned surface-area splits. Rays walk it with a fixed stack, so no input mesh can
+/// make the walk recurse, allocate or trap.
+namespace bw
+
+/// The most triangles one photo scene holds.
+pub const RT_MAX_TRIS: u64 = 2000000
+/// "No hit" distance.
+pub const RT_FAR: f64 = 1.0e30
+const RT_LEAF: u64 = 4
+const RT_BINS: u64 = 16
+/// Deeper than this, a node splits by count only. The tree is then at most
+/// `RT_SAH_DEPTH + log2(RT_MAX_TRIS)` deep, which fits `RT_STACK` with room to spare.
+const RT_SAH_DEPTH: u64 = 40
+const RT_STACK: u64 = 96
+const RT_INNER: u32 = 0x80000000
+/// Barycentric slack, so a ray through a shared edge meets one of the two triangles.
+const RT_EDGE: f64 = 0.000000001
+
+/// One node, 32 bytes. Leaf: `b` triangles from slot `a`. Inner (`b >= RT_INNER`): children `a`
+/// and `a + 1`, split axis `b - RT_INNER`.
+@derive(Copy)
+pub struct RtNode { pub lx: f32, pub ly: f32, pub lz: f32, pub hx: f32, pub hy: f32, pub hz: f32, pub a: u32, pub b: u32 }
+
+pub struct RtBvh {
+    pub nodes: Vec<RtNode>
+    /// 9 per triangle: the corners a, b, c in world space. `build` puts them in leaf order.
+    pub pos: Vec<f32>
+}
+
+/// The nearest hit of a ray. `tri` is `NONE` on a miss; `u`, `v` are the weights of corners b and c.
+@derive(Copy)
+pub struct RtHit { pub t: f64, pub u: f64, pub v: f64, pub tri: u64 }
+
+@derive(Copy)
+priv struct RtJob { node: u64, first: u64, count: u64, depth: u64 }
+
+pub fn RtBvh.new() -> RtBvh { RtBvh { nodes: [], pos: [] } }
+pub fn RtBvh.ntri(b: RtBvh) -> u64 { b.pos.len() / 9 }
+
+priv fn rt_min32(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
+priv fn rt_max32(a: f32, b: f32) -> f32 { if b > a { b } else { a } }
+
+/// The bin of centroid coordinate `c` in a row of `RT_BINS` bins that starts at `lo`.
+priv fn rt_bin(c: f32, lo: f32, k: f64) -> u64 {
+    let b = ((c.to_f64() - lo.to_f64()) * k).to_u64()
+    if b >= RT_BINS { RT_BINS - 1 } else { b }
+}
+
+/// Half the surface area of a box given as six numbers at `i`.
+priv fn rt_half_area(bb: [f32], i: u64) -> f64 {
+    let dx = bb[i + 3].to_f64() - bb[i].to_f64()
+    let dy = bb[i + 4].to_f64() - bb[i + 1].to_f64()
+    let dz = bb[i + 5].to_f64() - bb[i + 2].to_f64()
+    if !(dx >= 0.0 && dy >= 0.0 && dz >= 0.0) { return 0.0 }
+    dx * dy + dy * dz + dz * dx
+}
+
+/// Grows box `i` of `dst` by box `j` of `src`.
+priv fn rt_box_join(mut dst: [f32], i: u64, src: [f32], j: u64) {
+    for k in 0..3u64 {
+        dst[i + k] = rt_min32(dst[i + k], src[j + k])
+        dst[i + 3 + k] = rt_max32(dst[i + 3 + k], src[j + 3 + k])
+    }
+}
+
+priv fn rt_box_reset(mut dst: [f32], i: u64) {
+    let big: f32 = 3.0e38
+    for k in 0..3u64 {
+        dst[i + k] = big
+        dst[i + 3 + k] = 0.0 - big
+    }
+}
+
+/// Builds the tree over `b.pos` and puts the triangles in leaf order. Returns the order: slot `i`
+/// now holds the triangle that was at `order[i]`, so the caller can move its own per-triangle data.
+pub fn RtBvh.build(mut b: RtBvh) -> Vec<u32> {
+    let n = b.ntri()
+    b.nodes.clear()
+    let order: Vec<u32> = Vec.with_capacity<u32>(n)
+    for i in 0..n { order.push(i.to_u32()) }
+    if n == 0 { return order }
+
+    // Per triangle: its box (6) and the centre of that box (3).
+    let tb: Vec<f32> = Vec.with_capacity<f32>(n * 6)
+    let tc: Vec<f32> = Vec.with_capacity<f32>(n * 3)
+    let all: [f32; 6] = [0.0f32; 6]
+    rt_box_reset(mut all, 0)
+    for t in 0..n {
+        let o = t * 9
+        for k in 0..3u64 { tb.push(rt_min32(b.pos[o + k], rt_min32(b.pos[o + 3 + k], b.pos[o + 6 + k]))) }
+        for k in 0..3u64 { tb.push(rt_max32(b.pos[o + k], rt_max32(b.pos[o + 3 + k], b.pos[o + 6 + k]))) }
+        for k in 0..3u64 { tc.push((tb[t * 6 + k] + tb[t * 6 + 3 + k]) * 0.5) }
+        rt_box_join(mut all, 0, tb, t * 6)
+    }
+    // Boxes grow by a little, so a ray that runs along a box side still enters it.
+    let dx = all[3].to_f64() - all[0].to_f64()
+    let dy = all[4].to_f64() - all[1].to_f64()
+    let dz = all[5].to_f64() - all[2].to_f64()
+    let diag = (dx * dx + dy * dy + dz * dz).sqrt()
+    let pad = (maxf(diag * 0.000002, 0.0000001)).to_f32()
+
+    let cnt: [u64; 48] = [0u64; 48]
+    let bins: [f32; 288] = [0.0f32; 288]
+    let right: [f64; 16] = [0.0; 16]
+    let nb: [f32; 6] = [0.0f32; 6]
+    let cb: [f32; 6] = [0.0f32; 6]
+    let acc: [f32; 6] = [0.0f32; 6]
+    let scale: [f64; 3] = [0.0; 3]
+    let blank = RtNode { lx: 0.0, ly: 0.0, lz: 0.0, hx: 0.0, hy: 0.0, hz: 0.0, a: 0, b: 0 }
+    b.nodes.push(blank)
+    let jobs: Vec<RtJob> = []
+    jobs.push(RtJob { node: 0, first: 0, count: n, depth: 0 })
+    while jobs.len() > 0 {
+        let job = jobs.pop() ?? RtJob { node: 0, first: 0, count: 0, depth: 0 }
+        let end = job.first + job.count
+        rt_box_reset(mut nb, 0)
+        rt_box_reset(mut cb, 0)
+        for i in job.first..end {
+            let t = order[i].to_u64()
+            rt_box_join(mut nb, 0, tb, t * 6)
+            for k in 0..3u64 {
+                cb[k] = rt_min32(cb[k], tc[t * 3 + k])
+                cb[3 + k] = rt_max32(cb[3 + k], tc[t * 3 + k])
+            }
+        }
+        let node = RtNode {
+            lx: nb[0] - pad, ly: nb[1] - pad, lz: nb[2] - pad, hx: nb[3] + pad, hy: nb[4] + pad, hz: nb[5] + pad,
+            a: job.first.to_u32(), b: job.count.to_u32(),
+        }
+        if job.count <= RT_LEAF {
+            b.nodes[job.node] = node
+            continue
+        }
+
+        let mid = job.first
+        let axis: u64 = 0
+        if job.depth < RT_SAH_DEPTH {
+            for k in 0..48u64 { cnt[k] = 0 }
+            for k in 0..48u64 { rt_box_reset(mut bins, k * 6) }
+            for k in 0..3u64 {
+                let ext = cb[3 + k].to_f64() - cb[k].to_f64()
+                scale[k] = if ext > 0.0 { RT_BINS.to_f64() * 0.999999 / ext } else { 0.0 }
+            }
+            for i in job.first..end {
+                let t = order[i].to_u64()
+                for k in 0..3u64 {
+                    let slot = k * RT_BINS + rt_bin(tc[t * 3 + k], cb[k], scale[k])
+                    cnt[slot] += 1
+                    rt_box_join(mut bins, slot * 6, tb, t * 6)
+                }
+            }
+            let best = RT_FAR
+            let best_bin: u64 = 0
+            for k in 0..3u64 {
+                if !(scale[k] > 0.0) { continue }
+                // Cost of everything right of each cut, then a sweep from the left.
+                rt_box_reset(mut acc, 0)
+                let nr: u64 = 0
+                for s in 1..RT_BINS {
+                    let bin = RT_BINS - s
+                    nr += cnt[k * RT_BINS + bin]
+                    rt_box_join(mut acc, 0, bins, (k * RT_BINS + bin) * 6)
+                    right[bin] = rt_half_area(acc, 0) * nr.to_f64()
+                }
+                rt_box_reset(mut acc, 0)
+                let nl: u64 = 0
+                for cut in 1..RT_BINS {
+                    nl += cnt[k * RT_BINS + cut - 1]
+                    rt_box_join(mut acc, 0, bins, (k * RT_BINS + cut - 1) * 6)
+                    if nl == 0 || nl == job.count { continue }
+                    let cost = rt_half_area(acc, 0) * nl.to_f64() + right[cut]
+                    if cost < best {
+                        best = cost
+                        best_bin = cut
+                        axis = k
+                    }
+                }
+            }
+            if best < RT_FAR {
+                let i = job.first
+                let j = end
+                while i < j {
+                    let t = order[i].to_u64()
+                    if rt_bin(tc[t * 3 + axis], cb[axis], scale[axis]) < best_bin {
+                        i += 1
+                    } else {
+                        j -= 1
+                        let tmp = order[i]
+                        order[i] = order[j]
+                        order[j] = tmp
+                    }
+                }
+                mid = i
+            }
+        }
+        // No useful cut (equal centres, or the tree is very deep): halve by count.
+        if mid == job.first || mid == end { mid = job.first + job.count / 2 }
+        let left = b.nodes.len()
+        b.nodes[job.node] = RtNode { a: left.to_u32(), b: RT_INNER + axis.to_u32(), ..node }
+        b.nodes.push(blank)
+        b.nodes.push(blank)
+        jobs.push(RtJob { node: left, first: job.first, count: mid - job.first, depth: job.depth + 1 })
+        jobs.push(RtJob { node: left + 1, first: mid, count: end - mid, depth: job.depth + 1 })
+    }
+
+    let np: Vec<f32> = Vec.with_capacity<f32>(n * 9)
+    for i in 0..n {
+        let o = order[i].to_u64() * 9
+        for k in 0..9u64 { np.push(b.pos[o + k]) }
+    }
+    b.pos = np
+    order
+}
+
+/// `1 / x`, large and finite when `x` is zero, so a slab test never multiplies zero by infinity.
+priv fn rt_inv(x: f64) -> f64 {
+    if x > 1.0e-30 || x < -1.0e-30 { 1.0 / x } else if x < 0.0 { -1.0e30 } else { 1.0e30 }
+}
+
+/// Where the ray enters the box of `nd`, or `RT_FAR` when it misses the box or enters after `tmax`.
+priv fn rt_box_enter(nd: RtNode, o: V3, inv: V3, tmax: f64) -> f64 {
+    let x0 = (nd.lx.to_f64() - o.x) * inv.x
+    let x1 = (nd.hx.to_f64() - o.x) * inv.x
+    let y0 = (nd.ly.to_f64() - o.y) * inv.y
+    let y1 = (nd.hy.to_f64() - o.y) * inv.y
+    let z0 = (nd.lz.to_f64() - o.z) * inv.z
+    let z1 = (nd.hz.to_f64() - o.z) * inv.z
+    let tn = maxf(maxf(minf(x0, x1), minf(y0, y1)), maxf(minf(z0, z1), 0.0))
+    let tf = minf(minf(maxf(x0, x1), maxf(y0, y1)), minf(maxf(z0, z1), tmax))
+    if tn <= tf { tn } else { RT_FAR }
+}
+
+/// Distance along the ray to triangle `t`, with its weights in `uv`; `RT_FAR` when the ray misses
+/// it or the hit lies outside `tmin..tmax`. Both sides of a triangle count.
+priv fn rt_tri_t(pos: Vec<f32>, t: u64, o: V3, d: V3, tmin: f64, tmax: f64, mut uv: V2) -> f64 {
+    let i = t * 9
+    let ax = pos[i].to_f64()
+    let ay = pos[i + 1].to_f64()
+    let az = pos[i + 2].to_f64()
+    let e1x = pos[i + 3].to_f64() - ax
+    let e1y = pos[i + 4].to_f64() - ay
+    let e1z = pos[i + 5].to_f64() - az
+    let e2x = pos[i + 6].to_f64() - ax
+    let e2y = pos[i + 7].to_f64() - ay
+    let e2z = pos[i + 8].to_f64() - az
+    let px = d.y * e2z - d.z * e2y
+    let py = d.z * e2x - d.x * e2z
+    let pz = d.x * e2y - d.y * e2x
+    let det = e1x * px + e1y * py + e1z * pz
+    if !(det > 1.0e-300 || det < -1.0e-300) { return RT_FAR }
+    let k = 1.0 / det
+    let sx = o.x - ax
+    let sy = o.y - ay
+    let sz = o.z - az
+    let u = (sx * px + sy * py + sz * pz) * k
+    if !(u >= 0.0 - RT_EDGE && u <= 1.0 + RT_EDGE) { return RT_FAR }
+    let qx = sy * e1z - sz * e1y
+    let qy = sz * e1x - sx * e1z
+    let qz = sx * e1y - sy * e1x
+    let v = (d.x * qx + d.y * qy + d.z * qz) * k
+    if !(v >= 0.0 - RT_EDGE && u + v <= 1.0 + RT_EDGE) { return RT_FAR }
+    let dist = (e2x * qx + e2y * qy + e2z * qz) * k
+    if !(dist > tmin && dist < tmax) { return RT_FAR }
+    uv.x = u
+    uv.y = v
+    dist
+}
+
+/// The nearest hit between `tmin` and `tmax` along the ray from `o` in direction `d`.
+pub fn RtBvh.hit(b: RtBvh, o: V3, d: V3, tmin: f64, tmax: f64) -> RtHit {
+    let best = RtHit { t: tmax, u: 0.0, v: 0.0, tri: NONE }
+    if b.nodes.len() == 0 { return best }
+    let inv = V3 { x: rt_inv(d.x), y: rt_inv(d.y), z: rt_inv(d.z) }
+    if rt_box_enter(b.nodes[0], o, inv, best.t) >= RT_FAR { return best }
+    let stack: [u32; 96] = [0u32; 96]
+    let near: [f64; 96] = [0.0; 96]
+    let uv = V2 { x: 0.0, y: 0.0 }
+    let sp: u64 = 0
+    let ni: u64 = 0
+    let run = true
+    while run {
+        let nd = b.nodes[ni]
+        let pop = true
+        if nd.b < RT_INNER {
+            let first = nd.a.to_u64()
+            for k in 0..nd.b.to_u64() {
+                let t = rt_tri_t(b.pos, first + k, o, d, tmin, best.t, mut uv)
+                if t < best.t { best = RtHit { t, u: uv.x, v: uv.y, tri: first + k } }
+            }
+        } else {
+            let l = nd.a.to_u64()
+            let tl = rt_box_enter(b.nodes[l], o, inv, best.t)
+            let tr = rt_box_enter(b.nodes[l + 1], o, inv, best.t)
+            if tl < RT_FAR && tr < RT_FAR {
+                // Walk the nearer child first and keep the other for later.
+                let far = if tl <= tr { l + 1 } else { l }
+                if sp < RT_STACK {
+                    stack[sp] = far.to_u32()
+                    near[sp] = maxf(tl, tr)
+                    sp += 1
+                }
+                ni = if tl <= tr { l } else { l + 1 }
+                pop = false
+            } else if tl < RT_FAR {
+                ni = l
+                pop = false
+            } else if tr < RT_FAR {
+                ni = l + 1
+                pop = false
+            }
+        }
+        while pop {
+            if sp == 0 {
+                run = false
+                pop = false
+            } else {
+                sp -= 1
+                if near[sp] < best.t {
+                    ni = stack[sp].to_u64()
+                    pop = false
+                }
+            }
+        }
+    }
+    best
+}
+
+/// True when anything lies between `tmin` and `tmax` along the ray. Stops at the first hit.
+pub fn RtBvh.occluded(b: RtBvh, o: V3, d: V3, tmin: f64, tmax: f64) -> bool {
+    if b.nodes.len() == 0 { return false }
+    let inv = V3 { x: rt_inv(d.x), y: rt_inv(d.y), z: rt_inv(d.z) }
+    if rt_box_enter(b.nodes[0], o, inv, tmax) >= RT_FAR { return false }
+    let stack: [u32; 96] = [0u32; 96]
+    let uv = V2 { x: 0.0, y: 0.0 }
+    let sp: u64 = 0
+    let ni: u64 = 0
+    let run = true
+    while run {
+        let nd = b.nodes[ni]
+        let pop = true
+        if nd.b < RT_INNER {
+            let first = nd.a.to_u64()
+            for k in 0..nd.b.to_u64() {
+                if rt_tri_t(b.pos, first + k, o, d, tmin, tmax, mut uv) < RT_FAR { return true }
+            }
+        } else {
+            let l = nd.a.to_u64()
+            let hl = rt_box_enter(b.nodes[l], o, inv, tmax) < RT_FAR
+            let hr = rt_box_enter(b.nodes[l + 1], o, inv, tmax) < RT_FAR
+            if hl && hr {
+                if sp < RT_STACK {
+                    stack[sp] = (l + 1).to_u32()
+                    sp += 1
+                }
+                ni = l
+                pop = false
+            } else if hl {
+                ni = l
+                pop = false
+            } else if hr {
+                ni = l + 1
+                pop = false
+            }
+        }
+        if pop {
+            if sp == 0 {
+                run = false
+            } else {
+                sp -= 1
+                ni = stack[sp].to_u64()
+            }
+        }
+    }
+    false
+}
+
+/// The same answer as `hit` from a test of every triangle. For tests.
+pub fn RtBvh.hit_slow(b: RtBvh, o: V3, d: V3, tmin: f64, tmax: f64) -> RtHit {
+    let best = RtHit { t: tmax, u: 0.0, v: 0.0, tri: NONE }
+    let uv = V2 { x: 0.0, y: 0.0 }
+    for t in 0..b.ntri() {
+        let dist = rt_tri_t(b.pos, t, o, d, tmin, best.t, mut uv)
+        if dist < best.t { best = RtHit { t: dist, u: uv.x, v: uv.y, tri: t } }
+    }
+    best
+}
+
+/// Depth of the deepest leaf and the largest leaf. For tests.
+pub fn RtBvh.shape(b: RtBvh) -> (u64, u64) {
+    if b.nodes.len() == 0 { return (0, 0) }
+    let deep: u64 = 0
+    let big: u64 = 0
+    let todo: Vec<(u64, u64)> = []
+    todo.push((0, 1))
+    while todo.len() > 0 {
+        let (ni, depth) = todo.pop() ?? (0, 0)
+        let nd = b.nodes[ni]
+        if nd.b < RT_INNER {
+            if depth > deep { deep = depth }
+            if nd.b.to_u64() > big { big = nd.b.to_u64() }
+        } else {
+            todo.push((nd.a.to_u64(), depth + 1))
+            todo.push((nd.a.to_u64() + 1, depth + 1))
+        }
+    }
+    (deep, big)
+}
