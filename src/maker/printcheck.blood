@@ -1,0 +1,526 @@
+/// 3D-print analysis: printer and material profiles, overhangs, wall thickness, orientation.
+/// The bed is the plane z = 0 and "down" is -Z.
+namespace bw
+
+@derive(Copy)
+pub struct PrinterProfile { pub bed_x: f64, pub bed_y: f64, pub bed_z: f64, pub nozzle: f64, pub layer: f64 }
+pub struct PcPrinter { pub name: str, pub p: PrinterProfile }
+
+@derive(Copy)
+pub struct MaterialProfile {
+    /// g/cm3
+    pub density: f64
+    /// Fraction, e.g. 0.003.
+    pub shrink: f64
+    /// Degrees from vertical that prints without support.
+    pub max_overhang: f64
+}
+pub struct PcMaterial { pub name: str, pub m: MaterialProfile }
+
+pub struct PcIssue {
+    /// 0 info, 1 warning, 2 error.
+    pub level: u8
+    pub code: str
+    pub msg: str
+}
+
+pub struct PcReport {
+    /// Bounding box size.
+    pub size: V3
+    pub volume_cm3: f64
+    /// Solid (100% infill) mass.
+    pub mass_g: f64
+    pub area_cm2: f64
+    pub tri_count: u64
+    pub watertight: bool
+    pub fits_bed: bool
+    /// mm2 of downward faces steeper than the material limit, not counting faces resting on the bed.
+    pub overhang_area: f64
+    /// mm2 of faces lying on z = min z, facing down.
+    pub bed_contact_area: f64
+    /// Thinnest wall in mm; 0.0 when not measured.
+    pub min_wall: f64
+    pub layers: u64
+    pub issues: Vec<PcIssue>
+}
+
+/// Built-in printers. The first is the default.
+pub fn pc_printers() -> Vec<PcPrinter> {
+    let out: Vec<PcPrinter> = []
+    out.push(pc_printer("Generic 220", 220.0, 220.0, 250.0))
+    out.push(pc_printer("Bambu Lab A1 mini", 180.0, 180.0, 180.0))
+    out.push(pc_printer("Bambu Lab A1 / P1 / X1", 256.0, 256.0, 256.0))
+    out.push(pc_printer("Prusa MK4", 250.0, 210.0, 220.0))
+    out.push(pc_printer("Prusa MINI+", 180.0, 180.0, 180.0))
+    out.push(pc_printer("Creality Ender-3", 220.0, 220.0, 250.0))
+    out.push(pc_printer("Creality K1", 220.0, 220.0, 250.0))
+    out.push(pc_printer("Voron 2.4 350", 350.0, 350.0, 340.0))
+    out
+}
+
+priv fn pc_printer(name: str, x: f64, y: f64, z: f64) -> PcPrinter {
+    PcPrinter { name: name.clone(), p: PrinterProfile { bed_x: x, bed_y: y, bed_z: z, nozzle: 0.4, layer: 0.2 } }
+}
+
+pub fn pc_materials() -> Vec<PcMaterial> {
+    let out: Vec<PcMaterial> = []
+    out.push(pc_material("PLA", 1.24, 0.003, 50.0))
+    out.push(pc_material("PETG", 1.27, 0.004, 45.0))
+    out.push(pc_material("ABS", 1.04, 0.007, 45.0))
+    out.push(pc_material("ASA", 1.07, 0.006, 45.0))
+    out.push(pc_material("TPU", 1.21, 0.010, 40.0))
+    out.push(pc_material("PA-CF", 1.15, 0.005, 45.0))
+    out
+}
+
+priv fn pc_material(name: str, density: f64, shrink: f64, max_overhang: f64) -> PcMaterial {
+    PcMaterial { name: name.clone(), m: MaterialProfile { density, shrink, max_overhang } }
+}
+
+/// 0 fine, 1 overhang, 2 resting on the plane z = `bed_z`.
+priv fn pc_class(s: Solid, t: u64, cos_limit: f64, bed_z: f64) -> u8 {
+    let n = s.tri_normal(t)
+    let on_bed = absf(s.pos[s.tri[t * 3]].z - bed_z) <= 0.01
+        && absf(s.pos[s.tri[t * 3 + 1]].z - bed_z) <= 0.01
+        && absf(s.pos[s.tri[t * 3 + 2]].z - bed_z) <= 0.01
+    if on_bed {
+        if n.z < 0.0 { 2u8 } else { 0u8 }
+    } else if n.z < 0.0 - cos_limit - EPS {
+        1u8
+    } else {
+        0u8
+    }
+}
+
+/// Total area of the triangles of class `want`.
+priv fn pc_class_area(s: Solid, max_overhang_deg: f64, bed_z: f64, want: u8) -> f64 {
+    let c = deg(max_overhang_deg).cos()
+    let a = 0.0
+    for t in 0..s.ntri() {
+        if pc_class(s, t, c, bed_z) == want { a = a + s.tri_area(t) }
+    }
+    a
+}
+
+/// Area in mm2 of triangles with `n.z < -cos(max_overhang_deg)`, not counting those resting at the lowest z.
+pub fn pc_overhang_area(s: Solid, max_overhang_deg: f64) -> f64 {
+    pc_class_area(s, max_overhang_deg, s.bbox().lo.z, 1u8)
+}
+
+/// Per triangle: 0 fine, 1 overhang needing support, 2 on the bed.
+pub fn pc_overhang_map(s: Solid, max_overhang_deg: f64) -> Vec<u8> {
+    let c = deg(max_overhang_deg).cos()
+    let z = s.bbox().lo.z
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.ntri())
+    for t in 0..s.ntri() { out.push(pc_class(s, t, c, z)) }
+    out
+}
+
+/// Moller-Trumbore. Edges are inclusive so a ray through a shared edge is not lost.
+priv fn pc_ray_tri(s: Solid, t: u64, ro: V3, rd: V3) -> Option<f64> {
+    let a = s.pos[s.tri[t * 3]]
+    let e1 = s.pos[s.tri[t * 3 + 1]].sub(a)
+    let e2 = s.pos[s.tri[t * 3 + 2]].sub(a)
+    let p = rd.cross(e2)
+    let det = e1.dot(p)
+    if absf(det) < 0.000000000001 { return .None }
+    let tv = ro.sub(a)
+    let u = tv.dot(p) / det
+    if u < 0.0 - 0.000000001 || u > 1.000000001 { return .None }
+    let q = tv.cross(e1)
+    let v = rd.dot(q) / det
+    if v < 0.0 - 0.000000001 || u + v > 1.000000001 { return .None }
+    let d = e2.dot(q) / det
+    if d > 0.0000001 { .Some(d) } else { .None }
+}
+
+/// Nearest hit along the unit direction `rd`: distance and triangle index.
+pub fn pc_raycast(s: Solid, ro: V3, rd: V3) -> Option<(f64, u64)> {
+    let best = 0.0
+    let tri = NONE
+    for t in 0..s.ntri() {
+        if pc_ray_tri(s, t, ro, rd) is .Some(d) {
+            if tri == NONE || d < best {
+                best = d
+                tri = t
+            }
+        }
+    }
+    if tri == NONE { .None } else { .Some((best, tri)) }
+}
+
+/// Thinnest wall found by casting inward from up to `samples` triangles. 0.0 when not measured.
+pub fn pc_min_wall(s: Solid, samples: u64) -> f64 {
+    let n = s.ntri()
+    if n > 200000 { return 0.0 }
+    let m = if samples < n { samples } else { n }
+    let start = 0.0001
+    let best = 0.0
+    for k in 0..m {
+        let t = k * n / m
+        let nt = s.tri_normal(t)
+        if nt.len2() == 0.0 { continue }
+        let rd = nt.neg()
+        let ro = s.tri_center(t).madd(rd, start)
+        for u in 0..n {
+            if u == t { continue }
+            if pc_ray_tri(s, u, ro, rd) is .Some(d) {
+                // Only faces where the ray leaves the material bound a wall.
+                if s.tri_normal(u).dot(rd) > 0.0 && (best == 0.0 || d + start < best) { best = d + start }
+            }
+        }
+    }
+    best
+}
+
+/// Moves the solid so its box rests on z = 0, centred at (cx, cy).
+pub fn pc_drop_to_bed(s: Solid, cx: f64, cy: f64) -> M4 {
+    let b = s.bbox()
+    if b.is_empty() { return M4.identity() }
+    let c = b.center()
+    M4.translate(v3(cx - c.x, cy - c.y, 0.0 - b.lo.z))
+}
+
+/// The rotation that turns the unit direction `dir` into -Z.
+priv fn pc_down_rotation(dir: V3) -> M4 {
+    let down = v3(0.0, 0.0, 0.0 - 1.0)
+    let axis = dir.cross(down)
+    let l = axis.len()
+    let c = dir.dot(down)
+    if l < 0.000000001 {
+        if c > 0.0 { M4.identity() } else { M4.rotate(dir.any_perp(), PI) }
+    } else {
+        M4.rotate(axis, std.f64.atan2(l, c))
+    }
+}
+
+/// The 6 axis directions (-Z first) and the normals of the 12 largest planar faces.
+priv fn pc_down_candidates(s: Solid) -> Vec<V3> {
+    let out: Vec<V3> = []
+    out.push(v3(0.0, 0.0, 0.0 - 1.0))
+    out.push(v3(0.0, 0.0, 1.0))
+    out.push(v3(1.0, 0.0, 0.0))
+    out.push(v3(0.0 - 1.0, 0.0, 0.0))
+    out.push(v3(0.0, 1.0, 0.0))
+    out.push(v3(0.0, 0.0 - 1.0, 0.0))
+    let area: Vec<f64> = Vec.filled<f64>(s.faces.len(), 0.0)
+    for t in 0..s.ntri() {
+        let f = s.tface[t]
+        area[f] = area[f] + s.tri_area(t)
+    }
+    for k in 0..12u64 {
+        let best = NONE
+        for f in 0..s.faces.len() {
+            if s.faces[f].kind == PLANE && area[f] > 0.0 && (best == NONE || area[f] > area[best]) { best = f }
+        }
+        if best == NONE { break }
+        out.push(s.faces[best].n.norm())
+        area[best] = 0.0
+    }
+    out
+}
+
+/// The transform to the best printing orientation, resting on the bed and centred on the origin.
+pub fn pc_auto_orient(s: Solid, max_overhang_deg: f64) -> M4 {
+    if s.is_empty() { return M4.identity() }
+    let best = M4.identity()
+    let best_score = 0.0
+    let first = true
+    for dir in pc_down_candidates(s) {
+        let rot = pc_down_rotation(dir)
+        let r = s.clone()
+        r.transform(rot)
+        let b = r.bbox()
+        let score = pc_overhang_area(r, max_overhang_deg)
+            + (b.hi.z - b.lo.z) * 2.0
+            - pc_class_area(r, max_overhang_deg, b.lo.z, 2u8) * 0.5
+        // The margin keeps the earlier candidate when a tie differs only by rounding.
+        if first || score < best_score - EPS {
+            best_score = score
+            best = pc_drop_to_bed(r, 0.0, 0.0).mul(rot)
+            first = false
+        }
+    }
+    best
+}
+
+/// At most `decimals` decimals, trailing zeros trimmed.
+priv fn pc_num(x: f64, decimals: u8) -> str {
+    let s = ""
+    std.text.push_f64_trimmed(mut s, x, decimals)
+    s
+}
+
+priv fn pc_issue(mut out: Vec<PcIssue>, level: u8, code: str, msg: str) {
+    out.push(PcIssue { level, code: code.clone(), msg: msg.clone() })
+}
+
+/// Full report for the parts as they are placed now.
+pub fn pc_check(parts: [Solid], printer: PrinterProfile, mat: MaterialProfile) -> PcReport {
+    let issues: Vec<PcIssue> = []
+    let box = Aabb.empty()
+    let volume = 0.0
+    let area = 0.0
+    let tris: u64 = 0
+    let watertight = parts.len() > 0
+    for i in 0..parts.len() {
+        box = box.join(parts[i].bbox())
+        volume = volume + parts[i].volume()
+        area = area + parts[i].area()
+        tris += parts[i].ntri()
+        let why = parts[i].problem()
+        if why != "" {
+            watertight = false
+            pc_issue(mut issues, 2u8, "open", "Part ${i + 1} is not watertight: $why")
+        }
+    }
+    let size = if box.is_empty() { zero3() } else { box.size() }
+    let low = if box.is_empty() { 0.0 } else { box.lo.z }
+    let floating = low > 0.01
+    // A floating model rests on nothing, so its bottom faces need support.
+    let bed_z = if floating { 0.0 } else { low }
+    let overhang = 0.0
+    let contact = 0.0
+    let wall: f64 = 0.0
+    for i in 0..parts.len() {
+        overhang = overhang + pc_class_area(parts[i], mat.max_overhang, bed_z, 1u8)
+        contact = contact + pc_class_area(parts[i], mat.max_overhang, low, 2u8)
+        let w = pc_min_wall(parts[i], 400)
+        if w > 0.0 && (wall == 0.0 || w < wall) { wall = w }
+    }
+    let fits = size.x <= printer.bed_x + EPS && size.y <= printer.bed_y + EPS && size.z <= printer.bed_z + EPS
+    let layers = if size.z > 0.0 { (size.z / printer.layer - EPS).ceil().to_u64() } else { 0u64 }
+
+    if !box.is_empty() {
+        if !fits {
+            pc_issue(mut issues, 2u8, "bed", "Model ${pc_num(size.x, 2u8)} x ${pc_num(size.y, 2u8)} x ${pc_num(size.z, 2u8)} mm is larger than the bed ${pc_num(printer.bed_x, 2u8)} x ${pc_num(printer.bed_y, 2u8)} x ${pc_num(printer.bed_z, 2u8)} mm")
+        }
+        if low < 0.0 - 0.01 {
+            pc_issue(mut issues, 1u8, "below", "Part goes below the bed by ${pc_num(0.0 - low, 2u8)} mm")
+        }
+        if floating {
+            pc_issue(mut issues, 1u8, "float", "Part floats ${pc_num(low, 2u8)} mm above the bed")
+        }
+        if overhang > 25.0 {
+            pc_issue(mut issues, 1u8, "overhang", "${pc_num(overhang, 2u8)} mm2 of overhang needs support")
+        } else {
+            pc_issue(mut issues, 0u8, "overhang", "No supports needed")
+        }
+        if contact < 20.0 && !floating {
+            pc_issue(mut issues, 1u8, "contact", "Small bed contact (${pc_num(contact, 2u8)} mm2): add a brim")
+        }
+        if wall > 0.0 && wall < printer.nozzle - EPS {
+            pc_issue(mut issues, 2u8, "thin", "Thinnest wall ${pc_num(wall, 2u8)} mm is under one nozzle width")
+        } else if wall > 0.0 && wall < 2.0 * printer.nozzle - EPS {
+            pc_issue(mut issues, 1u8, "thin", "Thinnest wall ${pc_num(wall, 2u8)} mm is under two nozzle widths")
+        }
+        let narrow = minf(size.x, size.y)
+        if minf(narrow, size.z) < printer.nozzle - EPS {
+            pc_issue(mut issues, 2u8, "small", "A dimension of ${pc_num(minf(narrow, size.z), 2u8)} mm is smaller than the nozzle")
+        }
+        if narrow > 0.0 && size.z / narrow > 8.0 {
+            pc_issue(mut issues, 1u8, "tall", "Tall and narrow: may wobble")
+        }
+    }
+
+    let cm3 = volume / 1000.0
+    PcReport {
+        size,
+        volume_cm3: cm3,
+        mass_g: cm3 * mat.density,
+        area_cm2: area / 100.0,
+        tri_count: tris,
+        watertight,
+        fits_bed: fits,
+        overhang_area: overhang,
+        bed_contact_area: contact,
+        min_wall: wall,
+        layers,
+        issues,
+    }
+}
+
+/// One line for a status bar.
+pub fn pc_summary(r: PcReport, material: str) -> str {
+    let fit = if r.fits_bed { "fits bed" } else { "too big for bed" }
+    "${pc_num(r.size.x, 2u8)} x ${pc_num(r.size.y, 2u8)} x ${pc_num(r.size.z, 2u8)} mm | ${pc_num(r.volume_cm3, 1u8)} cm3 | ${pc_num(r.mass_g, 1u8)} g $material | ${r.layers} layers | $fit"
+}
+
+priv fn pc_test_box(lo: V3, hi: V3) -> Solid {
+    let s = Solid.new()
+    let a = s.vert(v3(lo.x, lo.y, lo.z))
+    let b = s.vert(v3(hi.x, lo.y, lo.z))
+    let c = s.vert(v3(hi.x, hi.y, lo.z))
+    let d = s.vert(v3(lo.x, hi.y, lo.z))
+    let e = s.vert(v3(lo.x, lo.y, hi.z))
+    let f = s.vert(v3(hi.x, lo.y, hi.z))
+    let g = s.vert(v3(hi.x, hi.y, hi.z))
+    let h = s.vert(v3(lo.x, hi.y, hi.z))
+    let bot = s.face(face_plane(0, lo, v3(0.0, 0.0, 0.0 - 1.0)))
+    let top = s.face(face_plane(1, hi, v3(0.0, 0.0, 1.0)))
+    let front = s.face(face_plane(2, lo, v3(0.0, 0.0 - 1.0, 0.0)))
+    let right = s.face(face_plane(3, hi, v3(1.0, 0.0, 0.0)))
+    let back = s.face(face_plane(4, hi, v3(0.0, 1.0, 0.0)))
+    let left = s.face(face_plane(5, lo, v3(0.0 - 1.0, 0.0, 0.0)))
+    s.add_quad(a, d, c, b, bot)
+    s.add_quad(e, f, g, h, top)
+    s.add_quad(a, b, f, e, front)
+    s.add_quad(b, c, g, f, right)
+    s.add_quad(c, d, h, g, back)
+    s.add_quad(d, a, e, h, left)
+    s
+}
+
+priv fn pc_test_near(a: f64, b: f64) -> bool { absf(a - b) < EPS }
+
+priv fn pc_test_has(r: PcReport, code: str, level: u8) -> bool {
+    for i in 0..r.issues.len() {
+        if r.issues[i].code == code && r.issues[i].level == level { return true }
+    }
+    false
+}
+
+priv fn pc_test_report(parts: [Solid]) -> PcReport {
+    let printers = pc_printers()
+    let materials = pc_materials()
+    pc_check(parts, printers[0].p, materials[0].m)
+}
+
+test "print check: a cube on the bed" {
+    let parts: Vec<Solid> = []
+    parts.push(pc_test_box(v3(0.0, 0.0, 0.0), v3(20.0, 20.0, 20.0)))
+    let r = pc_test_report(parts)
+    assert pc_test_near(r.volume_cm3, 8.0)
+    assert pc_test_near(r.mass_g, 9.92)
+    assert pc_test_near(r.area_cm2, 24.0)
+    assert r.tri_count == 12
+    assert pc_test_near(r.overhang_area, 0.0)
+    assert pc_test_near(r.bed_contact_area, 400.0)
+    assert pc_test_near(r.min_wall, 20.0)
+    assert r.fits_bed && r.watertight
+    assert r.layers == 100
+    assert r.issues.len() == 1
+    assert pc_test_has(r, "overhang", 0u8)
+}
+
+test "print check: a lifted cube floats and needs support" {
+    let parts: Vec<Solid> = []
+    parts.push(pc_test_box(v3(0.0, 0.0, 5.0), v3(20.0, 20.0, 25.0)))
+    let r = pc_test_report(parts)
+    assert pc_test_near(r.overhang_area, 400.0)
+    assert pc_test_has(r, "float", 1u8)
+    assert pc_test_has(r, "overhang", 1u8)
+    assert !pc_test_has(r, "contact", 1u8)
+}
+
+test "print check: a floating second part counts as overhang" {
+    let parts: Vec<Solid> = []
+    parts.push(pc_test_box(v3(0.0, 0.0, 0.0), v3(20.0, 20.0, 20.0)))
+    parts.push(pc_test_box(v3(30.0, 0.0, 5.0), v3(40.0, 10.0, 15.0)))
+    let r = pc_test_report(parts)
+    assert pc_test_near(r.overhang_area, 100.0)
+    assert pc_test_near(r.bed_contact_area, 400.0)
+}
+
+test "print check: too big for the bed" {
+    let parts: Vec<Solid> = []
+    parts.push(pc_test_box(v3(0.0, 0.0, 0.0), v3(300.0, 20.0, 20.0)))
+    let r = pc_test_report(parts)
+    assert !r.fits_bed
+    assert pc_test_has(r, "bed", 2u8)
+}
+
+test "print check: open, below, thin, small, tall and contact issues" {
+    let open = pc_test_box(v3(0.0, 0.0, 0.0 - 2.0), v3(3.0, 3.0, 30.0))
+    open.tri.pop() ?? 0
+    open.tri.pop() ?? 0
+    open.tri.pop() ?? 0
+    open.tface.pop() ?? 0
+    let parts: Vec<Solid> = []
+    parts.push(move open)
+    let r = pc_test_report(parts)
+    assert !r.watertight
+    assert pc_test_has(r, "open", 2u8)
+    assert pc_test_has(r, "below", 1u8)
+    assert pc_test_has(r, "tall", 1u8)
+    assert pc_test_has(r, "contact", 1u8)
+    let thin: Vec<Solid> = []
+    thin.push(pc_test_box(v3(0.0, 0.0, 0.0), v3(20.0, 20.0, 0.6)))
+    assert pc_test_has(pc_test_report(thin), "thin", 1u8)
+    let small: Vec<Solid> = []
+    small.push(pc_test_box(v3(0.0, 0.0, 0.0), v3(20.0, 20.0, 0.3)))
+    let q = pc_test_report(small)
+    assert pc_test_has(q, "thin", 2u8) && pc_test_has(q, "small", 2u8)
+}
+
+test "print check: no parts" {
+    let parts: Vec<Solid> = []
+    let r = pc_test_report(parts)
+    assert r.layers == 0 && r.tri_count == 0 && r.issues.len() == 0
+    assert pc_test_near(r.size.x, 0.0)
+}
+
+test "overhang: the underside of a T and the exact limit angle" {
+    let t = pc_test_box(v3(0.0 - 5.0, 0.0 - 5.0, 0.0), v3(5.0, 5.0, 20.0))
+    t.append(pc_test_box(v3(0.0 - 15.0, 0.0 - 5.0, 20.0), v3(15.0, 5.0, 25.0)))
+    assert pc_test_near(pc_overhang_area(t, 45.0), 300.0)
+    let count = [0u64, 0u64, 0u64]
+    for c in pc_overhang_map(t, 45.0) { count[c.to_u64()] += 1 }
+    assert count[0] == 20 && count[1] == 2 && count[2] == 2
+    let tilted = pc_test_box(v3(0.0, 0.0, 0.0), v3(10.0, 10.0, 10.0))
+    tilted.transform(M4.rotate(V3.axis(1), PI / 4.0))
+    assert pc_test_near(pc_overhang_area(tilted, 45.0), 0.0)
+    assert pc_test_near(pc_overhang_area(tilted, 50.0), 200.0)
+}
+
+test "min wall of a thin plate" {
+    let s = pc_test_box(v3(0.0, 0.0, 0.0), v3(20.0, 20.0, 1.2))
+    assert pc_test_near(pc_min_wall(s, 400), 1.2)
+    assert pc_min_wall(Solid.new(), 400) == 0.0
+}
+
+test "raycast hits and misses" {
+    let s = pc_test_box(v3(0.0, 0.0, 0.0), v3(10.0, 10.0, 10.0))
+    let hit = pc_raycast(s, v3(5.0, 5.0, 20.0), v3(0.0, 0.0, 0.0 - 1.0))
+    assert hit is .Some((d, t)) && pc_test_near(d, 10.0) && s.tface[t] == 1
+    assert pc_raycast(s, v3(15.0, 5.0, 20.0), v3(0.0, 0.0, 0.0 - 1.0)) is .None
+    assert pc_raycast(s, v3(5.0, 5.0, 20.0), v3(0.0, 0.0, 1.0)) is .None
+}
+
+test "auto orient lays a standing column down" {
+    let s = pc_test_box(v3(0.0, 0.0, 0.0), v3(10.0, 10.0, 80.0))
+    s.transform(pc_auto_orient(s, 45.0))
+    let b = s.bbox()
+    assert pc_test_near(b.lo.z, 0.0) && pc_test_near(b.hi.z, 10.0)
+    assert pc_test_near(b.center().x, 0.0) && pc_test_near(b.center().y, 0.0)
+}
+
+test "auto orient flattens a tilted column" {
+    let s = pc_test_box(v3(0.0, 0.0, 0.0), v3(10.0, 10.0, 80.0))
+    s.transform(M4.rotate(V3.axis(1), PI / 4.0))
+    s.transform(pc_auto_orient(s, 45.0))
+    assert pc_test_near(pc_overhang_area(s, 45.0), 0.0)
+    assert pc_test_near(s.bbox().lo.z, 0.0)
+    assert pc_test_near(s.bbox().hi.z, 10.0)
+}
+
+test "auto orient keeps a cube as it is" {
+    let s = pc_test_box(v3(0.0, 0.0, 0.0), v3(20.0, 20.0, 20.0))
+    let m = pc_auto_orient(s, 45.0)
+    assert pc_test_near(m.m[0], 1.0) && pc_test_near(m.m[5], 1.0) && pc_test_near(m.m[10], 1.0)
+    assert pc_test_near(m.m[3], 0.0 - 10.0) && pc_test_near(m.m[11], 0.0)
+}
+
+test "drop to bed" {
+    let s = pc_test_box(v3(3.0, 4.0, 5.0), v3(13.0, 8.0, 7.0))
+    s.transform(pc_drop_to_bed(s, 1.0, 2.0))
+    let b = s.bbox()
+    assert pc_test_near(b.lo.z, 0.0)
+    assert pc_test_near(b.center().x, 1.0) && pc_test_near(b.center().y, 2.0)
+}
+
+test "print summary format" {
+    let parts: Vec<Solid> = []
+    parts.push(pc_test_box(v3(0.0, 0.0, 0.0), v3(42.0, 42.0, 21.0)))
+    assert pc_summary(pc_test_report(parts), "PLA") == "42 x 42 x 21 mm | 37 cm3 | 45.9 g PLA | 105 layers | fits bed"
+}
