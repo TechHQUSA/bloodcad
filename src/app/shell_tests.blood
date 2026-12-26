@@ -1,0 +1,368 @@
+/// Headless tests of the window shell: synthetic host events go through the real decoder.
+/// They must keep passing when the real session replaces the placeholder, so they read only
+/// what the shell forwarded (`log`, `last_cmd`, counters), not what the session did with it.
+namespace bw
+
+priv fn shell_t_host(mut sh: ui.Window, mut w: ui.Scene<ShellMsg>, mut s: Shell, kind: u32, mods: u32, a: i32, b: i32, t_ms: u64) needs { ui.WindowHost } {
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: t_ms * 1_000_000 }
+    assert sh.route_event_with(ev, mut w, mut s, shell_draw, shell_on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, shell_draw)
+}
+
+priv fn shell_t_fx(v: f32) -> i32 { (v * 16.0).to_i32() }
+
+priv fn shell_t_at(mut sh: ui.Window, mut w: ui.Scene<ShellMsg>, mut s: Shell, kind: u32, x: f32, y: f32, t_ms: u64) needs { ui.WindowHost } {
+    shell_t_host(mut sh, mut w, mut s, kind, 0u32, shell_t_fx(x), shell_t_fx(y), t_ms)
+}
+
+priv fn shell_t_rect(w: ui.Scene<ShellMsg>, id: ui.Id) -> ui.Rect {
+    let .Some(r) = w.rect_of(id) else {
+        dbg("no rect for id")
+        return ui.Rect { x: 0.0 - 100.0, y: 0.0 - 100.0, w: 0.0, h: 0.0 }
+    }
+    r
+}
+
+priv fn shell_t_click(mut sh: ui.Window, mut w: ui.Scene<ShellMsg>, mut s: Shell, id: ui.Id, t_ms: u64) needs { ui.WindowHost } {
+    let r = shell_t_rect(w, id)
+    assert r.w > 0.0 && r.h > 0.0
+    shell_t_at(mut sh, mut w, mut s, ui.engine.EV_DOWN, r.x + r.w / 2.0, r.y + r.h / 2.0, t_ms)
+    shell_t_at(mut sh, mut w, mut s, ui.engine.EV_UP, r.x + r.w / 2.0, r.y + r.h / 2.0, t_ms + 10)
+}
+
+priv fn shell_t_key(mut sh: ui.Window, mut w: ui.Scene<ShellMsg>, mut s: Shell, code: i32, mods: u32) needs { ui.WindowHost } {
+    shell_t_host(mut sh, mut w, mut s, ui.engine.EV_KEY, mods, code, 0, 5000)
+}
+
+priv fn shell_t_char(mut sh: ui.Window, mut w: ui.Scene<ShellMsg>, mut s: Shell, ch: u32) needs { ui.WindowHost } {
+    shell_t_host(mut sh, mut w, mut s, ui.engine.EV_TEXT, 0u32, 0, ch.to_i32(), 5000)
+}
+
+/// What macOS delivers while a text field is focused.
+priv fn shell_t_commit(mut sh: ui.Window, mut w: ui.Scene<ShellMsg>, mut s: Shell, text: str) {
+    w.input_with(mut s, .Commit { text: text.clone() }, shell_draw, shell_on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, shell_draw)
+}
+
+priv fn shell_t_step(mut sh: ui.Window, mut w: ui.Scene<ShellMsg>, mut s: Shell) {
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, shell_draw)
+}
+
+priv fn shell_t_logged(s: Shell, line: str) -> bool {
+    for i in 0..s.log.len() {
+        if s.log[i] == line { return true }
+    }
+    false
+}
+
+priv fn shell_t_fake() -> Shell {
+    let s = shell_new(Session.new())
+    shell_fake(mut s)
+    s
+}
+
+test "layout: the viewport takes the space between the panels" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+        let s = shell_t_fake()
+        shell_t_step(mut sh, mut w, mut s)
+        let r = shell_t_rect(w, shell_vp_id())
+        assert r.x == 210.0 && r.y == 44.0
+        assert r.w == 700.0 && r.h == 730.0
+    }
+}
+
+test "click on a toolbar button sends its command" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+        let s = shell_t_fake()
+        shell_t_step(mut sh, mut w, mut s)
+        // Box is the second tool of the first group.
+        shell_t_click(mut sh, mut w, mut s, shell_tool_id(0, 1, CMD_BOX), 1000)
+        assert s.last_cmd == CMD_BOX
+        shell_t_click(mut sh, mut w, mut s, shell_top_id(CMD_VIEW_TOP), 2000)
+        assert s.last_cmd == CMD_VIEW_TOP
+        // A disabled tool does nothing.
+        shell_t_click(mut sh, mut w, mut s, shell_tool_id(1, 10, CMD_COMBINE), 3000)
+        assert s.last_cmd == CMD_VIEW_TOP
+    }
+}
+
+test "Enter after a toolbar click accepts, it does not press the button again" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+        let s = shell_t_fake()
+        shell_t_step(mut sh, mut w, mut s)
+        shell_t_click(mut sh, mut w, mut s, shell_tool_id(0, 1, CMD_BOX), 1000)
+        s.log.clear()
+        shell_t_key(mut sh, mut w, mut s, ui.engine.HOST_KEY_ENTER, 0u32)
+        assert s.last_cmd == CMD_ACCEPT
+        assert s.log.len() == 1
+    }
+}
+
+test "hotkeys send commands, digits are typed" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+        let s = shell_t_fake()
+        shell_t_step(mut sh, mut w, mut s)
+        shell_t_char(mut sh, mut w, mut s, 'g')
+        assert s.last_cmd == CMD_MOVE
+        let z: u32 = 'z'
+        shell_t_key(mut sh, mut w, mut s, z.to_i32(), 1u32)
+        assert s.last_cmd == CMD_UNDO
+        shell_t_key(mut sh, mut w, mut s, z.to_i32(), 3u32)
+        assert s.last_cmd == CMD_REDO
+        shell_t_key(mut sh, mut w, mut s, ui.engine.HOST_KEY_ESCAPE, 0u32)
+        assert s.last_cmd == CMD_CANCEL
+        shell_t_key(mut sh, mut w, mut s, ui.engine.HOST_KEY_BACKSPACE, 0u32)
+        assert s.last_cmd == CMD_DELETE
+        shell_t_char(mut sh, mut w, mut s, '7')
+        assert shell_t_logged(s, "type 55")
+        shell_t_key(mut sh, mut w, mut s, ui.engine.HOST_KEY_TAB, 0u32)
+        assert shell_t_logged(s, "type 9")
+    }
+}
+
+test "a panel field: typing and Enter commits, Escape reverts, leaving commits once" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+        let s = shell_t_fake()
+        shell_t_step(mut sh, mut w, mut s)
+        shell_t_click(mut sh, mut w, mut s, shell_field_id(0), 1000)
+        shell_t_commit(mut sh, mut w, mut s, "5")
+        let typed = s.fields[0].value.clone()
+        assert typed != "3.4" && typed.contains("5")
+        // Letters belong to the field while it has focus.
+        assert s.last_cmd == 0
+        shell_t_key(mut sh, mut w, mut s, ui.engine.HOST_KEY_ENTER, 0u32)
+        assert shell_t_logged(s, "field 0 $typed")
+        assert s.last_cmd == 0
+
+        s.log.clear()
+        shell_t_click(mut sh, mut w, mut s, shell_field_id(1), 2000)
+        shell_t_commit(mut sh, mut w, mut s, "9")
+        assert s.fields[1].value != "wall * 2"
+        shell_t_key(mut sh, mut w, mut s, ui.engine.HOST_KEY_ESCAPE, 0u32)
+        assert s.fields[1].value == "wall * 2"
+        assert s.log.len() == 0
+
+        shell_t_click(mut sh, mut w, mut s, shell_field_id(1), 3000)
+        shell_t_commit(mut sh, mut w, mut s, "1")
+        let second = s.fields[1].value.clone()
+        shell_t_key(mut sh, mut w, mut s, ui.engine.HOST_KEY_TAB, 0u32)
+        assert shell_t_logged(s, "field 1 $second")
+        assert s.log.len() == 1
+        assert w.focused() == shell_field_id(2)
+
+        // Cmd+S from inside a field saves what was typed.
+        s.log.clear()
+        shell_t_commit(mut sh, mut w, mut s, "7")
+        let third = s.fields[2].value.clone()
+        let key: u32 = 's'
+        shell_t_key(mut sh, mut w, mut s, key.to_i32(), 1u32)
+        assert s.log.len() == 2 && s.log[0] == "field 2 $third" && s.log[1] == "cmd $CMD_SAVE"
+    }
+}
+
+test "pointer and wheel on the viewport reach the session" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+        let s = shell_t_fake()
+        shell_t_step(mut sh, mut w, mut s)
+        shell_t_at(mut sh, mut w, mut s, ui.engine.EV_DOWN, 500.0, 300.0, 1000)
+        // The drag leaves the viewport and stays captured.
+        shell_t_at(mut sh, mut w, mut s, ui.engine.EV_MOVE, 100.0, 300.0, 1010)
+        assert s.held
+        shell_t_at(mut sh, mut w, mut s, ui.engine.EV_UP, 100.0, 300.0, 1020)
+        assert s.n_down == 1 && s.n_move >= 1 && s.n_up == 1
+        assert !s.held
+        shell_t_at(mut sh, mut w, mut s, ui.engine.EV_MOVE, 500.0, 300.0, 1500)
+        shell_t_host(mut sh, mut w, mut s, ui.engine.EV_SCROLL, ui.engine.WHEEL_PRECISE, 48, 0 - 160, 1600)
+        assert s.n_wheel == 1 && s.wheel_precise
+        shell_t_host(mut sh, mut w, mut s, ui.engine.EV_SCROLL, 0u32, 0, 640, 1700)
+        assert s.n_wheel == 2 && !s.wheel_precise
+    }
+}
+
+test "palette: Space opens, typing filters, Enter runs the first match" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+        let s = shell_t_fake()
+        shell_t_step(mut sh, mut w, mut s)
+        shell_t_key(mut sh, mut w, mut s, ui.engine.HOST_KEY_SPACE, 0u32)
+        assert s.palette
+        assert w.focused() == shell_query_id()
+        shell_t_commit(mut sh, mut w, mut s, "MOVE")
+        assert s.query.value == "MOVE"
+        let found = shell_matches(s.commands, s.query.value)
+        assert found.len() > 0
+        let first = s.commands[found[0]].id
+        shell_t_key(mut sh, mut w, mut s, ui.engine.HOST_KEY_ENTER, 0u32)
+        assert !s.palette
+        assert first == CMD_MOVE && s.last_cmd == CMD_MOVE
+    }
+}
+
+test "New with unsaved changes asks first" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+        let s = shell_new(Session.new())
+        s.ses.doc.dirty = true
+        s.ses.request = CMD_NEW
+        assert shell_take_request(mut s) == 0
+        assert s.confirm == CMD_NEW && s.ses.request == 0
+        shell_t_step(mut sh, mut w, mut s)
+        let dialog = ui.key("app").child("confirm").child("center").child("middle").child("panel")
+        assert shell_t_rect(w, dialog).w > 100.0
+        // Hotkeys are off while it is open; Escape cancels.
+        shell_t_char(mut sh, mut w, mut s, 'g')
+        assert s.last_cmd == 0
+        shell_t_key(mut sh, mut w, mut s, ui.engine.HOST_KEY_ESCAPE, 0u32)
+        assert s.confirm == 0 && shell_take_request(mut s) == 0
+    }
+}
+
+test "confirm: Discard runs the action, Save saves first, clean documents do not ask" {
+    let s = shell_new(Session.new())
+    s.ses.doc.dirty = true
+    s.ses.request = CMD_OPEN
+    assert shell_take_request(mut s) == 0
+    shell_confirm(mut s, SHELL_CONFIRM_DISCARD)
+    assert shell_take_request(mut s) == CMD_OPEN
+
+    s.ses.request = CMD_EXAMPLE
+    assert shell_take_request(mut s) == 0
+    shell_confirm(mut s, SHELL_CONFIRM_SAVE)
+    assert shell_take_request(mut s) == CMD_SAVE
+    assert s.after_save == CMD_EXAMPLE
+
+    s.ses.doc.dirty = false
+    s.after_save = 0
+    s.ses.request = CMD_NEW
+    assert shell_take_request(mut s) == CMD_NEW
+    assert s.confirm == 0
+}
+
+test "save asks for a name once and writes the file; a cancelled panel stops the pending action" {
+    provide { ui.desktop.Host.Memory } {
+        provide { std.sys.MemFs } {
+            let s = shell_new(Session.new())
+            s.after_save = CMD_NEW
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+            shell_run_action(mut s, CMD_SAVE, "")
+            assert s.after_save == 0 && s.todo == 0
+
+            s.after_save = CMD_NEW
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/lid.bwproj"))
+            shell_run_action(mut s, CMD_SAVE, "")
+            assert std.sys.Fs.exists("/lid.bwproj")?
+            assert s.ses.toast == "Saved lid.bwproj"
+            assert s.todo == CMD_NEW
+        }
+    }
+}
+
+test "file failures become a message" {
+    provide { ui.desktop.Host.Memory } {
+        provide { std.sys.MemFs } {
+            let s = shell_new(Session.new())
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/missing.bwproj"]))
+            shell_run_action(mut s, CMD_OPEN, "")
+            assert s.ses.toast.starts_with("Could not open: ")
+            std.sys.write_text("/bad.stl", "not a mesh")?
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/bad.stl"]))
+            shell_run_action(mut s, CMD_IMPORT, "")
+            assert s.ses.toast.starts_with("Could not import bad.stl")
+        }
+    }
+}
+
+test "recovery: a written copy is opened and stays unsaved" {
+    provide { std.sys.MemFs } {
+        let s = shell_new(Session.new())
+        s.ses.doc.dirty = true
+        shell_recovery_write(mut s, "/home/.bendwright")
+        assert std.sys.Fs.exists("/home/.bendwright/recover.bwproj")?
+        let next = shell_new(Session.new())
+        shell_recover(mut next, "/home/.bendwright/recover.bwproj")
+        assert next.ses.toast == "Recovered unsaved work"
+        assert next.ses.doc.dirty
+        shell_recovery_delete("/home/.bendwright/recover.bwproj")
+        assert !std.sys.Fs.exists("/home/.bendwright/recover.bwproj")?
+    }
+}
+
+test "recovery: an unreadable copy is kept aside" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("/recover.bwproj", "broken")?
+        let s = shell_new(Session.new())
+        shell_recover(mut s, "/recover.bwproj")
+        assert s.ses.toast.starts_with("Could not recover unsaved work")
+        assert std.sys.Fs.exists("/recover.bwproj.bad")?
+    }
+}
+
+test "toast lasts 2.5 s and an old deadline does not clear a new one" {
+    let s = shell_new(Session.new())
+    s.ses.say("first")
+    assert shell_tick_toast(mut s, 1_000_000_000)
+    s.ses.say("second")
+    assert shell_tick_toast(mut s, 2_000_000_000)
+    assert !shell_tick_toast(mut s, 3_600_000_000)
+    assert s.toast == "second"
+    assert shell_tick_toast(mut s, 4_600_000_000)
+    assert s.toast.is_empty()
+}
+
+test "lists: rows forward clicks, the eye, the marker and rename" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+        let s = shell_t_fake()
+        shell_t_step(mut sh, mut w, mut s)
+        let right = ui.key("app").child("root").child("mid").child("right")
+        let body = right.child("bodies").child("b").index(1)
+        shell_t_click(mut sh, mut w, mut s, body.child("eye"), 1000)
+        assert shell_t_logged(s, "eye 1")
+        assert !shell_t_logged(s, "body 1")
+        shell_t_click(mut sh, mut w, mut s, body.child("color"), 2000)
+        assert shell_t_logged(s, "color 1 ${0xE8894Cu32}")
+        shell_t_click(mut sh, mut w, mut s, body.child("name"), 3000)
+        assert shell_t_logged(s, "body 1")
+        // A second click in time is a double click: rename.
+        shell_t_click(mut sh, mut w, mut s, body.child("name"), 3100)
+        assert s.rename_kind == SHELL_RENAME_BODY
+        assert w.focused() == shell_body_rename_id(1)
+        shell_t_commit(mut sh, mut w, mut s, "Cap")
+        shell_t_key(mut sh, mut w, mut s, ui.engine.HOST_KEY_ENTER, 0u32)
+        assert s.rename_kind == SHELL_RENAME_NONE
+        assert shell_t_logged(s, "rename 1 Cap")
+
+        shell_t_click(mut sh, mut w, mut s, right.child("steps").child("m").index(0), 4000)
+        assert shell_t_logged(s, "marker 0")
+    }
+}
+
+test "helpers: thousands, lower case, file names, colours" {
+    assert shell_thousands(2340) == "2,340"
+    assert shell_thousands(7) == "7"
+    assert shell_thousands(1234567) == "1,234,567"
+    assert shell_lower("Round EDGE") == "round edge"
+    assert shell_base_name("/a/b/lid.bwproj") == "lid.bwproj"
+    let s = shell_new(Session.new())
+    s.ses.path = "/a/lid.bwproj"
+    assert shell_default_name(s, "stl") == "lid.stl"
+    assert shell_next_color(0xB0B6BEu32) == 0x4C9BE8u32
+    let o = shell_shot_args(["--shot", "a.png", "--size", "1000x640", "--fake", "--run", "1,2"])
+    assert o.path == "a.png" && o.fake && o.width == 1000.0 && o.height == 640.0 && o.run == "1,2"
+}
