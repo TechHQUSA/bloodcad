@@ -1,0 +1,115 @@
+# Bendwright
+
+A CAD program for makers and 3D printing, written from scratch in [Blood](https://github.com/anomalyco/blood).
+
+- **Fast on old hardware.** Software renderer, no GPU needed. It draws only when something changes.
+- **Easy.** Tools show the real result while you work. Every size is a field you can type in.
+- **Made for printing.** Print check, lay flat, drop to bed, teardrop holes, fit clearance, Gridfinity, threads.
+- **Private.** No cloud, no account, no telemetry. Nothing leaves the machine unless you save or export it.
+
+Everything is Blood: geometry kernel, booleans, document, renderer, file formats, app. There is no C++ and no
+OpenCASCADE. The shapes are exact triangle meshes that stay closed (watertight), which is what a slicer needs.
+
+## Build and run
+
+Needs Blood 0.0.23 (`~/.blood/bin/blood`). Works on macOS 15+ (Apple Silicon) and Linux (x86-64, arm64).
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood build bw.main -o out/bendwright --release
+out/bendwright                 # open the app
+out/bendwright help            # the command line
+```
+
+## The app
+
+| Area | What it holds |
+|---|---|
+| Left | Tools: Add (sketch and basic shapes), Change (extrude, round, shell, holes, move, patterns), Maker (Gridfinity, bolt, nut) |
+| Middle | The 3D view with the printer bed |
+| Right | Bodies, steps (the history), the open tool's sizes, named values, print check |
+| Top | File, export, undo, views, **Print check**, **Commands** |
+
+Every tool adds a **step**. Steps replay in order, so you can click an old step, change a size, and the model
+rebuilds. A size can be a number or a formula with named values, for example `wall * 2 + 0.4`.
+
+### Mouse
+
+| Input | Effect |
+|---|---|
+| Click | select, or place with the open tool. Shift+click adds. Double-click selects the body |
+| Drag | orbit. Shift+drag pans |
+| Two-finger scroll | orbit. With Shift: pan. With Cmd, Opt or Ctrl: zoom |
+| Mouse wheel | zoom at the cursor |
+
+### Keys
+
+| Key | Effect |
+|---|---|
+| `Space` or `Cmd+K` | search all commands |
+| `K` `B` `C` | sketch, box, cylinder |
+| `E` `P` `H` | extrude, push/pull, hole |
+| `G` `R` `S` | move, turn, scale. Then `X` `Y` `Z` locks an axis and digits type an exact value |
+| `Enter` / `Esc` | accept / cancel the tool |
+| `Delete` | delete the selection |
+| `F` `1` `3` `7` `0` `5` | fit, front, right, top, iso, ortho on/off |
+| `Cmd+Z` / `Shift+Cmd+Z` | undo / redo |
+| `Cmd+S` `Cmd+O` `Cmd+N` `Cmd+E` | save, open, new, export STL |
+
+### Tools
+
+- **Shapes:** box, cylinder, sphere, cone, ring. Each can make a new body, add to a body, cut from it, or keep the overlap.
+- **Sketch:** rectangle, circle, polygon, slot, rounded rectangle, line path, with snapping and live sizes. Then extrude or revolve.
+- **Change:** push/pull a face, round or chamfer edges, shell, hole (clearance, tap drill, heat-set insert,
+  counterbore, countersunk, teardrop), threaded hole, move/turn/scale, combine, mirror, row and circle patterns,
+  split, grow/shrink for fit clearance.
+- **Maker:** Gridfinity bin (lip, magnets, compartments) and baseplate, bolts and nuts M2 to M12 with printable threads.
+- **Print:** print check (closed mesh, bed fit, overhang area, thin walls, volume, mass, layers), lay flat, drop to bed.
+- **Files:** project `.bwproj`; import STL and 3MF; export STL, 3MF and OBJ; screenshot.
+
+## Command line
+
+```sh
+bendwright gridfinity --x 3 --y 2 --u 4 --magnets -o bin.3mf
+bendwright bolt M8 --length 30 -o bolt.stl
+bendwright check bin.3mf --printer "Generic 220" --material PETG
+bendwright render bin.3mf -o bin.png --view iso
+bendwright info part.bwproj
+bendwright set part.bwproj wall=2.4 -o thicker.bwproj
+```
+
+`bendwright help` lists every command.
+
+## Develop
+
+```sh
+blood test            # all tests
+blood test -k words   # tests whose name contains "words"
+blood check
+blood lint
+```
+
+Read `AGENTS.md` before you write Blood. The design is in
+`docs/superpowers/specs/2026-12-26-bendwright-blood-design.md`; the app behaviour is in `docs/app-spec.md`.
+
+| Folder | Holds |
+|---|---|
+| `src/kernel` | vectors, mesh, 2D polygons, primitives, booleans, modeling operations |
+| `src/doc` | expressions, sketches, the document (steps, replay, undo, project file) |
+| `src/maker` | Gridfinity, threads, fastener table, print check |
+| `src/io` | STL, OBJ, 3MF, PNG |
+| `src/render` | camera, rasterizer, font |
+| `src/app` | session (tools, picking, drawing) and shell (window) |
+| `src/cli` | command line |
+
+## Limits (v0.1)
+
+- Shapes are triangle meshes. There is no STEP or IGES. Old `.flexproj` files do not open.
+- Round and chamfer work on straight edges between flat faces and on full circle edges. Other edges are refused with a reason.
+- Shell refuses a wall that is thicker than the shape allows.
+- Sketches have shapes and snapping, not constraints.
+- macOS gives the app no right or middle mouse button, so navigation uses left drag, Shift and scroll.
+
+## Licence
+
+GPL-3.0-or-later. See `LICENSE`.
