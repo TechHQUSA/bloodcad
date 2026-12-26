@@ -46,91 +46,111 @@ built around 3D-printer needs.
 | Process model | One process, recipe-based recovery file | Two processes with shared memory | The split existed to contain OCCT crashes. Blood traps are contained by replay plus poisoning. |
 | History | Linear feature list, replay with a cached prefix | Dependency graph with partial regeneration | Replay of a cached prefix is simple and fast enough for maker-size models. |
 
-## Architecture
+## Architecture (as built)
 
-One package, `bendwright`. World is Z-up, millimetres, `f64`.
+One package, `bendwright`, one namespace `bw`. Blood has no imports and a child namespace cannot see
+its parent, so every file is `namespace bw` and each module has a name prefix. World is Z-up,
+millimetres, `f64`. Review findings from the three design reviews are folded in below.
 
-| Namespace | Role |
-|---|---|
-| `bw.geo` | `V2`, `V3`, `M4` (affine), `Plane`, `Frame`, `Aabb`. |
-| `bw.mesh` | `Solid` (positions, triangles, per-triangle face index, face table), validation, volume, weld, feature edges. |
-| `bw.tri2` | 2D polygons: area, containment, ear-clip triangulation with holes, arcs, rounded rectangles. |
-| `bw.prim` | Box, cylinder, cone, sphere, torus, extrude, revolve, layered loft. |
-| `bw.csg` | Union, subtract, intersect and the cleanup pipeline. |
-| `bw.ops` | Fillet and chamfer (edge cutters), shell, push/pull, mirror, patterns, split, hole. |
-| `bw.maker` | Gridfinity bin and baseplate, thread, bolt, nut, print check, auto-orient. |
-| `bw.expr` | Expression parser and evaluator. |
-| `bw.doc` | Document: parameters, profiles, features, regeneration, undo, recovery. |
-| `bw.io` | STL, OBJ, 3MF, project file, PNG. |
-| `bw.render` | Camera, rasterizer, picking, overlays. |
-| `bw.app` | Window, panels, tools, hotkeys. |
-| `bw.cli` | Subcommands. |
+| Files | Prefix | Role |
+|---|---|---|
+| `src/kernel/geo.blood` | none | `V2`, `V3`, `M4` (affine), `Frame`, `Aabb`. |
+| `src/kernel/mesh.blood` | `Solid.` | Closed triangle mesh, face table, validation, volume, weld, feature edges, point-in-solid. |
+| `src/kernel/poly.blood` | `poly_` | 2D polygons: area, containment, triangulation with holes. |
+| `src/kernel/prim.blood` | `prim_`, `loop_` | Box, cylinder, cone, sphere, torus, extrude, revolve, loft. |
+| `src/kernel/csg.blood` | `csg_` | Union, subtract, intersect. |
+| `src/kernel/ops.blood` | `ops_` | Fillet, chamfer, shell, offset, push/pull, hole, mirror, patterns, split. |
+| `src/maker/*.blood` | `gf_`, `th_`, `fs_`, `pc_` | Gridfinity, threads, fastener table, print check and auto-orient. |
+| `src/doc/expr.blood`, `sketch.blood` | `expr_`, `sk_` | Expressions; sketch shapes, snapping, profiles. |
+| `src/doc/doc.blood`, `docops.blood` | `doc_`, `feat_` | Document: steps, named values, replay, undo, project file. |
+| `src/io/*.blood` | `stl_`, `obj_`, `tmf_`, `png_` | STL, OBJ, 3MF, PNG. |
+| `src/render/*.blood` | `rs_`, `Canvas.`, `Camera.` | Camera, software rasterizer, picking buffer, bitmap font. |
+| `src/app/session.blood`, `ses_*.blood` | `ses_`, `Session.` | Tools, selection, sketch mode, viewport drawing. No window code. |
+| `src/app/shell.blood` | `shell_` | Window, panels, hotkeys, dialogs, main loop (`ui` package). |
+| `src/cli/cli.blood` | `cli_` | Subcommands. |
 
 ### Solid and face lineage
 
-`Solid { pos: Vec<V3>, tri: Vec<u32>, tface: Vec<u32>, faces: Vec<Face> }`.
-`Face { feat: u32, local: u32, surf: Surf }` where `Surf` is `Plane`, `Cyl` or `Free`.
-A face tag `(feat, local)` names the feature that made the face. Later features refer to faces by
-tag, and to edges by a pair of tags. Tags survive booleans, so references stay attached after
-upstream edits. A tag can resolve to several faces (for example after a pattern); the op then
-applies to all of them.
+`Solid { pos: Vec<V3>, tri: Vec<u64>, tface: Vec<u64>, faces: Vec<Face> }`.
+`Face { feat, local, kind (PLANE, CYL, FREE), o, n, r }`. The tag `(feat, local)` names the step
+that made the face. Later steps refer to a face by tag plus a hint point (`FRef`), and to an edge by
+the two tags of the faces that meet there plus a point (`ERef`). Tags survive booleans. When a tag
+matches several faces (after a pattern or a mirror), the hint point picks the nearest.
 
-A valid solid is closed (every directed edge has exactly one opposite), has positive volume and has
-no degenerate triangles. Every feature result is validated. A failed result marks the feature
-broken and keeps the previous state.
+Two validity levels. `problem()` is strict: every edge is used by exactly two triangles. Primitives
+pass it. `closed_problem()` is the level every boolean result must pass: every edge is walked as
+often one way as the other, and the volume is positive. It accepts bodies that touch themselves
+along an edge, which exact booleans can make.
 
 ### Booleans
 
-1. Convert both solids to convex polygons with planes and face indices.
-2. Keep polygons that lie outside the other solid's bounding box without clipping.
-3. Clip the rest with arena-based, iterative BSP trees (no recursion).
-4. Weld vertices on a spatial hash, then repair T-junctions.
-5. Merge coplanar adjacent planar faces. Re-mesh each planar face from its boundary loops and drop
-   vertices that touch exactly two planar faces. If a face has a non-simple boundary, keep its
-   fragments.
-6. Validate.
+1. Only triangles near the overlap of the two bounding boxes take part. Triangles outside that box
+   are kept or dropped whole. This keeps trees small on large bodies.
+2. Each solid gets an arena BSP tree (no recursion) of its nearby triangles, largest flat faces
+   first. The other solid's polygons are cut by the tree and classified inside or outside.
+   Coplanar pieces are decided by plane identity and tested from both sides.
+3. A triangle whose pieces all survive is put back whole.
+4. Kept pieces are welded. Where a vertex of one piece lies on an edge of another, the edge gets
+   that vertex, so neighbours share every vertex.
+5. Pieces are merged per face (flat faces) or per source facet (curved faces), boundary loops are
+   chained, vertices that are not corners are removed everywhere at once, and each region is
+   triangulated again. Only touched regions are re-meshed.
+6. The result must be closed. A point budget stops runaway cases with a plain message.
+
+Tolerances: plane side 1e-8, weld 1e-5, on-edge 2e-5, collinear 1e-6, box margin 0.01 mm.
+Tests: fixed cases with exact volumes, and random pairs and chains of boxes, cylinders and spheres
+(half of them on a 1 mm lattice to force coplanar faces) that check
+`vol(A or B) + vol(A and B) = vol(A) + vol(B)` and that every result is closed.
 
 ### Fillet, chamfer, shell
 
 - Fillet and chamfer subtract (convex edge) or add (concave edge) a cutter built along the edge.
-  Supported edges: straight edges between planar faces, and circular edges between a plane and a
+  Supported edges: straight edges between flat faces, and full circles between a flat face and a
   cylinder. Other edges are refused with a reason.
-- Shell subtracts an inward vertex-offset copy. Open faces are pushed outward so the cavity opens.
-  The result is validated; thick walls relative to features can be refused.
+- Shell subtracts an inward vertex-offset copy. Each vertex moves so that it stays on every moved
+  face plane. Open faces are pushed outward so the cavity opens. A wall that is too thick for the
+  shape is refused.
+- Gridfinity and threads are meshed directly, not built with booleans.
 
 ### Document
 
-- `Feature { id, name, enabled, op }`. `op` is an enum; numeric parameters are expression strings.
-- Regeneration walks the list. Each feature has a signature (its op with evaluated numbers). The
-  cached prefix whose signatures match is reused; the rest is replayed. Shapes live in an arena and
-  snapshots hold indices.
-- Rollback bar: features after the bar are not replayed.
-- Undo and redo store the recipe (features, parameters, profiles). Restore, then regenerate.
-- Recovery: after each commit the recipe is written atomically to the app data folder. Before a
-  commit runs, an in-flight marker names the feature. On start, a leftover marker poisons (disables)
-  that feature, so replay cannot crash again.
-- Project file `.bwproj`: zip with `manifest.json`, `assets/<hash>.stl` for imports, `thumbnail.png`.
+- `Feature` is one struct for every step kind: `kind`, `op` (new body, add, cut, intersect), target
+  `body`, `frame`, `sketch`, expression slots `x`, option `flag`s, `faces`, `edges`, `text`.
+  `feat_slots(kind)` and `feat_flags(kind)` describe the slots, so panels are generic.
+- Replay walks the list. Each step has a key: a hash chained from the previous key, the step
+  (without its name) and its evaluated numbers. A cache maps key to what the step did. An unchanged
+  prefix costs nothing; a changed value replays from the first step whose numbers changed.
+- A step that fails keeps its error text and is skipped. Later steps still run.
+- History marker (`cursor`): steps after it are kept but not replayed.
+- Undo and redo store copies of the saved data (steps, values, body properties) and replay.
+- A step on a flat face follows that face when the model changes (`doc_frame`).
+- Project file `.bwproj`: zip with `manifest.json`, `doc.json`, `assets/<key>.stl` for imports.
+- Recovery (simplified after review): the shell writes a recovery copy of the project every 30 s
+  while there are unsaved changes and offers it at the next start.
 
 ### Viewport and interaction
 
-- Rasterizer: z-buffer, ID buffer (body + face), smooth shading on curved faces, feature edges,
-  ground grid, axes, selection and hover tint, gizmo and sketch overlays.
-- Dynamic resolution: half resolution while the camera moves, full when still.
-- Camera: orbit, pan, zoom to cursor, frame, standard views, perspective or orthographic.
-- Selection filters: body, face, edge. Hover highlight. Shift adds.
-- Hotkeys follow Blender and Plasticity: G/R/S with X/Y/Z locks and typed values, E extrude or
-  push/pull, F fillet, B boolean, Space command search, Delete, Cmd+Z, Cmd+S.
-- Sketch mode on the XY plane or on a planar face: rectangle, circle, polygon, slot, with grid and
-  point snapping. Overlapping shapes are unioned; nested shapes become holes.
+See `docs/app-spec.md` for the full behaviour. In short:
+
+- Software rasterizer: z-buffer, id buffer (body and face), smooth shading on curved faces, feature
+  edges, bed grid, hover and selection tint, sketch and tool overlays, bitmap font labels.
+- Fast path: draw only when something changed; one pixel per point while moving, full pixel scale
+  when still.
+- macOS gives no right or middle button, so: left drag orbits, Shift pans, two-finger scroll orbits,
+  wheel zooms.
+- Tools are live steps: starting a tool adds the step at once, so the preview is the real result.
+- The session (`Session`) has no window code and is tested headless. The shell draws the session's
+  view-model (`toolbar()`, `panel()`, lists) and forwards input.
 
 ### Print tools
 
-- Printer and material profiles with presets. Usable in expressions (`printer.nozzle`).
-- Print check: manifold, bed fit, overhang area against the profile angle, thin walls by ray
-  sampling, volume and mass.
-- Auto-orient: test face normals as "down" and score overhang area and bed contact.
-- Split by plane with optional alignment pins.
-- Gridfinity uses the kennetek constants: 42 mm pitch, 7 mm unit, 41.5 mm bins, 3.75 mm corner
+- Printer and material presets, saved in the project.
+- Print check: closed mesh, bed fit, overhang area against the material's angle, thin walls by ray
+  sampling, volume, mass and layer count.
+- Auto-orient, drop to bed, split by plane, grow/shrink for fit clearance.
+- Holes: clearance, tap drill, heat-set insert, counterbore and countersink presets from the
+  fastener table; teardrop holes that print sideways without supports; modelled threads M2 to M12.
+- Gridfinity uses the common constants: 42 mm pitch, 7 mm unit, 41.5 mm bins, 3.75 mm corner
   radius, 4.4 mm lip, 6.5 x 2.4 mm magnet holes.
 
 ## Build order
