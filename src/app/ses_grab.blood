@@ -1,0 +1,327 @@
+/// Direct manipulation: Move/Turn/Scale with the mouse, the drag arrow, and typed sizes.
+namespace bw
+
+/// Snap step in mm for the current zoom.
+pub fn ses_grid_step(s: Session) -> f64 {
+    let px = rs_view(s.cam, s.vw, s.vh).pixel_mm(s.cam.dist)
+    if px > 0.6 { 5.0 } else if px < 0.12 { 0.5 } else { 1.0 }
+}
+
+priv fn ses_snap_value(s: Session, x: f64, step: f64) -> f64 {
+    if s.snap_on { std.f64.round(x / step) * step } else { x }
+}
+
+/// The evaluated value of slot `k` of step `i` (0 when it does not work).
+pub fn ses_slot_value(s: Session, i: u64, k: u64) -> f64 {
+    if k >= s.doc.d.features[i].x.len() { return 0.0 }
+    expr_eval(s.doc.d.features[i].x[k], s.doc.env) catch { _ => 0.0 }
+}
+
+/// Starts Move, Turn or Scale on the selected body; reopens the body's own last Move step.
+pub fn ses_start_grab(mut s: Session, cmd: u64) {
+    let id = ses_selected_body(s)
+    if id == 0 && s.doc.bodies.len() == 1 { id = s.doc.bodies[0].id }
+    if ses_find_body(s.doc.bodies, id) is .None {
+        s.say("Click a body first")
+        return
+    }
+    let again: Option<u64> = .None
+    let n = if s.doc.d.cursor < s.doc.d.features.len() { s.doc.d.cursor } else { s.doc.d.features.len() }
+    if n > 0 {
+        if s.doc.d.features[n - 1].kind == FK_MOVE && s.doc.d.features[n - 1].body == id && !s.doc.d.features[n - 1].off { again = .Some(s.doc.d.features[n - 1].id) }
+    }
+    if again is .Some(step) {
+        ses_open_step(mut s, step)
+        s.live.tool = cmd
+        s.tool = cmd
+    } else {
+        s.live = ses_live_none()
+        s.live.on = true
+        s.live.tool = cmd
+        s.live.is_new = true
+        s.live.was_dirty = s.doc.dirty
+        s.live.base = s.doc.bodies.clone()
+        s.live.base_meshes = ses_build_meshes(s.live.base)
+        s.tool = cmd
+        let f = feat_new(FK_MOVE)
+        f.body = id
+        let _ = ses_add_step(mut s, move f)
+    }
+    s.sel.clear()
+    s.sel.push(ses_sel_body(id))
+    s.typed = ""
+    s.live.grab = if cmd == CMD_MOVE { 1u8 } else if cmd == CMD_ROTATE { 2u8 } else { 3u8 }
+    s.live.axis = 3
+    s.live.follow = true
+    s.live.free_angle = s.ptr.shift
+    ses_grab_restart(mut s)
+    if s.ptr.inside {
+        s.live.have_start = true
+        s.live.start = v2(s.ptr.x, s.ptr.y)
+    }
+}
+
+/// Takes the values as they are now as the starting point of the next mouse movement.
+pub fn ses_grab_restart(mut s: Session) {
+    if ses_step_index(s) is .Some(i) {
+        s.live.start_vals.clear()
+        for k in 0..7u64 { s.live.start_vals.push(ses_slot_value(s, i, k)) }
+        s.live.pivot = ses_body_box(s.live.base, s.doc.d.features[i].body).center()
+        s.live.have_start = false
+    }
+}
+
+/// The centre of the body as it was when this movement started.
+priv fn ses_grab_centre(s: Session) -> V3 {
+    if s.live.start_vals.len() < 7 { return s.live.pivot }
+    s.live.pivot.add(v3(s.live.start_vals[0], s.live.start_vals[1], s.live.start_vals[2]))
+}
+
+/// Screen movement turned into millimetres along the world axis through `o`.
+pub fn ses_along_axis(s: Session, o: V3, axis: V3, delta: V2) -> f64 {
+    let a = s.cam.project(o, s.vw, s.vh)
+    let b = s.cam.project(o.madd(axis, 10.0), s.vw, s.vh)
+    let d = v2(b.x - a.x, b.y - a.y)
+    let l2 = d.dot(d)
+    if l2 < 1.0 { return 0.0 }
+    delta.dot(d) / l2 * 10.0
+}
+
+/// Writes the seven Move values and replays (later, on release, when a replay is slow).
+priv fn ses_write_move(mut s: Session, vals: Vec<f64>) {
+    if ses_step_index(s) is .Some(i) {
+        let same = true
+        for k in 0..7u64 { if expr_fmt(vals[k]) != s.doc.d.features[i].x[k] { same = false } }
+        if same { return }
+        ses_touch(mut s)
+        for k in 0..7u64 { s.doc.d.features[i].x[k] = expr_fmt(vals[k]) }
+        s.live.bad.clear()
+        s.live.errs.clear()
+        if s.doc.regen_ms > 60.0 {
+            s.live.pending = true
+        } else {
+            s.doc.regen()
+        }
+        s.view_dirty = true
+    }
+}
+
+/// The body follows the pointer.
+pub fn ses_grab_to(mut s: Session, x: f64, y: f64) {
+    if !s.live.follow || s.live.start_vals.len() < 7 || s.typed != "" { return }
+    if !s.live.have_start {
+        s.live.have_start = true
+        s.live.start = v2(x, y)
+        return
+    }
+    let vals = s.live.start_vals.clone()
+    let centre = ses_grab_centre(s)
+    let delta = v2(x - s.live.start.x, y - s.live.start.y)
+    let step = ses_grid_step(s)
+    if s.live.grab == 1 {
+        if s.live.axis < 3 {
+            vals[s.live.axis] += ses_snap_value(s, ses_along_axis(s, centre, V3.axis(s.live.axis), delta), step)
+        } else {
+            let normal = if absf(s.cam.forward().z) < 0.15 { s.cam.forward() } else { V3.axis(2) }
+            let (ro0, rd0) = s.cam.ray(s.live.start.x, s.live.start.y, s.vw, s.vh)
+            let (ro1, rd1) = s.cam.ray(x, y, s.vw, s.vh)
+            if rs_ray_plane(ro0, rd0, centre, normal) is .Some(a) {
+                if rs_ray_plane(ro1, rd1, centre, normal) is .Some(b) {
+                    let d = b.sub(a)
+                    vals[0] += ses_snap_value(s, d.x, step)
+                    vals[1] += ses_snap_value(s, d.y, step)
+                    vals[2] += ses_snap_value(s, d.z, step)
+                }
+            }
+        }
+    } else {
+        let c = s.cam.project(centre, s.vw, s.vh)
+        let from = v2(s.live.start.x - c.x, c.y - s.live.start.y)
+        let to = v2(x - c.x, c.y - y)
+        if s.live.grab == 2 {
+            let axis = if s.live.axis < 3 { s.live.axis } else { 2u64 }
+            let a = to_deg(std.f64.atan2(from.cross(to), from.dot(to)))
+            // An axis pointing away from the viewer turns the other way on screen.
+            if V3.axis(axis).dot(s.cam.forward()) > 0.0 { a = 0.0 - a }
+            if !s.live.free_angle { a = std.f64.round(a / 5.0) * 5.0 }
+            vals[3 + axis] += a
+        } else {
+            let k = to.len() / maxf(from.len(), 4.0)
+            let v = std.f64.round(vals[6] * k * 100.0) / 100.0
+            vals[6] = clampf(v, 0.01, 1000.0)
+        }
+    }
+    ses_write_move(mut s, vals)
+}
+
+pub fn ses_lock_axis(mut s: Session, axis: u64) {
+    if !s.live.on || s.live.grab == 0 { return }
+    // Pressing the same axis again frees it.
+    s.live.axis = if s.live.axis == axis { 3u64 } else { axis }
+    s.live.follow = true
+    let at = s.live.start
+    let had = s.live.have_start
+    if ses_step_index(s) is .Some(_) {
+        ses_write_move(mut s, s.live.start_vals.clone())
+    }
+    s.live.start = at
+    s.live.have_start = had
+    s.view_dirty = true
+    if s.typed != "" {
+        ses_apply_typed(mut s)
+    } else if had && s.ptr.inside {
+        ses_grab_to(mut s, s.ptr.x, s.ptr.y)
+    }
+}
+
+// ---------------- the arrow ----------------
+
+/// The drag arrow of Extrude and Push/Pull: from `o` along the unit `dir`, `value` mm long.
+@derive(Copy)
+pub struct SesArrow { pub o: V3, pub dir: V3, pub value: f64 }
+
+pub fn ses_arrow(s: Session) -> Option<SesArrow> {
+    if ses_step_index(s) is .Some(i) {
+        let kind = s.doc.d.features[i].kind
+        if kind == FK_EXTRUDE {
+            if s.doc.d.features[i].flag_on(2) { return .None }
+            let f = s.doc.d.features[i].clone()
+            let fr = doc_frame(f, s.live.base)
+            let (lo, hi) = sk_bbox(f.sketch)
+            let cut = f.op == FOP_CUT || f.op == FOP_COMMON
+            let back = !f.flag_on(0) && cut != f.flag_on(1)
+            let v = ses_slot_value(s, i, 0)
+            let dir = if back { fr.z.neg() } else { fr.z }
+            return .Some(SesArrow { o: fr.at2(lo.add(hi).scale(0.5)), dir, value: if f.flag_on(0) { v * 0.5 } else { v } })
+        }
+        if kind == FK_PUSHPULL && s.doc.d.features[i].faces.len() > 0 {
+            if ses_resolve_face(s.live.base, s.doc.d.features[i].faces[0]) is .Some(r) {
+                let solid = s.live.base[r.0].solid.clone()
+                return .Some(SesArrow { o: ses_face_center(solid, r.1), dir: solid.faces[r.1].n, value: ses_slot_value(s, i, 0) })
+            }
+        }
+    }
+    .None
+}
+
+/// The screen position of the arrow's tip, never closer than 24 points to its foot.
+pub fn ses_arrow_tip(s: Session, a: SesArrow) -> V3 {
+    let px = rs_view(s.cam, s.vw, s.vh).pixel_mm(s.cam.dist)
+    let v = a.value
+    if absf(v) < 24.0 * px { v = if v < 0.0 { 0.0 - 24.0 * px } else { 24.0 * px } }
+    a.o.madd(a.dir, v)
+}
+
+pub fn ses_arrow_hit(s: Session, x: f64, y: f64) -> bool {
+    if ses_arrow(s) is .Some(a) {
+        let p = s.cam.project(ses_arrow_tip(s, a), s.vw, s.vh)
+        return v2(x, y).dist(v2(p.x, p.y)) <= 14.0
+    }
+    false
+}
+
+/// Drags the arrow: `from` is the arrow at the start of the drag, `flip0` the direction flag then.
+pub fn ses_arrow_drag(mut s: Session, from: SesArrow, flip0: bool, delta: V2) {
+    if ses_step_index(s) is .Some(i) {
+        let kind = s.doc.d.features[i].kind
+        let moved = ses_along_axis(s, from.o, from.dir, delta)
+        let step = if ses_grid_step(s) > 1.0 { 1.0 } else { 0.5 }
+        let value = from.value + moved
+        let flip = flip0
+        if kind == FK_EXTRUDE {
+            if s.doc.d.features[i].flag_on(0) {
+                value = maxf(absf(value) * 2.0, step)
+            } else {
+                if value < 0.0 { flip = !flip0 }
+                value = maxf(absf(value), step)
+            }
+        }
+        value = ses_snap_value(s, value, step)
+        if kind == FK_EXTRUDE { value = maxf(value, step) }
+        let text = expr_fmt(value)
+        if text == s.doc.d.features[i].x[0] && flip == s.doc.d.features[i].flag_on(1) { return }
+        ses_touch(mut s)
+        s.doc.d.features[i].x[0] = move text
+        s.live.bad.clear()
+        s.live.errs.clear()
+        if kind == FK_EXTRUDE && s.doc.d.features[i].flag.len() > 1 { s.doc.d.features[i].flag[1] = flip }
+        if s.doc.regen_ms > 60.0 {
+            s.live.pending = true
+        } else {
+            s.doc.regen()
+        }
+        s.view_dirty = true
+    }
+}
+
+// ---------------- typed sizes ----------------
+
+/// The numbers typed so far; None where a part is not a number yet.
+pub fn ses_typed_values(typed: str) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = []
+    for part in typed.split(",") {
+        let v: Option<f64> = .None
+        let ok = true
+        let x = std.num.parse_f64(part) catch {
+            _ => {
+                ok = false
+                0.0
+            }
+        }
+        if ok && x - x == 0.0 { v = .Some(x) }
+        out.push(v)
+    }
+    out
+}
+
+/// True when typed digits are a size (and not a view key).
+pub fn ses_entering(s: Session) -> bool {
+    if s.sketching { return ses_sketch_drawing(s) }
+    if !s.live.on { return false }
+    if s.live.grab != 0 { return s.live.follow }
+    if ses_step_index(s) is .Some(i) {
+        let k = s.doc.d.features[i].kind
+        return k == FK_EXTRUDE || k == FK_PUSHPULL || k == FK_FILLET || k == FK_CHAMFER || k == FK_SHELL || k == FK_OFFSET
+    }
+    false
+}
+
+/// Applies `s.typed` to the open tool.
+pub fn ses_apply_typed(mut s: Session) {
+    s.view_dirty = true
+    if s.sketching { return }
+    let vals = ses_typed_values(s.typed)
+    if s.live.grab != 0 {
+        if s.live.start_vals.len() < 7 { return }
+        let out = s.live.start_vals.clone()
+        for k in 0..vals.len() {
+            if vals[k] is .Some(x) {
+                if s.live.grab == 1 {
+                    let axis = if s.live.axis < 3 { s.live.axis } else { k }
+                    if axis < 3 { out[axis] = s.live.start_vals[axis] + x }
+                } else if s.live.grab == 2 && k == 0 {
+                    let axis = if s.live.axis < 3 { s.live.axis } else { 2u64 }
+                    out[3 + axis] += x
+                } else if s.live.grab == 3 && k == 0 && x > 0.0 {
+                    out[6] = clampf(out[6] * x, 0.001, 1000.0)
+                }
+            }
+        }
+        ses_write_move(mut s, out)
+        return
+    }
+    if ses_step_index(s) is .Some(i) {
+        let kind = s.doc.d.features[i].kind
+        for k in 0..vals.len() {
+            if vals[k] is .Some(x) {
+                if kind == FK_EXTRUDE && k == 0 && x < 0.0 {
+                    // A negative distance goes the other way.
+                    if !s.doc.d.features[i].flag_on(1) { ses_toggle_flag(mut s, 1) }
+                    ses_set_slot(mut s, 0, expr_fmt(0.0 - x))
+                } else {
+                    ses_set_slot(mut s, k, expr_fmt(x))
+                }
+            }
+        }
+    }
+}

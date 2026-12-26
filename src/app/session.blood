@@ -1,6 +1,6 @@
 /// The session: everything the app does that is not the window. See docs/app-spec.md.
 /// THIS FILE IS THE CONTRACT between the session and the shell. The public names, fields and
-/// signatures below must stay. The bodies here are placeholders.
+/// signatures below must stay. The helpers live in the ses_*.blood files.
 namespace bw
 
 // Tools
@@ -140,20 +140,41 @@ pub struct Session {
     pub check_on: bool
     /// True when the picture must be drawn again.
     pub view_dirty: bool
+
+    // --- added after the contract fields ---
+    /// One per body of `doc.bodies`, rebuilt when `doc.rev` changes.
+    pub meshes: Vec<SesMesh>
+    pub mesh_rev: u64
+    pub sel: Vec<SesSel>
+    pub hover: SesSel
+    pub live: SesLive
+    pub sk: SesSketchState
+    pub ptr: SesPointer
+    /// Digits typed for an exact size.
+    pub typed: str
+    pub checks: Vec<SesLine>
+    pub check_key: str
+    pub panel_sig: str
+    /// Pixel scale of the last drawn picture (0 = none yet).
+    pub drawn_q: f64
+    pub show_edges: bool
+    pub snap_on: bool
 }
 
 pub fn Session.new() -> Session {
+    let cam = Camera.default()
+    cam.dist = 470.0
     Session {
         doc: Doc.new(),
-        cam: Camera.default(),
+        cam,
         canvas: Canvas.new(8, 8),
         vw: 8.0,
         vh: 8.0,
         scale: 1.0,
         tool: CMD_SELECT,
         sketching: false,
-        hint: "",
-        readout: "",
+        hint: ses_hint_idle(),
+        readout: "Empty bed",
         toast: "",
         toast_seq: 0,
         panel_rev: 0,
@@ -161,69 +182,195 @@ pub fn Session.new() -> Session {
         path: "",
         check_on: false,
         view_dirty: true,
+        meshes: [],
+        mesh_rev: 0,
+        sel: [],
+        hover: ses_sel_none(),
+        live: ses_live_none(),
+        sk: ses_sketch_none(),
+        ptr: ses_pointer_none(),
+        typed: "",
+        checks: [],
+        check_key: "",
+        panel_sig: "",
+        drawn_q: 0.0,
+        show_edges: true,
+        snap_on: true,
     }
 }
 
 /// Every command, in palette order.
-pub fn ses_commands() -> Vec<SesCmd> { [] }
+pub fn ses_commands() -> Vec<SesCmd> { ses_command_table() }
 /// A small example project (plate with holes and rounded edges, a Gridfinity bin, a bolt).
-pub fn ses_demo_doc() -> Doc { Doc.new() }
+pub fn ses_demo_doc() -> Doc { ses_build_demo() }
 /// Draws a document to PNG bytes without a session (used by the command line).
-pub fn ses_render_png(doc: Doc, w: u64, h: u64, view: u8) -> Vec<u8> { [] }
+pub fn ses_render_png(doc: Doc, w: u64, h: u64, view: u8) -> Vec<u8> { ses_picture(doc, w, h, view) }
 
 // --- actions ---
-pub fn Session.command(mut s: Session, cmd: u64) {}
+pub fn Session.command(mut s: Session, cmd: u64) {
+    ses_do(mut s, cmd)
+    ses_sync(mut s)
+}
 /// A digit, '.', '-', ',' typed in the viewport (exact sizes; view keys when no size is being typed).
-pub fn Session.type_char(mut s: Session, ch: u32) {}
+pub fn Session.type_char(mut s: Session, ch: u32) {
+    ses_type(mut s, ch)
+    ses_sync(mut s)
+}
 
 // --- viewport: sizes and positions in points, origin top-left ---
-pub fn Session.set_viewport(mut s: Session, w: f64, h: f64, scale: f64) {}
+pub fn Session.set_viewport(mut s: Session, w: f64, h: f64, scale: f64) {
+    let nw = maxf(w, 1.0)
+    let nh = maxf(h, 1.0)
+    let ns = clampf(scale, 1.0, 4.0)
+    if nw == s.vw && nh == s.vh && ns == s.scale { return }
+    s.vw = nw
+    s.vh = nh
+    s.scale = ns
+    s.view_dirty = true
+}
 /// Draws the picture if needed. `full` = at the screen's pixel scale, else 1 pixel per point. True when `canvas` changed.
-pub fn Session.render(mut s: Session, full: bool) -> bool { false }
-pub fn Session.pointer_down(mut s: Session, x: f64, y: f64, mods: SesMods, clicks: u64) {}
-pub fn Session.pointer_move(mut s: Session, x: f64, y: f64) {}
-pub fn Session.pointer_up(mut s: Session, x: f64, y: f64) {}
-pub fn Session.pointer_leave(mut s: Session) {}
-pub fn Session.wheel(mut s: Session, x: f64, y: f64, dx: f64, dy: f64, precise: bool, mods: SesMods) {}
+pub fn Session.render(mut s: Session, full: bool) -> bool {
+    ses_meshes(mut s)
+    let q = if full { s.scale } else { 1.0 }
+    if !s.view_dirty && !(full && s.drawn_q < s.scale) { return false }
+    ses_draw(mut s, q)
+    s.drawn_q = q
+    s.view_dirty = false
+    true
+}
+pub fn Session.pointer_down(mut s: Session, x: f64, y: f64, mods: SesMods, clicks: u64) {
+    ses_down(mut s, x, y, mods, clicks)
+    ses_sync(mut s)
+}
+pub fn Session.pointer_move(mut s: Session, x: f64, y: f64) {
+    if ses_move_to(mut s, x, y) { ses_sync(mut s) }
+}
+pub fn Session.pointer_up(mut s: Session, x: f64, y: f64) {
+    ses_up(mut s, x, y)
+    ses_sync(mut s)
+}
+pub fn Session.pointer_leave(mut s: Session) {
+    if s.hover.kind != SES_NOTHING {
+        s.hover = ses_sel_none()
+        s.view_dirty = true
+    }
+    if s.sk.have_cur {
+        s.sk.have_cur = false
+        s.view_dirty = true
+    }
+    s.ptr.inside = false
+}
+pub fn Session.wheel(mut s: Session, x: f64, y: f64, dx: f64, dy: f64, precise: bool, mods: SesMods) {
+    ses_wheel(mut s, x, y, dx, dy, precise, mods)
+}
 
 // --- view-model for the panels ---
-pub fn Session.toolbar(s: Session) -> Vec<SesGroup> { [] }
-pub fn Session.panel(s: Session) -> SesPanel { SesPanel { title: "", hint: "", error: "", fields: [], flags: [], choices: [], buttons: [] } }
-pub fn Session.set_field(mut s: Session, i: u64, text: str) {}
-pub fn Session.toggle_flag(mut s: Session, i: u64) {}
-pub fn Session.choose(mut s: Session, i: u64, option: u64) {}
-pub fn Session.title(s: Session) -> str { "Bendwright" }
+pub fn Session.toolbar(s: Session) -> Vec<SesGroup> { ses_toolbar(s) }
+pub fn Session.panel(s: Session) -> SesPanel { ses_panel(s) }
+pub fn Session.set_field(mut s: Session, i: u64, text: str) {
+    ses_set_field(mut s, i, text)
+    ses_sync(mut s)
+}
+pub fn Session.toggle_flag(mut s: Session, i: u64) {
+    ses_toggle_flag(mut s, i)
+    ses_sync(mut s)
+}
+pub fn Session.choose(mut s: Session, i: u64, option: u64) {
+    ses_choose(mut s, i, option)
+    ses_sync(mut s)
+}
+pub fn Session.title(s: Session) -> str {
+    if s.path == "" { return if s.doc.dirty { "Bendwright - not saved" } else { "Bendwright" } }
+    let name = ses_file_name(s.path)
+    let mark = if s.doc.dirty { " *" } else { "" }
+    "$name$mark - Bendwright"
+}
 
 // --- lists ---
-pub fn Session.body_selected(s: Session, id: u64) -> bool { false }
-pub fn Session.click_body(mut s: Session, id: u64, add: bool) {}
-pub fn Session.toggle_body_hidden(mut s: Session, id: u64) {}
-pub fn Session.rename_body(mut s: Session, id: u64, name: str) {}
-pub fn Session.set_body_color(mut s: Session, id: u64, color: u32) {}
-pub fn Session.step_selected(s: Session, id: u64) -> bool { false }
-pub fn Session.click_step(mut s: Session, id: u64) {}
-pub fn Session.toggle_step(mut s: Session, id: u64) {}
-pub fn Session.delete_step(mut s: Session, id: u64) {}
-pub fn Session.rename_step(mut s: Session, id: u64, name: str) {}
+pub fn Session.body_selected(s: Session, id: u64) -> bool { ses_body_selected(s, id) }
+pub fn Session.click_body(mut s: Session, id: u64, add: bool) {
+    ses_click_body(mut s, id, add)
+    ses_sync(mut s)
+}
+pub fn Session.toggle_body_hidden(mut s: Session, id: u64) {
+    ses_body_prop(mut s, id, 0, "", 0)
+    ses_sync(mut s)
+}
+pub fn Session.rename_body(mut s: Session, id: u64, name: str) {
+    ses_body_prop(mut s, id, 1, name, 0)
+    ses_sync(mut s)
+}
+pub fn Session.set_body_color(mut s: Session, id: u64, color: u32) {
+    ses_body_prop(mut s, id, 2, "", color)
+    ses_sync(mut s)
+}
+pub fn Session.step_selected(s: Session, id: u64) -> bool { s.live.on && s.live.step == id && id != 0 }
+pub fn Session.click_step(mut s: Session, id: u64) {
+    ses_open_step(mut s, id)
+    ses_sync(mut s)
+}
+pub fn Session.toggle_step(mut s: Session, id: u64) {
+    ses_toggle_step(mut s, id)
+    ses_sync(mut s)
+}
+pub fn Session.delete_step(mut s: Session, id: u64) {
+    ses_delete_step(mut s, id)
+    ses_sync(mut s)
+}
+pub fn Session.rename_step(mut s: Session, id: u64, name: str) {
+    ses_rename_step(mut s, id, name)
+    ses_sync(mut s)
+}
 /// The history marker: only the first `n` steps are built.
-pub fn Session.set_marker(mut s: Session, n: u64) {}
-pub fn Session.set_param(mut s: Session, name: str, expr: str) -> bool { false }
-pub fn Session.remove_param(mut s: Session, name: str) {}
+pub fn Session.set_marker(mut s: Session, n: u64) {
+    ses_set_marker(mut s, n)
+    ses_sync(mut s)
+}
+pub fn Session.set_param(mut s: Session, name: str, expr: str) -> bool {
+    let ok = ses_put_param(mut s, name, expr)
+    ses_sync(mut s)
+    ok
+}
+pub fn Session.remove_param(mut s: Session, name: str) {
+    ses_drop_param(mut s, name)
+    ses_sync(mut s)
+}
 
 // --- print check ---
-pub fn Session.check_lines(s: Session) -> Vec<SesLine> { [] }
-pub fn Session.printers(s: Session) -> Vec<str> { [] }
-pub fn Session.materials(s: Session) -> Vec<str> { [] }
-pub fn Session.set_printer(mut s: Session, name: str) {}
-pub fn Session.set_material(mut s: Session, name: str) {}
+pub fn Session.check_lines(s: Session) -> Vec<SesLine> { s.checks.clone() }
+pub fn Session.printers(s: Session) -> Vec<str> { ses_printer_names() }
+pub fn Session.materials(s: Session) -> Vec<str> { ses_material_names() }
+pub fn Session.set_printer(mut s: Session, name: str) {
+    ses_set_printer(mut s, name)
+    ses_sync(mut s)
+}
+pub fn Session.set_material(mut s: Session, name: str) {
+    ses_set_material(mut s, name)
+    ses_sync(mut s)
+}
 
 // --- file work, called by the shell after it handled `request` ---
-pub fn Session.reset(mut s: Session) {}
-pub fn Session.open_doc(mut s: Session, move doc: Doc, path: str) {}
-pub fn Session.saved(mut s: Session, path: str) {}
-pub fn Session.import_mesh(mut s: Session, name: str, move solid: Solid) {}
+pub fn Session.reset(mut s: Session) {
+    ses_load(mut s, Doc.new(), "")
+    ses_sync(mut s)
+}
+pub fn Session.open_doc(mut s: Session, move doc: Doc, path: str) {
+    let d = move doc
+    ses_load(mut s, move d, path)
+    ses_sync(mut s)
+}
+pub fn Session.saved(mut s: Session, path: str) {
+    s.path = path.clone()
+    s.doc.dirty = false
+    ses_sync(mut s)
+}
+pub fn Session.import_mesh(mut s: Session, name: str, move solid: Solid) {
+    let m = move solid
+    ses_import(mut s, name, move m)
+    ses_sync(mut s)
+}
 /// The visible bodies for export, with names and colours.
-pub fn Session.export_parts(s: Session) -> Vec<TmfPart> { [] }
+pub fn Session.export_parts(s: Session) -> Vec<TmfPart> { ses_parts(s) }
 pub fn Session.say(mut s: Session, text: str) {
     s.toast = text.clone()
     s.toast_seq += 1

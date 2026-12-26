@@ -1,0 +1,213 @@
+/// Pointer, wheel and keyboard characters.
+namespace bw
+
+pub struct SesPointer {
+    pub inside: bool
+    pub x: f64
+    pub y: f64
+    pub down: bool
+    pub moved: bool
+    pub sx: f64
+    pub sy: f64
+    pub shift: bool
+    pub clicks: u64
+    /// 1 click or drag undecided, 2 orbit, 3 pan, 4 arrow, 5 sketch drawing, 6 sketch shape move.
+    pub mode: u8
+    pub arrow: SesArrow
+    pub flip: bool
+}
+
+pub fn ses_pointer_none() -> SesPointer {
+    SesPointer {
+        inside: false, x: 0.0, y: 0.0, down: false, moved: false, sx: 0.0, sy: 0.0, shift: false, clicks: 0, mode: 0,
+        arrow: SesArrow { o: zero3(), dir: zero3(), value: 0.0 }, flip: false,
+    }
+}
+
+pub fn ses_down(mut s: Session, x: f64, y: f64, mods: SesMods, clicks: u64) {
+    s.ptr = SesPointer { inside: true, x, y, down: true, moved: false, sx: x, sy: y, shift: mods.shift, clicks, mode: 1, ..ses_pointer_none() }
+    if s.sketching {
+        ses_sketch_down(mut s, x, y)
+    } else if s.live.on && !mods.shift && ses_arrow_hit(s, x, y) {
+        if ses_arrow(s) is .Some(a) {
+            s.ptr.mode = 4
+            s.ptr.arrow = a
+            if ses_step_index(s) is .Some(i) { s.ptr.flip = s.doc.d.features[i].flag_on(1) }
+        }
+    }
+}
+
+/// What the pointer is over, among the things the current tool can click.
+priv fn ses_hover_at(mut s: Session, x: f64, y: f64) {
+    let next = ses_sel_none()
+    if s.live.on {
+        let kind = ses_kind_of_tool(s.live.tool)
+        if ses_step_index(s) is .Some(i) { kind = s.doc.d.features[i].kind }
+        if kind == FK_FILLET || kind == FK_CHAMFER {
+            if ses_pick_edge(s.live.base, s.live.base_meshes, s.cam, s.vw, s.vh, x, y, 8.0) is .Some(e) {
+                let f = s.live.base_meshes[e.bi].curves[e.curve].f
+                let g = s.live.base_meshes[e.bi].curves[e.curve].g
+                next = ses_sel_edge(s.live.base[e.bi], f, g, e.p)
+            }
+        } else if kind != FK_MOVE && kind != FK_EXTRUDE && kind != FK_REVOLVE {
+            if ses_pick_face(s.live.base, s.cam, s.vw, s.vh, x, y) is .Some(h) { next = ses_sel_face(s.live.base[h.bi], h.face, h.p) }
+        }
+    } else if s.tool == CMD_SKETCH {
+        if ses_pick_face(s.doc.bodies, s.cam, s.vw, s.vh, x, y) is .Some(h) { next = ses_sel_face(s.doc.bodies[h.bi], h.face, h.p) }
+    } else {
+        next = ses_pick_any(s.doc.bodies, s.meshes, s.cam, s.vw, s.vh, x, y)
+    }
+    let same = if s.live.on { ses_same(s.live.base, s.live.base_meshes, s.hover, next) } else { ses_same(s.doc.bodies, s.meshes, s.hover, next) }
+    if !same {
+        s.hover = next
+        s.view_dirty = true
+    }
+}
+
+/// True when something besides the picture changed.
+pub fn ses_move_to(mut s: Session, x: f64, y: f64) -> bool {
+    let dx = x - s.ptr.x
+    let dy = y - s.ptr.y
+    s.ptr.x = x
+    s.ptr.y = y
+    let was_inside = s.ptr.inside
+    s.ptr.inside = true
+    if s.ptr.down {
+        if !s.ptr.moved {
+            if v2(x - s.ptr.sx, y - s.ptr.sy).len() <= 4.0 { return false }
+            s.ptr.moved = true
+            dx = x - s.ptr.sx
+            dy = y - s.ptr.sy
+            if s.ptr.mode == 1 { s.ptr.mode = if s.ptr.shift { 3u8 } else { 2u8 } }
+        }
+        if s.ptr.mode == 2 {
+            s.cam.orbit(dx, dy)
+            s.view_dirty = true
+        } else if s.ptr.mode == 3 {
+            s.cam.pan(dx, dy, s.vw, s.vh)
+            s.view_dirty = true
+        } else if s.ptr.mode == 4 {
+            ses_arrow_drag(mut s, s.ptr.arrow, s.ptr.flip, v2(x - s.ptr.sx, y - s.ptr.sy))
+            return true
+        } else if s.ptr.mode == 5 || s.ptr.mode == 6 {
+            ses_sketch_drag(mut s, x, y)
+            return true
+        }
+        return false
+    }
+    if was_inside && dx == 0.0 && dy == 0.0 { return false }
+    if s.sketching {
+        ses_sketch_hover(mut s, x, y)
+        return false
+    }
+    if s.live.on && s.live.follow && s.live.grab != 0 {
+        ses_grab_to(mut s, x, y)
+        return true
+    }
+    ses_hover_at(mut s, x, y)
+    false
+}
+
+priv fn ses_select_click(mut s: Session, x: f64, y: f64) {
+    let hit = ses_pick_any(s.doc.bodies, s.meshes, s.cam, s.vw, s.vh, x, y)
+    s.view_dirty = true
+    if hit.kind == SES_NOTHING {
+        if !s.ptr.shift { s.sel.clear() }
+        return
+    }
+    if s.ptr.clicks >= 2 {
+        // The first click of the pair took a face or edge of this body; the body replaces it.
+        let keep: Vec<SesSel> = []
+        if s.ptr.shift { for i in 0..s.sel.len() { if s.sel[i].body != hit.body { keep.push(s.sel[i]) } } }
+        keep.push(ses_sel_body(hit.body))
+        s.sel = move keep
+        return
+    }
+    if !s.ptr.shift {
+        s.sel.clear()
+        s.sel.push(hit)
+        return
+    }
+    for i in 0..s.sel.len() {
+        if ses_same(s.doc.bodies, s.meshes, s.sel[i], hit) {
+            let _ = s.sel.remove(i) ?? hit
+            return
+        }
+    }
+    s.sel.push(hit)
+}
+
+pub fn ses_up(mut s: Session, x: f64, y: f64) {
+    if !s.ptr.down { return }
+    if x != s.ptr.x || y != s.ptr.y { let _ = ses_move_to(mut s, x, y) }
+    s.ptr.down = false
+    s.ptr.x = x
+    s.ptr.y = y
+    let clicked = !s.ptr.moved
+    let mode = s.ptr.mode
+    if s.sketching {
+        if mode != 2 && mode != 3 { ses_sketch_up(mut s, x, y) }
+    } else if mode == 4 {
+        if s.live.pending {
+            s.live.pending = false
+            s.doc.regen()
+            s.view_dirty = true
+        }
+    } else if clicked {
+        if s.live.on {
+            if s.live.follow && s.live.grab != 0 {
+                ses_grab_to(mut s, x, y)
+                ses_accept(mut s)
+            } else {
+                ses_live_click(mut s, x, y)
+            }
+        } else if s.tool == CMD_SKETCH {
+            ses_sketch_pick_plane(mut s, x, y)
+        } else {
+            ses_select_click(mut s, x, y)
+        }
+    } else if s.live.on && s.live.grab != 0 {
+        // The view turned under the pointer: measure the next movement from here.
+        ses_grab_restart(mut s)
+    }
+    s.ptr.mode = 0
+}
+
+pub fn ses_wheel(mut s: Session, x: f64, y: f64, dx: f64, dy: f64, precise: bool, mods: SesMods) {
+    if dx == 0.0 && dy == 0.0 { return }
+    if !precise {
+        if dy != 0.0 { s.cam.zoom(if dy > 0.0 { 0.85 } else { 1.0 / 0.85 }, x, y, s.vw, s.vh) }
+    } else if mods.cmd || mods.opt || mods.ctrl {
+        s.cam.zoom(std.f64.exp(clampf(0.0 - dy * 0.01, 0.0 - 1.0, 1.0)), x, y, s.vw, s.vh)
+    } else if mods.shift {
+        s.cam.pan(dx, dy, s.vw, s.vh)
+    } else {
+        s.cam.orbit(dx, dy)
+    }
+    s.view_dirty = true
+    if s.live.on && s.live.grab != 0 { ses_grab_restart(mut s) }
+}
+
+pub fn ses_type(mut s: Session, ch: u32) {
+    let digit = ch >= '0' && ch <= '9'
+    let part = digit || ch == '.' || ch == '-' || ch == ',' || ch == 9
+    if !part { return }
+    if ses_entering(s) {
+        if s.typed.len() >= 24 { return }
+        if ch == 9 || ch == ',' {
+            if s.typed == "" { return }
+            s.typed.push(",")
+        } else {
+            let c: u8 = if ch == '.' { '.' } else if ch == '-' { '-' } else { ch.to_u8() }
+            std.text.push_byte(mut s.typed, c)
+        }
+        ses_apply_typed(mut s)
+        return
+    }
+    if ch == '1' { ses_do(mut s, CMD_VIEW_FRONT) }
+    if ch == '3' { ses_do(mut s, CMD_VIEW_RIGHT) }
+    if ch == '7' { ses_do(mut s, CMD_VIEW_TOP) }
+    if ch == '0' { ses_do(mut s, CMD_VIEW_ISO) }
+    if ch == '5' { ses_do(mut s, CMD_ORTHO) }
+    if ch == '-' { ses_do(mut s, CMD_ZOOM_OUT) }
+}

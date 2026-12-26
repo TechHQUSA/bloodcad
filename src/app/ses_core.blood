@@ -1,0 +1,441 @@
+/// Selection, picking, the readout, hints, and `ses_sync`, which refreshes everything derived after a change.
+namespace bw
+
+pub const SES_NOTHING: u8 = 0u8
+pub const SES_BODY: u8 = 1u8
+pub const SES_FACE: u8 = 2u8
+pub const SES_EDGE: u8 = 3u8
+
+/// One selected (or hovered) thing, held by reference so it survives a replay.
+@derive(Copy)
+pub struct SesSel { pub kind: u8, pub body: u64, pub fr: FRef, pub er: ERef }
+
+pub fn ses_sel_none() -> SesSel {
+    SesSel {
+        kind: SES_NOTHING,
+        body: 0,
+        fr: FRef { body: 0, feat: 0, local: 0, p: zero3(), n: zero3() },
+        er: ERef { body: 0, fa: 0, la: 0, fb: 0, lb: 0, p: zero3() },
+    }
+}
+
+pub fn ses_sel_body(id: u64) -> SesSel { SesSel { kind: SES_BODY, body: id, ..ses_sel_none() } }
+
+pub fn ses_sel_face(b: Body, face: u64, p: V3) -> SesSel {
+    SesSel { kind: SES_FACE, body: b.id, fr: doc_face_ref(b, face, p), ..ses_sel_none() }
+}
+
+pub fn ses_sel_edge(b: Body, f: u64, g: u64, p: V3) -> SesSel {
+    SesSel { kind: SES_EDGE, body: b.id, er: doc_edge_ref(b, f, g, p), ..ses_sel_none() }
+}
+
+pub fn ses_find_body(bodies: [Body], id: u64) -> Option<u64> {
+    for i in 0..bodies.len() { if bodies[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// (body index, face index) of a face reference.
+pub fn ses_resolve_face(bodies: [Body], r: FRef) -> Option<(u64, u64)> {
+    if ses_find_body(bodies, r.body) is .Some(bi) {
+        if doc_find_face(bodies[bi].solid, r) is .Some(f) { return .Some((bi, f)) }
+    }
+    .None
+}
+
+pub fn ses_seg_dist3(p: V3, a: V3, b: V3) -> f64 {
+    let d = b.sub(a)
+    let l2 = d.len2()
+    let t: f64 = 0.0
+    if l2 > 0.000000000001 { t = clampf(p.sub(a).dot(d) / l2, 0.0, 1.0) }
+    p.dist(a.madd(d, t))
+}
+
+/// The edge chain between faces `f` and `g` that passes nearest to `p`.
+pub fn ses_curve_near(curves: [OpsCurve], f: u64, g: u64, p: V3) -> Option<u64> {
+    let best: Option<u64> = .None
+    let bd: f64 = 1000000000000.0
+    for i in 0..curves.len() {
+        if !((curves[i].f == f && curves[i].g == g) || (curves[i].f == g && curves[i].g == f)) { continue }
+        let n = curves[i].pts.len()
+        let segs = if curves[i].closed { n } else { n - 1 }
+        for k in 0..segs {
+            let d = ses_seg_dist3(p, curves[i].pts[k], curves[i].pts[(k + 1) % n])
+            if d < bd {
+                bd = d
+                best = .Some(i)
+            }
+        }
+    }
+    best
+}
+
+/// (body index, curve index) of an edge reference.
+pub fn ses_resolve_edge(bodies: [Body], meshes: [SesMesh], r: ERef) -> Option<(u64, u64)> {
+    if ses_find_body(bodies, r.body) is .Some(bi) {
+        if bi >= meshes.len() { return .None }
+        if doc_find_edge(bodies[bi].solid, r) is .Some(pair) {
+            if ses_curve_near(meshes[bi].curves, pair.0, pair.1, r.p) is .Some(ci) { return .Some((bi, ci)) }
+        }
+    }
+    .None
+}
+
+pub fn ses_face_center(s: Solid, face: u64) -> V3 {
+    let c = zero3()
+    let a: f64 = 0.0
+    for t in 0..s.ntri() {
+        if s.tface[t] != face { continue }
+        let w = s.tri_area(t)
+        c = c.madd(s.tri_center(t), w)
+        a += w
+    }
+    if a <= 0.0 { s.faces[face].o } else { c.scale(1.0 / a) }
+}
+
+/// A frame on a flat face: origin at the face centre, z along the outward normal.
+pub fn ses_face_frame(s: Solid, face: u64) -> Frame {
+    Frame.from_normal(ses_face_center(s, face), s.faces[face].n)
+}
+
+// ---------------- picking ----------------
+
+@derive(Copy)
+pub struct SesHit { pub bi: u64, pub face: u64, pub p: V3, pub t: f64 }
+
+/// The nearest shown surface under the point (x, y), in points.
+pub fn ses_pick_face(bodies: [Body], cam: Camera, w: f64, h: f64, x: f64, y: f64) -> Option<SesHit> {
+    let (ro, rd) = cam.ray(x, y, w, h)
+    let best: Option<SesHit> = .None
+    let bt: f64 = 1000000000000.0
+    for i in 0..bodies.len() {
+        if bodies[i].hidden { continue }
+        if pc_raycast(bodies[i].solid, ro, rd) is .Some((t, tri)) {
+            if t < bt {
+                bt = t
+                let p = ro.madd(rd, t)
+                let face = bodies[i].solid.tface[tri]
+                // On a flat face the plane hit is exact.
+                let f = bodies[i].solid.faces[face]
+                if f.kind == PLANE && absf(rd.dot(f.n)) > 0.000001 { p = ro.madd(rd, f.o.sub(ro).dot(f.n) / rd.dot(f.n)) }
+                best = .Some(SesHit { bi: i, face, p, t })
+            }
+        }
+    }
+    best
+}
+
+@derive(Copy)
+pub struct SesEdgeHit { pub bi: u64, pub curve: u64, pub p: V3, pub d: f64 }
+
+/// The visible edge chain nearest to the point within `tol` points.
+pub fn ses_pick_edge(bodies: [Body], meshes: [SesMesh], cam: Camera, w: f64, h: f64, x: f64, y: f64, tol: f64) -> Option<SesEdgeHit> {
+    let best: Option<SesEdgeHit> = .None
+    let bd = tol
+    let view = rs_view(cam, w, h)
+    for i in 0..bodies.len() {
+        if bodies[i].hidden || i >= meshes.len() { continue }
+        for c in 0..meshes[i].curves.len() {
+            let n = meshes[i].curves[c].pts.len()
+            if n < 2 { continue }
+            let segs = if meshes[i].curves[c].closed { n } else { n - 1 }
+            for k in 0..segs {
+                let a = meshes[i].curves[c].pts[k]
+                let b = meshes[i].curves[c].pts[(k + 1) % n]
+                let pa = cam.project(a, w, h)
+                let pb = cam.project(b, w, h)
+                if pa.z <= 0.1 || pb.z <= 0.1 { continue }
+                let dx = pb.x - pa.x
+                let dy = pb.y - pa.y
+                let l2 = dx * dx + dy * dy
+                let t: f64 = 0.0
+                if l2 > 0.000001 { t = clampf(((x - pa.x) * dx + (y - pa.y) * dy) / l2, 0.0, 1.0) }
+                let sx = pa.x + dx * t
+                let sy = pa.y + dy * t
+                let d = v2(x, y).dist(v2(sx, sy))
+                if d > bd { continue }
+                // World point under the screen point (perspective correct).
+                let wt = if view.persp { t * pa.z / (pb.z * (1.0 - t) + pa.z * t) } else { t }
+                let p = a.lerp(b, wt)
+                let (ro, _) = cam.ray(sx, sy, w, h)
+                if ses_pick_face(bodies, cam, w, h, sx, sy) is .Some(hit) {
+                    if hit.t < ro.dist(p) - 3.0 * view.pixel_mm(cam.dist) - 0.05 { continue }
+                }
+                bd = d
+                best = .Some(SesEdgeHit { bi: i, curve: c, p, d })
+            }
+        }
+    }
+    best
+}
+
+/// What a click at (x, y) means among these bodies: an edge within 6 points, else a face.
+pub fn ses_pick_any(bodies: [Body], meshes: [SesMesh], cam: Camera, w: f64, h: f64, x: f64, y: f64) -> SesSel {
+    if ses_pick_edge(bodies, meshes, cam, w, h, x, y, 6.0) is .Some(e) {
+        let f = meshes[e.bi].curves[e.curve].f
+        let g = meshes[e.bi].curves[e.curve].g
+        return ses_sel_edge(bodies[e.bi], f, g, e.p)
+    }
+    if ses_pick_face(bodies, cam, w, h, x, y) is .Some(hit) { return ses_sel_face(bodies[hit.bi], hit.face, hit.p) }
+    ses_sel_none()
+}
+
+/// True when two selections mean the same thing on screen.
+pub fn ses_same(bodies: [Body], meshes: [SesMesh], a: SesSel, b: SesSel) -> bool {
+    if a.kind != b.kind || a.body != b.body { return false }
+    if a.kind == SES_FACE {
+        if ses_resolve_face(bodies, a.fr) is .Some(x) {
+            if ses_resolve_face(bodies, b.fr) is .Some(y) { return x.1 == y.1 }
+        }
+        return false
+    }
+    if a.kind == SES_EDGE {
+        if ses_resolve_edge(bodies, meshes, a.er) is .Some(x) {
+            if ses_resolve_edge(bodies, meshes, b.er) is .Some(y) { return x.1 == y.1 }
+        }
+        return false
+    }
+    true
+}
+
+// ---------------- selection queries ----------------
+
+/// The body the selection points at (the first selected thing), 0 = none.
+pub fn ses_selected_body(s: Session) -> u64 {
+    if s.sel.len() == 0 { 0u64 } else { s.sel[0].body }
+}
+
+/// The first selected flat face as (body index, face index).
+pub fn ses_selected_flat(s: Session) -> Option<(u64, u64)> {
+    for i in 0..s.sel.len() {
+        if s.sel[i].kind != SES_FACE { continue }
+        if ses_resolve_face(s.doc.bodies, s.sel[i].fr) is .Some(r) {
+            if s.doc.bodies[r.0].solid.faces[r.1].kind == PLANE { return .Some(r) }
+        }
+    }
+    .None
+}
+
+pub fn ses_body_selected(s: Session, id: u64) -> bool {
+    for i in 0..s.sel.len() { if s.sel[i].kind == SES_BODY && s.sel[i].body == id { return true } }
+    false
+}
+
+pub fn ses_click_body(mut s: Session, id: u64, add: bool) {
+    if ses_find_body(s.doc.bodies, id) is .None { return }
+    // While a tool waits for a second body (Combine), a click in the list picks it.
+    if s.live.on && s.live.tool == CMD_COMBINE && s.live.step == 0 {
+        ses_combine_with(mut s, id)
+        return
+    }
+    if !add {
+        s.sel.clear()
+        s.sel.push(ses_sel_body(id))
+    } else {
+        let had = false
+        for i in 0..s.sel.len() {
+            if s.sel[i].kind == SES_BODY && s.sel[i].body == id {
+                let _ = s.sel.remove(i) ?? ses_sel_none()
+                had = true
+                break
+            }
+        }
+        if !had { s.sel.push(ses_sel_body(id)) }
+    }
+    s.view_dirty = true
+}
+
+/// Shows/hides (0), renames (1) or colours (2) a body.
+pub fn ses_body_prop(mut s: Session, id: u64, what: u64, name: str, color: u32) {
+    if ses_find_body(s.doc.bodies, id) is .None { return }
+    ses_accept(mut s)
+    if ses_find_body(s.doc.bodies, id) is .Some(bi) {
+        s.doc.checkpoint()
+        if what == 0 {
+            s.doc.set_body_hidden(id, !s.doc.bodies[bi].hidden)
+        } else if what == 1 {
+            s.doc.set_body_name(id, name)
+        } else {
+            s.doc.set_body_color(id, color)
+        }
+        s.check_key = ""
+        s.view_dirty = true
+    }
+}
+
+// ---------------- readout ----------------
+
+priv fn ses_size_of(b: Aabb) -> str {
+    let d = b.size()
+    "${ses_num(d.x)} x ${ses_num(d.y)} x ${ses_num(d.z)} mm"
+}
+
+/// What one selected thing is, in plain words.
+priv fn ses_describe(s: Session, sel: SesSel) -> str {
+    if sel.kind == SES_BODY {
+        if ses_find_body(s.doc.bodies, sel.body) is .Some(bi) {
+            let cm3 = s.doc.bodies[bi].solid.volume() / 1000.0
+            let g = cm3 * ses_material_of(s.doc.d.material).density
+            let grams = if g >= 10.0 { ses_num((g + 0.5).floor()) } else { ses_num(g) }
+            return "Body ${s.doc.bodies[bi].name}: ${ses_size_of(s.doc.bodies[bi].solid.bbox())}, ${ses_num((cm3 * 10.0 + 0.5).floor() / 10.0)} cm3, about $grams g ${s.doc.d.material}"
+        }
+    } else if sel.kind == SES_FACE {
+        if ses_resolve_face(s.doc.bodies, sel.fr) is .Some(r) {
+            let f = s.doc.bodies[r.0].solid.faces[r.1]
+            let area = s.doc.bodies[r.0].solid.face_area(r.1)
+            if f.kind == PLANE {
+                let fr = ses_face_frame(s.doc.bodies[r.0].solid, r.1)
+                let lo = v2(1000000000.0, 1000000000.0)
+                let hi = v2(0.0 - 1000000000.0, 0.0 - 1000000000.0)
+                for t in 0..s.doc.bodies[r.0].solid.ntri() {
+                    if s.doc.bodies[r.0].solid.tface[t] != r.1 { continue }
+                    for k in 0..3u64 {
+                        let q = fr.local2(s.doc.bodies[r.0].solid.pos[s.doc.bodies[r.0].solid.tri[t * 3 + k]])
+                        lo = v2(minf(lo.x, q.x), minf(lo.y, q.y))
+                        hi = v2(maxf(hi.x, q.x), maxf(hi.y, q.y))
+                    }
+                }
+                return "Flat face, ${ses_num(hi.x - lo.x)} x ${ses_num(hi.y - lo.y)} mm, ${ses_num(area)} mm2"
+            }
+            if f.kind == CYL { return "Round face, diameter ${ses_num(f.r * 2.0)} mm" }
+            return "Curved face, ${ses_num(area)} mm2"
+        }
+    } else if sel.kind == SES_EDGE {
+        if ses_resolve_edge(s.doc.bodies, s.meshes, sel.er) is .Some(r) {
+            if s.meshes[r.0].curves[r.1].kind == OPS_CIRCLE && s.meshes[r.0].curves[r.1].closed {
+                return "Circle edge, diameter ${ses_num(s.meshes[r.0].curves[r.1].r * 2.0)} mm"
+            }
+            return "Edge, ${ses_num(ses_curve_length(s.meshes[r.0].curves[r.1]))} mm"
+        }
+    }
+    ""
+}
+
+pub fn ses_curve_length(c: OpsCurve) -> f64 {
+    let n = c.pts.len()
+    if n < 2 { return 0.0 }
+    let segs = if c.closed { n } else { n - 1 }
+    let l: f64 = 0.0
+    for k in 0..segs { l += c.pts[k].dist(c.pts[(k + 1) % n]) }
+    l
+}
+
+priv fn ses_readout_pair(s: Session) -> str {
+    let a = s.sel[0]
+    let b = s.sel[1]
+    if a.kind == SES_FACE && b.kind == SES_FACE {
+        if ses_resolve_face(s.doc.bodies, a.fr) is .Some(x) {
+            if ses_resolve_face(s.doc.bodies, b.fr) is .Some(y) {
+                let f = s.doc.bodies[x.0].solid.faces[x.1]
+                let g = s.doc.bodies[y.0].solid.faces[y.1]
+                if f.kind == PLANE && g.kind == PLANE {
+                    let c = clampf(f.n.dot(g.n), 0.0 - 1.0, 1.0)
+                    if absf(c) > 0.99999 { return "Distance ${ses_num(absf(g.o.sub(f.o).dot(f.n)))} mm" }
+                    return "Angle ${ses_num(to_deg(std.f64.acos(c)))} deg"
+                }
+            }
+        }
+    }
+    if a.kind == SES_EDGE && b.kind == SES_EDGE {
+        if ses_resolve_edge(s.doc.bodies, s.meshes, a.er) is .Some(x) {
+            if ses_resolve_edge(s.doc.bodies, s.meshes, b.er) is .Some(y) {
+                let p = s.meshes[x.0].curves[x.1].pts[0]
+                let q = s.meshes[x.0].curves[x.1].pts[1]
+                let m = s.meshes[y.0].curves[y.1].pts[0]
+                let n = s.meshes[y.0].curves[y.1].pts[1]
+                let u = q.sub(p).norm()
+                let w = n.sub(m).norm()
+                // Parallel edges: the distance between their lines. Else between their midpoints.
+                if absf(u.dot(w)) > 0.99999 {
+                    let d = m.sub(p)
+                    return "Distance ${ses_num(d.madd(u, 0.0 - d.dot(u)).len())} mm"
+                }
+                return "Distance ${ses_num(p.lerp(q, 0.5).dist(m.lerp(n, 0.5)))} mm"
+            }
+        }
+    }
+    "2 things selected"
+}
+
+pub fn ses_readout(s: Session) -> str {
+    if s.sel.len() == 1 { return ses_describe(s, s.sel[0]) }
+    if s.sel.len() == 2 { return ses_readout_pair(s) }
+    if s.sel.len() > 2 { return "${s.sel.len()} things selected" }
+    let box = s.doc.bbox()
+    if box.is_empty() { return "Empty bed" }
+    "Everything: ${ses_size_of(box)}"
+}
+
+// ---------------- hints ----------------
+
+pub fn ses_hint_idle() -> str { "Add a shape on the left, or click a face, edge or body to select it" }
+
+pub fn ses_hint(s: Session) -> str {
+    if s.sketching { return ses_sketch_hint(s) }
+    if s.live.on { return ses_live_hint(s) }
+    if s.tool == CMD_SKETCH { return "Click a flat face or the bed to draw on it" }
+    if s.sel.len() == 0 {
+        if s.doc.d.features.len() == 0 { return "Start with Box or Sketch on the left" }
+        return ses_hint_idle()
+    }
+    "G moves, R turns, S scales. Double-click selects the whole body. Delete removes it."
+}
+
+// ---------------- sync ----------------
+
+/// Rebuilds the draw data after a replay.
+pub fn ses_meshes(mut s: Session) {
+    if s.mesh_rev == s.doc.rev && s.meshes.len() == s.doc.bodies.len() { return }
+    s.meshes = ses_build_meshes(s.doc.bodies)
+    s.mesh_rev = s.doc.rev
+    s.view_dirty = true
+}
+
+priv fn ses_sel_alive(s: Session, sel: SesSel) -> bool {
+    if ses_find_body(s.doc.bodies, sel.body) is .Some(bi) {
+        if s.doc.bodies[bi].hidden { return false }
+    } else {
+        return false
+    }
+    if sel.kind == SES_FACE { return ses_resolve_face(s.doc.bodies, sel.fr) is .Some(_) }
+    if sel.kind == SES_EDGE { return ses_resolve_edge(s.doc.bodies, s.meshes, sel.er) is .Some(_) }
+    sel.kind == SES_BODY
+}
+
+priv fn ses_prune(mut s: Session) {
+    let keep: Vec<SesSel> = []
+    for i in 0..s.sel.len() { if ses_sel_alive(s, s.sel[i]) { keep.push(s.sel[i]) } }
+    if keep.len() != s.sel.len() {
+        s.sel = move keep
+        s.view_dirty = true
+    }
+    if s.hover.kind != SES_NOTHING && !ses_sel_alive(s, s.hover) { s.hover = ses_sel_none() }
+}
+
+priv fn ses_signature(p: SesPanel, groups: [SesGroup]) -> str {
+    let t = "${p.title}|${p.hint}|${p.error}"
+    for i in 0..p.fields.len() { t.push("|${p.fields[i].label}=${p.fields[i].value}${p.fields[i].suffix}!${p.fields[i].error}") }
+    for i in 0..p.flags.len() { t.push("|${p.flags[i].label}:${p.flags[i].on}") }
+    for i in 0..p.choices.len() { t.push("|${p.choices[i].label}#${p.choices[i].current}/${p.choices[i].options.len()}") }
+    for i in 0..p.buttons.len() { t.push("|${p.buttons[i].label}") }
+    for i in 0..groups.len() {
+        t.push("|${groups[i].title}")
+        for k in 0..groups[i].tools.len() {
+            t.push(if groups[i].tools[k].active { "A" } else if groups[i].tools[k].enabled { "e" } else { "-" })
+        }
+    }
+    t
+}
+
+/// Call after anything changed: meshes, selection, readout, hint, print check, panel revision.
+pub fn ses_sync(mut s: Session) {
+    ses_meshes(mut s)
+    ses_prune(mut s)
+    s.readout = ses_readout(s)
+    s.hint = ses_hint(s)
+    ses_check_refresh(mut s)
+    let sig = ses_signature(ses_panel(s), ses_toolbar(s))
+    if sig != s.panel_sig {
+        s.panel_sig = move sig
+        s.panel_rev += 1
+    }
+}

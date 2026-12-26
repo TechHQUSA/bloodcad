@@ -1,0 +1,320 @@
+/// The property panel as a plain view-model, and the changes the user makes in it.
+namespace bw
+
+const SES_PICK_OP: u8 = 1u8
+const SES_PICK_HOLE: u8 = 2u8
+const SES_PICK_THREAD: u8 = 3u8
+const SES_PICK_COMBINE: u8 = 4u8
+const SES_PICK_PLANE: u8 = 5u8
+const SES_PICK_PRINTER: u8 = 6u8
+const SES_PICK_MATERIAL: u8 = 7u8
+
+/// A choice row and what it changes.
+struct SesPickRow { tag: u8, row: SesChoice }
+
+priv fn ses_row(tag: u8, label: str, move options: Vec<str>, current: u64) -> SesPickRow {
+    SesPickRow { tag, row: SesChoice { label: label.clone(), options: move options, current } }
+}
+
+pub fn ses_printer_names() -> Vec<str> {
+    let all = pc_printers()
+    let out: Vec<str> = []
+    for i in 0..all.len() { out.push(all[i].name.clone()) }
+    out
+}
+
+pub fn ses_material_names() -> Vec<str> {
+    let all = pc_materials()
+    let out: Vec<str> = []
+    for i in 0..all.len() { out.push(all[i].name.clone()) }
+    out
+}
+
+priv fn ses_index_of_name(names: [str], name: str) -> u64 {
+    for i in 0..names.len() { if names[i] == name { return i } }
+    0
+}
+
+/// Which plane a mirror or split step uses: 0 left-right, 1 front-back, 2 top-bottom, 3 selected face.
+priv fn ses_plane_of(f: Feature) -> u64 {
+    if f.faces.len() > 0 { return 3 }
+    let n = f.frame.z
+    if absf(n.x) > 0.9 { 0u64 } else if absf(n.y) > 0.9 { 1u64 } else { 2u64 }
+}
+
+/// The choice rows now, shared by `panel()` and `choose()`.
+priv fn ses_rows(s: Session) -> Vec<SesPickRow> {
+    let out: Vec<SesPickRow> = []
+    if s.sketching { return out }
+    if !s.live.on {
+        if s.check_on {
+            let pn = ses_printer_names()
+            let mn = ses_material_names()
+            let pi = ses_index_of_name(pn, s.doc.d.printer)
+            let mi = ses_index_of_name(mn, s.doc.d.material)
+            out.push(ses_row(SES_PICK_PRINTER, "Printer", move pn, pi))
+            out.push(ses_row(SES_PICK_MATERIAL, "Material", move mn, mi))
+        }
+        return out
+    }
+    if ses_step_index(s) is .Some(i) {
+        let f = s.doc.d.features[i]
+        let kind = f.kind
+        if feat_makes_shape(kind) && s.live.base.len() > 0 {
+            out.push(ses_row(SES_PICK_OP, "Result", ["New body", "Add", "Cut", "Intersect"], f.op))
+        }
+        if kind == FK_HOLE {
+            let names = ses_hole_names()
+            let cur = ses_index_of_name(names, f.text)
+            out.push(ses_row(SES_PICK_HOLE, "Size", move names, cur))
+        }
+        if kind == FK_BOLT || kind == FK_NUT || kind == FK_THREAD_HOLE {
+            let t = fs_table()
+            let names: Vec<str> = []
+            for k in 0..t.len() { names.push(t[k].name.clone()) }
+            let cur = ses_index_of_name(names, f.text)
+            out.push(ses_row(SES_PICK_THREAD, "Thread size", move names, cur))
+        }
+        if kind == FK_COMBINE {
+            let cur = if f.op == FOP_CUT { 1u64 } else if f.op == FOP_COMMON { 2u64 } else { 0u64 }
+            out.push(ses_row(SES_PICK_COMBINE, "Mode", ["Join", "Cut", "Keep overlap"], cur))
+        }
+        if kind == FK_MIRROR || kind == FK_SPLIT {
+            let names: Vec<str> = []
+            names.push("Left-right")
+            names.push("Front-back")
+            names.push("Top-bottom")
+            if f.faces.len() > 0 { names.push("Selected face") }
+            let cur = ses_plane_of(f)
+            out.push(ses_row(SES_PICK_PLANE, "Plane", move names, cur))
+        }
+    }
+    out
+}
+
+priv fn ses_suffix(unit: u8) -> str { if unit == SLOT_MM { "mm" } else if unit == SLOT_DEG { "deg" } else { "" } }
+
+priv fn ses_fields(s: Session) -> Vec<SesField> {
+    let out: Vec<SesField> = []
+    if s.sketching { return ses_sketch_fields(s) }
+    if ses_step_index(s) is .Some(i) {
+        let defs = feat_slots(s.doc.d.features[i].kind)
+        for k in 0..defs.len() {
+            let value = if k < s.doc.d.features[i].x.len() { s.doc.d.features[i].x[k].clone() } else { defs[k].def.clone() }
+            let error = ""
+            if k < s.live.bad.len() && s.live.errs[k] != "" {
+                value = s.live.bad[k].clone()
+                error = s.live.errs[k].clone()
+            }
+            out.push(SesField { label: defs[k].label.clone(), value, suffix: ses_suffix(defs[k].unit), error })
+        }
+    }
+    out
+}
+
+priv fn ses_button(cmd: u64, label: str, primary: bool) -> SesButton { SesButton { cmd, label: label.clone(), primary } }
+
+pub fn ses_panel(s: Session) -> SesPanel {
+    let p = SesPanel { title: "", hint: "", error: "", fields: ses_fields(s), flags: [], choices: [], buttons: [] }
+    let rows = ses_rows(s)
+    for i in 0..rows.len() { p.choices.push(rows[i].row.clone()) }
+    if s.sketching {
+        p.title = ses_sketch_title(s)
+        p.hint = ses_sketch_hint(s)
+        p.buttons.push(ses_button(CMD_SK_FINISH, "Finish sketch", true))
+        p.buttons.push(ses_button(CMD_CANCEL, "Cancel", false))
+    } else if s.live.on {
+        p.hint = ses_live_hint(s)
+        p.title = feat_title(ses_kind_of_tool(s.live.tool))
+        if ses_step_index(s) is .Some(i) {
+            let kind = s.doc.d.features[i].kind
+            p.title = if s.live.is_new { feat_title(kind) } else { s.doc.d.features[i].name.clone() }
+            if i < s.doc.errors.len() { p.error = s.doc.errors[i].clone() }
+            let defs = feat_flags(kind)
+            for k in 0..defs.len() {
+                p.flags.push(SesFlag { label: defs[k].label.clone(), on: s.doc.d.features[i].flag_on(k) })
+            }
+            p.buttons.push(ses_button(CMD_ACCEPT, "OK", true))
+            p.buttons.push(ses_button(CMD_CANCEL, "Cancel", false))
+            if kind == FK_EXTRUDE {
+                p.buttons.push(ses_button(CMD_REVOLVE, "Revolve instead", false))
+                p.buttons.push(ses_button(CMD_EDIT_SKETCH, "Edit sketch", false))
+            }
+            if kind == FK_REVOLVE {
+                p.buttons.push(ses_button(CMD_EXTRUDE, "Extrude instead", false))
+                p.buttons.push(ses_button(CMD_EDIT_SKETCH, "Edit sketch", false))
+            }
+            if kind == FK_MOVE {
+                p.buttons.push(ses_button(CMD_AXIS_X, "Lock X", false))
+                p.buttons.push(ses_button(CMD_AXIS_Y, "Lock Y", false))
+                p.buttons.push(ses_button(CMD_AXIS_Z, "Lock Z", false))
+            }
+        } else {
+            p.buttons.push(ses_button(CMD_CANCEL, "Cancel", false))
+        }
+    } else if s.check_on {
+        p.title = "Print check"
+        p.hint = "Red areas need support when printed this way up"
+        p.buttons.push(ses_button(CMD_CHECK, "Close", false))
+    }
+    p
+}
+
+pub fn ses_live_hint(s: Session) -> str {
+    let kind = ses_kind_of_tool(s.live.tool)
+    if ses_step_index(s) is .Some(i) { kind = s.doc.d.features[i].kind }
+    let waiting = s.live.step == 0
+    if kind == FK_MOVE {
+        let what = if s.live.grab == 2 { "turn" } else if s.live.grab == 3 { "resize" } else { "move" }
+        if s.live.follow { return "Move the mouse to $what, click to keep. X, Y, Z lock an axis; type an exact value" }
+        return "Change the numbers, then press OK"
+    }
+    if kind == FK_HOLE || kind == FK_THREAD_HOLE {
+        return if waiting { "Click a flat face where the hole should go" } else { "Click to move the hole. Pick a screw size in the panel" }
+    }
+    if kind == FK_FILLET || kind == FK_CHAMFER {
+        return if waiting { "Click the edges to change" } else { "Click more edges to add or remove them" }
+    }
+    if kind == FK_SHELL { return "Click faces to open or close them, then set the wall" }
+    if kind == FK_PUSHPULL {
+        return if waiting { "Click a flat face to push or pull" } else { "Drag the arrow or type a distance" }
+    }
+    if kind == FK_EXTRUDE { return "Drag the arrow or type a distance, then press OK" }
+    if kind == FK_REVOLVE { return "The sketch turns around the green axis (tick the box for red)" }
+    if kind == FK_COMBINE {
+        if !waiting { return "Choose Join, Cut or Keep overlap" }
+        return if s.sel.len() == 0 { "Click the first body" } else { "Now click the second body" }
+    }
+    if waiting { return "Click the body to change" }
+    if kind == FK_OFFSET { return "A small negative amount (-0.2) gives parts room to fit after printing" }
+    if kind == FK_MIRROR { return "Choose the mirror plane" }
+    if kind == FK_SPLIT { return "Choose where to cut. Offset moves the cut" }
+    if kind == FK_PATTERN || kind == FK_CIRCULAR { return "Set how many copies and how far apart" }
+    if feat_makes_shape(kind) { return "Click a flat face or the bed to move it. Set the sizes, then press OK" }
+    "Set the values, then press OK"
+}
+
+/// Sets one size of the step being edited. A value that does not work stays in the field with its error.
+pub fn ses_set_slot(mut s: Session, k: u64, text: str) {
+    if ses_step_index(s) is .Some(i) {
+        let defs = feat_slots(s.doc.d.features[i].kind)
+        if k >= defs.len() { return }
+        while s.live.bad.len() < defs.len() {
+            s.live.bad.push("")
+            s.live.errs.push("")
+        }
+        if k < s.doc.d.features[i].x.len() && s.doc.d.features[i].x[k] == text {
+            s.live.bad[k] = ""
+            s.live.errs[k] = ""
+            return
+        }
+        let err = ""
+        let x = expr_eval(text, s.doc.env) catch {
+            ExprError { msg } => {
+                err = msg.clone()
+                0.0
+            }
+        }
+        if err == "" {
+            if defs[k].unit == SLOT_COUNT { x = (x + 0.5).floor() }
+            if x < defs[k].lo {
+                err = "Too small"
+            } else if x > defs[k].hi {
+                err = "Too large"
+            }
+        }
+        if err != "" {
+            s.live.bad[k] = text.clone()
+            s.live.errs[k] = move err
+            return
+        }
+        s.live.bad[k] = ""
+        s.live.errs[k] = ""
+        ses_touch(mut s)
+        while s.doc.d.features[i].x.len() < defs.len() {
+            let d = defs[s.doc.d.features[i].x.len()].def.clone()
+            s.doc.d.features[i].x.push(move d)
+        }
+        s.doc.d.features[i].x[k] = text.clone()
+        // A typed hole size is no longer a preset.
+        if s.doc.d.features[i].kind == FK_HOLE { s.doc.d.features[i].text = "" }
+        s.doc.regen()
+        s.view_dirty = true
+    }
+}
+
+pub fn ses_set_field(mut s: Session, i: u64, text: str) {
+    if s.sketching {
+        ses_sketch_set_field(mut s, i, text)
+    } else {
+        ses_set_slot(mut s, i, text)
+    }
+}
+
+pub fn ses_toggle_flag(mut s: Session, i: u64) {
+    if ses_step_index(s) is .Some(at) {
+        let defs = feat_flags(s.doc.d.features[at].kind)
+        if i >= defs.len() { return }
+        ses_touch(mut s)
+        while s.doc.d.features[at].flag.len() < defs.len() {
+            let d = defs[s.doc.d.features[at].flag.len()].def
+            s.doc.d.features[at].flag.push(d)
+        }
+        s.doc.d.features[at].flag[i] = !s.doc.d.features[at].flag[i]
+        s.doc.regen()
+        s.view_dirty = true
+    }
+}
+
+priv fn ses_choose_op(mut s: Session, i: u64, op: u64) {
+    ses_touch(mut s)
+    s.doc.d.features[i].op = op
+    if op != FOP_NEW && ses_find_body(s.live.base, s.doc.d.features[i].body) is .None && s.live.base.len() > 0 {
+        s.doc.d.features[i].body = s.live.base[0].id
+    }
+}
+
+pub fn ses_choose(mut s: Session, i: u64, option: u64) {
+    let rows = ses_rows(s)
+    if i >= rows.len() || option >= rows[i].row.options.len() { return }
+    let tag = rows[i].tag
+    let name = rows[i].row.options[option].clone()
+    if tag == SES_PICK_PRINTER {
+        ses_set_printer(mut s, name)
+        return
+    }
+    if tag == SES_PICK_MATERIAL {
+        ses_set_material(mut s, name)
+        return
+    }
+    if ses_step_index(s) is .Some(at) {
+        if tag == SES_PICK_OP {
+            ses_choose_op(mut s, at, option)
+        } else if tag == SES_PICK_HOLE {
+            ses_touch(mut s)
+            s.live.bad.clear()
+            s.live.errs.clear()
+            if option > 0 {
+                s.doc.d.features[at].x = ses_hole_preset(option)
+                s.doc.d.features[at].text = move name
+            } else {
+                s.doc.d.features[at].text = ""
+            }
+        } else if tag == SES_PICK_THREAD {
+            ses_touch(mut s)
+            s.doc.d.features[at].text = move name
+        } else if tag == SES_PICK_COMBINE {
+            ses_touch(mut s)
+            s.doc.d.features[at].op = if option == 1 { FOP_CUT } else if option == 2 { FOP_COMMON } else { FOP_ADD }
+        } else if tag == SES_PICK_PLANE {
+            if option < 3 {
+                ses_touch(mut s)
+                let c = ses_body_box(s.live.base, s.doc.d.features[at].body).center()
+                s.doc.d.features[at].frame = Frame.from_normal(c, V3.axis(option))
+                s.doc.d.features[at].faces.clear()
+            }
+        }
+        s.doc.regen()
+        s.view_dirty = true
+    }
+}
