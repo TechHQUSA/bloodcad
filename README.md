@@ -12,7 +12,7 @@ OpenCASCADE. The shapes are exact triangle meshes that stay closed (watertight),
 
 ## Build and run
 
-Needs Blood 0.0.23 (`~/.blood/bin/blood`). Works on macOS 15+ (Apple Silicon) and Linux (x86-64, arm64).
+Needs Blood 0.0.23 (`~/.blood/bin/blood`). Built and tested on macOS 15+ (Apple Silicon). Linux is not tested: the buttons take their icons from macOS system symbols.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -32,6 +32,7 @@ out/bendwright help            # the command line
 
 Every tool adds a **step**. Steps replay in order, so you can click an old step, change a size, and the model
 rebuilds. A size can be a number or a formula with named values, for example `wall * 2 + 0.4`.
+(A size typed in a sketch is worked out once and stored as a number.)
 
 ### Mouse
 
@@ -80,6 +81,11 @@ bendwright set part.bwproj wall=2.4 -o thicker.bwproj
 
 `bendwright help` lists every command.
 
+## Examples
+
+`examples/` holds four small projects made with the command line: a Gridfinity bin, a baseplate, an M6 bolt
+and an M6 nut. Open one with **Open** in the app, or look at it with `out/bendwright info examples/m6-bolt.bwproj`.
+
 ## Develop
 
 ```sh
@@ -119,6 +125,9 @@ Read `AGENTS.md` before you write Blood. The design is in
 - Round and chamfer work on straight edges, on circles, and on arcs where a flat face meets a rounded corner. Other edges are refused with a reason.
 - Shell refuses a wall that is thicker than the shape allows.
 - Sketches have shapes and snapping, not constraints.
+- Split keeps one side. Duplicate the body first to keep both.
+- A teardrop hole cannot have a counterbore or a countersink yet.
+- A fault inside the program closes it. Unsaved work goes to the recovery file about 10 seconds after each change.
 - macOS gives the app no right or middle mouse button, so navigation uses left drag, Shift and scroll.
 - Drag arrows exist for Extrude and Push/Pull. Other tools take numbers in the panel (Move, Turn and Scale also follow the mouse).
 - Closing the window does not ask to save. It writes `~/.bendwright/recover.bwproj`, and the next start opens it.

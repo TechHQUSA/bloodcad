@@ -1,13 +1,8 @@
 # Blood `ui` cookbook for Bendwright (Blood v0.0.23, macOS)
 
-Code: `src/spike/probe.blood` (namespace `bw.probe`), tests: `src/spike/probe_tests.blood`.
-
-```sh
-blood test src/spike --show-output        # 9 headless tests, prints what arrives
-blood build bw.probe.main -o out/probe
-./out/probe --shot out/base.png [palette|tip]   # offscreen PNG
-./out/probe                                     # interactive (closes after 10 min)
-```
+These notes come from a small probe window (`src/spike/probe.blood`, namespace `bw.probe`). The probe is
+no longer in the tree, because `src/app/shell.blood` now does all of this for real. To read it, run
+`git show eb37bab:src/spike/probe.blood`. Names like `probe_live` below are functions of that file.
 
 Labels: **[ran]** = observed here. **[source]** = read in the `ui` source, not run.
 

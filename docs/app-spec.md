@@ -85,7 +85,7 @@ If the last regen took more than 60 ms, drags update a cheap ghost (lines) and r
 | Delete | Selected body: `FK_DELETE` step. Selected step (from the list): removes the step. In a sketch: the selected shape. | |
 | Drop to bed | `FK_MOVE` with Move Z so the body's lowest point is at 0. | |
 | Lay flat for printing | `pc_auto_orient` gives a matrix; turn it into Turn X/Y/Z + Move of an `FK_MOVE` step (if that is not exact, add the step only when the result matches within 1e-6; else toast "Could not find a better way up"). | |
-| Import mesh | shell reads the file and calls `Session.import_mesh`; adds `FK_IMPORT` on the bed. | `FK_IMPORT` |
+| Import mesh | shell reads the file and calls `Session.import_mesh` (STL) or `Session.import_meshes` (3MF, the objects keep their places next to each other); adds `FK_IMPORT` steps on the bed, to the right of the bodies already there. The stored mesh is centred, so a click places the body by its middle. | `FK_IMPORT` |
 
 Until the kernel `ops` module is merged, the steps Round, Chamfer, Shell, Push/Pull, Hole, Grow/Shrink, Mirror,
 patterns, Split and Threaded hole fail with "This step is not available yet". The tools must still create them correctly.
@@ -106,7 +106,7 @@ origin with a 10 mm grid, darker outside the bed, X axis red, Y axis green, Z ax
 and hover/selection tints; feature edges (dark, 1 px; selected edges orange 3 px; hover edge light 2 px); the active sketch
 (plane grid, shapes in white, the shape being drawn in orange, closed areas with a faint fill, snap marker, size labels);
 tool handles (arrow for extrude / push-pull, axis lines for G/R/S, hole centre cross); view cube stand-in: a small XYZ triad
-bottom-left; print check overlay when on (faces needing support tinted red from `pc_overhang_map`, bed-fit warning outline).
+bottom-left; print check overlay when on (triangles needing support tinted red from `pc_overhang_map_at` with the same bed height as `pc_check`, kept in `Session.over`; bed-fit warning outline when the model is larger than the bed).
 Labels use `Canvas.label2`. `set_viewport(w, h, scale)` gives the size in points and the pixel scale; `render(full)`
 draws at 1 x points while `full` is false and at `scale` when true. Coordinates in all pointer calls are points.
 `RenderMesh` per body is rebuilt only when `doc.rev` changes.
@@ -115,7 +115,7 @@ draws at 1 x points while `full` is false and at `scale` when true. Coordinates 
 
 `CMD_CHECK` toggles it. `check_lines()` returns lines with a level (0 good, 1 note, 2 warning, 3 problem) from
 `pc_check` on the visible bodies with the chosen printer and material: size and fit on the bed, volume, mass, layers,
-support area, thinnest wall, plus each `PcIssue`. Printer and material are choices in the print-check panel and are saved in the document.
+support area, thinnest wall, plus each `PcIssue`. Printer and material are choices in the window's print-check section (`Session.set_printer`, `Session.set_material`) and are saved in the document.
 
 ## Shell duties
 
@@ -127,6 +127,6 @@ support area, thinnest wall, plus each `PcIssue`. Printer and material are choic
 - Command palette: all `ses_commands()` filtered by a case-insensitive substring; Enter runs the first match.
 - Toast when `toast_seq` changes (2.5 s).
 - `request != 0`: run the file dialog / IO in the main loop (not in `on`), then call the matching session function and clear it. New/Open with unsaved changes: ask Save / Discard / Cancel.
-- Recovery: every 30 s when the document is dirty, write `~/.bendwright/recover.bwproj`; delete it on save, new and clean quit; on start, if it exists, open it and toast "Recovered unsaved work".
+- Recovery: when the document is dirty and has changed, at most every 10 s, write `~/.bendwright/recover.bwproj`; delete it on save, new and clean quit; on start, if it exists, open it and toast "Recovered unsaved work".
 - Rendering: after each event, `if ses.render(false)` upload with `replace_image` and invalidate. When nothing happened for 200 ms and `scale > 1`, `render(true)` once.
 - `bendwright --shot out.png [--demo] [--run "cmd,cmd,..."] [--size 1280x800]`: offscreen window, optional demo document, run command ids, write the PNG. This is how the app is checked without a person.

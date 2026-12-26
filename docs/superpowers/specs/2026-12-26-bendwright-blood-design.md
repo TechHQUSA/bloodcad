@@ -43,7 +43,7 @@ built around 3D-printer needs.
 | Kernel | Watertight triangle meshes with a face table (surface kind + lineage tag) | SDF kernel; OCCT through FFI | Meshes are exact for planar parts, cheap on old CPUs, and are what printers consume. |
 | Booleans | BSP-tree CSG on convex polygons, then weld, T-junction repair and planar re-meshing | Triangle-triangle intersection with an AABB tree | BSP CSG is short and robust. The cleanup pass keeps meshes manifold and small. |
 | Viewport | Software rasterizer (z-buffer + ID buffer) uploaded as one image per frame | `ui.canvas` (128-triangle limit); `gpu` package (has no backend) | Works on any machine, gives picking for free, and is testable without a window. |
-| Process model | One process, recipe-based recovery file | Two processes with shared memory | The split existed to contain OCCT crashes. Blood traps are contained by replay plus poisoning. |
+| Process model | One process, recipe-based recovery file | Two processes with shared memory | The split existed to contain OCCT crashes. A Blood trap ends the process (v0.0.23 has no way to catch one), so the recovery file is the safety net. |
 | History | Linear feature list, replay with a cached prefix | Dependency graph with partial regeneration | Replay of a cached prefix is simple and fast enough for maker-size models. |
 
 ## Architecture (as built)
@@ -126,7 +126,7 @@ Tests: fixed cases with exact volumes, and random pairs and chains of boxes, cyl
 - Undo and redo store copies of the saved data (steps, values, body properties) and replay.
 - A step on a flat face follows that face when the model changes (`doc_frame`).
 - Project file `.bwproj`: zip with `manifest.json`, `doc.json`, `assets/<key>.stl` for imports.
-- Recovery (simplified after review): the shell writes a recovery copy of the project every 30 s
+- Recovery (simplified after review): the shell writes a recovery copy of the project at most every 10 s after a change
   while there are unsaved changes and offers it at the next start.
 
 ### Viewport and interaction

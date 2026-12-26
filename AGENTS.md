@@ -35,6 +35,8 @@ out/bendwright --shot out/app.png --demo     # a picture of the app without a pe
 2. **Unique names.** A package can declare a top-level name once, even if it is `priv`. Start
    every top-level name in your module with your module prefix (given in your brief), for
    example `stl_encode`, `priv fn stl_read_u32`. Methods on your own types (`Camera.orbit`) are fine.
+   Some families have their own prefix: `FK_*`, `FOP_*` and `feat_*` (steps, in `doc.blood`), `CMD_*`
+   (commands, in `session.blood`), `loop_*` and `pedge_*` (profiles, in `prim.blood`).
 3. **`pub` on everything other files use**, including struct fields.
 4. Units are millimetres. World is Z-up. Geometry uses `f64`.
 5. Tests go beside the code as `test "what it checks" { ... }` blocks.
