@@ -1,0 +1,236 @@
+/// Orbit camera. World is Z-up; screen pixels have the origin top-left, x right, y down.
+namespace bw
+
+const RS_PITCH_MAX: f64 = 1.55
+const RS_ORBIT_RATE: f64 = 0.008
+const RS_DIST_MIN: f64 = 0.5
+const RS_DIST_MAX: f64 = 1000000.0
+
+@derive(Copy)
+pub struct Camera {
+    pub target: V3
+    pub yaw: f64
+    pub pitch: f64
+    pub dist: f64
+    pub fov: f64
+    pub ortho: bool
+}
+
+pub fn Camera.default() -> Camera {
+    Camera { target: zero3(), yaw: 0.0 - 0.6, pitch: 0.5, dist: 300.0, fov: 35.0, ortho: false }
+}
+
+/// Unit, from eye to target.
+pub fn Camera.forward(c: Camera) -> V3 {
+    let cp = c.pitch.cos()
+    V3 { x: 0.0 - c.yaw.sin() * cp, y: c.yaw.cos() * cp, z: 0.0 - c.pitch.sin() }
+}
+/// Unit, screen +x. Depends on yaw only, so it stays defined when looking straight down.
+pub fn Camera.right(c: Camera) -> V3 { V3 { x: c.yaw.cos(), y: c.yaw.sin(), z: 0.0 } }
+/// Unit, screen up.
+pub fn Camera.up(c: Camera) -> V3 { c.right().cross(c.forward()) }
+pub fn Camera.eye(c: Camera) -> V3 { c.target.madd(c.forward(), 0.0 - c.dist) }
+
+/// A camera resolved against one viewport size. Every projection in the renderer goes through this.
+pub struct RsView {
+    pub eye: V3
+    pub r: V3
+    pub u: V3
+    pub f: V3
+    pub persp: bool
+    /// Perspective: focal length in pixels. Orthographic: pixels per mm.
+    pub scale: f64
+    pub cx: f64
+    pub cy: f64
+    pub near: f64
+}
+
+pub fn rs_view(c: Camera, w: f64, h: f64) -> RsView {
+    let half = clampf(c.fov, 1.0, 170.0) * PI / 360.0
+    let t = half.sin() / half.cos()
+    let denom = if c.ortho { c.dist * t } else { t }
+    let scale = maxf(h, 1.0) * 0.5 / maxf(denom, 0.000000001)
+    RsView {
+        eye: c.eye(), r: c.right(), u: c.up(), f: c.forward(), persp: !c.ortho, scale,
+        cx: w * 0.5, cy: h * 0.5, near: maxf(0.05, c.dist * 0.002),
+    }
+}
+
+/// World point to (right, up, depth) relative to the eye.
+pub fn RsView.local(v: RsView, p: V3) -> V3 {
+    let d = p.sub(v.eye)
+    V3 { x: d.dot(v.r), y: d.dot(v.u), z: d.dot(v.f) }
+}
+
+/// Millimetres covered by one pixel at view depth `z`.
+pub fn RsView.pixel_mm(v: RsView, z: f64) -> f64 { if v.persp { z / v.scale } else { 1.0 / v.scale } }
+
+/// World point to screen. x, y in pixels; z is view depth along forward (positive in front of the eye).
+pub fn Camera.project(c: Camera, p: V3, w: f64, h: f64) -> V3 {
+    let v = rs_view(c, w, h)
+    let l = v.local(p)
+    let k = if v.persp { v.scale / maxf(l.z, 0.000000001) } else { v.scale }
+    V3 { x: v.cx + l.x * k, y: v.cy - l.y * k, z: l.z }
+}
+
+/// Ray through pixel (x, y): (origin, unit direction).
+pub fn Camera.ray(c: Camera, x: f64, y: f64, w: f64, h: f64) -> (V3, V3) {
+    let v = rs_view(c, w, h)
+    let a = x - v.cx
+    let b = v.cy - y
+    if v.persp {
+        (v.eye, v.f.scale(v.scale).madd(v.r, a).madd(v.u, b).norm())
+    } else {
+        (v.eye.madd(v.r, a / v.scale).madd(v.u, b / v.scale), v.f)
+    }
+}
+
+/// The world point at pixel (x, y) with view depth `z` (inverse of project).
+pub fn Camera.unproject(c: Camera, x: f64, y: f64, z: f64, w: f64, h: f64) -> V3 {
+    let v = rs_view(c, w, h)
+    let k = v.pixel_mm(z)
+    v.eye.madd(v.f, z).madd(v.r, (x - v.cx) * k).madd(v.u, (v.cy - y) * k)
+}
+
+/// Drag right turns the view so the model follows the mouse.
+pub fn Camera.orbit(mut c: Camera, dx_px: f64, dy_px: f64) {
+    c.yaw = c.yaw - dx_px * RS_ORBIT_RATE
+    c.pitch = clampf(c.pitch + dy_px * RS_ORBIT_RATE, 0.0 - RS_PITCH_MAX, RS_PITCH_MAX)
+}
+
+/// The point under the cursor at target depth follows the mouse.
+pub fn Camera.pan(mut c: Camera, dx_px: f64, dy_px: f64, w: f64, h: f64) {
+    let k = rs_view(c, w, h).pixel_mm(c.dist)
+    c.target = c.target.madd(c.right(), 0.0 - dx_px * k).madd(c.up(), dy_px * k)
+}
+
+/// Multiplies dist by `factor` keeping the world point under pixel (x, y) at target depth fixed on screen.
+pub fn Camera.zoom(mut c: Camera, factor: f64, x: f64, y: f64, w: f64, h: f64) {
+    let v = rs_view(c, w, h)
+    let px = v.pixel_mm(c.dist)
+    let nd = clampf(c.dist * factor, RS_DIST_MIN, RS_DIST_MAX)
+    let k = 1.0 - nd / c.dist
+    c.target = c.target.madd(v.r, (x - v.cx) * px * k).madd(v.u, (v.cy - y) * px * k)
+    c.dist = nd
+}
+
+/// Centres the box and fits its bounding sphere in the vertical field of view with 15% margin.
+pub fn Camera.frame(mut c: Camera, b: Aabb) {
+    if b.is_empty() {
+        c.dist = Camera.default().dist
+        return
+    }
+    c.target = b.center()
+    let radius = b.diag() * 0.5
+    if radius <= 0.000001 {
+        c.dist = Camera.default().dist
+        return
+    }
+    let half = clampf(c.fov, 1.0, 170.0) * PI / 360.0
+    let s = if c.ortho { half.sin() / half.cos() } else { half.sin() }
+    c.dist = clampf(radius * 1.15 / s, RS_DIST_MIN, RS_DIST_MAX)
+}
+
+/// 0 front, 1 back, 2 left, 3 right, 4 top, 5 bottom, 6 isometric.
+pub fn Camera.set_view(mut c: Camera, view: u8) {
+    let d = Camera.default()
+    let half = PI * 0.5
+    // Top and bottom are exact; the next orbit drag clamps the pitch again.
+    let zero: f64 = 0.0
+    let (yaw, pitch) = if view == 0 {
+        (zero, zero)
+    } else if view == 1 {
+        (PI, zero)
+    } else if view == 2 {
+        (0.0 - half, zero)
+    } else if view == 3 {
+        (half, zero)
+    } else if view == 4 {
+        (zero, half)
+    } else if view == 5 {
+        (zero, 0.0 - half)
+    } else {
+        (d.yaw, d.pitch)
+    }
+    c.yaw = yaw
+    c.pitch = pitch
+}
+
+/// Intersects the ray with the plane through `o` with normal `n`. None when parallel or behind the origin.
+pub fn rs_ray_plane(ro: V3, rd: V3, o: V3, n: V3) -> Option<V3> {
+    let den = rd.dot(n)
+    if !(absf(den) > 0.000000000001) { return .None }
+    let t = o.sub(ro).dot(n) / den
+    if !(t >= 0.0) { return .None }
+    .Some(ro.madd(rd, t))
+}
+
+test "camera basis and named views" {
+    let c = Camera.default()
+    assert c.right().cross(c.up()).dot(c.forward()) < 0.0 - 0.999999
+    assert absf(c.eye().dist(c.target) - c.dist) < EPS
+    c.set_view(0)
+    assert c.eye().dist(v3(0.0, 0.0 - 300.0, 0.0)) < 0.001
+    c.set_view(2)
+    assert c.eye().dist(v3(0.0 - 300.0, 0.0, 0.0)) < 0.001
+    c.set_view(3)
+    assert c.eye().dist(v3(300.0, 0.0, 0.0)) < 0.001
+    c.set_view(4)
+    assert c.eye().dist(v3(0.0, 0.0, 300.0)) < 0.001
+    assert c.up().dist(v3(0.0, 1.0, 0.0)) < 0.001
+}
+
+test "project and unproject round trip" {
+    for mode in 0..2u64 {
+        let c = Camera.default()
+        c.ortho = mode == 1
+        c.target = v3(3.0, 4.0, 5.0)
+        let p = v3(20.0, 0.0 - 15.0, 33.0)
+        let s = c.project(p, 800.0, 600.0)
+        assert s.z > 0.0
+        assert c.unproject(s.x, s.y, s.z, 800.0, 600.0).dist(p) < EPS
+        let (ro, rd) = c.ray(s.x, s.y, 800.0, 600.0)
+        assert p.sub(ro).cross(rd).len() < EPS
+        assert absf(rd.len() - 1.0) < EPS
+    }
+}
+
+test "orbit, pan and zoom invariants" {
+    let w = 800.0
+    let h = 600.0
+    for mode in 0..2u64 {
+        let c = Camera.default()
+        c.ortho = mode == 1
+        let y0 = c.yaw
+        c.orbit(10.0, 100000.0)
+        assert c.yaw < y0 && absf(c.pitch - 1.55) < EPS
+        c.orbit(0.0, 0.0 - 100000.0)
+        assert absf(c.pitch + 1.55) < EPS
+        c = Camera { ortho: mode == 1, ..Camera.default() }
+        let p = c.unproject(600.0, 100.0, c.dist, w, h)
+        c.pan(30.0, 0.0 - 20.0, w, h)
+        let s = c.project(p, w, h)
+        assert absf(s.x - 630.0) < 0.01 && absf(s.y - 80.0) < 0.01
+        let q = c.unproject(123.0, 456.0, c.dist, w, h)
+        c.zoom(0.25, 123.0, 456.0, w, h)
+        let t = c.project(q, w, h)
+        assert absf(t.x - 123.0) < 0.5 && absf(t.y - 456.0) < 0.5
+        c.zoom(0.000000001, 10.0, 10.0, w, h)
+        assert absf(c.dist - 0.5) < EPS
+        c.zoom(1000000000000.0, 10.0, 10.0, w, h)
+        assert absf(c.dist - 1000000.0) < EPS
+    }
+}
+
+test "frame fits the box and ray meets planes" {
+    let c = Camera.default()
+    c.frame(Aabb.empty().add(v3(0.0, 0.0, 0.0)).add(v3(10.0, 20.0, 30.0)))
+    assert c.target.dist(v3(5.0, 10.0, 15.0)) < EPS
+    let s = c.project(v3(10.0, 20.0, 30.0), 400.0, 400.0)
+    assert s.x > 0.0 && s.x < 400.0 && s.y > 0.0 && s.y < 400.0
+    c.frame(Aabb.empty())
+    assert absf(c.dist - 300.0) < EPS
+    assert rs_ray_plane(zero3(), V3.axis(0), v3(2.0, 0.0, 0.0), V3.axis(0)) is .Some(_)
+    assert rs_ray_plane(zero3(), V3.axis(0), v3(0.0 - 2.0, 0.0, 0.0), V3.axis(0)) is .None
+    assert rs_ray_plane(zero3(), V3.axis(1), v3(2.0, 0.0, 0.0), V3.axis(0)) is .None
+}
