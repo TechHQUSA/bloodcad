@@ -1,0 +1,701 @@
+/// UI probe: the Bendwright window shell in miniature. See docs/ui-cookbook.md.
+namespace bw.probe
+
+pub enum ProbeMsg {
+    /// Raw pointer or key event that reached the viewport.
+    Vp { ev: ui.InputEvent }
+    /// An app hotkey fired.
+    Hot { name: str }
+    Tool { ix: u64 }
+    Select { ix: u64 }
+    Eye { ix: u64 }
+    Field { ix: u64, change: ui.FieldChange }
+    FieldCommit { ix: u64 }
+    FieldRevert { ix: u64 }
+    FieldBlur { ix: u64 }
+    /// Focus field `ix` from code with its text selected.
+    Edit { ix: u64 }
+    Name { value: str }
+    Palette { open: bool }
+    Query { change: ui.FieldChange }
+    Run { ix: u64 }
+    Toast { text: str }
+    ToastClear
+}
+
+pub struct ProbeApp {
+    pub img: ui.ImageId
+    /// Viewport size in points, copied from the last layout.
+    pub vw: f32 = 0.0
+    pub vh: f32 = 0.0
+    pub tool: u64 = 0
+    pub sel: u64 = 0
+    pub hidden: Vec<bool> = []
+    /// Live text of each expression field (app-owned, so it can select-all and revert).
+    pub fields: Vec<ui.TextField> = []
+    /// Last committed text of each field.
+    pub saved: Vec<str> = []
+    pub name: str = "part"
+    pub palette: bool = false
+    pub query: ui.TextField = ui.TextField {}
+    pub toast: str = ""
+    pub log: Vec<str> = []
+    pub events: Vec<ui.InputEvent> = []
+}
+
+pub fn probe_app(img: ui.ImageId) -> ProbeApp {
+    let app = ProbeApp { img }
+    for i in 0..6u64 { app.hidden.push(false) }
+    for i in 0..3u64 {
+        let text = if i == 0 { "40" } else if i == 1 { "wall * 2" } else { "12.5" }
+        let f = ui.TextField {}
+        f.set(text)
+        app.fields.push(move f)
+        app.saved.push(text.clone())
+    }
+    app
+}
+
+// ---- ids -------------------------------------------------------------------
+
+priv fn probe_root_id() -> ui.Id { ui.key("app").child("root") }
+pub fn probe_vp_id() -> ui.Id { probe_root_id().child("mid").child("vp") }
+pub fn probe_field_id(ix: u64) -> ui.Id { probe_root_id().child("mid").child("right").child("f").index(ix).child("expr") }
+pub fn probe_query_id() -> ui.Id { ui.key("app").child("pal").child("center").child("middle").child("panel").child("query") }
+/// The clickable part of `ui.kit.icon_button` "cmd" in the top bar.
+pub fn probe_cmd_id() -> ui.Id { probe_root_id().child("top").child("cmd").child("action") }
+
+pub fn probe_row_id(ix: u64) -> ui.Id { probe_root_id().child("mid").child("left").child("tl").child("row").index(ix) }
+
+// ---- drawing ---------------------------------------------------------------
+
+priv fn probe_keys(mut v: ui.View<ProbeMsg>) {
+    let plain = ui.Mods {}
+    for c in "grsefxyz0123456789".chars() {
+        let name = ""
+        name.push_u64(c.to_u64())
+        v.key(ui.KeyIn.Char { ch: c }, plain, ProbeMsg.Hot { name: "ch$name" })
+    }
+    // A shifted letter arrives uppercase with `shift` set.
+    v.key(ui.KeyIn.Char { ch: 'R' }, ui.Mods { shift: true }, ProbeMsg.Hot { name: "shift-r" })
+    v.key(ui.KeyIn.Space, plain, ProbeMsg.Palette { open: true })
+    v.key(ui.KeyIn.Escape, plain, ProbeMsg.Hot { name: "esc" })
+    v.key(ui.KeyIn.Enter, plain, ProbeMsg.Hot { name: "enter" })
+    v.key(ui.KeyIn.Backspace, plain, ProbeMsg.Hot { name: "backspace" })
+    v.key(ui.KeyIn.Delete, plain, ProbeMsg.Hot { name: "delete" })
+    v.key(ui.KeyIn.Tab, plain, ProbeMsg.Hot { name: "tab" })
+    let cmd = ui.Mods { cmd: true }
+    v.key(ui.KeyIn.Char { ch: 'z' }, cmd, ProbeMsg.Hot { name: "undo" })
+    v.key(ui.KeyIn.Char { ch: 'z' }, ui.Mods { cmd: true, shift: true }, ProbeMsg.Hot { name: "redo" })
+    v.key(ui.KeyIn.Char { ch: 's' }, cmd, ProbeMsg.Hot { name: "save" })
+    v.key(ui.KeyIn.Char { ch: 'o' }, cmd, ProbeMsg.Hot { name: "open" })
+    v.key(ui.KeyIn.Char { ch: 'n' }, cmd, ProbeMsg.Hot { name: "new" })
+    v.key(ui.KeyIn.Char { ch: 'e' }, cmd, ProbeMsg.Hot { name: "export" })
+}
+
+priv fn probe_tool_name(ix: u64) -> str {
+    match ix { 0 => "Select", 1 => "Sketch", 2 => "Extrude", 3 => "Fillet", _ => "Hole" }
+}
+
+priv fn probe_top(s: ProbeApp, mut v: ui.View<ProbeMsg>) {
+    let t = ui.Theme.dark()
+    let bar = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(8.0, 6.0) })
+    v.row("top", ui.Box { h: .Fixed { pt: 40.0 }, gap: 4.0, align: .Center, style: bar }) { mut v =>
+        let off = v.style(ui.Style { pad: ui.Insets.xy(10.0, 5.0), radius: 5.0, color: .Some(t.muted), bg: .Some(t.surface), hover_bg: .Some(t.border) })
+        let on = v.style(ui.Style { pad: ui.Insets.xy(10.0, 5.0), radius: 5.0, color: .Some(t.text), bg: .Some(t.accent) })
+        for i in 0..5u64 {
+            v.row_ix(i, ui.Box { w: .Hug }) { mut v =>
+                v.button_styled("tool", probe_tool_name(i), if s.tool == i { on } else { off }, ProbeMsg.Tool { ix: i })
+                v.describe(if s.tool == i { ui.SELECTED } else { 0u8 }, "")
+            }
+        }
+        v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        ui.kit.icon_button(mut v, "cmd", "Command palette", "magnifyingglass", ui.kit.ButtonSize.Sm, ui.kit.ButtonKind.Ghost, ui.tokens.Theme.Dark, ProbeMsg.Palette { open: true })
+    }
+}
+
+priv fn probe_timeline(s: ProbeApp, mut v: ui.View<ProbeMsg>) {
+    let t = ui.Theme.dark()
+    let panel = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(8.0) })
+    v.col("left", ui.Box { w: .Fixed { pt: 240.0 }, h: .Fill, gap: 6.0, style: panel }) { mut v =>
+        ui.kit.section_heading(mut v, "head", "Timeline", ui.tokens.Theme.Dark)
+        v.scroll("tl", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            let plain = v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0), radius: 5.0, hover_bg: .Some(t.border), color: .Some(t.text) })
+            let picked = v.style(ui.Style { pad: ui.Insets.xy(8.0, 4.0), radius: 5.0, bg: .Some(t.border), color: .Some(t.text) })
+            let eye = v.style(ui.Style { pad: ui.Insets.xy(4.0, 2.0), radius: 4.0, hover_bg: .Some(t.bg) })
+            for i in 0..6u64 {
+                v.row_at("row", i, ui.Box { gap: 6.0, align: .Center, style: if s.sel == i { picked } else { plain } }) { mut v =>
+                    v.on_click(ProbeMsg.Select { ix: i })
+                    v.text("name", "Feature ${i + 1}", ui.StyleId.none())
+                    v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+                    let tint = ui.IconTint.Color { color: if s.hidden[i] { t.subtle } else { t.text } }
+                    v.stack("eye", ui.Box { w: .Hug, style: eye }) { mut v =>
+                        v.on_click(ProbeMsg.Eye { ix: i })
+                        v.system_symbol("ic", if s.hidden[i] { "eye.slash" } else { "eye" }, 18.0, 12.0, 2u8, tint)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn probe_fields(s: ProbeApp, mut v: ui.View<ProbeMsg>) {
+    let t = ui.Theme.dark()
+    let panel = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(8.0) })
+    v.col("right", ui.Box { w: .Fixed { pt: 280.0 }, h: .Fill, gap: 8.0, style: panel }) { mut v =>
+        v.text("head", "Properties", v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(t.muted) }))
+        v.text("part", s.name, v.style(ui.Style { font: ui.Font.sized(17.0, ui.FACE_BOLD), color: .Some(ui.Color.from_rgb(0xFFBF33, 1.0)) }))
+        let box = v.style(ui.Style { bg: .Some(t.bg), border: .Some(t.border), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(8.0, 6.0), color: .Some(t.text) })
+        let spec = ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: box }
+        v.text("nl", "Name", ui.StyleId.none())
+        v.field("name", "Name", s.name, spec, { move x => ProbeMsg.Name { value: move x } })
+        for i in 0..3u64 {
+            let label = if i == 0 { "Width" } else if i == 1 { "Height" } else { "Depth" }
+            v.col_at("f", i, ui.Box { gap: 3.0 }) { mut v =>
+                v.text("lbl", label, ui.StyleId.none())
+                v.text_field("expr", label, s.fields[i], spec, { move c => ProbeMsg.Field { ix: i, change: move c } })
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, ProbeMsg.FieldCommit { ix: i })
+                v.on_key(ui.KeyIn.Escape, ui.Mods {}, ProbeMsg.FieldRevert { ix: i })
+                v.on_key(ui.KeyIn.Tab, ui.Mods {}, ProbeMsg.Edit { ix: (i + 1) % 3 })
+                // Only for Blur. Everything else must Pass so the field keeps working.
+                v.on_input { move e =>
+                    if e.kind is .Blur { .Send(ProbeMsg.FieldBlur { ix: i }) } else { .Pass }
+                }
+            }
+        }
+        v.button("edit", "Edit width", ProbeMsg.Edit { ix: 0 })
+    }
+}
+
+priv fn probe_viewport(s: ProbeApp, mut v: ui.View<ProbeMsg>) {
+    let clip = v.style(ui.Style { clip_children: true, bg: .Some(ui.Theme.dark().bg) })
+    v.col("vp", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
+        v.image("img", ui.Size { w: s.vw, h: s.vh }, s.img)
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Down { .. } | .Up { .. } | .Wheel { .. } | .Cancel => .Send(ProbeMsg.Vp { ev: move e })
+            // Hover moves are wanted too (pre-highlight), so send every move.
+            .Move => .Send(ProbeMsg.Vp { ev: move e })
+            // Keys and text must Pass, or app hotkeys die once the viewport has focus.
+            _ => .Pass
+        }
+    }
+}
+
+priv fn probe_palette(s: ProbeApp, mut v: ui.View<ProbeMsg>) {
+    ui.kit.dialog(mut v, "pal", s.palette, "Commands", ui.tokens.Theme.Dark, ProbeMsg.Palette { open: false }) { mut v =>
+        v.text_field("query", "Search commands", s.query, ui.FieldSpec {}, { move c => ProbeMsg.Query { change: move c } })
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, ProbeMsg.Run { ix: 0 })
+        for i in 0..5u64 {
+            let name = probe_tool_name(i)
+            if name.contains(s.query.value) {
+                v.row_at("cmd", i, ui.Box { pad: ui.Insets.xy(8.0, 5.0), style: v.style(ui.Style { radius: 5.0, hover_bg: .Some(ui.Theme.dark().border) }) }) { mut v =>
+                    v.on_click(ProbeMsg.Run { ix: i })
+                    v.text("t", name, ui.StyleId.none())
+                }
+            }
+        }
+    }
+}
+
+priv fn probe_toast(s: ProbeApp, mut v: ui.View<ProbeMsg>) {
+    if s.toast.is_empty() { return }
+    // A click-through layer: `overlay` for z-order, `blocks_input: false` so clicks reach the viewport.
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("toast", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: layer, pad: ui.Insets { bottom: 40.0 } }) { mut v =>
+        ui.kit.toast(mut v, "t", ui.kit.FeedbackTone.Info, s.toast, "Close", ui.tokens.Theme.Dark, .Some(ProbeMsg.ToastClear))
+    }
+}
+
+/// Tooltip for the palette button. Hover is read from the view, not from app state.
+pub fn probe_tooltip(mut v: ui.View<ProbeMsg>) {
+    if !v.is_hovered(probe_cmd_id()) { return }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("tip", ui.Box { w: .Fill, h: .Fill, align: .End, style: layer, pad: ui.Insets { top: 42.0, right: 8.0 } }) { mut v =>
+        ui.kit.tooltip(mut v, "t", "Command palette (Space)", ui.tokens.Theme.Dark)
+    }
+}
+
+pub fn probe_draw(s: ProbeApp, mut v: ui.View<ProbeMsg>) {
+    let t = ui.Theme.dark()
+    v.stack("app", ui.Box { h: .Fill }) { mut v =>
+        let root = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.text) })
+        v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+            probe_keys(mut v)
+            probe_top(s, mut v)
+            v.row("mid", ui.Box { h: .Fill }) { mut v =>
+                probe_timeline(s, mut v)
+                probe_viewport(s, mut v)
+                probe_fields(s, mut v)
+            }
+            let st = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.xy(8.0, 4.0) })
+            v.row("status", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, style: st }) { mut v =>
+                // Set ink and font on the text itself: containers do not pass them down here.
+                v.text("s", "tool ${probe_tool_name(s.tool)}   viewport ${s.vw.to_i64()} x ${s.vh.to_i64()} pt", v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(11.0, ui.FACE_REGULAR) }))
+            }
+        }
+        probe_palette(s, mut v)
+        probe_toast(s, mut v)
+        probe_tooltip(mut v)
+    }
+}
+
+// ---- update ----------------------------------------------------------------
+
+priv fn probe_apply(mut s: ProbeApp, ix: u64, change: ui.FieldChange) {
+    let _ = s.fields[ix].apply_change(change)
+}
+
+pub fn probe_on(mut s: ProbeApp, move msg: ProbeMsg, move cmds: ui.Cmds<ProbeMsg>) -> ui.Cmds<ProbeMsg> {
+    match move msg {
+        .Vp { ev } => {
+            // Keep hover moves out of the test log.
+            if !(ev.kind is .Move) || s.events.len() < 64 { s.events.push(move ev) }
+        }
+        .Hot { name } => s.log.push(move name)
+        .Tool { ix } => s.tool = ix
+        .Select { ix } => { s.sel = ix; s.log.push("select $ix") }
+        .Eye { ix } => { s.hidden[ix] = !s.hidden[ix]; s.log.push("eye $ix") }
+        .Field { ix, change } => probe_apply(mut s, ix, change)
+        .FieldCommit { ix } => {
+            s.saved[ix] = s.fields[ix].value.clone()
+            s.log.push("commit $ix ${s.saved[ix]}")
+            cmds.focus(probe_vp_id())
+        }
+        .FieldRevert { ix } => {
+            let old = s.saved[ix].clone()
+            s.fields[ix].set(old)
+            s.log.push("revert $ix")
+            cmds.focus(probe_vp_id())
+        }
+        .FieldBlur { ix } => {
+            // Commit on focus loss. Enter and Escape already made value == saved.
+            if s.fields[ix].value != s.saved[ix] {
+                s.saved[ix] = s.fields[ix].value.clone()
+                s.log.push("blur-commit $ix ${s.saved[ix]}")
+            }
+        }
+        .Edit { ix } => {
+            s.fields[ix].select_all()
+            cmds.focus(probe_field_id(ix))
+        }
+        .Name { value } => s.name = move value
+        .Palette { open } => {
+            s.palette = open
+            if open {
+                s.query.set("")
+                cmds.focus(probe_query_id())
+            }
+        }
+        .Query { change } => { let _ = s.query.apply_change(change) }
+        .Run { ix } => {
+            s.tool = ix
+            s.palette = false
+            cmds.send(ProbeMsg.Toast { text: "Ran ${probe_tool_name(ix)}" })
+        }
+        .Toast { text } => {
+            s.toast = move text
+            cmds.after(std.time.seconds(2), ProbeMsg.ToastClear)
+        }
+        .ToastClear => s.toast = ""
+    }
+    move cmds
+}
+
+// ---- the image -------------------------------------------------------------
+
+/// A checkerboard with a 2 px frame, so clipping and stretching are visible in screenshots.
+/// Writes RGBA8. The bench also sends these bytes labelled `Bgra8`: fine for timing, wrong colours.
+pub fn probe_paint(mut px: Vec<u8>, w: u64, h: u64, phase: u64) {
+    px.clear()
+    for y in 0..h {
+        for x in 0..w {
+            let edge = x < 2 || y < 2 || x + 2 >= w || y + 2 >= h
+            let dark = ((x + phase) / 40 + y / 40) % 2 == 0
+            let base: u8 = if dark { 45u8 } else { 70u8 }
+            px.push(if edge { 250u8 } else { base })
+            px.push(if edge { 180u8 } else { base })
+            px.push(if edge { 30u8 } else { base + 30u8 })
+            px.push(255u8)
+        }
+    }
+}
+
+/// After a step: makes the image match the viewport rect. Returns true if it re-rendered.
+pub fn probe_fit(mut app: ProbeApp, mut w: ui.Scene<ProbeMsg>, mut sh: ui.Window, mut px: Vec<u8>, mut size: (u64, u64)) -> bool needs { ui.WindowHost } {
+    let .Some(r) = w.rect_of(probe_vp_id()) else { return false }
+    let vp = w.vp()
+    let ps = sh.pixel_size()
+    if vp.w <= 0.0 || ps.w == 0 { return false }
+    let scale = ps.w.to_f32() / vp.w
+    let pw = (r.w * scale).to_u64()
+    let ph = (r.h * scale).to_u64()
+    if pw == 0 || ph == 0 || (pw == size.0 && ph == size.1 && r.w == app.vw && r.h == app.vh) { return false }
+    size = (pw, ph)
+    app.vw = r.w
+    app.vh = r.h
+    probe_paint(mut px, pw, ph, 0)
+    app.img = sh.replace_image(app.img, px.view_of(), pw, ph)
+    w.invalidate()
+    true
+}
+
+// ---- screenshot ------------------------------------------------------------
+
+/// Reads the last offscreen frame (BGRA8) and writes it as a PNG.
+pub fn probe_save_png(sh: ui.Window, path: str) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    let ps = sh.pixel_size()
+    if ps.is_empty() { return false }
+    let total = ps.byte_len()
+    let bgra: buf<u8> = std.buf.filled<u8>(total, 0u8)
+    let got = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut bgra, 0u64, total)
+        sh.read_pixels(mut dst)
+    }
+    if got != total { return false }
+    let rgba: Vec<u8> = Vec.with_capacity<u8>(total)
+    for i in 0..total / 4 {
+        rgba.push(bgra.get(i * 4 + 2))
+        rgba.push(bgra.get(i * 4 + 1))
+        rgba.push(bgra.get(i * 4))
+        rgba.push(255u8)
+    }
+    let img = image.Image { w: ps.w, h: ps.h, pixels: move rgba }
+    try {
+        let png = image.png_encode(img)?
+        std.sys.Fs.write(path, png)?
+        true
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => false
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// One offscreen frame: tick, step, fit the image, step again, present offscreen.
+priv fn probe_frame(mut app: ProbeApp, mut w: ui.Scene<ProbeMsg>, mut sh: ui.Window, mut px: Vec<u8>, mut size: (u64, u64), now_ns: u64) needs { ui.WindowHost } {
+    w.input_with(mut app, .Tick { now_ns }, probe_draw, probe_on)
+    let kind = w.step_host_with(app, mut sh, probe_draw)
+    if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present_offscreen(mut w, kind, false) }
+    if probe_fit(mut app, mut w, mut sh, mut px, mut size) {
+        let again = w.step_host_with(app, mut sh, probe_draw)
+        let _ = sh.present_offscreen(mut w, again, false)
+    }
+}
+
+/// Native text widths from a real window, next to the headless fixed-advance fake.
+pub fn probe_fonts() -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let sh = ui.Window.open(300.0, 200.0, "Bendwright font probe", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let words: Vec<str> = ["iiiiiiiiii", "WWWWWWWWWW"]
+    for t in words {
+        let regular = sh.measure_text(t, 13.0, ui.FACE_REGULAR, "")
+        let bold = sh.measure_text(t, 13.0, ui.FACE_BOLD, "")
+        let big = sh.measure_text(t, 26.0, ui.FACE_REGULAR, "")
+        std.sys.Stdio.eprintln("$t 13pt regular=${probe_tenths(regular)} bold=${probe_tenths(bold)} 26pt=${probe_tenths(big)}")
+    }
+    0u8
+}
+
+priv fn probe_tenths(x: f32) -> str {
+    let n = (x * 10.0).to_u64()
+    "${n / 10}.${n % 10}"
+}
+
+/// `mode`: "" plain, "palette" overlay open and toast up, "tip" pointer over the palette button.
+pub fn probe_shot(path: str, mode: str, width: f32, height: f32) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let sh = ui.Window.open(width, height, "Bendwright probe", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let px: Vec<u8> = []
+    let size: (u64, u64) = (0, 0)
+    let app = probe_app(ui.ImageId.none())
+    if mode == "palette" {
+        app.palette = true
+        app.toast = "Saved part.bwproj"
+        app.sel = 2
+        app.tool = 1
+        app.hidden[3] = true
+    }
+    let w = ui.Scene.open<ProbeMsg>(512, width, height)
+    // Several ticks 200 ms apart let enter animations finish before the capture.
+    for i in 0..6u64 { probe_frame(mut app, mut w, mut sh, mut px, mut size, (i + 1) * 200_000_000) }
+    if mode == "tip" {
+        let at = w.rect_of(probe_cmd_id()) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let ev = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: ((at.x + at.w / 2.0) * 16.0).to_i32(), b: ((at.y + at.h / 2.0) * 16.0).to_i32(), t_ns: 1_400_000_000 }
+        let _ = sh.route_event_with(ev, mut w, mut app, probe_draw, probe_on)
+        for i in 7..10u64 { probe_frame(mut app, mut w, mut sh, mut px, mut size, (i + 1) * 200_000_000) }
+    }
+    let ps = sh.pixel_size()
+    let vp = w.vp()
+    let r = w.rect_of(probe_vp_id()) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    std.sys.Stdio.eprintln("window ${vp.w.to_i64()}x${vp.h.to_i64()} pt, ${ps.w}x${ps.h} px; viewport ${r.x.to_i64()},${r.y.to_i64()} ${r.w.to_i64()}x${r.h.to_i64()} pt; image ${size.0}x${size.1} px")
+    if probe_save_png(sh, path) { 0u8 } else { 3u8 }
+}
+
+// ---- the live loop ---------------------------------------------------------
+
+/// How long `poll_inputs_with` may sleep: not at all while animating, else until the next timer.
+pub fn probe_wait_ms(w: ui.Scene<ProbeMsg>, now_ns: u64, idle_ms: u64) -> u64 {
+    if w.wants_frame_now() { return 0 }
+    if w.next_deadline_ns() is .Some(due) {
+        if due <= now_ns { return 0 }
+        let ms = (due - now_ns) / 1_000_000 + 1
+        return if ms < idle_ms { ms } else { idle_ms }
+    }
+    idle_ms
+}
+
+/// Runs a real window for `frames` loop turns or `seconds`, then closes it.
+pub fn probe_live(frames: u64, seconds: u64, idle_ms: u64) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let sh = ui.Window.open(1200.0, 800.0, "Bendwright probe", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    let _ = sh.set_min_size(800.0, 500.0)
+    let px: Vec<u8> = []
+    let size: (u64, u64) = (0, 0)
+    let app = probe_app(ui.ImageId.none())
+    let w = ui.Scene.open<ProbeMsg>(512, 1200.0, 800.0)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let unused = ui.OutlineText {}
+    let start = std.perf.now_ns()
+    let turns: u64 = 0
+    let drawn: u64 = 0
+    let seen_w: f32 = 0.0
+    let seen_h: f32 = 0.0
+    let open = true
+    w.invalidate()
+    while open {
+        let wait = probe_wait_ms(w, w.now_ns, idle_ms)
+        open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 64u64)
+            sh.poll_inputs_with(wait, mut into, mut w, mut app, unused, probe_draw, probe_on)
+        }
+        if !open { break }
+        let kind = w.step_host_with(app, mut sh, probe_draw)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut w, kind, w.wants_frame())
+            drawn += 1
+        }
+        // Draw a re-fitted image now: do not wait for the next event.
+        if probe_fit(mut app, mut w, mut sh, mut px, mut size) {
+            let fitted = w.step_host_with(app, mut sh, probe_draw)
+            if !(fitted is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, fitted, w.wants_frame()) }
+        }
+        let _ = sh.set_cursor(if w.hovered() == probe_vp_id() { .Pointer } else { .Default })
+        let vp = w.vp()
+        if vp.w != seen_w || vp.h != seen_h {
+            seen_w = vp.w
+            seen_h = vp.h
+            let ps = sh.pixel_size()
+            std.sys.Stdio.eprintln("turn $turns: window ${vp.w.to_i64()}x${vp.h.to_i64()} pt, pixel_size ${ps.w}x${ps.h}, image ${size.0}x${size.1}")
+            // Exercise a programmatic resize once, to see the loop pick it up.
+            // A programmatic resize queues no Resize event, so post one as well.
+            if frames > 0 && vp.w > 1000.0 {
+                sh.set_logical_size(900, 600)
+                let _ = sh.post_event(ui.engine.EV_RESIZE, 0u32, 900 * 16, 600 * 16)
+            }
+        }
+        turns += 1
+        let ms = (std.perf.now_ns() - start) / 1_000_000
+        if frames > 0 && (turns == 10 || turns == frames) {
+            let ps = sh.pixel_size()
+            std.sys.Stdio.eprintln("turn $turns: scene ${w.vp().w.to_i64()}x${w.vp().h.to_i64()} pt, pixel_size ${ps.w}x${ps.h}, image ${size.0}x${size.1}")
+        }
+        if frames > 0 && turns >= frames { open = false }
+        if seconds > 0 && ms >= seconds * 1000 { open = false }
+        if frames == 0 && seconds == 0 && ms >= 600_000 { open = false }
+    }
+    let ms = (std.perf.now_ns() - start) / 1_000_000
+    std.sys.Stdio.eprintln("loop turns $turns, frames drawn $drawn, $ms ms")
+    sh.close()
+    0u8
+}
+
+/// Shows a toast on start and reports when `Cmds.after` cleared it.
+pub fn probe_timer(idle_ms: u64, use_deadline: bool) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let sh = ui.Window.open(600.0, 400.0, "Bendwright timer probe", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    let app = probe_app(ui.ImageId.none())
+    let w = ui.Scene.open<ProbeMsg>(512, 600.0, 400.0)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let unused = ui.OutlineText {}
+    // A message from outside `on`: ui.dispatch runs `on` and keeps its commands.
+    let start = std.perf.now_ns()
+    let turns: u64 = 0
+    let armed = false
+    while turns < 1000000 {
+        let wait = if use_deadline { probe_wait_ms(w, w.now_ns, idle_ms) } else { idle_ms }
+        let open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 64u64)
+            sh.poll_inputs_with(wait, mut into, mut w, mut app, unused, probe_draw, probe_on)
+        }
+        if !open { break }
+        let kind = w.step_host_with(app, mut sh, probe_draw)
+        if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
+        if !armed && turns == 5 {
+            // Open the palette and run a command through real events: Space, then Enter.
+            let _ = sh.post_event(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_SPACE, 0)
+            let _ = sh.post_event(ui.engine.EV_KEY, 0u32, ui.engine.HOST_KEY_ENTER, 0)
+            armed = true
+            start = std.perf.now_ns()
+        }
+        turns += 1
+        let ms = (std.perf.now_ns() - start) / 1_000_000
+        if armed && !app.toast.is_empty() && turns == 8 { std.sys.Stdio.eprintln("toast up: ${app.toast}") }
+        if armed && turns > 8 && app.toast.is_empty() {
+            std.sys.Stdio.eprintln("toast cleared after $ms ms (2000 asked), $turns turns, idle_ms $idle_ms, deadline $use_deadline")
+            break
+        }
+        if ms > 8000 {
+            std.sys.Stdio.eprintln("toast still up after $ms ms, $turns turns, idle_ms $idle_ms, deadline $use_deadline")
+            break
+        }
+    }
+    sh.close()
+    0u8
+}
+
+// ---- image path cost -------------------------------------------------------
+
+priv struct ProbeImageApp { img: ui.ImageId, w: f32, h: f32 }
+
+priv fn probe_image_draw(s: ProbeImageApp, mut v: ui.View<ProbeMsg>) {
+    v.col("root", ui.Box { h: .Fill }) { mut v =>
+        v.image("img", ui.Size { w: s.w, h: s.h }, s.img)
+    }
+}
+
+priv fn probe_image_on(mut s: ProbeImageApp, move msg: ProbeMsg, move cmds: ui.Cmds<ProbeMsg>) -> ui.Cmds<ProbeMsg> { move cmds }
+
+priv fn probe_ms(ns: u64) -> str {
+    let us = ns / 1000
+    let ms = us / 1000
+    let frac = (us % 1000) / 10
+    if frac < 10 { "$ms.0$frac" } else { "$ms.$frac" }
+}
+
+/// 60 frames of a changing `w` x `h` image through `replace_image` or `upload_external`.
+pub fn probe_bench(w_px: u64, h_px: u64, external: bool) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
+    let sh = ui.Window.open(1280.0, 800.0, "Bendwright bench", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let slot = ui.ExternalSlot { raw: 1u32 }
+    if external && !sh.has_cap(ui.CAP_EXTERNAL_TEX) {
+        std.sys.Stdio.eprintln("no external textures on this host")
+        return 4u8
+    }
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    probe_paint(mut a, w_px, h_px, 0)
+    probe_paint(mut b, w_px, h_px, 40)
+    let img = if external { ui.ImageId.external(slot) } else { sh.upload_image(a.view_of(), w_px, h_px) }
+    if external {
+        if !sh.upload_external(slot, a.view_of(), w_px, h_px, ui.PixelOrder.Bgra8) { return 5u8 }
+    }
+    if img.is_none() { return 5u8 }
+    let app = ProbeImageApp { img, w: 1280.0, h: 800.0 }
+    let w = ui.Scene.open<ProbeMsg>(16, 1280.0, 800.0)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let unused = ui.OutlineText {}
+    let t_up: u64 = 0
+    let t_step: u64 = 0
+    let t_present: u64 = 0
+    let ids_ok = true
+    // Warm up so the window is on screen.
+    for i in 0..10u64 {
+        {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 64u64)
+            let _ = sh.poll_inputs_with(16, mut into, mut w, mut app, unused, probe_image_draw, probe_image_on)
+        }
+        w.invalidate()
+        let kind = w.step_host_with(app, mut sh, probe_image_draw)
+        let _ = sh.present(mut w, kind, true)
+    }
+    let all = std.perf.now_ns()
+    for i in 0..60u64 {
+        {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 64u64)
+            let _ = sh.poll_inputs_with(0, mut into, mut w, mut app, unused, probe_image_draw, probe_image_on)
+        }
+        let t0 = std.perf.now_ns()
+        if external {
+            let ok = if i % 2 == 0 {
+                sh.upload_external(slot, b.view_of(), w_px, h_px, ui.PixelOrder.Bgra8)
+            } else {
+                sh.upload_external(slot, a.view_of(), w_px, h_px, ui.PixelOrder.Bgra8)
+            }
+            ids_ok = ids_ok && ok
+        } else {
+            app.img = if i % 2 == 0 {
+                sh.replace_image(app.img, b.view_of(), w_px, h_px)
+            } else {
+                sh.replace_image(app.img, a.view_of(), w_px, h_px)
+            }
+            ids_ok = ids_ok && !app.img.is_none()
+        }
+        let t1 = std.perf.now_ns()
+        w.invalidate()
+        let kind = w.step_host_with(app, mut sh, probe_image_draw)
+        let t2 = std.perf.now_ns()
+        let _ = sh.present(mut w, kind, true)
+        let t3 = std.perf.now_ns()
+        t_up += t1 - t0
+        t_step += t2 - t1
+        t_present += t3 - t2
+    }
+    let total = std.perf.now_ns() - all
+    let what = if external { "upload_external" } else { "replace_image" }
+    std.sys.Stdio.eprintln("$what ${w_px}x$h_px ok=$ids_ok per frame: upload ${probe_ms(t_up / 60)} ms, step ${probe_ms(t_step / 60)} ms, present ${probe_ms(t_present / 60)} ms, loop ${probe_ms(total / 60)} ms")
+    0u8
+}
+
+// ---- file dialogs ----------------------------------------------------------
+
+/// Compiled but never run by the probe: both calls block on a native panel.
+pub fn probe_dialogs() -> u8 needs { ui.desktop.Host, std.sys.Stdio } {
+    try {
+        let opened = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open project"), allowed_extensions: ["bwproj"] })?
+        if opened is .Some(paths) { std.sys.Stdio.eprintln("open ${paths[0]}") }
+        let saved = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Export"), default_name: .Some("part.stl"), allowed_extensions: ["stl", "3mf"] })?
+        if saved is .Some(path) { std.sys.Stdio.eprintln("save $path") }
+        0u8
+    } catch {
+        ui.desktop.Error.Unsupported => 6u8
+        ui.desktop.Error.InvalidUrl { .. } => 6u8
+        ui.desktop.Error.InvalidInput { .. } => 6u8
+        ui.desktop.Error.Failed { .. } => 6u8
+    }
+}
+
+// ---- entry -----------------------------------------------------------------
+
+priv fn probe_num(a: Vec<str>, i: u64, fallback: u64) -> u64 {
+    if i < a.len() { std.num.parse_u64(a[i]) ?? fallback } else { fallback }
+}
+
+/// `--shot PATH [palette] [W H]`, `--run N`, `--idle SECONDS IDLE_MS`, `--timer IDLE_MS deadline|fixed`,
+/// `--bench W H [external]`, `--dialogs`. No arguments: an interactive window (closes after 10 min).
+priv fn probe_dispatch(a: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, ui.desktop.Host } {
+    let cmd = if a.len() > 0 { a[0].clone() } else { "" }
+        match cmd {
+            "--shot" => {
+                let path = if a.len() > 1 { a[1].clone() } else { "out/probe.png" }
+                let mode = if a.len() > 2 { a[2].clone() } else { "" }
+                probe_shot(path, mode, probe_num(a, 3, 1200).to_f32(), probe_num(a, 4, 800).to_f32())
+            }
+            "--run" => probe_live(probe_num(a, 1, 120), 0, 100)
+            "--idle" => probe_live(0, probe_num(a, 1, 5), probe_num(a, 2, 100))
+            "--timer" => probe_timer(probe_num(a, 1, 5000), a.len() > 2 && a[2] == "deadline")
+            "--bench" => probe_bench(probe_num(a, 1, 1280), probe_num(a, 2, 800), a.len() > 3)
+            "--dialogs" => probe_dialogs()
+            "--fonts" => probe_fonts()
+            _ => probe_live(0, 0, 100)
+        }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { ui.WindowHost, ui.desktop.Host.Live } {
+        probe_dispatch(std.os.args())
+    }
+}

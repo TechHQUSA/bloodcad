@@ -1,0 +1,370 @@
+/// Headless UI tests: synthetic host events go through the same decoder a real window uses.
+namespace bw.probe
+
+/// A character literal needs a typed slot.
+priv fn probe_code(c: u32) -> i32 { c.to_i32() }
+
+/// Host events carry positions in 1/16 pt.
+priv fn probe_fx(v: f32) -> i32 { (v * 16.0).to_i32() }
+
+priv fn probe_host(mut sh: ui.Window, mut w: ui.Scene<ProbeMsg>, mut app: ProbeApp, kind: u32, mods: u32, a: i32, b: i32, t_ms: u64) needs { ui.WindowHost } {
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: t_ms * 1_000_000 }
+    assert sh.route_event_with(ev, mut w, mut app, probe_draw, probe_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, probe_draw)
+}
+
+priv fn probe_pointer(mut sh: ui.Window, mut w: ui.Scene<ProbeMsg>, mut app: ProbeApp, kind: u32, mods: u32, x: f32, y: f32, t_ms: u64) needs { ui.WindowHost } {
+    probe_host(mut sh, mut w, mut app, kind, mods, probe_fx(x), probe_fx(y), t_ms)
+}
+
+priv fn probe_click(mut sh: ui.Window, mut w: ui.Scene<ProbeMsg>, mut app: ProbeApp, x: f32, y: f32, t_ms: u64) needs { ui.WindowHost } {
+    probe_pointer(mut sh, mut w, mut app, ui.engine.EV_DOWN, 0u32, x, y, t_ms)
+    probe_pointer(mut sh, mut w, mut app, ui.engine.EV_UP, 0u32, x, y, t_ms)
+}
+
+/// A named key, or a Cmd chord: what macOS sends as EV_KEY.
+priv fn probe_key(mut sh: ui.Window, mut w: ui.Scene<ProbeMsg>, mut app: ProbeApp, code: i32, mods: u32) needs { ui.WindowHost } {
+    probe_host(mut sh, mut w, mut app, ui.engine.EV_KEY, mods, code, 0, 5000)
+}
+
+/// A typed character with no IME active: what macOS sends as EV_TEXT.
+priv fn probe_text(mut sh: ui.Window, mut w: ui.Scene<ProbeMsg>, mut app: ProbeApp, ch: u32, mods: u32) needs { ui.WindowHost } {
+    probe_host(mut sh, mut w, mut app, ui.engine.EV_TEXT, mods, 0, ch.to_i32(), 5000)
+}
+
+/// What macOS delivers while a text field is focused (the IME is active there).
+priv fn probe_commit(mut sh: ui.Window, mut w: ui.Scene<ProbeMsg>, mut app: ProbeApp, text: str) {
+    w.input_with(mut app, .Commit { text: text.clone() }, probe_draw, probe_on)
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, probe_draw)
+}
+
+priv fn probe_step(mut sh: ui.Window, mut w: ui.Scene<ProbeMsg>, mut app: ProbeApp) {
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, ui.OutlineText {}, probe_draw)
+}
+
+priv fn probe_rect(w: ui.Scene<ProbeMsg>, id: ui.Id) -> ui.Rect {
+    let .Some(r) = w.rect_of(id) else {
+        dbg("no rect for id")
+        return ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    }
+    r
+}
+
+priv fn probe_mid(r: ui.Rect) -> (f32, f32) { (r.x + r.w / 2.0, r.y + r.h / 2.0) }
+
+priv fn probe_line(r: ui.Rect) -> str { "${r.x.to_i64()},${r.y.to_i64()} ${r.w.to_i64()}x${r.h.to_i64()}" }
+
+priv fn probe_kind(k: ui.InputKind) -> str {
+    match k {
+        .Down { button, clicks } => "Down $button clicks=$clicks"
+        .Move => "Move"
+        .Up { button } => "Up $button"
+        .Cancel => "Cancel"
+        .Focus => "Focus"
+        .Blur => "Blur"
+        .Leave => "Leave"
+        .Wheel { dx, dy, precise } => "Wheel dx=${dx.to_i64()} dy=${dy.to_i64()} precise=$precise"
+        _ => "other"
+    }
+}
+
+priv fn probe_dump(mut app: ProbeApp, label: str) {
+    for e in app.events {
+        let _ = dbg("$label: ${probe_kind(e.kind)} at ${e.x.to_i64()},${e.y.to_i64()} cmd=${e.mods.cmd} shift=${e.mods.shift} opt=${e.mods.opt} ctrl=${e.mods.ctrl}")
+    }
+    app.events.clear()
+}
+
+priv fn probe_log(mut app: ProbeApp, label: str) -> str {
+    let s = std.text.join(app.log, " | ")
+    let _ = dbg("$label -> [$s]")
+    app.log.clear()
+    s
+}
+
+test "layout fills the centre and shrinks again" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<ProbeMsg>(512, 1200.0, 800.0)
+        let app = probe_app(ui.ImageId.none())
+        probe_step(mut sh, mut w, mut app)
+        let r = probe_rect(w, probe_vp_id())
+        let _ = dbg("1200x800 viewport ${probe_line(r)}")
+        assert r.x == 240.0 && r.y == 40.0 && r.w == 680.0 && r.h == 736.0
+        // The image still has the old, larger size; the Fill column must shrink anyway.
+        app.vw = r.w
+        app.vh = r.h
+        w.input_with(mut app, .Resize { width: 900.0, height: 600.0 }, probe_draw, probe_on)
+        probe_step(mut sh, mut w, mut app)
+        let small = probe_rect(w, probe_vp_id())
+        let _ = dbg("900x600 viewport with stale image ${probe_line(small)}, window ${w.vp().w.to_i64()}x${w.vp().h.to_i64()}")
+        assert small.w == 380.0 && small.h == 536.0
+        for i in 0..3u64 { let _ = dbg("field $i ${probe_line(probe_rect(w, probe_field_id(i)))}") }
+        let _ = dbg("row 2 ${probe_line(probe_rect(w, probe_row_id(2)))}")
+    }
+}
+
+test "pointer events on the viewport" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<ProbeMsg>(512, 1200.0, 800.0)
+        let app = probe_app(ui.ImageId.none())
+        probe_step(mut sh, mut w, mut app)
+        // Viewport origin is 240,40. Hover, then a left drag that leaves the viewport.
+        probe_pointer(mut sh, mut w, mut app, ui.engine.EV_MOVE, 0u32, 250.0, 50.0, 100)
+        probe_pointer(mut sh, mut w, mut app, ui.engine.EV_DOWN, 4u32, 250.0, 50.0, 200)
+        probe_pointer(mut sh, mut w, mut app, ui.engine.EV_MOVE, 0u32, 100.0, 20.0, 220)
+        probe_pointer(mut sh, mut w, mut app, ui.engine.EV_UP, 0u32, 100.0, 20.0, 240)
+        probe_dump(mut app, "left drag")
+        assert app.events.is_empty()
+        // Right and middle, IF a host encodes the button (mods bits 16..17). macOS does not.
+        for b in 1..3u32 {
+            let m = b << ui.engine.BUTTON_SHIFT
+            probe_pointer(mut sh, mut w, mut app, ui.engine.EV_DOWN, m, 300.0, 100.0, 1000 * b.to_u64())
+            probe_pointer(mut sh, mut w, mut app, ui.engine.EV_MOVE, 0u32, 100.0, 100.0, 1000 * b.to_u64() + 10)
+            probe_pointer(mut sh, mut w, mut app, ui.engine.EV_UP, m, 100.0, 100.0, 1000 * b.to_u64() + 20)
+        }
+        probe_dump(mut app, "right/middle")
+        // Double click: same spot, within 400 ms.
+        probe_click(mut sh, mut w, mut app, 400.0, 200.0, 5000)
+        probe_click(mut sh, mut w, mut app, 401.0, 200.0, 5100)
+        probe_click(mut sh, mut w, mut app, 401.0, 200.0, 5200)
+        probe_dump(mut app, "double")
+        // Wheel. The wire uses content-motion sign in 1/16 pt; `mods` bit 22 marks a trackpad.
+        probe_pointer(mut sh, mut w, mut app, ui.engine.EV_MOVE, 0u32, 400.0, 200.0, 6000)
+        app.events.clear()
+        probe_host(mut sh, mut w, mut app, ui.engine.EV_SCROLL, 0u32, 0, 640, 6010)
+        probe_host(mut sh, mut w, mut app, ui.engine.EV_SCROLL, ui.engine.WHEEL_PRECISE | 1u32, 48, 0 - 160, 6020)
+        probe_dump(mut app, "wheel")
+    }
+}
+
+test "hotkeys with nothing, the viewport, or a button focused" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<ProbeMsg>(512, 1200.0, 800.0)
+        let app = probe_app(ui.ImageId.none())
+        probe_step(mut sh, mut w, mut app)
+        probe_text(mut sh, mut w, mut app, 'g', 0u32)
+        assert probe_log(mut app, "nothing focused: g") == "ch103"
+        probe_text(mut sh, mut w, mut app, 'G', 2u32)
+        let shifted = probe_log(mut app, "shift+g (host sends 'G' + shift)")
+        assert shifted == ""
+        // Binding the uppercase letter with shift does match.
+        probe_text(mut sh, mut w, mut app, 'R', 2u32)
+        assert probe_log(mut app, "shift+r, bound as 'R' + shift") == "shift-r"
+        probe_click(mut sh, mut w, mut app, 500.0, 300.0, 100)
+        assert w.focused() == probe_vp_id()
+        probe_text(mut sh, mut w, mut app, 'r', 0u32)
+        probe_text(mut sh, mut w, mut app, '7', 0u32)
+        probe_key(mut sh, mut w, mut app, ui.engine.HOST_KEY_ESCAPE, 0u32)
+        probe_key(mut sh, mut w, mut app, ui.engine.HOST_KEY_ENTER, 0u32)
+        probe_key(mut sh, mut w, mut app, ui.engine.HOST_KEY_BACKSPACE, 0u32)
+        probe_key(mut sh, mut w, mut app, ui.engine.HOST_KEY_DELETE, 0u32)
+        probe_key(mut sh, mut w, mut app, ui.engine.HOST_KEY_TAB, 0u32)
+        let named = probe_log(mut app, "viewport focused: r 7 esc enter backspace delete tab")
+        assert named == "ch114 | ch55 | esc | enter | backspace | delete | tab"
+        for ch in "zsone".chars() { probe_key(mut sh, mut w, mut app, ch.to_i32(), 1u32) }
+        probe_key(mut sh, mut w, mut app, probe_code('z'), 3u32)
+        let chords = probe_log(mut app, "cmd z s o n e, cmd+shift+z")
+        assert chords == "undo | save | open | new | export | redo"
+        // Click the Sketch tool button, then press Space: does the button or the hotkey win?
+        probe_click(mut sh, mut w, mut app, 100.0, 20.0, 9000)
+        let _ = dbg("tool after click ${app.tool}")
+        app.tool = 4
+        probe_key(mut sh, mut w, mut app, ui.engine.HOST_KEY_SPACE, 0u32)
+        let _ = dbg("space with a button focused: palette=${app.palette} tool=${app.tool}")
+        assert app.palette && app.tool == 4
+    }
+}
+
+test "text fields: typing, commit, revert, tab, select all" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<ProbeMsg>(512, 1200.0, 800.0)
+        let app = probe_app(ui.ImageId.none())
+        probe_step(mut sh, mut w, mut app)
+        // `.Edit` selects all, then focuses the field from code.
+        let r = probe_rect(w, ui.key("app").child("root").child("mid").child("right").child("edit"))
+        let (ex, ey) = probe_mid(r)
+        probe_click(mut sh, mut w, mut app, ex, ey, 100)
+        probe_step(mut sh, mut w, mut app)
+        assert w.focused() == probe_field_id(0)
+        probe_commit(mut sh, mut w, mut app, "8")
+        let _ = dbg("typed 8 over selection: '${app.fields[0].value}'")
+        assert app.fields[0].value == "8"
+        // Typed characters do not fire hotkeys while a field is focused.
+        probe_commit(mut sh, mut w, mut app, "g")
+        probe_text(mut sh, mut w, mut app, 'r', 0u32)
+        let _ = probe_log(mut app, "typing g (commit) r (text) in field")
+        let _ = dbg("field is now '${app.fields[0].value}'")
+        probe_key(mut sh, mut w, mut app, ui.engine.HOST_KEY_BACKSPACE, 0u32)
+        probe_key(mut sh, mut w, mut app, ui.engine.HOST_KEY_DELETE, 0u32)
+        let _ = probe_log(mut app, "backspace delete in field")
+        let _ = dbg("after backspace '${app.fields[0].value}'")
+        probe_key(mut sh, mut w, mut app, probe_code('z'), 1u32)
+        let _ = probe_log(mut app, "cmd+z in field")
+        let _ = dbg("after field undo '${app.fields[0].value}'")
+        probe_key(mut sh, mut w, mut app, probe_code('s'), 1u32)
+        let _ = probe_log(mut app, "cmd+s in field")
+        // Tab goes to the next field through `on_key`, not to the global "tab" hotkey.
+        probe_key(mut sh, mut w, mut app, ui.engine.HOST_KEY_TAB, 0u32)
+        probe_step(mut sh, mut w, mut app)
+        let _ = dbg("tab moved to field 1: ${w.focused() == probe_field_id(1)}")
+        assert w.focused() == probe_field_id(1)
+        probe_commit(mut sh, mut w, mut app, "99")
+        probe_key(mut sh, mut w, mut app, ui.engine.HOST_KEY_ESCAPE, 0u32)
+        assert probe_log(mut app, "tab then escape") == "blur-commit 0 8gr | revert 1"
+        assert app.fields[1].value == "wall * 2"
+        // Click into field 2 and commit with Enter.
+        let (fx, fy) = probe_mid(probe_rect(w, probe_field_id(2)))
+        probe_click(mut sh, mut w, mut app, fx, fy, 3000)
+        probe_commit(mut sh, mut w, mut app, "1")
+        probe_key(mut sh, mut w, mut app, ui.engine.HOST_KEY_ENTER, 0u32)
+        let _ = dbg("click+type gives '${app.fields[2].value}' (caret goes where you click)")
+        let done = probe_log(mut app, "enter")
+        assert done.starts_with("commit 2")
+        assert w.focused() == probe_vp_id()
+        probe_text(mut sh, mut w, mut app, 'e', 0u32)
+        assert probe_log(mut app, "e after commit") == "ch101"
+        // Clicking the viewport blurs a field without any message from the field itself.
+        probe_click(mut sh, mut w, mut app, fx, fy, 6000)
+        probe_commit(mut sh, mut w, mut app, "7")
+        probe_click(mut sh, mut w, mut app, 500.0, 300.0, 7000)
+        let _ = dbg("click-away: focus on viewport ${w.focused() == probe_vp_id()}, messages [${std.text.join(app.log, ",")}]")
+        // The engine-held `field` sends the whole new string.
+        let (nx, ny) = probe_mid(probe_rect(w, ui.key("app").child("root").child("mid").child("right").child("name")))
+        probe_click(mut sh, mut w, mut app, nx, ny, 9000)
+        probe_commit(mut sh, mut w, mut app, "X")
+        let _ = dbg("v.field name is now '${app.name}'")
+        assert app.name.contains("X")
+    }
+}
+
+test "buttons, rows and the nested eye button" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<ProbeMsg>(512, 1200.0, 800.0)
+        let app = probe_app(ui.ImageId.none())
+        probe_step(mut sh, mut w, mut app)
+        let r = probe_rect(w, probe_row_id(2))
+        probe_click(mut sh, mut w, mut app, r.x + 20.0, r.y + r.h / 2.0, 100)
+        assert probe_log(mut app, "click row 2 text") == "select 2"
+        assert app.sel == 2
+        let eye = probe_rect(w, probe_row_id(4).child("eye"))
+        let (x, y) = probe_mid(eye)
+        probe_click(mut sh, mut w, mut app, x, y, 1000)
+        assert probe_log(mut app, "click eye in row 4") == "eye 4"
+        assert app.sel == 2 && app.hidden[4]
+    }
+}
+
+test "palette overlay and toast" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<ProbeMsg>(512, 1200.0, 800.0)
+        let app = probe_app(ui.ImageId.none())
+        probe_step(mut sh, mut w, mut app)
+        probe_key(mut sh, mut w, mut app, ui.engine.HOST_KEY_SPACE, 0u32)
+        probe_step(mut sh, mut w, mut app)
+        assert app.palette
+        let _ = dbg("query focused: ${w.focused() == probe_query_id()}")
+        assert w.focused() == probe_query_id()
+        probe_commit(mut sh, mut w, mut app, "fil")
+        probe_key(mut sh, mut w, mut app, probe_code('s'), 1u32)
+        let _ = probe_log(mut app, "cmd+s behind the palette")
+        assert app.query.value == "fil"
+        probe_key(mut sh, mut w, mut app, ui.engine.HOST_KEY_ESCAPE, 0u32)
+        let _ = dbg("escape closes: ${!app.palette}")
+        assert !app.palette
+        let _ = probe_log(mut app, "hotkeys that leaked on escape")
+        // Reopen, filter, and run with Enter.
+        probe_key(mut sh, mut w, mut app, ui.engine.HOST_KEY_SPACE, 0u32)
+        probe_step(mut sh, mut w, mut app)
+        probe_key(mut sh, mut w, mut app, ui.engine.HOST_KEY_ENTER, 0u32)
+        let _ = dbg("enter ran: tool=${app.tool} palette=${app.palette} toast='${app.toast}'")
+        assert !app.palette
+        // Click outside the panel closes it.
+        probe_key(mut sh, mut w, mut app, ui.engine.HOST_KEY_SPACE, 0u32)
+        probe_step(mut sh, mut w, mut app)
+        app.events.clear()
+        probe_click(mut sh, mut w, mut app, 30.0, 700.0, 8000)
+        let _ = dbg("click on scrim closes: ${!app.palette}")
+        assert !app.palette && app.events.is_empty()
+        // A toast is click-through: a click beside its chip still reaches the viewport.
+        app.toast = "hello"
+        probe_step(mut sh, mut w, mut app)
+        probe_click(mut sh, mut w, mut app, 260.0, 745.0, 10000)
+        let _ = dbg("viewport events under toast layer: ${app.events.len()}")
+        assert app.events.len() >= 2
+    }
+}
+
+// ---- what .Send / .Take / .Pass do to capture ----
+
+priv fn probe_cap_draw(s: ProbeApp, mut v: ui.View<ProbeMsg>) {
+    let mode = s.tool
+    v.col("root", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 200.0 } }) { mut v =>
+        v.col("vp", ui.Box { w: .Fixed { pt: 100.0 }, h: .Fixed { pt: 100.0 } }) { mut v =>
+            v.rect("r", ui.Box { w: .Fixed { pt: 100.0 }, h: .Fixed { pt: 100.0 } })
+        }
+        v.on_input { move e =>
+            if e.kind is .Down { .. } && mode == 1 { .Take }
+            else if e.kind is .Down { .. } && mode == 2 { .Pass }
+            else { .Send(ProbeMsg.Vp { ev: move e }) }
+        }
+    }
+}
+
+test "what Send, Take and Pass do to capture" {
+    provide { ui.WindowHost } {
+        for mode in 0..3u64 {
+            let sh = ui.Window.headless(.Dark)
+            let w = ui.Scene.open<ProbeMsg>(64, 200.0, 200.0)
+            let app = probe_app(ui.ImageId.none())
+            app.tool = mode
+            let _ = w.step_with(app, mut sh, ui.OutlineText {}, probe_cap_draw)
+            let kinds: Vec<u32> = [ui.engine.EV_DOWN, ui.engine.EV_MOVE, ui.engine.EV_UP]
+            for i in 0..3u64 {
+                let at: f32 = if i == 0 { 50.0 } else { 150.0 }
+                let ev = ui.engine.HostEvent { kind: kinds[i], mods: 0u32, a: probe_fx(at), b: probe_fx(at), t_ns: (i + 1) * 1_000_000 }
+                assert sh.route_event_with(ev, mut w, mut app, probe_cap_draw, probe_on)
+                let _ = w.step_with(app, mut sh, ui.OutlineText {}, probe_cap_draw)
+            }
+            let label = if mode == 0 { "Send on Down" } else if mode == 1 { "Take on Down" } else { "Pass on Down" }
+            probe_dump(mut app, label)
+            let _ = dbg("$label: viewport focused=${w.focused() == ui.key("root").child("vp")}")
+        }
+    }
+}
+
+test "hover: tooltip id, cursor source" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<ProbeMsg>(512, 1200.0, 800.0)
+        let app = probe_app(ui.ImageId.none())
+        probe_step(mut sh, mut w, mut app)
+        let r = probe_rect(w, probe_cmd_id())
+        let (x, y) = probe_mid(r)
+        probe_pointer(mut sh, mut w, mut app, ui.engine.EV_MOVE, 0u32, x, y, 100)
+        let _ = dbg("over icon button: hovered is cmd=${w.hovered() == probe_cmd_id()}")
+        assert w.hovered() == probe_cmd_id()
+        probe_pointer(mut sh, mut w, mut app, ui.engine.EV_MOVE, 0u32, 500.0, 300.0, 200)
+        let _ = dbg("over viewport: hovered is vp=${w.hovered() == probe_vp_id()}")
+    }
+}
+
+test "file dialogs against the in-memory desktop host" {
+    provide { ui.desktop.Host.Memory } {
+        ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/tmp/a.bwproj"]))
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/tmp/b.stl"))
+        let opened = ui.desktop.Host.open_files(ui.desktop.OpenFileOptions { title: .Some("Open project"), allowed_extensions: ["bwproj"] })?
+        let saved = ui.desktop.Host.save_file(ui.desktop.SaveFileOptions { default_name: .Some("part.stl"), allowed_extensions: ["stl"] })?
+        let cancelled = ui.desktop.Host.save_file(ui.desktop.SaveFileOptions {})?
+        let _ = dbg("open -> $opened, save -> $saved, unqueued -> $cancelled")
+        assert saved == .Some("/tmp/b.stl")
+        assert cancelled is .None
+        assert ui.desktop.MemoryDesktopCtrl.open_calls().len() == 1
+    }
+}
