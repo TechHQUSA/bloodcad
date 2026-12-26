@@ -1,0 +1,323 @@
+/// Watertight triangle solids with a face table. Every triangle belongs to one face; a face
+/// records its surface kind and the feature that made it.
+namespace bw
+
+pub const PLANE: u8 = 0u8
+pub const CYL: u8 = 1u8
+pub const FREE: u8 = 2u8
+pub const NONE: u64 = 18446744073709551615u64
+
+/// One face of a solid. `feat`/`local` is the lineage tag. For a plane, `o` is a point on it and
+/// `n` its outward normal. For a cylinder, `o` is a point on the axis, `n` the axis direction and
+/// `r` the radius. Free faces are smooth-shaded.
+@derive(Copy)
+pub struct Face { pub feat: u64, pub local: u64, pub kind: u8, pub o: V3, pub n: V3, pub r: f64 }
+
+pub fn face_plane(local: u64, o: V3, n: V3) -> Face { Face { feat: 0, local, kind: PLANE, o, n: n.norm(), r: 0.0 } }
+pub fn face_cyl(local: u64, o: V3, axis: V3, r: f64) -> Face { Face { feat: 0, local, kind: CYL, o, n: axis.norm(), r } }
+pub fn face_free(local: u64) -> Face { Face { feat: 0, local, kind: FREE, o: zero3(), n: V3.axis(2), r: 0.0 } }
+
+pub struct Solid {
+    pub pos: Vec<V3>
+    /// Three vertex indices per triangle, counter-clockwise seen from outside.
+    pub tri: Vec<u64>
+    /// Face index per triangle.
+    pub tface: Vec<u64>
+    pub faces: Vec<Face>
+}
+
+pub fn Solid.new() -> Solid { Solid { pos: [], tri: [], tface: [], faces: [] } }
+pub fn Solid.ntri(s: Solid) -> u64 { s.tface.len() }
+pub fn Solid.is_empty(s: Solid) -> bool { s.tface.len() == 0 }
+pub fn Solid.vert(mut s: Solid, p: V3) -> u64 {
+    s.pos.push(p)
+    s.pos.len() - 1
+}
+pub fn Solid.face(mut s: Solid, f: Face) -> u64 {
+    s.faces.push(f)
+    s.faces.len() - 1
+}
+pub fn Solid.add_tri(mut s: Solid, a: u64, b: u64, c: u64, f: u64) {
+    s.tri.push(a)
+    s.tri.push(b)
+    s.tri.push(c)
+    s.tface.push(f)
+}
+pub fn Solid.add_quad(mut s: Solid, a: u64, b: u64, c: u64, d: u64, f: u64) {
+    s.add_tri(a, b, c, f)
+    s.add_tri(a, c, d, f)
+}
+pub fn Solid.tri_normal(s: Solid, t: u64) -> V3 {
+    let a = s.pos[s.tri[t * 3]]
+    let b = s.pos[s.tri[t * 3 + 1]]
+    let c = s.pos[s.tri[t * 3 + 2]]
+    b.sub(a).cross(c.sub(a)).norm()
+}
+pub fn Solid.tri_area(s: Solid, t: u64) -> f64 {
+    let a = s.pos[s.tri[t * 3]]
+    let b = s.pos[s.tri[t * 3 + 1]]
+    let c = s.pos[s.tri[t * 3 + 2]]
+    b.sub(a).cross(c.sub(a)).len() * 0.5
+}
+pub fn Solid.tri_center(s: Solid, t: u64) -> V3 {
+    let a = s.pos[s.tri[t * 3]]
+    let b = s.pos[s.tri[t * 3 + 1]]
+    let c = s.pos[s.tri[t * 3 + 2]]
+    a.add(b).add(c).scale(1.0 / 3.0)
+}
+
+pub fn Solid.volume(s: Solid) -> f64 {
+    let v = 0.0
+    for t in 0..s.ntri() {
+        let a = s.pos[s.tri[t * 3]]
+        let b = s.pos[s.tri[t * 3 + 1]]
+        let c = s.pos[s.tri[t * 3 + 2]]
+        v = v + a.dot(b.cross(c))
+    }
+    v / 6.0
+}
+
+pub fn Solid.area(s: Solid) -> f64 {
+    let a = 0.0
+    for t in 0..s.ntri() { a = a + s.tri_area(t) }
+    a
+}
+
+pub fn Solid.face_area(s: Solid, f: u64) -> f64 {
+    let a = 0.0
+    for t in 0..s.ntri() { if s.tface[t] == f { a = a + s.tri_area(t) } }
+    a
+}
+
+pub fn Solid.bbox(s: Solid) -> Aabb {
+    let b = Aabb.empty()
+    for p in s.pos { b = b.add(p) }
+    b
+}
+
+/// Centre of mass of a closed solid.
+pub fn Solid.centroid(s: Solid) -> V3 {
+    let c = zero3()
+    let v = 0.0
+    for t in 0..s.ntri() {
+        let a = s.pos[s.tri[t * 3]]
+        let b = s.pos[s.tri[t * 3 + 1]]
+        let d = s.pos[s.tri[t * 3 + 2]]
+        let w = a.dot(b.cross(d))
+        c = c.madd(a.add(b).add(d), w / 4.0)
+        v = v + w
+    }
+    if absf(v) < 0.000000001 { s.bbox().center() } else { c.scale(1.0 / v) }
+}
+
+/// Reverses every triangle.
+pub fn Solid.flip(mut s: Solid) {
+    for t in 0..s.ntri() {
+        let b = s.tri[t * 3 + 1]
+        s.tri[t * 3 + 1] = s.tri[t * 3 + 2]
+        s.tri[t * 3 + 2] = b
+    }
+}
+
+/// Recomputes each planar face's normal and origin from its largest triangle.
+pub fn Solid.fix_plane_normals(mut s: Solid) {
+    let best: Vec<f64> = Vec.filled<f64>(s.faces.len(), 0.0)
+    for t in 0..s.ntri() {
+        let f = s.tface[t]
+        if s.faces[f].kind != PLANE { continue }
+        let a = s.tri_area(t)
+        if a > best[f] {
+            best[f] = a
+            let n = s.tri_normal(t)
+            let o = s.pos[s.tri[t * 3]]
+            s.faces[f] = Face { o, n, ..s.faces[f] }
+        }
+    }
+}
+
+/// Applies `m` in place. A mirroring transform flips the winding so the solid stays outward-facing.
+pub fn Solid.transform(mut s: Solid, m: M4) {
+    for i in 0..s.pos.len() { s.pos[i] = m.point(s.pos[i]) }
+    let det = m.det()
+    let k = absf(det)
+    let sc = if k > 0.0 { std.f64.pow(k, 1.0 / 3.0) } else { 1.0 }
+    for i in 0..s.faces.len() {
+        let f = s.faces[i]
+        s.faces[i] = Face { o: m.point(f.o), n: m.dir(f.n).norm(), r: f.r * sc, ..f }
+    }
+    if det < 0.0 { s.flip() }
+    s.fix_plane_normals()
+}
+
+/// Sets the lineage feature of every face. Local indices are kept.
+pub fn Solid.retag(mut s: Solid, feat: u64) {
+    for i in 0..s.faces.len() { s.faces[i] = Face { feat, ..s.faces[i] } }
+}
+
+/// Adds all of `o` to `s` (no welding, no boolean).
+pub fn Solid.append(mut s: Solid, o: Solid) {
+    let vo = s.pos.len()
+    let fo = s.faces.len()
+    for p in o.pos { s.pos.push(p) }
+    for f in o.faces { s.faces.push(f) }
+    for i in 0..o.tri.len() { s.tri.push(o.tri[i] + vo) }
+    for t in 0..o.ntri() { s.tface.push(o.tface[t] + fo) }
+}
+
+/// Why a solid is not valid, or "" when it is.
+pub fn Solid.problem(s: Solid) -> str {
+    if s.ntri() == 0 { return "empty" }
+    let n = s.pos.len()
+    let edges: Map<u64, u64> = Map.new()
+    for t in 0..s.ntri() {
+        let a = s.tri[t * 3]
+        let b = s.tri[t * 3 + 1]
+        let c = s.tri[t * 3 + 2]
+        if a >= n || b >= n || c >= n { return "bad index" }
+        if a == b || b == c || a == c { return "degenerate triangle" }
+        let k0 = a * n + b
+        let k1 = b * n + c
+        let k2 = c * n + a
+        if edges.contains(k0) || edges.contains(k1) || edges.contains(k2) { return "edge used twice" }
+        edges.insert(k0, t)
+        edges.insert(k1, t)
+        edges.insert(k2, t)
+    }
+    for t in 0..s.ntri() {
+        let a = s.tri[t * 3]
+        let b = s.tri[t * 3 + 1]
+        let c = s.tri[t * 3 + 2]
+        if !edges.contains(b * n + a) || !edges.contains(c * n + b) || !edges.contains(a * n + c) { return "open edge" }
+    }
+    if s.volume() <= 0.000000001 { return "no volume" }
+    ""
+}
+
+pub fn Solid.is_valid(s: Solid) -> bool { s.problem() == "" }
+
+/// Removes unused vertices and faces.
+pub fn Solid.compact(mut s: Solid) {
+    let vmap: Vec<u64> = Vec.filled<u64>(s.pos.len(), NONE)
+    let npos: Vec<V3> = []
+    for i in 0..s.tri.len() {
+        let v = s.tri[i]
+        if vmap[v] == NONE {
+            vmap[v] = npos.len()
+            npos.push(s.pos[v])
+        }
+        s.tri[i] = vmap[v]
+    }
+    let fmap: Vec<u64> = Vec.filled<u64>(s.faces.len(), NONE)
+    let nf: Vec<Face> = []
+    for t in 0..s.ntri() {
+        let f = s.tface[t]
+        if fmap[f] == NONE {
+            fmap[f] = nf.len()
+            nf.push(s.faces[f])
+        }
+        s.tface[t] = fmap[f]
+    }
+    s.pos = move npos
+    s.faces = move nf
+}
+
+@overflow(wrap)
+pub fn hash3(x: i64, y: i64, z: i64) -> u64 {
+    let h: u64 = x.to_u64() * 73856093
+    h = h ^ (y.to_u64() * 19349663)
+    h = h ^ (z.to_u64() * 83492791)
+    h = h * 0x9E3779B97F4A7C15
+    h ^ (h >> 29)
+}
+
+/// A spatial hash that merges points closer than `eps` into one index.
+pub struct Welder { pub eps: f64, pub cell: f64, pub grid: Map<u64, Vec<u64>>, pub pts: Vec<V3> }
+
+pub fn Welder.new(eps: f64) -> Welder { Welder { eps, cell: eps * 8.0, grid: Map.new(), pts: [] } }
+
+/// The index of `p`, adding it when no existing point is within `eps`.
+pub fn Welder.add(mut w: Welder, p: V3) -> u64 {
+    let cx = (p.x / w.cell).floor().to_i64()
+    let cy = (p.y / w.cell).floor().to_i64()
+    let cz = (p.z / w.cell).floor().to_i64()
+    for dx in 0..3i64 {
+        for dy in 0..3i64 {
+            for dz in 0..3i64 {
+                let k = hash3(cx + dx - 1, cy + dy - 1, cz + dz - 1)
+                if w.grid.get_view(k) is .Some(lst) {
+                    for j in 0..lst.len() {
+                        let q = w.pts[lst[j]]
+                        if absf(q.x - p.x) <= w.eps && absf(q.y - p.y) <= w.eps && absf(q.z - p.z) <= w.eps { return lst[j] }
+                    }
+                }
+            }
+        }
+    }
+    let id = w.pts.len()
+    w.pts.push(p)
+    let k = hash3(cx, cy, cz)
+    let lst: Vec<u64> = w.grid.remove(k) ?? []
+    lst.push(id)
+    w.grid.insert(k, move lst)
+    id
+}
+
+/// Welds vertices closer than `eps` and drops triangles that collapse.
+pub fn Solid.weld(mut s: Solid, eps: f64) {
+    let w = Welder.new(eps)
+    let vmap: Vec<u64> = Vec.with_capacity<u64>(s.pos.len())
+    for i in 0..s.pos.len() { vmap.push(w.add(s.pos[i])) }
+    let ntri: Vec<u64> = []
+    let ntf: Vec<u64> = []
+    for t in 0..s.ntri() {
+        let a = vmap[s.tri[t * 3]]
+        let b = vmap[s.tri[t * 3 + 1]]
+        let c = vmap[s.tri[t * 3 + 2]]
+        if a == b || b == c || a == c { continue }
+        ntri.push(a)
+        ntri.push(b)
+        ntri.push(c)
+        ntf.push(s.tface[t])
+    }
+    s.pos = std.mem.take(mut w.pts)
+    s.tri = move ntri
+    s.tface = move ntf
+}
+
+/// An edge between two different faces: vertices `a`, `b` and faces `f` (left of a->b) and `g`.
+@derive(Copy)
+pub struct FEdge { pub a: u64, pub b: u64, pub f: u64, pub g: u64 }
+
+/// Every edge whose two triangles belong to different faces, once each.
+pub fn Solid.feature_edges(s: Solid) -> Vec<FEdge> {
+    let n = s.pos.len()
+    let edges: Map<u64, u64> = Map.new()
+    for t in 0..s.ntri() {
+        for k in 0..3u64 {
+            let a = s.tri[t * 3 + k]
+            let b = s.tri[t * 3 + (k + 1) % 3]
+            edges.insert(a * n + b, t)
+        }
+    }
+    let out: Vec<FEdge> = []
+    for t in 0..s.ntri() {
+        for k in 0..3u64 {
+            let a = s.tri[t * 3 + k]
+            let b = s.tri[t * 3 + (k + 1) % 3]
+            if a > b { continue }
+            if edges.lookup(b * n + a) is .Some(t2) {
+                let f = s.tface[t]
+                let g = s.tface[t2]
+                if f != g { out.push(FEdge { a, b, f, g }) }
+            }
+        }
+    }
+    out
+}
+
+/// Face indices whose tag is (`feat`, `local`).
+pub fn Solid.faces_tagged(s: Solid, feat: u64, local: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.faces.len() { if s.faces[i].feat == feat && s.faces[i].local == local { out.push(i) } }
+    out
+}
