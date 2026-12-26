@@ -1,0 +1,893 @@
+/// View quality passes for the still view: ambient occlusion, floor shadow, edge smoothing, vignette.
+///
+/// A mask has one byte per canvas pixel: 255 leaves the pixel as it is, 0 makes it black.
+/// Ambient occlusion writes only pixels of bodies (`id != 0`) and the floor shadow only empty
+/// pixels (`id == 0`), so `post_mask_join` can put both into one mask for one `post_apply`.
+/// No pass changes `depth` or `id`, and every pass does nothing on an empty canvas.
+namespace bw
+
+// ---------------- masks ----------------
+
+/// Makes `mask` `n` bytes of 255.
+priv fn post_mask_reset(mut mask: Vec<u8>, n: u64) {
+    mask.clear()
+    mask.resize_u8(n, 255u8)
+}
+
+/// Keeps the darker byte of `a` and `b` in `a`. Masks of different sizes are left alone.
+pub fn post_mask_join(mut a: Vec<u8>, b: [u8]) {
+    if a.len() != b.len() { return }
+    for i in 0..a.len() {
+        let x = b[i]
+        if x < a[i] { a[i] = x }
+    }
+}
+
+/// Multiplies the colour of every pixel by its mask byte. A mask of another size does nothing.
+pub fn post_apply(mut cv: Canvas, mask: [u8]) {
+    let n = cv.w * cv.h
+    if n == 0 || mask.len() != n || cv.rgba.len() < n * 4 { return }
+    for i in 0..n {
+        let m = mask[i]
+        if m == 255 { continue }
+        let f = m.to_u32() + 1
+        let k = i * 4
+        cv.rgba[k] = ((cv.rgba[k].to_u32() * f) >> 8).to_u8()
+        cv.rgba[k + 1] = ((cv.rgba[k + 1].to_u32() * f) >> 8).to_u8()
+        cv.rgba[k + 2] = ((cv.rgba[k + 2].to_u32() * f) >> 8).to_u8()
+    }
+}
+
+// ---------------- ambient occlusion ----------------
+
+/// Samples per pixel. Sixteen turned copies of the pattern lie in a 4 x 4 tile, and the blur
+/// spans one tile, so every pixel ends with 128 directions.
+const POST_AO_N: u64 = 8
+const POST_AO_TURNS: u64 = 16
+/// Smallest and largest reach, in half-size pixels.
+const POST_AO_RMIN: u64 = 3
+const POST_AO_RMAX: u64 = 40
+/// Reach as a part of half the height of the view at the target.
+const POST_AO_REACH: f64 = 0.13
+/// Overall weight of the estimate. `strength` 1 gives the darkest usable result.
+const POST_AO_GAIN: f32 = 4.5
+
+/// Sample tables for every reach and turn: the index offset in the padded half-size buffer, and
+/// the step right and up in units of one half-size pixel.
+priv struct PostAoTable { off: Vec<i64>, sx: Vec<f32>, sy: Vec<f32> }
+
+priv fn post_ao_table(row: u64, px: f64) -> PostAoTable {
+    let n = (POST_AO_RMAX - POST_AO_RMIN + 1) * POST_AO_TURNS * POST_AO_N
+    let t = PostAoTable { off: Vec.with_capacity<i64>(n), sx: Vec.with_capacity<f32>(n), sy: Vec.with_capacity<f32>(n) }
+    // Unit steps of each turn and sample: a spiral with even area per sample.
+    let ux: Vec<f64> = []
+    let uy: Vec<f64> = []
+    for turn in 0..POST_AO_TURNS {
+        let spin = TAU * turn.to_f64() / POST_AO_TURNS.to_f64()
+        for s in 0..POST_AO_N {
+            let far = ((s.to_f64() + 0.6) / POST_AO_N.to_f64()).sqrt()
+            let ang = spin + s.to_f64() * 2.399963229728653
+            ux.push(far * ang.cos())
+            uy.push(far * ang.sin())
+        }
+    }
+    for r in POST_AO_RMIN..POST_AO_RMAX + 1 {
+        for k in 0..ux.len() {
+            let dx = (ux[k] * r.to_f64()).round().to_i64()
+            let dy = (uy[k] * r.to_f64()).round().to_i64()
+            if dx == 0 && dy == 0 {
+                if absf(ux[k]) > absf(uy[k]) {
+                    dx = if ux[k] > 0.0 { 1 } else { 0 - 1 }
+                } else {
+                    dy = if uy[k] > 0.0 { 1 } else { 0 - 1 }
+                }
+            }
+            t.off.push(dy * row.to_i64() + dx)
+            t.sx.push((dx.to_f64() * px).to_f32())
+            t.sy.push((0.0 - dy.to_f64() * px).to_f32())
+        }
+    }
+    t
+}
+
+/// Ambient occlusion from the depth buffer, for the pixels of bodies. Every other byte is 255.
+///
+/// Works at half size: each pixel looks at 8 points around it and counts how far they rise above
+/// its own surface, so a flat open face stays untouched and a crease or a hole gets a soft dark
+/// line. The result is blurred and brought back to full size without crossing an outline.
+/// `strength` is 0..1.
+pub fn post_ao_mask(cv: Canvas, cam: Camera, strength: f64, mut mask: Vec<u8>) {
+    let n = cv.w * cv.h
+    post_mask_reset(mut mask, n)
+    if cv.w < 8 || cv.h < 8 || cv.depth.len() < n || !(strength > 0.0) { return }
+    let v = rs_view(cam, cv.w.to_f64(), cv.h.to_f64())
+    if !(v.scale > 0.000001 && v.scale < 1000000000.0) { return }
+    let persp = v.persp
+    let hw = (cv.w + 1) / 2
+    let hh = (cv.h + 1) / 2
+    let pad = POST_AO_RMAX + 2
+    let pw = hw + pad * 2
+    let ph = hh + pad * 2
+
+    // 1. Half-size depth with a border of empty pixels, so no sample needs a range check.
+    let hz: Vec<f32> = Vec.filled<f32>(pw * ph, 0.0)
+    let x0 = hw
+    let x1: u64 = 0
+    let y0 = hh
+    let y1: u64 = 0
+    for y in 0..hh {
+        let src = y * 2 * cv.w
+        let dst = (y + pad) * pw + pad
+        let first = hw
+        let last: u64 = 0
+        for x in 0..hw {
+            let d = cv.depth[src + x * 2]
+            if d > 0.0 && d < RS_EMPTY {
+                hz[dst + x] = d
+                if first == hw { first = x }
+                last = x
+            }
+        }
+        if first < hw {
+            if first < x0 { x0 = first }
+            if last > x1 { x1 = last }
+            if y < y0 { y0 = y }
+            y1 = y
+        }
+    }
+    if x0 > x1 { return }
+
+    // 2. The estimate, one byte per half-size pixel (255 = open).
+    // `px` is the size of one half-size pixel: in mm (orthographic) or per mm of depth.
+    let px = 2.0 / v.scale
+    let pxf = px.to_f32()
+    let tab = post_ao_table(pw, px)
+    let reach = POST_AO_REACH * cam.dist * (clampf(cam.fov, 1.0, 170.0) * PI / 360.0).sin() / (clampf(cam.fov, 1.0, 170.0) * PI / 360.0).cos()
+    let reach_f = reach.to_f32()
+    let order: [u64; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]
+    let axs: Vec<f32> = Vec.with_capacity<f32>(hw)
+    for x in 0..hw { axs.push((((x * 2).to_f64() + 0.5 - v.cx) / v.scale).to_f32()) }
+    let ha: Vec<u8> = Vec.filled<u8>(pw * ph, 255u8)
+    let per_turn = POST_AO_TURNS * POST_AO_N
+    let one: f32 = 1.0
+    let none: f32 = 0.0
+    for y in y0..y1 + 1 {
+        let ay = ((v.cy - (y * 2).to_f64() - 0.5) / v.scale).to_f32()
+        let row = (y + pad) * pw + pad
+        for x in x0..x1 + 1 {
+            let c = row + x
+            let zc = hz[c]
+            if !(zc > 0.0) { continue }
+            let ax = axs[x]
+            let mc = if persp { zc } else { one }
+            // The surface at this pixel: two edges to the nearer-in-depth neighbours.
+            let zr = hz[c + 1]
+            let zl = hz[c - 1]
+            let zd = hz[c + pw]
+            let zu = hz[c - pw]
+            let ex = pxf * mc
+            let ey = none
+            let ez = none
+            let use_r = zr > 0.0 && (!(zl > 0.0) || (zr - zc).abs() <= (zc - zl).abs())
+            if use_r {
+                let m = if persp { zr } else { one }
+                ex = (ax + pxf) * m - ax * mc
+                ey = ay * (m - mc)
+                ez = zr - zc
+            } else if zl > 0.0 {
+                let m = if persp { zl } else { one }
+                ex = ax * mc - (ax - pxf) * m
+                ey = ay * (mc - m)
+                ez = zc - zl
+            }
+            let fx = none
+            let fy = none - pxf * mc
+            let fz = none
+            let use_d = zd > 0.0 && (!(zu > 0.0) || (zd - zc).abs() <= (zc - zu).abs())
+            if use_d {
+                let m = if persp { zd } else { one }
+                fx = ax * (m - mc)
+                fy = (ay - pxf) * m - ay * mc
+                fz = zd - zc
+            } else if zu > 0.0 {
+                let m = if persp { zu } else { one }
+                fx = ax * (mc - m)
+                fy = ay * mc - (ay + pxf) * m
+                fz = zc - zu
+            }
+            // Edge right x edge down points at the eye.
+            let nx = ey * fz - ez * fy
+            let ny = ez * fx - ex * fz
+            let nz = ex * fy - ey * fx
+            let nl = (nx * nx + ny * ny + nz * nz).sqrt()
+            if !(nl > 0.0) { continue }
+            let inv = one / nl
+            nx = nx * inv
+            ny = ny * inv
+            nz = nz * inv
+
+            // Reach in half-size pixels, then back to mm at this depth.
+            let mm = pxf * mc
+            let want = reach_f / mm
+            let ri = POST_AO_RMIN
+            if want >= POST_AO_RMAX.to_f32() {
+                ri = POST_AO_RMAX
+            } else if want > POST_AO_RMIN.to_f32() {
+                ri = (want + 0.5).to_u64()
+            }
+            let rad = ri.to_f32() * mm
+            let r2 = rad * rad
+            let inv_r2 = one / r2
+            let bias = rad * 0.03
+            let soft = r2 * 0.0004
+            let base = (ri - POST_AO_RMIN) * per_turn + order[(x & 3) + (y & 3) * 4] * POST_AO_N
+            let sum = none
+            for s in 0..POST_AO_N {
+                let t = base + s
+                let zs = hz[(c.to_i64() + tab.off[t]).to_u64()]
+                if zs > 0.0 {
+                    let m = if persp { zs } else { one }
+                    let dz = zs - zc
+                    let vx = ax * (m - mc) + tab.sx[t] * m
+                    let vy = ay * (m - mc) + tab.sy[t] * m
+                    let h = vx * nx + vy * ny + dz * nz - bias
+                    if h > 0.0 {
+                        let d2 = vx * vx + vy * vy + dz * dz
+                        if d2 < r2 { sum += h / (d2 + soft).sqrt() * (one - d2 * inv_r2) }
+                    }
+                }
+            }
+            if sum > 0.0 {
+                let dark = sum * POST_AO_GAIN / POST_AO_N.to_f32()
+                ha[c] = if dark >= 1.0 { 0u8 } else { (255.0 - dark * 255.0).to_u8() }
+            }
+        }
+    }
+
+    // 3. Blur over one tile, only across pixels at nearly the same depth.
+    let tol_k = (px * 5.0).to_f32()
+    let hb: Vec<u8> = Vec.filled<u8>(pw * ph, 255u8)
+    post_ao_blur(hz, ha, mut hb, pw, pad, x0, x1, y0, y1, 1, persp, tol_k)
+    post_ao_blur(hz, hb, mut ha, pw, pad, x0, x1, y0, y1, pw, persp, tol_k)
+
+    // 4. Back to full size. A pixel takes the half-size values at its own depth.
+    let lut: Vec<u8> = Vec.with_capacity<u8>(256)
+    let k = clampf(strength, 0.0, 1.0)
+    for i in 0..256u64 { lut.push((255.0 - (255.0 - i.to_f64()) * k + 0.5).to_u8()) }
+    let bx0 = if x0 > 0 { x0 - 1 } else { 0u64 }
+    let by0 = if y0 > 0 { y0 - 1 } else { 0u64 }
+    for y in by0..y1 + 1 {
+        let row = (y + pad) * pw + pad
+        for x in bx0..x1 + 1 {
+            let c = row + x
+            let z00 = hz[c]
+            let z10 = hz[c + 1]
+            let z01 = hz[c + pw]
+            let z11 = hz[c + pw + 1]
+            if !(z00 > 0.0 || z10 > 0.0 || z01 > 0.0 || z11 > 0.0) { continue }
+            let a00 = ha[c].to_u32()
+            let a10 = ha[c + 1].to_u32()
+            let a01 = ha[c + pw].to_u32()
+            let a11 = ha[c + pw + 1].to_u32()
+            let fx = x * 2
+            let fy = y * 2
+            let i00 = fy * cv.w + fx
+            let right = fx + 1 < cv.w
+            let below = fy + 1 < cv.h
+            let lo = std.f32.min(std.f32.min(z00, z10), std.f32.min(z01, z11))
+            let hi = std.f32.max(std.f32.max(z00, z10), std.f32.max(z01, z11))
+            let tol = if persp { tol_k * z00 } else { tol_k }
+            if lo > 0.0 && hi - lo <= tol {
+                // One surface: plain interpolation.
+                if a00 + a10 + a01 + a11 == 1020 { continue }
+                if cv.depth[i00] != RS_EMPTY { mask[i00] = lut[a00.to_u64()] }
+                if right && cv.depth[i00 + 1] != RS_EMPTY { mask[i00 + 1] = lut[((a00 + a10 + 1) >> 1).to_u64()] }
+                if below {
+                    let i01 = i00 + cv.w
+                    if cv.depth[i01] != RS_EMPTY { mask[i01] = lut[((a00 + a01 + 1) >> 1).to_u64()] }
+                    if right && cv.depth[i01 + 1] != RS_EMPTY { mask[i01 + 1] = lut[((a00 + a10 + a01 + a11 + 2) >> 2).to_u64()] }
+                }
+                continue
+            }
+            let d00 = cv.depth[i00]
+            if d00 != RS_EMPTY && z00 > 0.0 { mask[i00] = lut[a00.to_u64()] }
+            if right {
+                let d = cv.depth[i00 + 1]
+                if d != RS_EMPTY { mask[i00 + 1] = lut[post_ao_pick(d, persp, tol_k, z00, a00, z10, a10, none, 255, none, 255).to_u64()] }
+            }
+            if below {
+                let i01 = i00 + cv.w
+                let d = cv.depth[i01]
+                if d != RS_EMPTY { mask[i01] = lut[post_ao_pick(d, persp, tol_k, z00, a00, z01, a01, none, 255, none, 255).to_u64()] }
+                if right {
+                    let e = cv.depth[i01 + 1]
+                    if e != RS_EMPTY { mask[i01 + 1] = lut[post_ao_pick(e, persp, tol_k, z00, a00, z10, a10, z01, a01, z11, a11).to_u64()] }
+                }
+            }
+        }
+    }
+}
+
+/// One direction of the blur: weights 1 2 2 2 1 along `step`, over the pixels whose depth is
+/// within the tolerance of the centre.
+priv fn post_ao_blur(hz: [f32], src: [u8], mut dst: Vec<u8>, pw: u64, pad: u64, x0: u64, x1: u64, y0: u64, y1: u64, step: u64, persp: bool, tol_k: f32) {
+    // 65536 / weight, rounded up, so a row of 255 stays 255.
+    let recip: [u32; 9] = [0, 65536, 32768, 21846, 16384, 13108, 10923, 9363, 8192]
+    for y in y0..y1 + 1 {
+        let row = (y + pad) * pw + pad
+        for x in x0..x1 + 1 {
+            let c = row + x
+            let zc = hz[c]
+            if !(zc > 0.0) { continue }
+            let tol = if persp { tol_k * zc } else { tol_k }
+            let sum = src[c].to_u32() * 2
+            let wt: u32 = 2
+            if (hz[c - step] - zc).abs() <= tol {
+                sum += src[c - step].to_u32() * 2
+                wt += 2
+            }
+            if (hz[c + step] - zc).abs() <= tol {
+                sum += src[c + step].to_u32() * 2
+                wt += 2
+            }
+            if (hz[c - step * 2] - zc).abs() <= tol {
+                sum += src[c - step * 2].to_u32()
+                wt += 1
+            }
+            if (hz[c + step * 2] - zc).abs() <= tol {
+                sum += src[c + step * 2].to_u32()
+                wt += 1
+            }
+            dst[c] = ((sum * recip[wt.to_u64()]) >> 16).to_u8()
+        }
+    }
+}
+
+/// The value for a full-size pixel at depth `d` from up to four half-size neighbours (an empty
+/// one has depth 0): the mean of those at its depth, else the one nearest in depth.
+priv fn post_ao_pick(d: f32, persp: bool, tol_k: f32, z0: f32, a0: u32, z1: f32, a1: u32, z2: f32, a2: u32, z3: f32, a3: u32) -> u32 {
+    let tol = if persp { tol_k * d } else { tol_k }
+    let zs: [f32; 4] = [z0, z1, z2, z3]
+    let vals: [u32; 4] = [a0, a1, a2, a3]
+    let sum: u32 = 0
+    let cnt: u32 = 0
+    let best: u32 = 255
+    let best_d: f32 = RS_EMPTY
+    for k in 0..4u64 {
+        if !(zs[k] > 0.0) { continue }
+        let e = (zs[k] - d).abs()
+        if e <= tol {
+            sum += vals[k]
+            cnt += 1
+        }
+        if e < best_d {
+            best_d = e
+            best = vals[k]
+        }
+    }
+    if cnt == 0 { return best }
+    (sum + cnt / 2) / cnt
+}
+
+// ---------------- floor shadow ----------------
+
+/// Cells along the longer side of the shadow buffer.
+const POST_SH_CELLS: u64 = 256
+const POST_SH_NONE: f32 = 1000000000000000000000000000000.0
+/// Fixed point 1.0 of the layers while they are blurred.
+const POST_SH_ONE: u64 = 4096
+
+/// One body of the floor shadow.
+pub struct PostShadowBody {
+    /// A copy of the mesh positions: 9 per triangle.
+    pub pos: Vec<f32>
+    pub model: M4
+}
+
+/// The bodies of one floor shadow. Make it with `post_shadow_begin`, add the bodies that show,
+/// then call `finish` once.
+pub struct PostShadow {
+    pub floor_z: f64
+    /// False when the eye cannot see the top of the floor: `finish` gives an empty mask then.
+    pub on: bool
+    pub bodies: Vec<PostShadowBody>
+    /// The floor rectangle under all bodies.
+    pub lo: V2
+    pub hi: V2
+    /// Sum of the footprint areas, and of area times height: their ratio sets the softness.
+    pub area: f64
+    pub lift: f64
+}
+
+/// Starts a floor shadow on the plane z = `floor_z`.
+pub fn post_shadow_begin(cv: Canvas, cam: Camera, floor_z: f64) -> PostShadow {
+    let above = if cam.ortho { cam.forward().z < 0.0 - 0.001 } else { cam.eye().z > floor_z + 0.001 }
+    let big = 1000000000000000000.0
+    PostShadow {
+        floor_z, on: cv.w > 0 && cv.h > 0 && above && absf(floor_z) < 1000000000.0, bodies: [],
+        lo: V2 { x: big, y: big }, hi: V2 { x: 0.0 - big, y: 0.0 - big }, area: 0.0, lift: 0.0,
+    }
+}
+
+/// Adds one body. The mesh is copied, so it may change before `finish`.
+pub fn PostShadow.add(mut sh: PostShadow, m: RenderMesh, model: M4) {
+    if !sh.on || m.face.len() == 0 || m.pos.len() < m.face.len() * 9 || m.bbox.is_empty() { return }
+    let blo = V2 { x: 1000000000000000000.0, y: 1000000000000000000.0 }
+    let bhi = V2 { x: 0.0 - 1000000000000000000.0, y: 0.0 - 1000000000000000000.0 }
+    let top = 0.0 - 1000000000000000000.0
+    for k in 0..8u64 {
+        let p = model.point(V3 {
+            x: if k % 2 == 0 { m.bbox.lo.x } else { m.bbox.hi.x },
+            y: if (k / 2) % 2 == 0 { m.bbox.lo.y } else { m.bbox.hi.y },
+            z: if k / 4 == 0 { m.bbox.lo.z } else { m.bbox.hi.z },
+        })
+        if !(absf(p.x) < 1000000000.0 && absf(p.y) < 1000000000.0 && absf(p.z) < 1000000000.0) { return }
+        blo = V2 { x: minf(blo.x, p.x), y: minf(blo.y, p.y) }
+        bhi = V2 { x: maxf(bhi.x, p.x), y: maxf(bhi.y, p.y) }
+        top = maxf(top, p.z)
+    }
+    if top <= sh.floor_z { return }
+    let area = (bhi.x - blo.x) * (bhi.y - blo.y) + 0.000001
+    sh.area = sh.area + area
+    sh.lift = sh.lift + area * (top - sh.floor_z)
+    sh.lo = V2 { x: minf(sh.lo.x, blo.x), y: minf(sh.lo.y, blo.y) }
+    sh.hi = V2 { x: maxf(sh.hi.x, bhi.x), y: maxf(sh.hi.y, bhi.y) }
+    sh.bodies.push(PostShadowBody { pos: m.pos.clone(), model })
+}
+
+priv fn post_load(xs: [f32], i: u64) -> V3 { V3 { x: xs[i].to_f64(), y: xs[i + 1].to_f64(), z: xs[i + 2].to_f64() } }
+
+/// Lowest height above the floor of each cell under the bodies; `POST_SH_NONE` where no body is.
+/// Only faces that look down count: under a closed body the lowest surface always does.
+priv fn post_shadow_heights(sh: PostShadow, ox: f64, oy: f64, cell: f64, nx: u64, ny: u64) -> Vec<f32> {
+    let hm: Vec<f32> = Vec.filled<f32>(nx * ny, POST_SH_NONE)
+    let inv = 1.0 / cell
+    let fnx = nx.to_f64()
+    let fny = ny.to_f64()
+    for bi in 0..sh.bodies.len() {
+        let mo = sh.bodies[bi].model
+        let still = mo.m[0] == 1.0 && mo.m[1] == 0.0 && mo.m[2] == 0.0 && mo.m[3] == 0.0 && mo.m[4] == 0.0 && mo.m[5] == 1.0 && mo.m[6] == 0.0 && mo.m[7] == 0.0 && mo.m[8] == 0.0 && mo.m[9] == 0.0 && mo.m[10] == 1.0 && mo.m[11] == 0.0
+        let sign = if mo.det() < 0.0 { 0.0 - 1.0 } else { 1.0 }
+        let nt = sh.bodies[bi].pos.len() / 9
+        for t in 0..nt {
+            let o = t * 9
+            let a = post_load(sh.bodies[bi].pos, o)
+            let b = post_load(sh.bodies[bi].pos, o + 3)
+            let c = post_load(sh.bodies[bi].pos, o + 6)
+            if !still {
+                a = mo.point(a)
+                b = mo.point(b)
+                c = mo.point(c)
+            }
+            // Twice the area seen from above: negative when the face looks down.
+            let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y)
+            if !(area * sign < 0.0) { continue }
+            // Cell centres are at whole numbers in grid units.
+            let ax = (a.x - ox) * inv - 0.5
+            let ay = (a.y - oy) * inv - 0.5
+            let bx = (b.x - ox) * inv - 0.5
+            let by = (b.y - oy) * inv - 0.5
+            let cx = (c.x - ox) * inv - 0.5
+            let cy = (c.y - oy) * inv - 0.5
+            let x_lo = minf(ax, minf(bx, cx)).ceil()
+            let x_hi = maxf(ax, maxf(bx, cx)).floor()
+            let y_lo = minf(ay, minf(by, cy)).ceil()
+            let y_hi = maxf(ay, maxf(by, cy)).floor()
+            if !(x_lo <= x_hi && y_lo <= y_hi) { continue }
+            if !(x_hi >= 0.0 && y_hi >= 0.0 && x_lo < fnx && y_lo < fny) { continue }
+            let ix0 = if x_lo > 0.0 { x_lo.to_u64() } else { 0u64 }
+            let iy0 = if y_lo > 0.0 { y_lo.to_u64() } else { 0u64 }
+            let ix1 = if x_hi < fnx - 1.0 { x_hi.to_u64() } else { nx - 1 }
+            let iy1 = if y_hi < fny - 1.0 { y_hi.to_u64() } else { ny - 1 }
+            let g = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay)
+            if !(absf(g) > 0.000000000001) { continue }
+            let ig = 1.0 / g
+            let za = a.z - sh.floor_z
+            let zb = b.z - sh.floor_z
+            let zc = c.z - sh.floor_z
+            for iy in iy0..iy1 + 1 {
+                let py = iy.to_f64()
+                for ix in ix0..ix1 + 1 {
+                    let px = ix.to_f64()
+                    // Barycentric weights; all three have the sign of `g` inside.
+                    let wa = ((bx - px) * (cy - py) - (cx - px) * (by - py)) * ig
+                    let wb = ((cx - px) * (ay - py) - (ax - px) * (cy - py)) * ig
+                    let wc = 1.0 - wa - wb
+                    if wa < 0.0 || wb < 0.0 || wc < 0.0 { continue }
+                    let h = maxf(0.0, wa * za + wb * zb + wc * zc).to_f32()
+                    let i = iy * nx + ix
+                    if h < hm[i] { hm[i] = h }
+                }
+            }
+        }
+    }
+    hm
+}
+
+/// Box blur of half width `b` in both directions, `times` times: close to a Gaussian blur.
+/// Cells outside the buffer count as 0.
+priv fn post_box_blur(mut a: Vec<u32>, mut tmp: Vec<u32>, nx: u64, ny: u64, b: u64, times: u64) {
+    if b == 0 || nx == 0 || ny == 0 { return }
+    let recip = 65536 / (2 * b + 1)
+    for _pass in 0..times {
+        for y in 0..ny {
+            let row = y * nx
+            let sum: u64 = 0
+            for j in 0..b + 1 { if j < nx { sum += a[row + j].to_u64() } }
+            for x in 0..nx {
+                tmp[row + x] = ((sum * recip) >> 16).to_u32()
+                if x + b + 1 < nx { sum += a[row + x + b + 1].to_u64() }
+                if x >= b { sum -= a[row + x - b].to_u64() }
+            }
+        }
+        for x in 0..nx {
+            let sum: u64 = 0
+            for j in 0..b + 1 { if j < ny { sum += tmp[j * nx + x].to_u64() } }
+            for y in 0..ny {
+                a[y * nx + x] = ((sum * recip) >> 16).to_u32()
+                if y + b + 1 < ny { sum += tmp[(y + b + 1) * nx + x].to_u64() }
+                if y >= b { sum -= tmp[(y - b) * nx + x].to_u64() }
+            }
+        }
+    }
+}
+
+/// The range of `x` in 0..=`n` where `g0 + x * dg` lies in 0..`lim`, cut into `lo`..`hi`.
+priv fn post_span(g0: f64, dg: f64, lim: f64, mut lo: f64, mut hi: f64) {
+    if absf(dg) < 0.000000000001 {
+        if !(g0 >= 0.0 && g0 < lim) { hi = lo - 1.0 }
+        return
+    }
+    let a = (0.0 - g0) / dg
+    let b = (lim - g0) / dg
+    let first = minf(a, b)
+    let last = maxf(a, b)
+    if first > lo { lo = first }
+    if last < hi { hi = last }
+}
+
+/// Writes the shadow into `mask`: darker where the view ray of an empty pixel meets the floor
+/// under or near a body. Every other byte is 255. `strength` is 0..1.
+///
+/// The bodies are drawn from above into a small height buffer. Two blurred layers come from it:
+/// a tight dark core where a body touches the floor, and a wide soft part that fades with the
+/// height of the body above the floor.
+pub fn PostShadow.finish(mut sh: PostShadow, cv: Canvas, cam: Camera, strength: f64, mut mask: Vec<u8>) {
+    let n = cv.w * cv.h
+    post_mask_reset(mut mask, n)
+    if !sh.on || n == 0 || cv.id.len() < n || sh.bodies.len() == 0 || !(strength > 0.0) || !(sh.area > 0.0) { return }
+    let above = if cam.ortho { cam.forward().z < 0.0 - 0.001 } else { cam.eye().z > sh.floor_z + 0.001 }
+    if !above { return }
+    let v = rs_view(cam, cv.w.to_f64(), cv.h.to_f64())
+    if !(v.scale > 0.000001 && v.scale < 1000000000.0) { return }
+
+    // Softness follows the mean height of the bodies, within limits set by their footprint.
+    let wide = sh.hi.x - sh.lo.x
+    let deep = sh.hi.y - sh.lo.y
+    let size = maxf(maxf(wide, deep), 0.001)
+    let soft = clampf(0.45 * sh.lift / sh.area, 0.03 * size, 0.25 * size)
+    let margin = soft * 4.8
+    let cell = (size + margin * 2.0) / POST_SH_CELLS.to_f64()
+    let nx = clampf(((wide + margin * 2.0) / cell).ceil(), 8.0, POST_SH_CELLS.to_f64()).to_u64()
+    let ny = clampf(((deep + margin * 2.0) / cell).ceil(), 8.0, POST_SH_CELLS.to_f64()).to_u64()
+    let ox = sh.lo.x - margin
+    let oy = sh.lo.y - margin
+    let hm = post_shadow_heights(sh, ox, oy, cell, nx, ny)
+
+    // The two layers, then their blur.
+    let touch = soft * 0.5
+    let fade = soft * 6.0
+    let core: Vec<u32> = Vec.filled<u32>(nx * ny, 0u32)
+    let far: Vec<u32> = Vec.filled<u32>(nx * ny, 0u32)
+    let one = POST_SH_ONE.to_f64()
+    for i in 0..nx * ny {
+        let h = hm[i]
+        if h >= POST_SH_NONE { continue }
+        let hf = h.to_f64()
+        if hf < touch { core[i] = (one * (1.0 - hf / touch)).to_u32() }
+        let q = hf / fade
+        far[i] = (one / (1.0 + q * q)).to_u32()
+    }
+    let tmp: Vec<u32> = Vec.filled<u32>(nx * ny, 0u32)
+    let b_far = clampf((soft * 1.5 / cell + 0.5).floor(), 1.0, 80.0).to_u64()
+    let b_core = clampf((soft * 0.22 / cell + 0.5).floor(), 1.0, 80.0).to_u64()
+    post_box_blur(mut core, mut tmp, nx, ny, b_core, 2)
+    post_box_blur(mut far, mut tmp, nx, ny, b_far, 3)
+    // Darkness 0..255 per cell.
+    let sg: Vec<u8> = Vec.filled<u8>(nx * ny, 0u8)
+    for i in 0..nx * ny {
+        let a = core[i].to_f64() / one
+        let b = far[i].to_f64() / one
+        let d = 1.0 - (1.0 - 0.9 * a) * (1.0 - 0.9 * minf(1.0, b * 1.6))
+        sg[i] = (clampf(d, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+    }
+
+    // Each row of the view crosses the floor along a line, so the cell of a pixel is linear in x.
+    let k = clampf(strength, 0.0, 1.0)
+    let limx = nx.to_f64() - 1.001
+    let limy = ny.to_f64() - 1.001
+    let wf = cv.w.to_f64()
+    for y in 0..cv.h {
+        let b = v.cy - y.to_f64() - 0.5
+        // Floor point of pixel x: (px0 + x * pdx, py0 + x * pdy).
+        let px0 = 0.0
+        let py0 = 0.0
+        let pdx = 0.0
+        let pdy = 0.0
+        if v.persp {
+            let dz = v.f.z * v.scale + v.u.z * b
+            if !(dz < 0.0 - 0.000000001) { continue }
+            let t = (sh.floor_z - v.eye.z) / dz
+            if !(t > 0.0) { continue }
+            let a0 = 0.5 - v.cx
+            px0 = v.eye.x + t * (v.f.x * v.scale + v.u.x * b + v.r.x * a0)
+            py0 = v.eye.y + t * (v.f.y * v.scale + v.u.y * b + v.r.y * a0)
+            pdx = t * v.r.x
+            pdy = t * v.r.y
+        } else {
+            let oz = v.eye.z + v.u.z * b / v.scale
+            let t = (sh.floor_z - oz) / v.f.z
+            if !(t >= 0.0) { continue }
+            let a0 = (0.5 - v.cx) / v.scale
+            px0 = v.eye.x + v.r.x * a0 + v.u.x * b / v.scale + t * v.f.x
+            py0 = v.eye.y + v.r.y * a0 + v.u.y * b / v.scale + t * v.f.y
+            pdx = v.r.x / v.scale
+            pdy = v.r.y / v.scale
+        }
+        let gx0 = (px0 - ox) / cell - 0.5
+        let gy0 = (py0 - oy) / cell - 0.5
+        let dgx = pdx / cell
+        let dgy = pdy / cell
+        let lo = 0.0
+        let hi = wf - 1.0
+        post_span(gx0, dgx, limx, mut lo, mut hi)
+        post_span(gy0, dgy, limy, mut lo, mut hi)
+        if !(lo <= hi) { continue }
+        let xa = lo.ceil().to_u64()
+        let xb = hi.floor().to_u64()
+        let row = y * cv.w
+        for x in xa..xb + 1 {
+            let i = row + x
+            if cv.id[i] != 0 { continue }
+            let gx = gx0 + x.to_f64() * dgx
+            let gy = gy0 + x.to_f64() * dgy
+            if !(gx >= 0.0 && gy >= 0.0 && gx < limx && gy < limy) { continue }
+            let ix = gx.to_u64()
+            let iy = gy.to_u64()
+            let c = iy * nx + ix
+            let s00 = sg[c]
+            let s10 = sg[c + 1]
+            let s01 = sg[c + nx]
+            let s11 = sg[c + nx + 1]
+            if s00 == 0 && s10 == 0 && s01 == 0 && s11 == 0 { continue }
+            let tx = gx - ix.to_f64()
+            let ty = gy - iy.to_f64()
+            let top = s00.to_f64() + (s10.to_f64() - s00.to_f64()) * tx
+            let bot = s01.to_f64() + (s11.to_f64() - s01.to_f64()) * tx
+            let d = top + (bot - top) * ty
+            mask[i] = (255.0 - d * k + 0.5).to_u8()
+        }
+    }
+}
+
+// ---------------- smoothing ----------------
+
+/// Part of a pixel that the far side of a stair-step covers. The pixel lies `d` pixels from the
+/// step (to its centre) on a run whose half length is `half`: the true edge is a line from half
+/// a pixel at the step to nothing at the middle of the run.
+priv fn post_step_area(d: f64, half: f64) -> f64 {
+    let t0 = d - 0.5
+    if !(t0 < half) { return 0.0 }
+    let t1 = minf(d + 0.5, half)
+    0.5 * ((t1 - t1 * t1 / (2.0 * half)) - (t0 - t0 * t0 / (2.0 * half)))
+}
+
+/// Adds a blend weight (0..0.5) toward one neighbour of pixel `i`. `shift` picks the neighbour:
+/// 0 up, 8 down, 16 left, 24 right.
+priv fn post_blend_add(mut wt: Vec<u32>, mut touched: Vec<u32>, i: u64, shift: u32, w: f64) {
+    let q = (w * 256.0 + 0.5).to_u32()
+    if q == 0 { return }
+    if q > 128 { q = 128 }
+    if wt[i] == 0 { touched.push(i.to_u32()) }
+    wt[i] = wt[i] | (q << shift)
+}
+
+/// Softens stair-steps. Where `id` or depth jumps between neighbours there is an outline; along
+/// each straight run of it, the pixels near a step blend with the neighbour across the outline
+/// by the part of the pixel that the true, slanted edge would cover. Pixels away from an outline
+/// keep their exact colour, and so do the long sides and the corners of a box.
+pub fn post_smooth(mut cv: Canvas) {
+    let w = cv.w
+    let h = cv.h
+    let n = w * h
+    if w < 3 || h < 3 || cv.id.len() < n || cv.depth.len() < n || cv.rgba.len() < n * 4 || n > 4000000000 { return }
+    // 1. Outline flags per pixel: 1 = jump to the pixel above, 2 = jump to the pixel on the left.
+    let flags: Vec<u8> = Vec.filled<u8>(n, 0u8)
+    let list: Vec<u32> = []
+    // Inside one face, a jump in depth of more than about 4 pixels of slope is an outline too.
+    let jump: f32 = 4.0
+    let hf = h.to_f32()
+    for y in 1..h {
+        let row = y * w
+        for x in 1..w {
+            let i = row + x
+            let a = cv.id[i]
+            let up = cv.id[i - w]
+            let left = cv.id[i - 1]
+            if a == up && a == left && a == 0 { continue }
+            let fl: u8 = 0
+            let z = cv.depth[i]
+            if a != up {
+                fl = 1
+            } else if a != 0 {
+                let o = cv.depth[i - w]
+                if (z - o).abs() * hf > (if z < o { z } else { o }) * jump { fl = 1 }
+            }
+            if a != left {
+                fl = fl | 2
+            } else if a != 0 {
+                let o = cv.depth[i - 1]
+                if (z - o).abs() * hf > (if z < o { z } else { o }) * jump { fl = fl | 2 }
+            }
+            if fl != 0 {
+                flags[i] = fl
+                list.push(i.to_u32())
+            }
+        }
+    }
+    if list.len() == 0 { return }
+    // 2. Blend weights along every run.
+    let wt: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let touched: Vec<u32> = []
+    for e in 0..list.len() {
+        let i = list[e].to_u64()
+        let x = i % w
+        let y = i / w
+        let fl = flags[i]
+        if (fl & 1) != 0 && (flags[i - 1] & 1) == 0 {
+            // A run along x between rows y - 1 and y.
+            let len: u64 = 1
+            while x + len < w && (flags[i + len] & 1) != 0 { len += 1 }
+            let down_l = false
+            let up_l = false
+            let down_r = false
+            let up_r = false
+            let below_l = (flags[i] & 2) != 0
+            let above_l = (flags[i - w] & 2) != 0
+            if below_l && !above_l { down_l = y + 1 >= h || (flags[i + w] & 2) == 0 }
+            if above_l && !below_l { up_l = y < 2 || (flags[i - w - w] & 2) == 0 }
+            if x + len < w {
+                let j = i + len
+                let below_r = (flags[j] & 2) != 0
+                let above_r = (flags[j - w] & 2) != 0
+                if below_r && !above_r { down_r = y + 1 >= h || (flags[j + w] & 2) == 0 }
+                if above_r && !below_r { up_r = y < 2 || (flags[j - w - w] & 2) == 0 }
+            }
+            if down_l || up_l || down_r || up_r {
+                let half = len.to_f64() * 0.5
+                for k in 0..len {
+                    let dl = k.to_f64() + 0.5
+                    let dr = (len - k).to_f64() - 0.5
+                    let al = post_step_area(dl, half)
+                    let ar = post_step_area(dr, half)
+                    let lower = (if down_l { al } else { 0.0 }) + (if down_r { ar } else { 0.0 })
+                    let upper = (if up_l { al } else { 0.0 }) + (if up_r { ar } else { 0.0 })
+                    if lower > 0.0 { post_blend_add(mut wt, mut touched, i + k, 0, lower) }
+                    if upper > 0.0 { post_blend_add(mut wt, mut touched, i + k - w, 8, upper) }
+                }
+            }
+        }
+        if (fl & 2) != 0 && (flags[i - w] & 2) == 0 {
+            // A run along y between columns x - 1 and x.
+            let len: u64 = 1
+            while y + len < h && (flags[i + len * w] & 2) != 0 { len += 1 }
+            let right_t = false
+            let left_t = false
+            let right_b = false
+            let left_b = false
+            let east_t = (flags[i] & 1) != 0
+            let west_t = (flags[i - 1] & 1) != 0
+            if east_t && !west_t { right_t = x + 1 >= w || (flags[i + 1] & 1) == 0 }
+            if west_t && !east_t { left_t = x < 2 || (flags[i - 2] & 1) == 0 }
+            if y + len < h {
+                let j = i + len * w
+                let east_b = (flags[j] & 1) != 0
+                let west_b = (flags[j - 1] & 1) != 0
+                if east_b && !west_b { right_b = x + 1 >= w || (flags[j + 1] & 1) == 0 }
+                if west_b && !east_b { left_b = x < 2 || (flags[j - 2] & 1) == 0 }
+            }
+            if right_t || left_t || right_b || left_b {
+                let half = len.to_f64() * 0.5
+                for k in 0..len {
+                    let dt = k.to_f64() + 0.5
+                    let db = (len - k).to_f64() - 0.5
+                    let at = post_step_area(dt, half)
+                    let ab = post_step_area(db, half)
+                    let east = (if right_t { at } else { 0.0 }) + (if right_b { ab } else { 0.0 })
+                    let west = (if left_t { at } else { 0.0 }) + (if left_b { ab } else { 0.0 })
+                    if east > 0.0 { post_blend_add(mut wt, mut touched, i + k * w, 16, east) }
+                    if west > 0.0 { post_blend_add(mut wt, mut touched, i + k * w - 1, 24, west) }
+                }
+            }
+        }
+    }
+    // 3. New colours from the old ones, then written back in one go.
+    let out: Vec<u32> = Vec.with_capacity<u32>(touched.len())
+    for e in 0..touched.len() {
+        let i = touched[e].to_u64()
+        let q = wt[i]
+        let w_up = q & 0xFF
+        let w_down = (q >> 8) & 0xFF
+        let w_left = (q >> 16) & 0xFF
+        let w_right = (q >> 24) & 0xFF
+        let total = w_up + w_down + w_left + w_right
+        if total > 192 {
+            w_up = w_up * 192 / total
+            w_down = w_down * 192 / total
+            w_left = w_left * 192 / total
+            w_right = w_right * 192 / total
+            total = w_up + w_down + w_left + w_right
+        }
+        let own = 256 - total
+        let col: u32 = 0
+        for ch in 0..3u64 {
+            let s = cv.rgba[i * 4 + ch].to_u32() * own
+            if w_up != 0 { s += cv.rgba[(i - w) * 4 + ch].to_u32() * w_up }
+            if w_down != 0 { s += cv.rgba[(i + w) * 4 + ch].to_u32() * w_down }
+            if w_left != 0 { s += cv.rgba[(i - 1) * 4 + ch].to_u32() * w_left }
+            if w_right != 0 { s += cv.rgba[(i + 1) * 4 + ch].to_u32() * w_right }
+            col = (col << 8) | ((s + 128) >> 8)
+        }
+        out.push(col)
+    }
+    for e in 0..touched.len() {
+        let k = touched[e].to_u64() * 4
+        let col = out[e]
+        cv.rgba[k] = ((col >> 16) & 0xFF).to_u8()
+        cv.rgba[k + 1] = ((col >> 8) & 0xFF).to_u8()
+        cv.rgba[k + 2] = (col & 0xFF).to_u8()
+    }
+}
+
+// ---------------- vignette ----------------
+
+/// Darkens the picture toward its corners. `strength` is 0..1: the part of the light that the
+/// very corner loses. The middle of the picture keeps its exact colours.
+pub fn post_vignette(mut cv: Canvas, strength: f64) {
+    let w = cv.w
+    let h = cv.h
+    if w < 2 || h < 2 || cv.rgba.len() < w * h * 4 || !(strength > 0.0) { return }
+    let k = clampf(strength, 0.0, 1.0)
+    // Squared distance from the centre, 0..512 per axis, so a corner is 1024.
+    let tx: Vec<u32> = Vec.with_capacity<u32>(w)
+    for x in 0..w {
+        let d = ((x.to_f64() + 0.5) / w.to_f64()) * 2.0 - 1.0
+        tx.push((d * d * 512.0).to_u32())
+    }
+    // Light kept, 0..256, by distance. Nothing changes inside `start`.
+    let start = 0.28
+    let keep: Vec<u32> = Vec.with_capacity<u32>(1026)
+    for i in 0..1026u64 {
+        let t = clampf((i.to_f64() / 1024.0 - start) / (1.0 - start), 0.0, 1.0)
+        let s = t * t * (3.0 - 2.0 * t)
+        keep.push((256.0 - 256.0 * k * s + 0.5).to_u32())
+    }
+    // Ordered noise in place of rounding, so the soft ramp shows no bands on a dark ground.
+    let noise: [u32; 16] = [8, 136, 40, 168, 200, 72, 232, 104, 56, 184, 24, 152, 248, 120, 216, 88]
+    let edge = (start * 1024.0).to_u32()
+    for y in 0..h {
+        let d = ((y.to_f64() + 0.5) / h.to_f64()) * 2.0 - 1.0
+        let ty = (d * d * 512.0).to_u32()
+        let row = y * w
+        for x in 0..w {
+            let t = tx[x] + ty
+            if t <= edge { continue }
+            let f = keep[t.to_u64()]
+            let dn = noise[(x & 3) + (y & 3) * 4]
+            let i = (row + x) * 4
+            cv.rgba[i] = ((cv.rgba[i].to_u32() * f + dn) >> 8).to_u8()
+            cv.rgba[i + 1] = ((cv.rgba[i + 1].to_u32() * f + dn) >> 8).to_u8()
+            cv.rgba[i + 2] = ((cv.rgba[i + 2].to_u32() * f + dn) >> 8).to_u8()
+        }
+    }
+}

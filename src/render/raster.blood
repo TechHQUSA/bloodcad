@@ -380,16 +380,89 @@ pub struct RsTint {
 
 pub fn RsTint.none() -> RsTint { RsTint { body: 0, faces: [], ghost: false } }
 
-/// Shaded colour of one corner: `color` lit by intensity `k`, then tinted.
-priv fn rs_shade(v: RsView, l2: V3, n: V3, color: u32, state: u8, p: V3) -> RsVert {
-    let head = maxf(0.0, 0.0 - n.dot(v.f))
-    let fill = maxf(0.0, n.dot(l2))
-    let k = 0.35 + 0.5 * head + 0.25 * fill
-    let r = minf(255.0, rs_chan(color, 16) * k)
-    let g = minf(255.0, rs_chan(color, 8) * k)
-    let b = minf(255.0, rs_chan(color, 0) * k)
+/// The lights of one draw call. They are fixed to the view, so the directions (toward each light,
+/// in world space) come from the camera. Colours are 0..255.
+priv struct RsLights {
+    /// From the eye into the scene.
+    f: V3
+    key: V3
+    fill: V3
+    /// The side of the outline that the rim light brightens.
+    rim: V3
+    /// Half way between the key light and the eye: the highlight sits where a normal points here.
+    half: V3
+    /// World up: the sky is there.
+    up: V3
+    r: f64
+    g: f64
+    b: f64
+    /// Strength of the highlight in colour units; 0 turns it off.
+    gloss: f64
+    hover: u32
+    select: u32
+}
+
+priv fn rs_lights(v: RsView, color: u32, look: RsLook) -> RsLights {
+    // View space: x right, y up, z toward the eye.
+    let key = v.r.scale(0.0 - 0.50).madd(v.u, 0.62).madd(v.f, 0.0 - 0.60).norm()
+    let fill = v.r.scale(0.75).madd(v.u, 0.0 - 0.05).madd(v.f, 0.0 - 0.65).norm()
+    let rim = v.r.scale(0.55).madd(v.u, 0.83)
+    let half = key.sub(v.f).norm()
+    RsLights {
+        f: v.f, key, fill, rim, half, up: V3.axis(2),
+        r: rs_chan(color, 16), g: rs_chan(color, 8), b: rs_chan(color, 0),
+        gloss: clampf(look.gloss, 0.0, 1.0) * 150.0, hover: look.hover, select: look.select,
+    }
+}
+
+/// The same lights for normals that are still in the space of a body: `c0`, `c1`, `c2` are the
+/// rows of the rigid matrix that would turn such a normal to world space.
+priv fn rs_lights_local(lt: RsLights, c0: V3, c1: V3, c2: V3) -> RsLights {
+    RsLights {
+        f: c0.scale(lt.f.x).madd(c1, lt.f.y).madd(c2, lt.f.z),
+        key: c0.scale(lt.key.x).madd(c1, lt.key.y).madd(c2, lt.key.z),
+        fill: c0.scale(lt.fill.x).madd(c1, lt.fill.y).madd(c2, lt.fill.z),
+        rim: c0.scale(lt.rim.x).madd(c1, lt.rim.y).madd(c2, lt.rim.z),
+        half: c0.scale(lt.half.x).madd(c1, lt.half.y).madd(c2, lt.half.z),
+        up: c2,
+        ..lt
+    }
+}
+
+/// Shaded colour of one corner with unit normal `n` (in the space of the lights), then tinted by `state`.
+///
+/// Three groups of light: a warm key and a weak head light, a cool group (sky, fill light and the
+/// rim on the outline), and a warm bounce from the ground. The sky and the ground follow world Z,
+/// so a face that turns down is always in deeper shade.
+priv fn rs_shade(lt: RsLights, n: V3, state: u8, p: V3) -> RsVert {
+    let nz = maxf(0.0, 0.0 - n.dot(lt.f))
+    let key = maxf(0.0, n.dot(lt.key) * 0.8 + 0.2)
+    let fill = maxf(0.0, n.dot(lt.fill))
+    let up = 0.5 + 0.5 * n.dot(lt.up)
+    let e = 1.0 - nz
+    let rim = e * e * e * maxf(0.0, 0.3 + 0.7 * n.dot(lt.rim))
+    let warm = 0.14 * nz + 0.60 * key
+    let cool = 0.30 * up + 0.20 * fill + 0.38 * rim
+    let ground = 0.12 - 0.12 * up
+    let r = lt.r * (warm + cool * 0.86 + ground)
+    let g = lt.g * (warm * 0.98 + cool * 0.94 + ground * 0.92)
+    let b = lt.b * (warm * 0.94 + cool + ground * 0.82)
+    if lt.gloss > 0.0 {
+        let s = maxf(0.0, n.dot(lt.half))
+        let s2 = s * s
+        let s4 = s2 * s2
+        let s8 = s4 * s4
+        let s16 = s8 * s8
+        let hl = s16 * s16 * s8 * lt.gloss
+        r += hl
+        g += hl
+        b += hl
+    }
+    r = minf(255.0, r)
+    g = minf(255.0, g)
+    b = minf(255.0, b)
     if state != 0 {
-        let tint = if state == 1 { RS_HOVER } else { RS_SELECT }
+        let tint = if state == 1 { lt.hover } else { lt.select }
         let m = if state == 1 { 0.25 } else { 0.55 }
         r += (rs_chan(tint, 16) - r) * m
         g += (rs_chan(tint, 8) - g) * m
@@ -398,13 +471,21 @@ priv fn rs_shade(v: RsView, l2: V3, n: V3, color: u32, state: u8, p: V3) -> RsVe
     RsVert { x: p.x, y: p.y, z: p.z, r, g, b }
 }
 
+/// True when the three vectors are unit length and at right angles: normals need no scaling.
+priv fn rs_rigid(a: V3, b: V3, c: V3) -> bool {
+    let t = 0.000001
+    absf(a.len2() - 1.0) < t && absf(b.len2() - 1.0) < t && absf(c.len2() - 1.0) < t && absf(a.dot(b)) < t && absf(a.dot(c)) < t && absf(b.dot(c)) < t
+}
+
 /// Rasterizes the mesh with z-buffer. `model` places the body, `body` goes into the id buffer.
 /// Back faces are culled and triangles crossing the near plane are clipped.
+///
+/// Light: a key, a fill and a rim light fixed to the view, sky and ground ambient, and a highlight
+/// scaled by `cv.look.gloss`. A flat triangle lights once, so a flat face shows no diagonal seam.
 pub fn Canvas.draw_mesh(mut cv: Canvas, m: RenderMesh, model: M4, cam: Camera, color: u32, body: u64, tint: RsTint) {
     if cv.w == 0 || cv.h == 0 { return }
     let v = rs_view(cam, cv.w.to_f64(), cv.h.to_f64())
-    // Fill light from the upper left, fixed to the view.
-    let l2 = v.u.sub(v.r).sub(v.f).norm()
+    let lt = rs_lights(v, color, cv.look)
     let sign = if model.det() < 0.0 { 0.0 - 1.0 } else { 1.0 }
     // Normals transform by the cofactor matrix of the linear part.
     let row0 = V3 { x: model.m[0], y: model.m[1], z: model.m[2] }
@@ -413,15 +494,29 @@ pub fn Canvas.draw_mesh(mut cv: Canvas, m: RenderMesh, model: M4, cam: Camera, c
     let c0 = row1.cross(row2).scale(sign)
     let c1 = row2.cross(row0).scale(sign)
     let c2 = row0.cross(row1).scale(sign)
+    // The usual case is a body that stands where it was built: no work per corner then.
+    let same = row0.x == 1.0 && row0.y == 0.0 && row0.z == 0.0 && row1.x == 0.0 && row1.y == 1.0 && row1.z == 0.0 && row2.x == 0.0 && row2.y == 0.0 && row2.z == 1.0
+    let still = same && model.m[3] == 0.0 && model.m[7] == 0.0 && model.m[11] == 0.0
+    // A body that is only moved or turned: the lights go to its space, once.
+    let rigid = rs_rigid(c0, c1, c2)
+    if rigid && !same {
+        lt = rs_lights_local(lt, c0, c1, c2)
+        same = true
+    }
     let base = (body + 1).to_u32() << 20
     let mode = if tint.ghost { RS_GHOST } else { RS_OPAQUE }
     let alpha: u32 = if tint.ghost { 128 } else { 255 }
 
     for t in 0..m.face.len() {
         let o = t * 9
-        let a = model.point(rs_load(m.pos, o))
-        let b = model.point(rs_load(m.pos, o + 3))
-        let c = model.point(rs_load(m.pos, o + 6))
+        let a = rs_load(m.pos, o)
+        let b = rs_load(m.pos, o + 3)
+        let c = rs_load(m.pos, o + 6)
+        if !still {
+            a = model.point(a)
+            b = model.point(b)
+            c = model.point(c)
+        }
         let gn = b.sub(a).cross(c.sub(a))
         let facing = if v.persp { gn.dot(a.sub(v.eye)) } else { gn.dot(v.f) }
         if !(facing * sign < 0.0) { continue }
@@ -437,19 +532,24 @@ pub fn Canvas.draw_mesh(mut cv: Canvas, m: RenderMesh, model: M4, cam: Camera, c
         let na = rs_load(m.nrm, o)
         let nb = rs_load(m.nrm, o + 3)
         let nc = rs_load(m.nrm, o + 6)
-        let wa = V3 { x: c0.dot(na), y: c1.dot(na), z: c2.dot(na) }.norm()
-        let va = rs_shade(v, l2, wa, color, state, la)
         // Flat triangles (all PLANE faces) light once.
+        let flat = na.x == nb.x && na.y == nb.y && na.z == nb.z && na.x == nc.x && na.y == nc.y && na.z == nc.z
+        if !same {
+            na = V3 { x: c0.dot(na), y: c1.dot(na), z: c2.dot(na) }.norm()
+        }
+        let va = rs_shade(lt, na, state, la)
         let vb = va
         let vc = va
-        if na.x == nb.x && na.y == nb.y && na.z == nb.z && na.x == nc.x && na.y == nc.y && na.z == nc.z {
+        if flat {
             vb = RsVert { x: lb.x, y: lb.y, z: lb.z, ..va }
             vc = RsVert { x: lc.x, y: lc.y, z: lc.z, ..va }
         } else {
-            let wb = V3 { x: c0.dot(nb), y: c1.dot(nb), z: c2.dot(nb) }.norm()
-            let wc = V3 { x: c0.dot(nc), y: c1.dot(nc), z: c2.dot(nc) }.norm()
-            vb = rs_shade(v, l2, wb, color, state, lb)
-            vc = rs_shade(v, l2, wc, color, state, lc)
+            if !same {
+                nb = V3 { x: c0.dot(nb), y: c1.dot(nb), z: c2.dot(nb) }.norm()
+                nc = V3 { x: c0.dot(nc), y: c1.dot(nc), z: c2.dot(nc) }.norm()
+            }
+            vb = rs_shade(lt, nb, state, lb)
+            vc = rs_shade(lt, nc, state, lc)
         }
         rs_tri(mut cv, v, va, vb, vc, mode, alpha, base | (f.to_u32() & 0xFFFFF), 0.0)
     }
@@ -707,8 +807,9 @@ priv fn rs_grid_line(mut cv: Canvas, v: RsView, o: V3, along: V3, across: V3, c:
     }
 }
 
-/// Ground grid through `o` spanned by unit `ux`, `uy`: lines every `step` mm within +-`extent` mm,
-/// every 10th stronger. `axes` adds a red line along ux and a green one along uy.
+/// Ground grid through `o` spanned by unit `ux`, `uy`: lines every `step` mm within +-`extent` mm
+/// in `look.grid`, every 10th stronger in `look.grid_major`. `axes` adds a line along ux in
+/// `look.axis_x` and one along uy in `look.axis_y`.
 pub fn Canvas.grid(mut cv: Canvas, cam: Camera, o: V3, ux: V3, uy: V3, step: f64, extent: f64, axes: bool) {
     if !(step > 0.0 && extent > 0.0 && extent < 1000000000.0) { return }
     let s = step
@@ -720,15 +821,17 @@ pub fn Canvas.grid(mut cv: Canvas, cam: Camera, o: V3, ux: V3, uy: V3, step: f64
     while i <= n {
         if !(axes && i == 0) {
             let c = i.to_f64() * s
-            let alpha = if i % 10 == 0 { 130.0 } else { 60.0 }
-            rs_grid_line(mut cv, v, o, ux, uy, c, extent, 0x7A828C, alpha)
-            rs_grid_line(mut cv, v, o, uy, ux, c, extent, 0x7A828C, alpha)
+            let major = i % 10 == 0
+            let alpha = if major { 130.0 } else { 60.0 }
+            let col = if major { cv.look.grid_major } else { cv.look.grid }
+            rs_grid_line(mut cv, v, o, ux, uy, c, extent, col, alpha)
+            rs_grid_line(mut cv, v, o, uy, ux, c, extent, col, alpha)
         }
         i += 1
     }
     if axes {
-        rs_grid_line(mut cv, v, o, ux, uy, 0.0, extent, 0xD9534F, 230.0)
-        rs_grid_line(mut cv, v, o, uy, ux, 0.0, extent, 0x5CB85C, 230.0)
+        rs_grid_line(mut cv, v, o, ux, uy, 0.0, extent, cv.look.axis_x, 230.0)
+        rs_grid_line(mut cv, v, o, uy, ux, 0.0, extent, cv.look.axis_y, 230.0)
     }
 }
 
