@@ -89,6 +89,17 @@ blood check
 blood lint
 ```
 
+A picture of the app without a person at the keyboard (the script drives the real tools):
+
+```sh
+out/bendwright --shot out/app.png --demo                       # the example project
+out/bendwright --shot out/box.png --run "10,113,c:390:321,26"  # box, OK, click the top, Hole
+```
+
+`--run` takes command ids (see `CMD_*` in `src/app/session.blood`) and pointer steps: `c:x:y` click,
+`s:x:y` shift-click, `2:x:y` double-click, `d:x0:y0:x1:y1` drag, `f:i:text` set field `i`, `t:text` type.
+Positions are in points inside the 3D view.
+
 Read `AGENTS.md` before you write Blood. The design is in
 `docs/superpowers/specs/2026-12-26-bendwright-blood-design.md`; the app behaviour is in `docs/app-spec.md`.
 
@@ -109,6 +120,10 @@ Read `AGENTS.md` before you write Blood. The design is in
 - Shell refuses a wall that is thicker than the shape allows.
 - Sketches have shapes and snapping, not constraints.
 - macOS gives the app no right or middle mouse button, so navigation uses left drag, Shift and scroll.
+- Drag arrows exist for Extrude and Push/Pull. Other tools take numbers in the panel (Move, Turn and Scale also follow the mouse).
+- Closing the window does not ask to save. It writes `~/.bendwright/recover.bwproj`, and the next start opens it.
+- The print check is a first version: size, volume, mass, layers, thinnest wall, overhang, bed contact. It is not a slicer.
+- The app window was tested by screenshots and scripted input. Native file dialogs, resize and long sessions by hand are not tested yet.
 
 ## Licence
 
