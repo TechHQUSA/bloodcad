@@ -1,0 +1,698 @@
+/// Tests of the curve tools: a 3D curve and a 3D bridge, a curve and a bridge in a sketch, Raise degree,
+/// Rebuild, the comb, and a sweep along a 3D curve.
+namespace bw
+
+priv fn sesc_t_new() -> Session {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    s.snap_on = false
+    s
+}
+
+priv fn sesc_t_at(s: Session, p: V3) -> V2 {
+    let q = s.cam.project(p, s.vw, s.vh)
+    v2(q.x, q.y)
+}
+
+priv fn sesc_t_click(mut s: Session, p: V3) {
+    let q = sesc_t_at(s, p)
+    s.pointer_move(q.x, q.y)
+    s.pointer_down(q.x, q.y, SesMods.none(), 1)
+    s.pointer_up(q.x, q.y)
+    let _ = s.render(false)
+}
+
+priv fn sesc_t_drag(mut s: Session, from: V3, to: V3, mods: SesMods) {
+    let a = sesc_t_at(s, from)
+    let b = sesc_t_at(s, to)
+    s.pointer_move(a.x, a.y)
+    s.pointer_down(a.x, a.y, mods, 1)
+    for i in 1..9u64 {
+        let t = i.to_f64() / 8.0
+        s.pointer_move(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+        let _ = s.render(false)
+    }
+    s.pointer_up(b.x, b.y)
+}
+
+priv fn sesc_t_sk(mut s: Session, p: V2) { sesc_t_click(mut s, s.sk.frame.at2(p)) }
+
+priv fn sesc_t_field(s: Session, label: str) -> str {
+    let p = s.panel()
+    for i in 0..p.fields.len() { if p.fields[i].label == label { return p.fields[i].value.clone() } }
+    "none"
+}
+
+priv fn sesc_t_set(mut s: Session, label: str, text: str) -> bool {
+    let p = s.panel()
+    for i in 0..p.fields.len() {
+        if p.fields[i].label == label {
+            s.set_field(i, text)
+            return true
+        }
+    }
+    false
+}
+
+priv fn sesc_t_choose(mut s: Session, label: str, option: str) -> bool {
+    let p = s.panel()
+    for i in 0..p.choices.len() {
+        if p.choices[i].label != label { continue }
+        for k in 0..p.choices[i].options.len() {
+            if p.choices[i].options[k] == option {
+                s.choose(i, k)
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn sesc_t_button(s: Session, cmd: u64) -> bool {
+    let p = s.panel()
+    for i in 0..p.buttons.len() { if p.buttons[i].cmd == cmd { return true } }
+    false
+}
+
+priv fn sesc_t_pts(s: Session, i: u64) -> Vec<V3> {
+    if s.doc.d.features[i].pts3 is .Some(ps) { return ps.clone() }
+    []
+}
+
+priv fn sesc_t_same(a: [V3], b: [V3]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].dist(b[i]) > 0.0 { return false } }
+    true
+}
+
+/// A curve step with these control points in the world.
+priv fn sesc_t_curve(pts: [V3]) -> Feature {
+    let f = feat_new(FK_CURVE)
+    let ps: Vec<V3> = []
+    for p in pts { ps.push(p) }
+    f.pts3 = .Some(move ps)
+    f
+}
+
+priv fn sesc_t_of(s: Session, id: u64) -> BrlCurve { s.doc.curve_of(id) ?? brl_polyline([]) }
+
+/// The largest distance between two curves at the same parameters.
+priv fn sesc_t_gap(a: BrlCurve, b: BrlCurve) -> f64 {
+    let out: f64 = 0.0
+    for i in 0..201u64 {
+        let t = i.to_f64() / 200.0
+        let p = brl_curve_at(a, brl_curve_lo(a) + (brl_curve_hi(a) - brl_curve_lo(a)) * t)
+        let q = brl_curve_at(b, brl_curve_lo(b) + (brl_curve_hi(b) - brl_curve_lo(b)) * t)
+        out = maxf(out, p.dist(q))
+    }
+    out
+}
+
+/// An open sketch on the bed, seen from above, with these shapes.
+priv fn sesc_t_sketch(shapes: [SkShape]) -> Session {
+    let s = sesc_t_new()
+    s.command(CMD_VIEW_TOP)
+    ses_sketch_on_bed(mut s)
+    for i in 0..shapes.len() { let _ = s.sk.sk.add(shapes[i].clone()) }
+    s.command(CMD_SK_PICK)
+    s
+}
+
+test "curve: the five commands are in the list, and words find them" {
+    let all = ses_commands()
+    for want in [(CMD_CURVE, "curve"), (CMD_SK_CURVE, "curve"), (CMD_BRIDGE3, "bridge"), (CMD_SK_BRIDGE, "bridge"), (CMD_COMB, "comb")] {
+        let found = false
+        for i in shell_matches(all, want.1) { if all[i].id == want.0 { found = true } }
+        assert found
+    }
+    for i in 0..all.len() {
+        if all[i].id == CMD_SK_SPLINE { assert all[i].title == "Spline" }
+        // No number is used twice.
+        for k in 0..i { assert all[k].id != all[i].id }
+    }
+    let s = sesc_t_new()
+    let g = s.toolbar()
+    assert g[0].title == "Add" && g[0].tools[8].label == "3D curve" && g[0].tools[9].label == "3D bridge"
+    ses_sketch_on_bed(mut s)
+    let labels: Vec<str> = []
+    let k = s.toolbar()
+    for i in 0..k[0].tools.len() { labels.push(k[0].tools[i].label.clone()) }
+    assert labels.contains("Spline") && labels.contains("Curve") && labels.contains("Bridge")
+}
+
+test "curve: a click on the bed adds a point, Backspace removes the last, OK keeps one step" {
+    let s = sesc_t_new()
+    s.command(CMD_CURVE)
+    assert s.live.on && s.tool == CMD_CURVE && s.panel().title == "3D curve"
+    sesc_t_click(mut s, v3(0.0, 0.0, 0.0))
+    assert s.doc.d.features.len() == 0
+    // One point is no curve yet: OK says so and the tool stays.
+    s.command(CMD_ACCEPT)
+    assert s.live.on && s.toast.contains("2 points")
+    sesc_t_click(mut s, v3(30.0, 0.0, 0.0))
+    assert s.doc.d.features.len() == 1 && s.doc.d.features[0].kind == FK_CURVE
+    sesc_t_click(mut s, v3(30.0, 30.0, 0.0))
+    sesc_t_click(mut s, v3(0.0, 40.0, 0.0))
+    let ps = sesc_t_pts(s, 0)
+    assert ps.len() == 4 && ps[2].dist(v3(30.0, 30.0, 0.0)) < 0.001
+    // A click on a point that is there adds nothing.
+    sesc_t_click(mut s, v3(30.0, 30.0, 0.0))
+    assert sesc_t_pts(s, 0).len() == 4
+    s.command(CMD_DELETE)
+    assert sesc_t_pts(s, 0).len() == 3
+    s.command(CMD_DELETE)
+    s.command(CMD_DELETE)
+    // Back to one point: no step, and the tool goes on.
+    assert s.doc.d.features.len() == 0 && s.live.on
+    sesc_t_click(mut s, v3(10.0, 50.0, 0.0))
+    assert s.doc.d.features.len() == 1 && sesc_t_pts(s, 0)[0].dist(zero3()) < 0.001
+    s.command(CMD_DELETE)
+    s.command(CMD_DELETE)
+    assert s.live.on && s.doc.d.features.len() == 0
+    s.command(CMD_DELETE)
+    assert s.doc.d.features.len() == 0
+    s.command(CMD_CANCEL)
+    assert !s.live.on
+}
+
+test "curve: Escape drops a new curve, OK keeps it" {
+    let s = sesc_t_new()
+    s.command(CMD_CURVE)
+    for p in [v3(0.0, 0.0, 0.0), v3(30.0, 0.0, 0.0), v3(30.0, 30.0, 0.0)] { sesc_t_click(mut s, p) }
+    s.command(CMD_CANCEL)
+    assert !s.live.on && s.doc.d.features.len() == 0 && s.doc.curves.len() == 0 && !s.doc.dirty
+    s.command(CMD_CURVE)
+    for p in [v3(0.0, 0.0, 0.0), v3(30.0, 0.0, 0.0), v3(30.0, 30.0, 0.0)] { sesc_t_click(mut s, p) }
+    s.command(CMD_ACCEPT)
+    assert !s.live.on && s.doc.d.features.len() == 1 && s.doc.curves.len() == 1 && s.doc.error_count() == 0
+}
+
+test "curve: an open step opens again, and a change of degree leaves one step" {
+    let doc = Doc.new()
+    let id = doc.push(sesc_t_curve([v3(0.0, 0.0, 0.0), v3(20.0, 0.0, 5.0), v3(30.0, 20.0, 0.0), v3(0.0, 40.0, 0.0), v3(0.0, 60.0, 9.0)]))
+    let s = ses_w3_open(move doc)
+    s.click_step(id)
+    assert s.live.on && s.tool == CMD_CURVE && sesc_t_field(s, "Degree") == "3"
+    let p = s.panel()
+    assert p.choices.len() == 1 && p.choices[0].label == "Points" && p.choices[0].options.len() == 2
+    assert p.flags.len() == 1 && p.flags[0].label == "Closed"
+    assert sesc_t_field(s, "Tension") == "none"
+    assert sesc_t_set(mut s, "Degree", "4")
+    s.command(CMD_ACCEPT)
+    assert !s.live.on && s.doc.d.features.len() == 1 && sesc_t_of(s, id).degree == 4
+    s.click_step(id)
+    assert sesc_t_choose(mut s, "Points", "Through points")
+    s.toggle_flag(0)
+    assert s.doc.error_count() == 0 && sesc_t_of(s, id).closed
+    // Another command keeps the step too.
+    s.command(CMD_BOX)
+    assert s.doc.d.features.len() == 2 && s.doc.d.features[0].flag_on(0)
+}
+
+test "curve: points on a face, on a chosen plane, and a drag along the normal" {
+    let s = ses_w3_box()
+    s.snap_on = false
+    let top = s.doc.bodies[0].bbox().hi.z
+    s.command(CMD_CURVE)
+    sesc_t_click(mut s, v3(0.0, 0.0, top))
+    sesc_t_click(mut s, v3(60.0, 0.0 - 40.0, 0.0))
+    let ps = sesc_t_pts(s, 1)
+    assert ps.len() == 2 && ps[0].dist(v3(0.0, 0.0, top)) < 0.001 && absf(ps[1].z) < 0.001
+    // With Option held a point leaves the plane, straight up.
+    sesc_t_drag(mut s, ps[1], v3(60.0, 0.0 - 40.0, 25.0), SesMods { opt: true, ..SesMods.none() })
+    let up = sesc_t_pts(s, 1)[1]
+    assert absf(up.x - 60.0) < 0.001 && absf(up.y + 40.0) < 0.001 && absf(up.z - 25.0) < 0.1
+    // Without it, the point stays at its height.
+    sesc_t_drag(mut s, up, v3(70.0, 0.0 - 30.0, up.z), SesMods.none())
+    let side = sesc_t_pts(s, 1)[1]
+    assert absf(side.z - up.z) < 0.000001 && absf(side.x - 70.0) < 0.01 && absf(side.y + 30.0) < 0.01
+    s.command(CMD_ACCEPT)
+    let plane = s
+    plane.command(CMD_PLANE_XZ)
+    plane.command(CMD_ACCEPT)
+    let pid = plane.doc.frames()[0].id
+    plane.sel = [ses_sel_frame(pid)]
+    plane.command(CMD_CURVE)
+    sesc_t_click(mut plane, v3(0.0 - 60.0, 0.0, 10.0))
+    sesc_t_click(mut plane, v3(0.0 - 60.0, 0.0, 50.0))
+    let n = plane.doc.d.features.len() - 1
+    assert plane.doc.d.features[n].kind == FK_CURVE && plane.doc.d.features[n].plane is .Some(q) && q == pid
+    let c = sesc_t_of(plane, plane.doc.d.features[n].id)
+    assert nb_end(c, true).p.dist(v3(0.0 - 60.0, 0.0, 50.0)) < 0.001
+}
+
+test "curve: CUJ 2: a curve by clicks, a dragged point, a circle swept along it, and undo" {
+    let s = sesc_t_new()
+    s.command(CMD_PLANE_XZ)
+    s.command(CMD_ACCEPT)
+    s.sel = [ses_sel_frame(s.doc.frames()[0].id)]
+    s.command(CMD_CURVE)
+    for p in [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 25.0), v3(25.0, 0.0, 40.0), v3(50.0, 0.0, 55.0), v3(50.0, 0.0, 80.0)] { sesc_t_click(mut s, p) }
+    s.command(CMD_ACCEPT)
+    assert s.doc.curves.len() == 1
+    let id = s.doc.curves[0].id
+    let i = s.doc.index_of(id) ?? 0
+    s.click_step(id)
+    let was = sesc_t_pts(s, i)
+    assert was.len() == 5
+    sesc_t_drag(mut s, v3(25.0, 0.0, 40.0), v3(35.0, 0.0, 45.0), SesMods.none())
+    let now = sesc_t_pts(s, i)
+    assert now[2].dist(was[2]) > 5.0 && now[1].dist(was[1]) == 0.0 && now[3].dist(was[3]) == 0.0
+    s.command(CMD_ACCEPT)
+    // The comb has no jump: the curvature of neighbours along the curve is close.
+    let c = sesc_t_of(s, id)
+    let most: f64 = 0.0
+    let step: f64 = 0.0
+    for k in 0..400u64 {
+        let a = nb_curvature(c, brl_curve_lo(c) + (brl_curve_hi(c) - brl_curve_lo(c)) * k.to_f64() / 400.0)
+        let b = nb_curvature(c, brl_curve_lo(c) + (brl_curve_hi(c) - brl_curve_lo(c)) * (k + 1).to_f64() / 400.0)
+        most = maxf(most, a)
+        step = maxf(step, absf(a - b))
+    }
+    assert most > 0.001 && step < most * 0.1
+    s.sel.clear()
+    s.command(CMD_SWEEP)
+    let _ = s.sk.sk.add(sk_circle(v2(0.0, 0.0), 3.0))
+    s.command(CMD_SK_FINISH)
+    assert s.sketching && s.sk.stage == SES_STAGE_PATH
+    assert sesc_t_choose(mut s, "Path", "Curve 1")
+    assert !s.sketching && s.live.on && s.panel().title == "Sweep"
+    s.command(CMD_ACCEPT)
+    assert s.doc.bodies.len() == 1 && ses_w3_good(s)
+    let vol = s.doc.bodies[0].solid.volume()
+    let long: f64 = 0.0
+    let line = skn_points(c, 0.001, 5000)
+    for k in 1..line.len() { long += line[k].dist(line[k - 1]) }
+    assert absf(vol - PI * 9.0 * long) < PI * 9.0 * long * 0.02
+    // The first undo takes the sweep, the second one the drag.
+    s.command(CMD_UNDO)
+    s.command(CMD_UNDO)
+    assert sesc_t_same(sesc_t_pts(s, i), was)
+    s.command(CMD_REDO)
+    assert sesc_t_same(sesc_t_pts(s, i), now)
+}
+
+test "curve: an open sweep takes a 3D curve as its path, and gives it back" {
+    let s = sesc_t_new()
+    let a = s.doc.push(sesc_t_curve([v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 40.0), v3(30.0, 0.0, 60.0)]))
+    let f = feat_new(FK_SWEEP)
+    let _ = f.sketch.add(sk_circle(v2(0.0, 0.0), 2.0))
+    let part = FeatPart { frame: ses_world_plane(1), sketch: Sketch.new() }
+    let _ = part.sketch.add(sk_open_path([v2(0.0, 0.0), v2(0.0, 20.0)]))
+    f.parts = .Some([move part])
+    let id = s.doc.push(move f)
+    s.click_step(id)
+    assert sesc_t_button(s, CMD_EDIT_PATH)
+    assert sesc_t_choose(mut s, "Path", "Curve 1")
+    assert s.doc.d.features[1].path is .Some(q) && q == a && ses_w3_good(s)
+    assert s.doc.bodies[0].solid.bbox().hi.z > 50.0 && !sesc_t_button(s, CMD_EDIT_PATH)
+    s.command(CMD_EDIT_PATH)
+    assert !s.sketching && s.toast.contains("3D curve")
+    assert sesc_t_choose(mut s, "Path", "Drawn path")
+    assert ses_w3_good(s) && absf(s.doc.bodies[0].solid.bbox().hi.z - 20.0) < 0.001
+    s.command(CMD_ACCEPT)
+    // On a body that was placed: the sweep joins it where it shows.
+    let b = ses_w3_box()
+    b.snap_on = false
+    let c = b.doc.push(sesc_t_curve([v3(100.0, 0.0, 20.0), v3(100.0, 0.0, 90.0)]))
+    assert c != 0
+    b.sel = [ses_sel_body(b.doc.bodies[0].id)]
+    b.command(CMD_PLACE)
+    b.set_field(0, "100")
+    b.command(CMD_ACCEPT)
+    assert b.doc.bodies[0].is_placed()
+    ses_w3_face(mut b, V3.axis(2))
+    b.command(CMD_SWEEP)
+    assert sesc_t_choose(mut b, "Path", "Curve 1")
+    b.command(CMD_ACCEPT)
+    assert ses_w3_good(b) && b.doc.bodies.len() == 1
+    let box = b.doc.bodies[0].bbox()
+    assert box.lo.x > 60.0 && box.hi.z > 80.0
+}
+
+/// Two curves with a bend at the ends that a bridge joins.
+priv fn sesc_t_two() -> Session {
+    let doc = Doc.new()
+    let _ = doc.push(sesc_t_curve([v3(0.0 - 60.0, 0.0 - 20.0, 0.0), v3(0.0 - 50.0, 10.0, 0.0), v3(0.0 - 30.0, 5.0, 0.0), v3(0.0 - 20.0, 0.0 - 15.0, 0.0)]))
+    let _ = doc.push(sesc_t_curve([v3(20.0, 20.0, 0.0), v3(40.0, 25.0, 0.0), v3(50.0, 0.0, 0.0), v3(70.0, 0.0 - 10.0, 0.0)]))
+    let s = ses_w3_open(move doc)
+    s.snap_on = false
+    s
+}
+
+test "curve: a 3D bridge between two curves has their curvature at its ends (goal 4)" {
+    let s = sesc_t_two()
+    s.command(CMD_BRIDGE3)
+    assert s.live.on && s.panel().title == "3D bridge"
+    // A click away from every end does nothing but say so.
+    sesc_t_click(mut s, v3(0.0, 60.0, 0.0))
+    assert s.doc.d.features.len() == 2 && s.toast.contains("end")
+    sesc_t_click(mut s, v3(0.0 - 20.0, 0.0 - 15.0, 0.0))
+    // The same end twice makes no bridge. Backspace lets it go.
+    sesc_t_click(mut s, v3(0.0 - 20.0, 0.0 - 15.0, 0.0))
+    assert s.doc.d.features.len() == 2
+    s.command(CMD_DELETE)
+    assert s.live.on && !s.live.curve.has_end
+    sesc_t_click(mut s, v3(0.0 - 20.0, 0.0 - 15.0, 0.0))
+    sesc_t_click(mut s, v3(20.0, 20.0, 0.0))
+    assert s.doc.d.features.len() == 3 && s.doc.error_count() == 0
+    let id = s.doc.d.features[2].id
+    let a = nb_end(sesc_t_of(s, s.doc.d.features[0].id), true)
+    let b = nb_end(sesc_t_of(s, s.doc.d.features[1].id), false)
+    let c = sesc_t_of(s, id)
+    let c0 = nb_end(c, false)
+    let c1 = nb_end(c, true)
+    assert a.curv.len() > 0.001 && b.curv.len() > 0.001
+    assert c0.p.dist(a.p) < 0.000001 && c1.p.dist(b.p) < 0.000001
+    assert c0.curv.dist(a.curv) < a.curv.len() * 0.01 && c1.curv.dist(b.curv) < b.curv.len() * 0.01
+    // The panel: two joins and the tension, no Degree, no Closed, no Raise.
+    let p = s.panel()
+    assert p.choices.len() == 2 && p.choices[0].label == "Start joins" && p.choices[1].label == "End joins"
+    assert p.fields.len() == 1 && p.fields[0].label == "Tension" && p.fields[0].suffix == "" && p.flags.len() == 0
+    assert !sesc_t_button(s, CMD_CURVE_RAISE)
+    assert sesc_t_choose(mut s, "End joins", "Position") && sesc_t_set(mut s, "Tension", "1.5")
+    s.command(CMD_ACCEPT)
+    assert s.doc.d.features.len() == 3 && s.doc.error_count() == 0
+    // It opens again as a bridge.
+    s.click_step(id)
+    assert s.tool == CMD_BRIDGE3 && sesc_t_field(s, "Tension") == "1.5"
+    s.command(CMD_ACCEPT)
+    // The bridge follows its curve.
+    s.click_step(s.doc.d.features[1].id)
+    sesc_t_drag(mut s, v3(20.0, 20.0, 0.0), v3(25.0, 35.0, 0.0), SesMods.none())
+    s.command(CMD_ACCEPT)
+    assert nb_end(sesc_t_of(s, id), true).p.dist(sesc_t_pts(s, 1)[0]) < 0.000001 && s.doc.error_count() == 0
+}
+
+test "curve: Raise degree and Rebuild of a 3D curve" {
+    let s = sesc_t_two()
+    let id = s.doc.d.features[0].id
+    s.click_step(id)
+    let was = sesc_t_of(s, id)
+    assert sesc_t_button(s, CMD_CURVE_RAISE) && sesc_t_button(s, CMD_CURVE_REBUILD)
+    assert sesc_t_field(s, "Rebuild degree") == "3" && sesc_t_field(s, "Rebuild spans") == "1"
+    s.command(CMD_CURVE_RAISE)
+    assert sesc_t_field(s, "Degree") == "4" && s.doc.d.features[0].knots is .Some(_)
+    assert sesc_t_gap(was, sesc_t_of(s, id)) < 0.000000001
+    s.command(CMD_CURVE_RAISE)
+    s.command(CMD_CURVE_RAISE)
+    assert sesc_t_field(s, "Degree") == "5" && s.toast.contains("5")
+    assert sesc_t_gap(was, sesc_t_of(s, id)) < 0.000000001
+    // Back to degree 3, in one span: the same curve.
+    assert sesc_t_set(mut s, "Rebuild degree", "3") && sesc_t_set(mut s, "Rebuild spans", "1")
+    s.command(CMD_CURVE_REBUILD)
+    assert sesc_t_field(s, "Degree") == "3" && sesc_t_gap(was, sesc_t_of(s, id)) < 0.001
+    // Degree 2 with one span cannot follow it: nothing changes and the distance shows.
+    let text = std.json.encode(s.doc.d.features[0])
+    assert sesc_t_set(mut s, "Rebuild degree", "2")
+    s.command(CMD_CURVE_REBUILD)
+    assert std.json.encode(s.doc.d.features[0]) == text && s.toast.contains("mm away")
+    // Values out of range stay in the field with their error.
+    assert sesc_t_set(mut s, "Rebuild spans", "65")
+    let p = s.panel()
+    let errs: u64 = 0
+    for i in 0..p.fields.len() { if p.fields[i].error != "" { errs += 1 } }
+    assert errs == 1
+    s.command(CMD_CURVE_REBUILD)
+    assert std.json.encode(s.doc.d.features[0]) == text
+    // One undo takes the whole edit back.
+    s.command(CMD_ACCEPT)
+    s.command(CMD_UNDO)
+    assert sesc_t_gap(was, sesc_t_of(s, id)) == 0.0
+}
+
+test "curve: a raised curve takes another point, another degree and a closing" {
+    for closed in [false, true] {
+        let doc = Doc.new()
+        let f = sesc_t_curve([v3(0.0, 0.0, 0.0), v3(40.0, 0.0, 0.0), v3(40.0, 40.0, 0.0), v3(0.0, 40.0, 0.0), v3(0.0 - 20.0, 20.0, 0.0)])
+        f.flag = [closed]
+        let id = doc.push(move f)
+        let s = ses_w3_open(move doc)
+        s.snap_on = false
+        s.click_step(id)
+        let was = sesc_t_of(s, id)
+        s.command(CMD_CURVE_RAISE)
+        assert s.doc.error_count() == 0 && sesc_t_gap(was, sesc_t_of(s, id)) < 0.000000001
+        // A drag of the first point keeps the curve whole.
+        let first = sesc_t_pts(s, 0)[0]
+        sesc_t_drag(mut s, first, first.add(v3(3.0, 0.0 - 6.0, 0.0)), SesMods.none())
+        assert s.doc.error_count() == 0 && sesc_t_pts(s, 0)[0].dist(first) > 3.0 && sesc_t_of(s, id).closed == closed
+        sesc_t_click(mut s, v3(0.0 - 50.0, 0.0 - 10.0, 0.0))
+        assert s.doc.error_count() == 0 && s.doc.d.features[0].knots is .None
+        s.command(CMD_CURVE_RAISE)
+        assert s.doc.error_count() == 0
+        assert sesc_t_set(mut s, "Degree", "2") && s.doc.error_count() == 0
+        s.command(CMD_CURVE_RAISE)
+        s.toggle_flag(0)
+        assert s.doc.error_count() == 0
+        s.command(CMD_CURVE_RAISE)
+        assert sesc_t_choose(mut s, "Points", "Through points") && s.doc.error_count() == 0
+        s.command(CMD_CURVE_RAISE)
+        assert s.doc.error_count() == 0
+        s.command(CMD_DELETE)
+        assert s.doc.error_count() == 0
+        s.command(CMD_ACCEPT)
+        assert s.doc.d.features.len() == 1 && !s.live.on
+    }
+}
+
+test "curve: a sketch curve and a bridge by clicks, and the bridge follows a dragged shape" {
+    let s = sesc_t_sketch([sk_open_path([v2(60.0, 0.0), v2(60.0, 40.0)])])
+    s.command(CMD_SK_CURVE)
+    for p in [v2(0.0 - 60.0, 0.0), v2(0.0 - 40.0, 30.0), v2(0.0 - 20.0, 30.0), v2(0.0, 0.0)] { sesc_t_sk(mut s, p) }
+    s.command(CMD_ACCEPT)
+    assert s.sk.sk.shapes.len() == 2 && s.sk.sk.shapes[1].kind == SK_CURVE && s.sk.sk.shapes[1].n == 3 && sk_is_open(s.sk.sk.shapes[1])
+    s.command(CMD_SK_BRIDGE)
+    sesc_t_sk(mut s, v2(30.0, 0.0 - 30.0))
+    assert s.toast.contains("end") && s.sk.sk.shapes.len() == 2
+    sesc_t_sk(mut s, v2(0.0, 0.0))
+    s.command(CMD_CANCEL)
+    assert s.sketching && s.sk.sk.shapes.len() == 2
+    sesc_t_sk(mut s, v2(0.0, 0.0))
+    sesc_t_sk(mut s, v2(60.0, 0.0))
+    assert s.sk.sk.shapes.len() == 3 && s.sk.sk.shapes[2].kind == SK_BRIDGE
+    let before = sk_bridge_points(s.sk.sk, 2)
+    assert before.len() > 4 && before[before.len() - 1].dist(v2(60.0, 0.0)) < 0.001
+    // It is selected: two joins and a tension without a unit.
+    let p = s.panel()
+    assert p.choices.len() == 2 && p.choices[0].label == "Start joins" && p.choices[1].label == "End joins"
+    assert p.fields.len() == 1 && p.fields[0].label == "Tension" && p.fields[0].suffix == ""
+    assert sesc_t_choose(mut s, "Start joins", "Tangent") && s.sk.sk.shapes[2].n == 7
+    assert sesc_t_choose(mut s, "End joins", "Position") && s.sk.sk.shapes[2].n == 1
+    assert sesc_t_set(mut s, "Tension", "2") && s.sk.sk.shapes[2].r == 2.0
+    // Drag the line it ends on.
+    sesc_t_drag(mut s, v3(60.0, 0.0, 0.0), v3(70.0, 0.0 - 12.0, 0.0), SesMods.none())
+    let after = sk_bridge_points(s.sk.sk, 2)
+    assert after[after.len() - 1].dist(v2(70.0, 0.0 - 12.0)) < 0.01
+    // A control point of the curve moves alone.
+    let old = s.sk.sk.shapes[1].pts.clone()
+    sesc_t_drag(mut s, v3(0.0 - 40.0, 30.0, 0.0), v3(0.0 - 42.0, 44.0, 0.0), SesMods.none())
+    let new = s.sk.sk.shapes[1].pts.clone()
+    assert new[1].dist(v2(0.0 - 42.0, 44.0)) < 0.01 && new[0].dist(old[0]) == 0.0 && new[2].dist(old[2]) == 0.0
+    // The curve in Degree 2, then out of range.
+    assert sesc_t_set(mut s, "Degree", "2") && s.sk.sk.shapes[1].n == 2
+    assert sesc_t_set(mut s, "Degree", "9") && s.sk.sk.shapes[1].n == 2
+    // A click on the first point closes a curve.
+    s.command(CMD_SK_CURVE)
+    for p in [v2(0.0, 50.0), v2(30.0, 50.0), v2(30.0, 80.0), v2(0.0, 80.0), v2(0.0, 50.0)] { sesc_t_sk(mut s, p) }
+    assert s.sk.sk.shapes.len() == 4 && !sk_is_open(s.sk.sk.shapes[3]) && sk_profiles(s.sk.sk).len() == 1
+    s.command(CMD_SK_FINISH)
+    assert ses_w3_good(s) && s.doc.bodies.len() == 1
+}
+
+priv fn sesc_t_joined() -> Session {
+    let s = sesc_t_sketch([sk_open_path([v2(0.0 - 40.0, 0.0), v2(0.0 - 20.0, 5.0)]), sk_curve([v2(10.0, 20.0), v2(20.0, 30.0), v2(40.0, 20.0)], 3, false)])
+    let a = sk_end_ref(s.sk.sk, 0, true) ?? skr_none()
+    let b = sk_end_ref(s.sk.sk, 1, false) ?? skr_none()
+    let _ = s.sk.sk.add(sk_bridge(a, b, 2u8, 2u8, 1.0))
+    s
+}
+
+test "curve: a copy and a mirror of a bridge join the copies" {
+    for cmd in [CMD_SK_ROW, CMD_SK_ROUND, CMD_SK_MIRROR] {
+        let s = sesc_t_joined()
+        let old = sk_bridge_points(s.sk.sk, 2)
+        for i in 1..4u64 { ses_sk_select(mut s, skr(i, SES_SK_ALL, 0), true) }
+        s.command(cmd)
+        assert s.sk.op == cmd
+        let _ = s.render(false)
+        s.command(CMD_ACCEPT)
+        let n = s.sk.sk.shapes.len()
+        let sets = if cmd == CMD_SK_ROW { 2u64 } else if cmd == CMD_SK_ROUND { 5u64 } else { 1u64 }
+        assert n == 3 + 3 * sets
+        let bridges: u64 = 0
+        for i in 3..n {
+            if s.sk.sk.shapes[i].kind != SK_BRIDGE { continue }
+            bridges += 1
+            if s.sk.sk.shapes[i].ends is .Some(es) {
+                for e in es { assert e.shape > 3 && s.sk.sk.shapes[e.shape - 1].kind != SK_BRIDGE }
+            }
+            // Same size as the first one, at another place.
+            let ps = sk_bridge_points(s.sk.sk, i)
+            assert ps.len() > 2 && ps[0].dist(old[0]) > 1.0
+            assert absf(ps[0].dist(ps[ps.len() - 1]) - old[0].dist(old[old.len() - 1])) < 0.000001
+        }
+        assert bridges == sets
+    }
+    // One of its shapes stays behind: the bridge is left out.
+    let s = sesc_t_joined()
+    ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+    ses_sk_select(mut s, skr(3, SES_SK_ALL, 0), true)
+    s.command(CMD_SK_ROW)
+    s.command(CMD_ACCEPT)
+    assert s.sk.sk.shapes.len() == 5 && s.sk.sk.shapes[3].kind == SK_PATH && s.sk.sk.shapes[4].kind == SK_PATH
+    // The bridge alone: nothing to add, and the reason.
+    let t = sesc_t_joined()
+    ses_sk_select(mut t, skr(3, SES_SK_ALL, 0), false)
+    t.command(CMD_SK_MIRROR)
+    t.command(CMD_ACCEPT)
+    assert t.sk.sk.shapes.len() == 3 && t.toast.contains("bridge")
+}
+
+test "curve: Raise degree of a sketch curve keeps its shape, also in the file; Rebuild says how far" {
+    let s = sesc_t_sketch([sk_curve([v2(0.0, 0.0), v2(10.0, 30.0), v2(30.0, 0.0 - 10.0), v2(50.0, 30.0), v2(60.0, 0.0)], 3, false), sk_open_path([v2(80.0, 0.0), v2(80.0, 30.0)])])
+    let b = sk_end_ref(s.sk.sk, 0, true) ?? skr_none()
+    let e = sk_end_ref(s.sk.sk, 1, false) ?? skr_none()
+    let _ = s.sk.sk.add(sk_bridge(b, e, 2u8, 2u8, 1.0))
+    let was = skn_curve(s.sk.sk, 0)?
+    let link = skn_curve(s.sk.sk, 2)?
+    ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+    assert sesc_t_field(s, "Rebuild degree") == "3" && sesc_t_field(s, "Rebuild spans") == "2"
+    s.command(CMD_CURVE_RAISE)
+    assert s.sk.sk.shapes[0].n == 4 && s.sk.sk.shapes[0].knots is .Some(_) && s.sk.sk.shapes[0].pts.len() > 5
+    assert sesc_t_gap(was, skn_curve(s.sk.sk, 0)?) < 0.000000001
+    assert sesc_t_gap(link, skn_curve(s.sk.sk, 2)?) < 0.000001
+    let raised = std.json.encode(s.sk.sk.shapes[0])
+    assert sesc_t_set(mut s, "Rebuild degree", "2") && sesc_t_set(mut s, "Rebuild spans", "2")
+    s.command(CMD_CURVE_REBUILD)
+    assert std.json.encode(s.sk.sk.shapes[0]) == raised && s.toast.contains("mm away")
+    assert sesc_t_set(mut s, "Rebuild degree", "3")
+    s.command(CMD_CURVE_REBUILD)
+    assert s.sk.sk.shapes[0].n == 3 && sesc_t_gap(was, skn_curve(s.sk.sk, 0)?) < 0.001
+    s.command(CMD_UNDO)
+    assert std.json.encode(s.sk.sk.shapes[0]) == raised
+    // Into a step, into a file and back.
+    let _ = s.sk.sk.add(sk_circle(v2(0.0, 60.0), 5.0))
+    s.command(CMD_SK_FINISH)
+    s.command(CMD_ACCEPT)
+    let back = doc_load_bytes(doc_save_bytes(s.doc)?)?
+    assert back.d.features[0].sketch.shapes[0].n == 4
+    assert sesc_t_gap(was, skn_curve(back.d.features[0].sketch, 0)?) < 0.000000001
+}
+
+test "curve: a closed raised sketch curve stays whole, and a constraint on an inner point stops the raise" {
+    let s = sesc_t_sketch([sk_curve([v2(0.0, 0.0), v2(40.0, 0.0), v2(40.0, 40.0), v2(0.0, 40.0)], 3, true)])
+    ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+    let was = skn_curve(s.sk.sk, 0)?
+    s.command(CMD_CURVE_RAISE)
+    assert sesc_t_gap(was, skn_curve(s.sk.sk, 0)?) < 0.000000001 && sk_profiles(s.sk.sk).len() == 1
+    let first = s.sk.sk.shapes[0].pts[0]
+    sesc_t_drag(mut s, v3(first.x, first.y, 0.0), v3(first.x - 4.0, first.y - 9.0, 0.0), SesMods.none())
+    assert s.sk.sk.shapes[0].pts[0].dist(first) > 5.0 && sk_profiles(s.sk.sk).len() == 1
+    // A constraint would move one of the two ends of the stored points only, so there is none on such a curve.
+    ses_sk_select(mut s, skr(1, SKR_POINT, 0), false)
+    s.command(CMD_SK_CON + SKC_FIX.to_u64())
+    assert sk_cons(s.sk.sk).len() == 0 && s.toast.contains("degree") && sk_profiles(s.sk.sk).len() == 1
+    ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+    assert sesc_t_set(mut s, "Degree", "3")
+    ses_sk_select(mut s, skr(1, SKR_POINT, 0), false)
+    s.command(CMD_SK_CON + SKC_FIX.to_u64())
+    assert sk_cons(s.sk.sk).len() == 1 && sk_profiles(s.sk.sk).len() == 1
+    let t = sesc_t_sketch([sk_curve([v2(0.0, 0.0), v2(40.0, 0.0), v2(40.0, 40.0), v2(0.0, 40.0)], 3, false)])
+    let _ = t.sk.sk.add_con(SKC_FIX, skr(1, SKR_POINT, 3), skr_none(), "")
+    ses_sk_select(mut t, skr(1, SES_SK_ALL, 0), false)
+    t.command(CMD_CURVE_RAISE)
+    // The end keeps its constraint: it follows to the new last point.
+    assert t.sk.sk.shapes[0].n == 4 && sk_cons(t.sk.sk)[0].a.index == t.sk.sk.shapes[0].pts.len() - 1
+    let _ = t.sk.sk.add_con(SKC_FIX, skr(1, SKR_POINT, 1), skr_none(), "")
+    t.command(CMD_CURVE_RAISE)
+    assert t.sk.sk.shapes[0].n == 4 && t.toast.contains("constraint")
+}
+
+test "curve: the comb switches on and off and changes the picture" {
+    let s = sesc_t_two()
+    s.click_step(s.doc.d.features[0].id)
+    let _ = s.render(false)
+    let plain = s.canvas.rgba.clone()
+    s.command(CMD_COMB)
+    assert s.curves.comb && s.render(false)
+    let differ: u64 = 0
+    for i in 0..plain.len() { if s.canvas.rgba[i] != plain[i] { differ += 1 } }
+    assert differ > 200
+    s.command(CMD_COMB)
+    let _ = s.render(false)
+    assert !s.curves.comb && s.canvas.rgba == plain
+    let k = sesc_t_joined()
+    ses_sk_select(mut k, skr(3, SES_SK_ALL, 0), false)
+    let _ = k.render(false)
+    let base = k.canvas.rgba.clone()
+    k.command(CMD_COMB)
+    assert k.sketching && k.curves.comb && k.render(false) && k.canvas.rgba != base
+}
+
+test "curve: every new command in every mode gives no trap" {
+    let cmds: Vec<u64> = [CMD_CURVE, CMD_BRIDGE3, CMD_SK_CURVE, CMD_SK_BRIDGE, CMD_COMB, CMD_CURVE_RAISE, CMD_CURVE_REBUILD]
+    let afters: Vec<u64> = [CMD_ACCEPT, CMD_CANCEL, CMD_DELETE, CMD_UNDO, CMD_REDO, CMD_BRIDGE3, CMD_SK_BRIDGE, CMD_CURVE]
+    let turn: u64 = 0
+    for mode in 0..9u64 {
+        for cmd in cmds {
+            // Two of the eight that follow: the whole table takes minutes.
+            turn += 1
+            for more in 0..2u64 {
+                let after = afters[(turn + more * 3) % afters.len()]
+                let s = if mode == 1 { ses_w3_box() } else if mode >= 2 && mode <= 4 { sesc_t_joined() } else if mode >= 5 { sesc_t_two() } else { sesc_t_new() }
+                s.set_viewport(360.0, 240.0, 1.0)
+                if mode == 3 { ses_sk_select(mut s, skr(3, SES_SK_ALL, 0), false) }
+                if mode == 4 { ses_sk_select(mut s, skr(2, SES_SK_ALL, 0), false) }
+                if mode == 5 { s.command(CMD_CURVE) }
+                if mode == 6 { s.command(CMD_BRIDGE3) }
+                if mode == 7 { s.command(CMD_BOX) }
+                if mode == 8 { s.click_step(s.doc.d.features[0].id) }
+                s.command(cmd)
+                sesc_t_click(mut s, v3(0.0 - 20.0, 0.0 - 15.0, 0.0))
+                sesc_t_click(mut s, v3(20.0, 20.0, 0.0))
+                for i in 0..s.panel().fields.len() { s.set_field(i, "3") }
+                for i in 0..s.panel().choices.len() { s.choose(i, 1) }
+                s.toggle_flag(0)
+                s.type_char('5')
+                s.command(after)
+                sesc_t_drag(mut s, v3(20.0, 20.0, 0.0), v3(30.0, 0.0, 0.0), SesMods { cmd: true, ..SesMods.none() })
+                s.command(cmd)
+                let _ = s.render(false)
+            }
+        }
+    }
+}
+
+test "curve: every new command while a text field has the focus" {
+    provide { ui.WindowHost } {
+        for open in [CMD_BOX, CMD_CURVE, CMD_SK_CURVE] {
+            for cmd in [CMD_CURVE, CMD_BRIDGE3, CMD_SK_CURVE, CMD_SK_BRIDGE, CMD_COMB, CMD_CURVE_RAISE, CMD_CURVE_REBUILD] {
+                let sh = ui.Window.headless(.Dark)
+                let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+                let ses = sesc_t_two()
+                if open == CMD_SK_CURVE { ses_sketch_on_bed(mut ses) }
+                if open == CMD_CURVE { ses.click_step(ses.doc.d.features[0].id) } else { ses.command(open) }
+                let s = shell_new(move ses)
+                w.invalidate()
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, shell_draw)
+                let r = w.rect_of(shell_field_id(0)) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+                for kind in [ui.engine.EV_DOWN, ui.engine.EV_UP] {
+                    let ev = ui.engine.HostEvent { kind, mods: 0u32, a: ((r.x + r.w / 2.0) * 16.0).to_i32(), b: ((r.y + r.h / 2.0) * 16.0).to_i32(), t_ns: 1_000_000_000 }
+                    assert sh.route_event_with(ev, mut w, mut s, shell_draw, shell_on)
+                }
+                assert w.focused() == shell_field_id(0)
+                w.input_with(mut s, .Commit { text: "4" }, shell_draw, shell_on)
+                shell_command(mut s, cmd)
+                w.invalidate()
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, shell_draw)
+                w.input_with(mut s, .Commit { text: "3" }, shell_draw, shell_on)
+                shell_command(mut s, CMD_ACCEPT)
+                shell_command(mut s, cmd)
+                shell_command(mut s, CMD_CANCEL)
+                w.invalidate()
+                let _ = w.step_with(s, mut sh, ui.OutlineText {}, shell_draw)
+            }
+        }
+    }
+}

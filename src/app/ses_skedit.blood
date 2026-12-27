@@ -11,7 +11,7 @@ priv fn SesChain.end(c: SesChain, k: u64) -> V2 { c.pts[(k + 1) % c.pts.len()] }
 
 /// The outline of a shape. A curve becomes short straight sides; a text has none.
 pub fn ses_chain_of(sh: SkShape) -> Option<SesChain> {
-    if !sk_valid(sh) || sh.kind == SK_TEXT { return .None }
+    if !sk_valid(sh) || sh.kind == SK_TEXT || sh.kind == SK_BRIDGE { return .None }
     let (lo, hi) = sk_shape_bbox(sh)
     let pts: Vec<V2> = []
     let bul: Vec<f64> = []
@@ -220,6 +220,9 @@ pub fn ses_shapes_key(sk: Sketch) -> u64 {
         if sk.shapes[i].bulge is .Some(bs) { for k in 0..bs.len() { h = doc_mix(h, std.f64.to_bits(bs[k])) } }
         if sk.shapes[i].open is .Some(o) { h = doc_mix(h, if o { 3u64 } else { 2u64 }) }
         if sk.shapes[i].text is .Some(tx) { h = doc_hash(h, tx) }
+        if sk.shapes[i].knots is .Some(ks) { for x in ks { h = doc_mix(h, std.f64.to_bits(x)) } }
+        if sk.shapes[i].w is .Some(ws) { for x in ws { h = doc_mix(doc_mix(h, 5), std.f64.to_bits(x)) } }
+        if sk.shapes[i].ends is .Some(es) { for e in es { h = doc_mix(doc_mix(doc_mix(h, e.shape), e.kind.to_u64()), e.index) } }
     }
     if h == 0 { 1u64 } else { h }
 }
@@ -505,11 +508,17 @@ pub fn ses_op_shapes(s: Session) -> Vec<SkShape> {
     let out: Vec<SkShape> = []
     if s.sk.op == 0 { return out }
     if s.sk.op == CMD_SK_CORNER { return ses_corner_shapes(s) }
-    for i in ses_op_shapes_in(s) {
+    let who = ses_op_shapes_in(s)
+    // From which shape each copy is, and which copy of it.
+    let from: Vec<u64> = []
+    let nth: Vec<u64> = []
+    for i in who {
         let sh = s.sk.sk.shapes[i].clone()
+        // A bridge has no place of its own: its copies come last, between the copies of its shapes.
+        if sh.kind == SK_BRIDGE { continue }
         if s.sk.op == CMD_SK_OFFSET {
             let made = skc_offset(sh, s.sk.op_x[0])
-            for k in 0..made.len() { out.push(made[k].clone()) }
+            for k in 0..made.len() { if sk_valid(made[k]) { out.push(made[k].clone()) } }
         } else if s.sk.op == CMD_SK_MIRROR {
             let c = v2(0.0, 0.0)
             let dir = if s.sk.op_way == 1 { v2(1.0, 0.0) } else { v2(0.0, 1.0) }
@@ -518,7 +527,10 @@ pub fn ses_op_shapes(s: Session) -> Vec<SkShape> {
                 dir = l.b.sub(l.a).norm()
             }
             sk_mirror(mut sh, c, dir)
+            if !sk_valid(sh) { continue }
             out.push(move sh)
+            from.push(i)
+            nth.push(1)
         } else {
             let n = std.f64.round(clampf(s.sk.op_x[0], 2.0, 200.0)).to_u64()
             for k in 1..n {
@@ -531,11 +543,40 @@ pub fn ses_op_shapes(s: Session) -> Vec<SkShape> {
                     let gaps = if absf(s.sk.op_x[1]) > 359.99 { n.to_f64() } else { (n - 1).to_f64() }
                     sk_rotate(mut one, v2(s.sk.op_x[2], s.sk.op_x[3]), deg(s.sk.op_x[1] / gaps * k.to_f64()))
                 }
+                if !sk_valid(one) { continue }
+                out.push(move one)
+                from.push(i)
+                nth.push(k)
+            }
+        }
+    }
+    if s.sk.op == CMD_SK_OFFSET { return out }
+    let base = s.sk.sk.shapes.len()
+    let most: u64 = 0
+    for k in nth { if k > most { most = k } }
+    for i in who {
+        if s.sk.sk.shapes[i].kind != SK_BRIDGE { continue }
+        if s.sk.sk.shapes[i].ends is .Some(es) {
+            for k in 1..(most + 1) {
+                let ends: Vec<SkRef> = []
+                for e in es {
+                    for m in 0..from.len() { if from[m] + 1 == e.shape && nth[m] == k { ends.push(skr(base + m + 1, e.kind, e.index)) } }
+                }
+                if ends.len() != 2 || out.len() >= SK_MAX_SHAPES { continue }
+                let one = s.sk.sk.shapes[i].clone()
+                one.ends = .Some(move ends)
                 out.push(move one)
             }
         }
     }
     out
+}
+
+/// True when only bridges are selected for the open edit.
+priv fn ses_op_only_bridges(s: Session) -> bool {
+    let who = ses_op_shapes_in(s)
+    for i in who { if s.sk.sk.shapes[i].kind != SK_BRIDGE { return false } }
+    who.len() > 0
 }
 
 pub fn ses_op_apply(mut s: Session) {
@@ -547,6 +588,10 @@ pub fn ses_op_apply(mut s: Session) {
     let good: Vec<SkShape> = []
     for i in 0..made.len() { if sk_valid(made[i]) { good.push(made[i].clone()) } }
     if good.len() == 0 {
+        if ses_op_only_bridges(s) {
+            s.say("A bridge goes with the shapes it joins. Select these too")
+            return
+        }
         s.say(if s.sk.op == CMD_SK_OFFSET { "Nothing is left at this distance" } else { "Nothing to add" })
         return
     }

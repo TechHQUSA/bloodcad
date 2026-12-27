@@ -68,6 +68,11 @@ pub struct SesSketchState {
     pub trim: SesTrimMemo
     /// The outlines of the sections in `loft`, as they are drawn.
     pub drawn: Vec<SesDrawn>
+    /// The Curve tool: its degree. The Bridge tool: the first end (`skr_none()` = none yet).
+    pub degree: u64
+    pub join: SkRef
+    /// What was typed in the Rebuild fields of the picked curve.
+    pub rebuild: SescRebuild
 }
 
 /// The outline of a section of a Loft, solved, and what it was made of.
@@ -81,14 +86,14 @@ pub fn ses_sketch_none() -> SesSketchState {
         lofting: false, loft: [], loft_step: 0, loft_body: 0, up_from: Frame.world(), up: 0.0, pockets: false,
         stage: SES_STAGE_NONE, side: 0, edit_part: 0, marks: [],
         sel: [], hov: skr_none(), con: 0, solve: SesSolve { free: 0, failed: [] }, op: 0, op_x: [], op_way: 0, held: ses_held_none(),
-        trim: ses_trim_memo(), drawn: [],
+        trim: ses_trim_memo(), drawn: [], degree: 3, join: skr_none(), rebuild: sesc_rebuild_none(),
     }
 }
 
 priv fn ses_is_draw_tool(t: u64) -> bool { (t >= CMD_SK_RECT && t <= CMD_SK_LINE) || ses_is_point_tool(t) || t == CMD_SK_ARC }
 
 /// True for every tool that works in an open sketch.
-pub fn ses_is_sketch_tool(t: u64) -> bool { ses_is_draw_tool(t) || t == CMD_SK_PICK || t == CMD_SK_TEXT || t == CMD_SK_TRIM || t == CMD_SK_AIRFOIL }
+pub fn ses_is_sketch_tool(t: u64) -> bool { ses_is_draw_tool(t) || t == CMD_SK_PICK || t == CMD_SK_TEXT || t == CMD_SK_TRIM || t == CMD_SK_AIRFOIL || t == CMD_SK_BRIDGE }
 
 /// True while a shape is half drawn (typed digits are then its size).
 pub fn ses_sketch_drawing(s: Session) -> bool { s.sketching && ses_is_draw_tool(s.sk.tool) && s.sk.pts.len() > 0 }
@@ -370,6 +375,7 @@ pub fn ses_sketch_set_tool(mut s: Session, tool: u64) {
     // A line turns into a curve through the same points, and back.
     if !(ses_is_point_tool(s.sk.tool) && ses_is_point_tool(tool)) { s.sk.pts.clear() }
     s.sk.tool = tool
+    s.sk.join = skr_none()
     s.typed = ""
     if tool != CMD_SK_PICK { ses_sk_clear(mut s) }
     s.sk.op = 0
@@ -420,6 +426,10 @@ pub fn ses_sketch_undo(mut s: Session, redo: bool) {
 /// Delete/Backspace in a sketch: a typed digit, the last path point, or the selected shape.
 pub fn ses_sketch_delete(mut s: Session) {
     s.view_dirty = true
+    if s.sk.join.shape != 0 {
+        s.sk.join = skr_none()
+        return
+    }
     if s.sk.pts.len() > 0 {
         let _ = s.sk.pts.pop() ?? v2(0.0, 0.0)
         return
@@ -444,8 +454,9 @@ pub fn ses_sketch_delete(mut s: Session) {
 
 /// Esc: drops the half-drawn shape first, then an open edit, then the selection, then the sketch.
 pub fn ses_sketch_cancel(mut s: Session) {
-    if s.sk.pts.len() > 0 || s.typed != "" {
+    if s.sk.pts.len() > 0 || s.typed != "" || s.sk.join.shape != 0 {
         s.sk.pts.clear()
+        s.sk.join = skr_none()
         s.typed = ""
         s.view_dirty = true
         return
@@ -486,12 +497,12 @@ priv fn ses_close_path(mut s: Session) {
 /// Ends the clicked points as an open line or curve.
 priv fn ses_end_path(mut s: Session) {
     if s.sk.pts.len() < 2 { return }
-    if s.sk.tool == CMD_SK_SPLINE { ses_add_shape(mut s, sk_spline(s.sk.pts, false)) } else { ses_add_open(mut s, sk_open_path(s.sk.pts)) }
+    if s.sk.tool == CMD_SK_CURVE { ses_add_shape(mut s, sk_curve(s.sk.pts, s.sk.degree, false)) } else if s.sk.tool == CMD_SK_SPLINE { ses_add_shape(mut s, sk_spline(s.sk.pts, false)) } else { ses_add_open(mut s, sk_open_path(s.sk.pts)) }
 }
 
 /// A click on the first point closes the shape.
 priv fn ses_close_points(mut s: Session) {
-    if s.sk.tool == CMD_SK_SPLINE { ses_add_shape(mut s, sk_spline(s.sk.pts, true)) } else { ses_close_path(mut s) }
+    if s.sk.tool == CMD_SK_CURVE { ses_add_shape(mut s, sk_curve(s.sk.pts, s.sk.degree, true)) } else if s.sk.tool == CMD_SK_SPLINE { ses_add_shape(mut s, sk_spline(s.sk.pts, true)) } else { ses_close_path(mut s) }
 }
 
 /// The shape that the clicked points, the pointer and the typed numbers make now.
@@ -625,12 +636,13 @@ pub fn ses_sketch_hover(mut s: Session, x: f64, y: f64) {
         s.sk.have_cur = true
         s.view_dirty = true
     }
+    if s.sk.tool == CMD_SK_BRIDGE && ses_plane_point(s, x, y) is .Some(p) { sesc_sk_hover(mut s, p, ses_tolerance(s)) }
     if ses_is_draw_tool(s.sk.tool) { ses_cursor_to(mut s, x, y) }
 }
 
 pub fn ses_sketch_down(mut s: Session, x: f64, y: f64) {
     // Shift+click adds to the selection when the button comes up. Text and Trim also wait for that.
-    if s.ptr.shift || s.sk.tool == CMD_SK_TEXT || s.sk.tool == CMD_SK_TRIM || s.sk.tool == CMD_SK_AIRFOIL { return }
+    if s.ptr.shift || s.sk.tool == CMD_SK_TEXT || s.sk.tool == CMD_SK_TRIM || s.sk.tool == CMD_SK_AIRFOIL || s.sk.tool == CMD_SK_BRIDGE { return }
     if s.sk.tool == CMD_SK_PICK {
         if s.sk.op == CMD_SK_CORNER {
             if ses_plane_point(s, x, y) is .Some(p) { ses_corner_click(mut s, p) }
@@ -693,12 +705,15 @@ pub fn ses_sketch_drag(mut s: Session, x: f64, y: f64) {
             d = v2(std.f64.round(d.x / g) * g, std.f64.round(d.y / g) * g)
         }
         if d.len() < 0.000001 { return }
-        let who = ses_sel_shapes(s)
+        // A bridge goes where the shapes that it joins go.
+        let who: Vec<u64> = []
+        for i in ses_sel_shapes(s) { if s.sk.sk.shapes[i].kind != SK_BRIDGE { who.push(i) } }
         if who.len() > 0 {
             let next = s.sk.sk.clone()
             for i in who { sk_move(mut next.shapes[i], d) }
             let held = if one.kind == SKR_POINT || one.kind == SKR_CENTRE { one } else { skr(one.shape, SKR_CENTRE, 0) }
             if sks_point(next, held) is .None { held = skr(one.shape, SKR_POINT, 0) }
+            if sks_point(next, held) is .None { held = skr_none() }
             ses_drag_mark(mut s)
             let _ = ses_try_change(mut s, move next, held)
             s.sk.grab = s.sk.grab.add(d)
@@ -717,7 +732,7 @@ priv fn ses_drag_mark(mut s: Session) {
 priv fn ses_point_moves(sk: Sketch, r: SkRef) -> bool {
     if r.shape == 0 || r.shape > sk.shapes.len() { return false }
     let k = sk.shapes[r.shape - 1].kind
-    k == SK_PATH || k == SK_SPLINE || k == SK_RECT || k == SK_RRECT || k == SK_SLOT
+    k == SK_PATH || k == SK_SPLINE || k == SK_CURVE || k == SK_RECT || k == SK_RRECT || k == SK_SLOT
 }
 
 priv fn ses_point_drag(mut s: Session, r: SkRef, p: V2) {
@@ -728,8 +743,12 @@ priv fn ses_point_drag(mut s: Session, r: SkRef, p: V2) {
     let i = r.shape - 1
     let kind = next.shapes[i].kind
     let k = r.index
-    if kind == SK_PATH || kind == SK_SPLINE {
+    if kind == SK_PATH || kind == SK_SPLINE || kind == SK_CURVE {
         if k >= next.shapes[i].pts.len() { return }
+        if sesc_sk_doubled(next.shapes[i]) && (k == 0 || k + 1 == next.shapes[i].pts.len()) {
+            next.shapes[i].pts[0] = q
+            next.shapes[i].pts[next.shapes[i].pts.len() - 1] = q
+        }
         next.shapes[i].pts[k] = q
     } else if kind == SK_SLOT {
         if k == 0 { next.shapes[i].a = q } else { next.shapes[i].b = q }
@@ -752,6 +771,8 @@ pub fn ses_sketch_up(mut s: Session, x: f64, y: f64) {
         if ses_plane_point(s, x, y) is .Some(p) {
             if s.sk.tool == CMD_SK_TRIM && !s.ptr.shift {
                 ses_trim(mut s, p, ses_tolerance(s))
+            } else if s.sk.tool == CMD_SK_BRIDGE && !s.ptr.shift {
+                sesc_sk_click(mut s, p, ses_tolerance(s))
             } else if s.sk.tool == CMD_SK_TEXT && !s.ptr.shift {
                 ses_cursor_to(mut s, x, y)
                 ses_text_place(mut s, s.sk.cur)
@@ -821,11 +842,13 @@ pub fn ses_sketch_hint(s: Session) -> str {
     }
     if t == CMD_SK_TEXT { return "Click where the text starts" }
     if t == CMD_SK_AIRFOIL { return "Click where the nose goes, or pick a line for it first" }
+    if t == CMD_SK_BRIDGE { return if s.sk.join.shape == 0 { "Click an end of an open line or curve" } else { "Now click the end that the bridge goes to" } }
     if t == CMD_SK_TRIM { return "Click the piece of a line that must go" }
     let first = s.sk.pts.len() == 0
     if t == CMD_SK_ARC { return if first { "Click one end of the arc" } else if s.sk.pts.len() == 1 { "Click the other end of the arc" } else { "Click a point on the arc, or type its radius and press Enter" } }
     if s.sk.stage == SES_STAGE_PATH && ses_is_point_tool(t) { return if first { "Click to start the path" } else { "Click the next points of the path, then press Enter" } }
     if s.sk.stage == SES_STAGE_GUIDE { return "Click points from the first section to the last, then press Enter. The side of the loft follows the line" }
+    if t == CMD_SK_CURVE { return if first { "Click to place the first control point" } else { "Click more control points: the curve bends toward them. Enter or a double click ends it, the first point closes it" } }
     if t == CMD_SK_GUIDE || t == CMD_SK_SPLINE {
         return if first { "Click to place the first point. An open line is a path for Sweep, a guide for Loft or a help line. It makes no solid itself" } else { "Click more points. Enter or a double click ends it, the first point closes it" }
     }
@@ -864,10 +887,14 @@ pub fn ses_sketch_fields(s: Session) -> Vec<SesField> {
             let dims = sk_dims(s.sk.sk.shapes[i])
             for k in 0..dims.len() {
                 let label = dims[k].label.clone()
-                let suffix = if label == "Sides" { "" } else if label == "Angle" { "deg" } else { "mm" }
+                let suffix = if label == "Sides" || label == "Tension" { "" } else if label == "Angle" { "deg" } else { "mm" }
                 out.push(SesField { label: move label, value: expr_fmt(dims[k].value), suffix, error: "" })
             }
+            let more = sesc_sk_fields(s)
+            for k in 0..more.len() { out.push(more[k].clone()) }
         }
+    } else if s.sk.tool == CMD_SK_CURVE {
+        out.push(SesField { label: "Degree", value: "${s.sk.degree}", suffix: "", error: "" })
     } else if s.sk.tool == CMD_SK_POLYGON {
         out.push(SesField { label: "Sides", value: "${s.sk.sides}", suffix: "", error: "" })
     } else if s.sk.tool == CMD_SK_SLOT {
@@ -891,6 +918,13 @@ pub fn ses_sketch_set_field(mut s: Session, at_field: u64, text: str) {
             return
         }
         if s.sk.op == 0 && s.sk.tool == CMD_SK_AIRFOIL && ses_foil_set(mut s, k, text) { return }
+        if sesc_sk_curve(s) is .Some(at) {
+            let n = sk_dims(s.sk.sk.shapes[at]).len()
+            if k >= n {
+                sesc_sk_set(mut s, k - n, text)
+                return
+            }
+        }
         // The words of a text are not a formula.
         if s.sk.op == 0 && s.sk.tool == CMD_SK_PICK && k == 0 && s.sk.sk.index_of(s.sk.pick) is .Some(at) {
             if s.sk.sk.shapes[at].kind == SK_TEXT {
@@ -936,6 +970,12 @@ pub fn ses_sketch_set_field(mut s: Session, at_field: u64, text: str) {
                 s.say("The constraints of the sketch do not allow this size")
             }
         }
+    } else if s.sk.tool == CMD_SK_CURVE && i == 0 {
+        if !(x > 1.5 && x < 5.5) {
+            s.say("The degree must be a whole number from 2 to 5")
+            return
+        }
+        s.sk.degree = std.f64.round(x).to_u64()
     } else if s.sk.tool == CMD_SK_POLYGON && i == 0 {
         if x < 3.0 || x > 64.0 {
             s.say("Use 3 to 64 sides")

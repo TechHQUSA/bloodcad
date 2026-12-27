@@ -1,0 +1,1061 @@
+/// The curve tools: a curve and a bridge in 3D (live steps of the kind `FK_CURVE`), the bridge tool and the
+/// buttons of a curve in a sketch, a 3D curve as the path of a Sweep, and the drawing of all of them.
+///
+/// The points of a Curve step are measured in the frame of the step. That frame lies on the work plane: the
+/// plane, or the flat face, that was selected when the tool started, else the bed.
+namespace bw
+
+/// How near a click must be to a point or an end, in points of the screen.
+priv const SESC_REACH: f64 = 10.0
+/// A click farther from the middle than this is a mistake: the plane is seen almost from its edge.
+priv const SESC_FAR: f64 = 10000.0
+/// Rebuild: how far the new curve may be from the old one (mm), and the most spans.
+priv const SESC_REBUILD_TOL: f64 = 0.001
+priv const SESC_MAX_SPANS: f64 = 64.0
+/// The `slot` numbers of the two Rebuild fields: no step has so many sizes.
+pub const SESC_SLOT_DEGREE: u64 = 1000
+pub const SESC_SLOT_SPANS: u64 = 1001
+
+/// What the user typed in the two Rebuild fields of the step or the shape `of`. "" = not typed.
+pub struct SescRebuild { pub of: u64, pub degree: str, pub spans: str, pub degree_err: str, pub spans_err: str }
+
+pub fn sesc_rebuild_none() -> SescRebuild { SescRebuild { of: 0, degree: "", spans: "", degree_err: "", spans_err: "" } }
+
+/// The part of an open curve tool that is not in the document.
+pub struct SescLive {
+    /// The work plane: a Plane step (0 = none), and the frame of the new step on it.
+    pub plane: u64
+    pub frame: Frame
+    /// The first point of a curve, or the first end of a bridge. The step comes with the second one.
+    pub has_point: bool
+    pub point: V3
+    pub has_end: bool
+    pub end: FeatEnd
+    /// Under the pointer: a point of the curve (`NONE` = none), or an end that a bridge can take.
+    pub hov: u64
+    pub hov_end: Option<FeatEnd>
+    pub rebuild: SescRebuild
+}
+
+pub fn sesc_live_none() -> SescLive {
+    SescLive { plane: 0, frame: Frame.world(), has_point: false, point: zero3(), has_end: false, end: FeatEnd { step: 0, last: false }, hov: NONE, hov_end: .None, rebuild: sesc_rebuild_none() }
+}
+
+/// The points of a curve as it is drawn. `key` is the key of its result in the replay.
+pub struct SescLine { pub key: u64, pub pts: Vec<V3> }
+
+/// What the session keeps for drawing curves.
+pub struct SescView {
+    /// The comb of the curve that is being edited shows.
+    pub comb: bool
+    pub lines: Vec<SescLine>
+}
+
+pub fn sesc_view_none() -> SescView { SescView { comb: false, lines: [] } }
+
+// ---------------- the step ----------------
+
+pub fn sesc_is_bridge(f: Feature) -> bool { f.kind == FK_CURVE && f.x.len() > 1 && f.x[1].trim() == "$DOC_CURVE_BRIDGE" }
+
+/// The command that opens a Curve step again.
+pub fn sesc_tool_of(f: Feature) -> u64 { if sesc_is_bridge(f) { CMD_BRIDGE3 } else { CMD_CURVE } }
+
+/// The index of the open Curve step.
+pub fn sesc_step(s: Session) -> Option<u64> {
+    if ses_step_index(s) is .Some(i) { if s.doc.d.features[i].kind == FK_CURVE { return .Some(i) } }
+    .None
+}
+
+/// True while the 3D curve tool is open, or a Curve step that has points.
+pub fn sesc_drawing(s: Session) -> bool {
+    if !s.live.on || s.sketching { return false }
+    if sesc_step(s) is .Some(i) { return !sesc_is_bridge(s.doc.d.features[i]) }
+    s.live.step == 0 && s.live.tool == CMD_CURVE
+}
+
+/// True while the 3D bridge tool waits for its ends.
+priv fn sesc_joining(s: Session) -> bool { s.live.on && !s.sketching && s.live.step == 0 && s.live.tool == CMD_BRIDGE3 }
+
+/// Where the frame of a Curve step is: the same rule as in the replay.
+priv fn sesc_place(s: Session, plane: Option<u64>, frame: Frame) -> Frame {
+    if plane is .Some(id) {
+        if s.doc.frame_of(id) is .Some(base) { return doc_frame_in(base, doc_square_frame(frame)) }
+    }
+    doc_square_frame(frame)
+}
+
+/// The work plane now.
+priv fn sesc_frame(s: Session) -> Frame {
+    if sesc_step(s) is .Some(i) { return sesc_place(s, s.doc.d.features[i].plane, s.doc.d.features[i].frame) }
+    sesc_place(s, if s.live.curve.plane != 0 { .Some(s.live.curve.plane) } else { .None }, s.live.curve.frame)
+}
+
+/// The points of the open curve in the world: of the step, or the one that waits for the second.
+pub fn sesc_points(s: Session) -> Vec<V3> {
+    let out: Vec<V3> = []
+    if !sesc_drawing(s) { return out }
+    if sesc_step(s) is .Some(i) {
+        let fr = sesc_frame(s)
+        if s.doc.d.features[i].pts3 is .Some(ps) { for p in ps { out.push(fr.at(p.x, p.y, p.z)) } }
+    } else if s.live.curve.has_point {
+        out.push(s.live.curve.point)
+    }
+    out
+}
+
+/// The stored knots fit one count of points and one degree only. Before a change of these the curve gets
+/// even knots again. A closed curve with stored knots has its first point also at the end: that one goes.
+priv fn sesc_even(mut f: Feature) {
+    let had = f.knots.is_some()
+    f.knots = .None
+    if !had || !f.flag_on(0) { return }
+    if f.pts3 is .Some(ps) {
+        let next = ps.clone()
+        if next.len() > 3 && next[0].dist(next[next.len() - 1]) < 0.000001 {
+            let _ = next.pop() ?? zero3()
+            f.pts3 = .Some(move next)
+        }
+    }
+}
+
+/// Before the panel changes the Degree, the kind of the points or Closed of step `i`.
+pub fn sesc_before_change(mut s: Session, i: u64, slot: u64) {
+    if s.doc.d.features[i].kind != FK_CURVE || slot > 1 { return }
+    let f = s.doc.d.features[i].clone()
+    sesc_even(mut f)
+    s.doc.d.features[i] = move f
+}
+
+/// Replays after a change of the open step. `held`: a drag goes on, so a slow project waits for its end.
+priv fn sesc_replay(mut s: Session, held: bool) {
+    if held && s.doc.regen_ms > 60.0 && !s.doc.geo.away { s.live.pending = true } else { s.doc.regen() }
+    s.view_dirty = true
+}
+
+// ---------------- starting, points ----------------
+
+/// Starts the 3D curve or the 3D bridge tool.
+pub fn sesc_start(mut s: Session, cmd: u64) {
+    if cmd == CMD_BRIDGE3 && sesc_ends(s).len() < 2 {
+        s.say("Draw a 3D curve with two open ends first")
+        return
+    }
+    let c = sesc_live_none()
+    if ses_selected_frame(s, false) is .Some(id) {
+        c.plane = id
+    } else if ses_selected_flat(s) is .Some(r) {
+        c.frame = doc_frame_in(s.doc.bodies[r.0].place, ses_face_frame(s.doc.bodies[r.0].solid, r.1))
+    }
+    ses_begin(mut s, cmd)
+    s.live.curve = move c
+    s.sel.clear()
+}
+
+priv fn sesc_near(p: V3) -> bool { absf(p.x) <= SESC_FAR && absf(p.y) <= SESC_FAR && absf(p.z) <= SESC_FAR }
+
+/// `x` on the grid when the grid is on.
+priv fn sesc_snap(s: Session, x: f64) -> f64 {
+    if !s.snap_on { return x }
+    let g = ses_grid_step(s)
+    std.f64.round(x / g) * g
+}
+
+/// Where a click puts a point: on the face under the pointer, else on the work plane.
+priv fn sesc_spot(s: Session, x: f64, y: f64) -> Option<V3> {
+    if ses_pick_face(s.live.base, s.cam, s.vw, s.vh, x, y) is .Some(hit) {
+        if hit.bi >= s.live.base.len() { return .None }
+        let p = hit.p
+        if s.live.base[hit.bi].solid.faces[hit.face].kind == PLANE {
+            let fr = ses_face_frame(s.live.base[hit.bi].solid, hit.face)
+            let q = fr.local2(p)
+            p = fr.at(sesc_snap(s, q.x), sesc_snap(s, q.y), 0.0)
+        }
+        return .Some(s.live.base[hit.bi].to_shown(p))
+    }
+    let fr = sesc_frame(s)
+    let (ro, rd) = s.cam.ray(x, y, s.vw, s.vh)
+    if rs_ray_plane(ro, rd, fr.o, fr.z) is .Some(p) {
+        let q = fr.local2(p)
+        let at = fr.at(sesc_snap(s, q.x), sesc_snap(s, q.y), 0.0)
+        if sesc_near(at) { return .Some(at) }
+    }
+    .None
+}
+
+/// The screen distance from (x, y) to a world point; very large when the point is behind the eye.
+priv fn sesc_gap(s: Session, x: f64, y: f64, p: V3) -> f64 {
+    if ses_screen(s.cam, s.vw, s.vh, p) is .Some(q) { return q.dist(v2(x, y)) }
+    1000000.0
+}
+
+/// The point of the open curve under the pointer, or `NONE`.
+pub fn sesc_point_at(s: Session, x: f64, y: f64) -> u64 {
+    let ps = sesc_points(s)
+    let best = NONE
+    let reach = SESC_REACH
+    for i in 0..ps.len() {
+        let d = sesc_gap(s, x, y, ps[i])
+        if d < reach {
+            reach = d
+            best = i
+        }
+    }
+    best
+}
+
+/// A click while the curve tool or the bridge tool is open. A press on a point is a drag, not a click.
+pub fn sesc_click(mut s: Session, x: f64, y: f64) {
+    if sesc_joining(s) {
+        sesc_join(mut s, x, y)
+        return
+    }
+    if !sesc_drawing(s) { return }
+    let at = sesc_spot(s, x, y)
+    let .Some(p) = at else {
+        s.say("The work plane is not under the pointer. Turn the view, or select a plane first")
+        return
+    }
+    let ps = sesc_points(s)
+    if ps.len() > 0 && ps[ps.len() - 1].dist(p) < 0.0001 { return }
+    if sesc_step(s) is .Some(i) {
+        if ps.len() >= DOC_MAX_CURVE_POINTS {
+            s.say("A curve holds at most $DOC_MAX_CURVE_POINTS points")
+            return
+        }
+        ses_touch(mut s)
+        sesc_before_change(mut s, i, 0)
+        let next: Vec<V3> = []
+        if s.doc.d.features[i].pts3 is .Some(old) { next = old.clone() }
+        next.push(sesc_frame(s).local(p))
+        s.doc.d.features[i].pts3 = .Some(move next)
+        sesc_replay(mut s, false)
+        return
+    }
+    if !s.live.curve.has_point {
+        s.live.curve.has_point = true
+        s.live.curve.point = p
+        s.view_dirty = true
+        return
+    }
+    let f = feat_new(FK_CURVE)
+    f.frame = s.live.curve.frame
+    if s.live.curve.plane != 0 { f.plane = .Some(s.live.curve.plane) }
+    let fr = sesc_frame(s)
+    f.pts3 = .Some([fr.local(s.live.curve.point), fr.local(p)])
+    let keep = s.live.curve.clone()
+    if ses_add_step(mut s, move f) != 0 {
+        s.live.curve = move keep
+        s.live.curve.has_point = false
+    }
+}
+
+/// OK with one point: says what is missing. True when there is nothing to keep yet.
+pub fn sesc_not_yet(mut s: Session) -> bool {
+    if !s.live.on || s.live.step != 0 || !(s.live.curve.has_point || s.live.curve.has_end) { return false }
+    s.say(if s.live.curve.has_end { "Click the second end, or press Esc" } else { "A curve needs 2 points. Click the next one, or press Esc" })
+    true
+}
+
+/// Delete or Backspace while a curve tool is open: takes the last point (or the first end) back. False when
+/// the key does what it does for every other step.
+pub fn sesc_delete(mut s: Session) -> bool {
+    if s.live.on && s.live.curve.has_end && s.live.step == 0 {
+        s.live.curve.has_end = false
+        s.view_dirty = true
+        return true
+    }
+    if !sesc_drawing(s) { return false }
+    if sesc_step(s) is .Some(i) {
+        let ps = sesc_points(s)
+        // Two points with one place too many: see `sesc_even`.
+        if ps.len() > 2 {
+            ses_touch(mut s)
+            sesc_before_change(mut s, i, 0)
+            let next: Vec<V3> = []
+            if s.doc.d.features[i].pts3 is .Some(old) { next = old.clone() }
+            if next.len() > 2 { let _ = next.pop() ?? zero3() }
+            // A closed curve needs three points: with two it is open.
+            if next.len() < 3 && s.doc.d.features[i].flag_on(0) { s.doc.d.features[i].flag[0] = false }
+            s.doc.d.features[i].pts3 = .Some(move next)
+            sesc_replay(mut s, false)
+        } else if s.live.is_new && ps.len() > 0 {
+            // Back to one point: the step goes, the tool stays.
+            let plane = if s.doc.d.features[i].plane is .Some(id) { id } else { 0u64 }
+            let frame = s.doc.d.features[i].frame
+            let first = ps[0]
+            ses_cancel(mut s)
+            ses_begin(mut s, CMD_CURVE)
+            s.live.curve = SescLive { plane, frame, has_point: true, point: first, ..sesc_live_none() }
+        } else {
+            s.say("A curve needs 2 points. Delete the step in the list of steps")
+        }
+    } else {
+        s.live.curve.has_point = false
+        s.view_dirty = true
+    }
+    true
+}
+
+// ---------------- dragging a point ----------------
+
+/// The place on the line through `o` along the unit vector `n` that is nearest to the pointer.
+priv fn sesc_on_line(s: Session, x: f64, y: f64, o: V3, n: V3) -> Option<V3> {
+    let (ro, look) = s.cam.ray(x, y, s.vw, s.vh)
+    let rd = look.norm()
+    let b = n.dot(rd)
+    let den = 1.0 - b * b
+    if !(den > 0.0001) { return .None }
+    let w = o.sub(ro)
+    .Some(o.madd(n, (b * w.dot(rd) - w.dot(n)) / den))
+}
+
+/// Moves point `k`, which was at `from`: in the plane of the curve, or along its normal. Seen from the edge
+/// of the plane it always goes along the normal.
+pub fn sesc_drag(mut s: Session, k: u64, from: V3, along: bool, x: f64, y: f64) {
+    let ps = sesc_points(s)
+    if k >= ps.len() { return }
+    let fr = sesc_frame(s)
+    let (ro, rd) = s.cam.ray(x, y, s.vw, s.vh)
+    let old = fr.local(from)
+    let q = old
+    if along || absf(rd.norm().dot(fr.z)) < 0.05 {
+        let hit = sesc_on_line(s, x, y, from, fr.z)
+        let .Some(p) = hit else { return }
+        q = v3(old.x, old.y, sesc_snap(s, fr.local(p).z))
+    } else {
+        let hit = rs_ray_plane(ro, rd, from, fr.z)
+        let .Some(p) = hit else { return }
+        let l = fr.local(p)
+        q = v3(sesc_snap(s, l.x), sesc_snap(s, l.y), old.z)
+    }
+    let at = fr.at(q.x, q.y, q.z)
+    if !sesc_near(at) || at.dist(ps[k]) < 0.000001 { return }
+    if sesc_step(s) is .Some(i) {
+        ses_touch(mut s)
+        let next: Vec<V3> = []
+        if s.doc.d.features[i].pts3 is .Some(have) { next = have.clone() }
+        let n = next.len()
+        // A closed curve with stored knots has this point at both ends.
+        let twice = s.doc.d.features[i].knots.is_some() && s.doc.d.features[i].flag_on(0) && (k == 0 || k + 1 == n)
+        next[k] = q
+        if twice {
+            next[0] = q
+            next[n - 1] = q
+        }
+        s.doc.d.features[i].pts3 = .Some(move next)
+        sesc_replay(mut s, true)
+    } else {
+        s.live.curve.point = at
+        s.view_dirty = true
+    }
+}
+
+// ---------------- the bridge in 3D ----------------
+
+struct SescEnd { end: FeatEnd, p: V3 }
+
+/// The ends of the open 3D curves.
+priv fn sesc_ends(s: Session) -> Vec<SescEnd> {
+    let out: Vec<SescEnd> = []
+    for i in 0..s.doc.curves.len() {
+        if s.doc.curves[i].curve.closed || s.doc.curves[i].curve.cps.len() < 2 { continue }
+        for last in [false, true] { out.push(SescEnd { end: FeatEnd { step: s.doc.curves[i].id, last }, p: nb_end(s.doc.curves[i].curve, last).p }) }
+    }
+    out
+}
+
+priv fn sesc_end_at(s: Session, x: f64, y: f64) -> Option<FeatEnd> {
+    let best: Option<FeatEnd> = .None
+    let reach = SESC_REACH * 1.5
+    let all = sesc_ends(s)
+    for i in 0..all.len() {
+        // Where two ends meet, the one that is not taken yet wins.
+        if s.live.curve.has_end && all[i].end.step == s.live.curve.end.step && all[i].end.last == s.live.curve.end.last { continue }
+        let d = sesc_gap(s, x, y, all[i].p)
+        if d < reach {
+            reach = d
+            best = .Some(all[i].end)
+        }
+    }
+    best
+}
+
+priv fn sesc_join(mut s: Session, x: f64, y: f64) {
+    let at = sesc_end_at(s, x, y)
+    let .Some(e) = at else {
+        s.say(if s.live.curve.has_end { "Click another end of a 3D curve" } else { "Click an end of a 3D curve" })
+        return
+    }
+    if !s.live.curve.has_end {
+        s.live.curve.has_end = true
+        s.live.curve.end = e
+        s.view_dirty = true
+        return
+    }
+    let f = feat_new(FK_CURVE)
+    f.x[1] = "$DOC_CURVE_BRIDGE"
+    f.ends = .Some([s.live.curve.end, e])
+    let n: u64 = 1
+    for i in 0..s.doc.d.features.len() { if sesc_is_bridge(s.doc.d.features[i]) { n += 1 } }
+    f.name = "Bridge $n"
+    if ses_add_step(mut s, move f) != 0 { s.live.curve = sesc_live_none() }
+}
+
+// ---------------- the pointer ----------------
+
+/// The pointer moved over the view while a curve tool is open.
+pub fn sesc_hover(mut s: Session, x: f64, y: f64) {
+    if sesc_joining(s) {
+        let next = sesc_end_at(s, x, y)
+        let same = if next is .Some(a) {
+            if s.live.curve.hov_end is .Some(b) { a.step == b.step && a.last == b.last } else { false }
+        } else { s.live.curve.hov_end is .None }
+        if !same {
+            s.live.curve.hov_end = next
+            s.view_dirty = true
+        }
+        return
+    }
+    let k = sesc_point_at(s, x, y)
+    if k != s.live.curve.hov {
+        s.live.curve.hov = k
+        s.view_dirty = true
+    }
+}
+
+pub fn sesc_hint(s: Session) -> str {
+    if sesc_step(s) is .Some(i) {
+        if sesc_is_bridge(s.doc.d.features[i]) { return "Choose how each end joins, set the tension, then press OK" }
+        return "Click to add a point, drag a point to move it. Hold Option to drag it off the plane. Backspace takes the last point back"
+    }
+    if s.live.tool == CMD_BRIDGE3 { return if s.live.curve.has_end { "Now click an end of another 3D curve" } else { "Click an end of a 3D curve" } }
+    if s.live.curve.has_point { "Click the next point" } else { "Click the first point, on the work plane or on a face" }
+}
+
+/// The title of the panel for a new step.
+pub fn sesc_title(tool: u64) -> str { if tool == CMD_BRIDGE3 { "3D bridge" } else { "3D curve" } }
+
+/// The box of all 3D curves.
+pub fn sesc_box(s: Session) -> Aabb {
+    let out = Aabb.empty()
+    for i in 0..s.doc.curves.len() { for p in s.doc.curves[i].curve.cps { out = out.add(p) } }
+    out
+}
+
+// ---------------- Raise degree and Rebuild ----------------
+
+/// The spans of a curve: the parts between two different knots.
+priv fn sesc_spans(c: BrlCurve) -> u64 {
+    if c.kind != BRL_BSPLINE { return 1 }
+    let lo = brl_curve_lo(c)
+    let hi = brl_curve_hi(c)
+    let n: u64 = 0
+    let last = lo
+    for k in c.knots {
+        if k > last && k <= hi {
+            n += 1
+            last = k
+        }
+    }
+    if n < 1 { 1u64 } else { n }
+}
+
+/// The two Rebuild fields: what was typed, else the degree and the spans that the curve has.
+priv fn sesc_rebuild_fields(r: SescRebuild, of: u64, c: BrlCurve) -> Vec<SesField> {
+    let mine = if r.of == of { r.clone() } else { sesc_rebuild_none() }
+    let spans = minf(sesc_spans(c).to_f64(), SESC_MAX_SPANS).to_u64()
+    let deg = if c.degree < SKN_MIN_DEGREE { SKN_MIN_DEGREE } else { c.degree }
+    [
+        SesField { label: "Rebuild degree", value: if mine.degree == "" { "$deg" } else { mine.degree.clone() }, suffix: "", error: mine.degree_err.clone(), slot: SESC_SLOT_DEGREE },
+        SesField { label: "Rebuild spans", value: if mine.spans == "" { "$spans" } else { mine.spans.clone() }, suffix: "", error: mine.spans_err.clone(), slot: SESC_SLOT_SPANS },
+    ]
+}
+
+/// A whole number from `lo` to `hi`, or why the text is none.
+priv fn sesc_count(text: str, env: Env, lo: f64, hi: f64) -> (u64, str) {
+    let err = ""
+    let x = expr_eval(text, env) catch {
+        ExprError { msg } => {
+            err = msg.clone()
+            0.0
+        }
+    }
+    if err != "" { return (0u64, move err) }
+    let n = std.f64.round(x)
+    if n < lo { return (0u64, "Too small") }
+    if !(n <= hi) { return (0u64, "Too large") }
+    (n.to_u64(), "")
+}
+
+/// Takes a value for a Rebuild field. A value that does not work stays there with its error.
+priv fn sesc_rebuild_put(mut r: SescRebuild, of: u64, slot: u64, text: str, env: Env) {
+    if r.of != of { r = SescRebuild { of, ..sesc_rebuild_none() } }
+    if slot == SESC_SLOT_DEGREE {
+        let (_, err) = sesc_count(text, env, SKN_MIN_DEGREE.to_f64(), SKN_MAX_DEGREE.to_f64())
+        r.degree = text.clone()
+        r.degree_err = err.clone()
+    } else {
+        let (_, err) = sesc_count(text, env, 1.0, SESC_MAX_SPANS)
+        r.spans = text.clone()
+        r.spans_err = err.clone()
+    }
+}
+
+/// The curve with one degree more than `now`, or more when it has less than that because of few points.
+priv fn sesc_raised(c: BrlCurve, now: u64) -> BrlCurve fails { NbError } {
+    if now >= SKN_MAX_DEGREE { fail NbError { msg: "The degree cannot go above $SKN_MAX_DEGREE" } }
+    let out = c.clone()
+    let left = NB_MAX_WORK
+    while out.degree <= now { out = nb_raise_degree(out, mut left)? }
+    out
+}
+
+/// The curve that the two Rebuild fields ask for.
+priv fn sesc_rebuilt(c: BrlCurve, r: SescRebuild, of: u64, env: Env) -> BrlCurve fails { NbError } {
+    let fields = sesc_rebuild_fields(r, of, c)
+    let (deg, e1) = sesc_count(fields[0].value, env, SKN_MIN_DEGREE.to_f64(), SKN_MAX_DEGREE.to_f64())
+    if e1 != "" { fail NbError { msg: "Rebuild degree must be a whole number from $SKN_MIN_DEGREE to $SKN_MAX_DEGREE" } }
+    let (spans, e2) = sesc_count(fields[1].value, env, 1.0, SESC_MAX_SPANS)
+    if e2 != "" { fail NbError { msg: "Rebuild spans must be a whole number from 1 to 64" } }
+    let left = NB_MAX_WORK
+    nb_rebuild(c, deg, spans, SESC_REBUILD_TOL, mut left)?
+}
+
+/// What the button `cmd` makes of the curve.
+priv fn sesc_worked(c: BrlCurve, cmd: u64, now: u64, r: SescRebuild, of: u64, env: Env) -> BrlCurve fails { NbError } {
+    if cmd == CMD_CURVE_RAISE { return sesc_raised(c, now)? }
+    sesc_rebuilt(c, r, of, env)?
+}
+
+/// The buttons Raise degree and Rebuild, for the open Curve step or the picked curve of the sketch.
+pub fn sesc_rework(mut s: Session, cmd: u64) {
+    if s.sketching {
+        sesc_sk_rework(mut s, cmd)
+        return
+    }
+    let at = sesc_step(s)
+    let .Some(i) = at else {
+        s.say("Open a 3D curve first, or pick a curve in a sketch")
+        return
+    }
+    if sesc_is_bridge(s.doc.d.features[i]) {
+        s.say("A bridge follows the two curves it joins, so it has no degree of its own")
+        return
+    }
+    let id = s.live.step
+    let have = s.doc.curve_of(id)
+    let .Some(c) = have else {
+        s.say(if s.doc.geo.waiting { "The model is still updating. Wait a moment" } else { "This curve does not work yet. Change its points first" })
+        return
+    }
+    let why = ""
+    let now = ses_slot_value(s, i, 0).to_u64()
+    let next = sesc_worked(c, cmd, now, s.live.curve.rebuild, id, s.doc.env) catch {
+        NbError { msg } => {
+            why = msg.clone()
+            c.clone()
+        }
+    }
+    if why == "" && (next.cps.len() > DOC_MAX_CURVE_POINTS || next.knots.len() > DOC_MAX_CURVE_KNOTS) { why = "The curve would have too many points" }
+    if why != "" {
+        s.say(why)
+        return
+    }
+    let fr = sesc_frame(s)
+    let ps: Vec<V3> = []
+    for p in next.cps { ps.push(fr.local(p)) }
+    ses_touch(mut s)
+    s.live.bad.clear()
+    s.live.errs.clear()
+    s.live.curve.rebuild = sesc_rebuild_none()
+    s.doc.d.features[i].x[0] = "${next.degree}"
+    s.doc.d.features[i].x[1] = "$DOC_CURVE_CONTROL"
+    s.doc.d.features[i].pts3 = .Some(move ps)
+    s.doc.d.features[i].knots = .Some(next.knots.clone())
+    sesc_replay(mut s, false)
+}
+
+/// Shows or hides the comb.
+pub fn sesc_comb(mut s: Session) {
+    s.curves.comb = !s.curves.comb
+    s.say(if s.curves.comb { "Curvature comb on: it shows on the curve that you edit" } else { "Curvature comb off" })
+    s.view_dirty = true
+}
+
+// ---------------- the panel of a step ----------------
+
+/// True when the panel shows size `k` of a Curve step.
+pub fn sesc_slot_shown(f: Feature, k: u64) -> bool {
+    let bridge = sesc_is_bridge(f)
+    if k < 2 { !bridge } else { bridge }
+}
+
+/// False for a step whose options do nothing now: a bridge, and a sweep along a 3D curve.
+pub fn sesc_flags_shown(f: Feature) -> bool { !sesc_is_bridge(f) && !(f.kind == FK_SWEEP && f.path.is_some()) }
+
+/// The fields after the sizes of the step.
+pub fn sesc_more_fields(s: Session) -> Vec<SesField> {
+    if sesc_step(s) is .Some(i) {
+        if sesc_is_bridge(s.doc.d.features[i]) { return [] }
+        if s.doc.curve_of(s.live.step) is .Some(c) { return sesc_rebuild_fields(s.live.curve.rebuild, s.live.step, c) }
+    }
+    []
+}
+
+pub fn sesc_set_rebuild(mut s: Session, slot: u64, text: str) {
+    let r = s.live.curve.rebuild.clone()
+    sesc_rebuild_put(mut r, s.live.step, slot, text, s.doc.env)
+    s.live.curve.rebuild = move r
+}
+
+/// The buttons of a curve. `whole`: it has a degree of its own, so it is no bridge.
+pub fn sesc_buttons(mut p: SesPanel, whole: bool, comb: bool) {
+    if whole {
+        p.buttons.push(ses_button(CMD_CURVE_RAISE, "Raise degree", false))
+        p.buttons.push(ses_button(CMD_CURVE_REBUILD, "Rebuild", false))
+    }
+    p.buttons.push(ses_button(CMD_COMB, if comb { "Hide comb" } else { "Show comb" }, false))
+}
+
+// ---------------- the path of a sweep ----------------
+
+/// The 3D curves that a sweep can follow: those before step `at` that are not switched off.
+pub fn sesc_leads(s: Session, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.doc.d.features.len() {
+        if i < at && i < s.doc.d.cursor && s.doc.d.features[i].kind == FK_CURVE && !s.doc.d.features[i].off { out.push(s.doc.d.features[i].id) }
+    }
+    out
+}
+
+/// True when the open sweep has a path sketch to go back to.
+pub fn sesc_has_drawn(f: Feature) -> bool {
+    if f.parts is .Some(ps) { return ps.len() > 0 }
+    false
+}
+
+/// The path of the open sweep: a 3D curve, or its own sketch.
+pub fn sesc_set_path(mut s: Session, i: u64, lead: Option<u64>) {
+    if lead.is_some() && s.doc.d.features[i].op != FOP_NEW && ses_find_body(s.doc.bodies, s.doc.d.features[i].body) is .Some(b) {
+        if s.doc.bodies[b].is_placed() {
+            s.say("This body was placed. Undo its placement first: a 3D curve does not move with it")
+            return
+        }
+    }
+    ses_touch(mut s)
+    s.doc.d.features[i].path = lead
+    if lead.is_some() && s.doc.d.features[i].flag.len() > 0 { s.doc.d.features[i].flag[0] = false }
+}
+
+// ---------------- the sketch ----------------
+
+/// The place of the picked shape when it is one of the smooth shapes, for the panel and the comb.
+pub fn sesc_sk_picked(s: Session) -> Option<u64> {
+    if !s.sketching || s.sk.tool != CMD_SK_PICK || s.sk.op != 0 || s.sk.con != 0 { return .None }
+    if s.sk.sk.index_of(s.sk.pick) is .Some(i) {
+        let k = s.sk.sk.shapes[i].kind
+        if k == SK_CURVE || k == SK_BRIDGE || k == SK_SPLINE { return .Some(i) }
+    }
+    .None
+}
+
+priv fn sesc_sk_of(s: Session, kind: u8) -> Option<u64> {
+    if sesc_sk_picked(s) is .Some(i) { if s.sk.sk.shapes[i].kind == kind { return .Some(i) } }
+    .None
+}
+
+pub fn sesc_sk_curve(s: Session) -> Option<u64> { sesc_sk_of(s, SK_CURVE) }
+pub fn sesc_sk_bridge(s: Session) -> Option<u64> { sesc_sk_of(s, SK_BRIDGE) }
+
+/// The curve of shape `i` of the open sketch, in the plane of the sketch.
+priv fn sesc_sk_exact(s: Session, i: u64) -> Option<BrlCurve> {
+    let c = skn_curve(s.sk.sk, i) catch { NbError { .. } => return .None }
+    .Some(move c)
+}
+
+/// The fields of the picked curve after its place: its degree, and the two of Rebuild.
+pub fn sesc_sk_fields(s: Session) -> Vec<SesField> {
+    let out: Vec<SesField> = []
+    if sesc_sk_curve(s) is .Some(i) {
+        out.push(SesField { label: "Degree", value: "${s.sk.sk.shapes[i].n}", suffix: "", error: "" })
+        if sesc_sk_exact(s, i) is .Some(c) {
+            let more = sesc_rebuild_fields(s.sk.rebuild, s.sk.pick, c)
+            for k in 0..more.len() { out.push(more[k].clone()) }
+        }
+    }
+    out
+}
+
+/// Sets field `k` of `sesc_sk_fields`.
+pub fn sesc_sk_set(mut s: Session, k: u64, text: str) {
+    let at = sesc_sk_curve(s)
+    let .Some(i) = at else { return }
+    if k > 0 {
+        let r = s.sk.rebuild.clone()
+        sesc_rebuild_put(mut r, s.sk.pick, if k == 1 { SESC_SLOT_DEGREE } else { SESC_SLOT_SPANS }, text, s.doc.env)
+        s.sk.rebuild = move r
+        s.view_dirty = true
+        return
+    }
+    let (n, err) = sesc_count(text, s.doc.env, SKN_MIN_DEGREE.to_f64(), SKN_MAX_DEGREE.to_f64())
+    if err != "" {
+        s.say("The degree must be a whole number from $SKN_MIN_DEGREE to $SKN_MAX_DEGREE")
+        return
+    }
+    if n == s.sk.sk.shapes[i].n { return }
+    let sh = s.sk.sk.shapes[i].clone()
+    if sesc_sk_doubled(sh) {
+        // The first point is also at the end: see `sesc_even`.
+        let _ = sh.pts.pop() ?? v2(0.0, 0.0)
+        if sh.w is .Some(ws) { sh.w = .Some(ws[0..sh.pts.len()].to_vec()) }
+    }
+    sh.knots = .None
+    sh.n = n
+    let _ = sesc_sk_replace(mut s, i, move sh)
+}
+
+/// True for a closed curve that has its first point also at the end, as stored knots need it.
+pub fn sesc_sk_doubled(sh: SkShape) -> bool {
+    let n = sh.pts.len()
+    sh.kind == SK_CURVE && sh.knots.is_some() && !sk_is_open(sh) && n > 3 && sh.pts[0].dist(sh.pts[n - 1]) < 0.000001
+}
+
+/// The bridges in `next` still join the last point of a shape that got more or fewer points than in `from`.
+pub fn sesc_sk_ends_follow(from: Sketch, mut next: Sketch) {
+    for k in 0..next.shapes.len() {
+        if next.shapes[k].ends is .Some(es) {
+            let to: Vec<SkRef> = []
+            for e in es {
+                let r = e
+                if e.shape > 0 && e.shape <= from.shapes.len() && e.shape <= next.shapes.len() {
+                    let was = from.shapes[e.shape - 1].pts.len()
+                    let now = next.shapes[e.shape - 1].pts.len()
+                    if e.kind == SKR_POINT && e.index > 0 && e.index + 1 == was && now > 0 { r = skr(e.shape, e.kind, now - 1) }
+                }
+                to.push(r)
+            }
+            next.shapes[k].ends = .Some(move to)
+        }
+    }
+}
+
+/// Puts another curve in the place of shape `i`, as one undo step. A constraint on the last point goes to
+/// the new last point; on a point between the ends it stops the change. True when it is done.
+priv fn sesc_sk_replace(mut s: Session, i: u64, move sh: SkShape) -> bool {
+    let g = move sh
+    if !sk_valid(g) || g.pts.len() > SK_MAX_POINTS {
+        s.say("The curve would have too many points, or none that work")
+        return false
+    }
+    let next = s.sk.sk.clone()
+    let was = next.shapes[i].pts.len()
+    let now = g.pts.len()
+    next.shapes[i] = move g
+    if was != now {
+        let cs = sk_cons(next)
+        for k in 0..cs.len() {
+            for side in 0..2u64 {
+                let r = if side == 0 { cs[k].a } else { cs[k].b }
+                if r.shape != i + 1 || r.kind != SKR_POINT || (r.index == 0 && sk_is_open(next.shapes[i])) { continue }
+                if r.index + 1 != was || !sk_is_open(next.shapes[i]) {
+                    s.say("A constraint holds a point of this curve. Remove that constraint first")
+                    return false
+                }
+                let to = skr(r.shape, r.kind, now - 1)
+                if side == 0 { cs[k].a = to } else { cs[k].b = to }
+            }
+        }
+        if cs.len() > 0 { next.cons = .Some(move cs) }
+        sesc_sk_ends_follow(s.sk.sk, mut next)
+        // The selected points are not there any more: the whole shape stays selected.
+        s.sk.sel = [skr(i + 1, SES_SK_ALL, 0)]
+        s.sk.hov = skr_none()
+    }
+    sesc_sk_change(mut s, move next)
+}
+
+/// One change of the open sketch with its undo step. False, with a message, when the constraints refuse it.
+priv fn sesc_sk_change(mut s: Session, move next: Sketch) -> bool {
+    let g = move next
+    let redo = s.sk.redo.clone()
+    ses_sketch_mark(mut s)
+    if ses_try_change(mut s, move g, skr_none()) { return true }
+    let _ = s.sk.undo.pop() ?? Sketch.new()
+    s.sk.redo = move redo
+    s.say("The constraints of the sketch do not allow this")
+    false
+}
+
+priv fn sesc_sk_rework(mut s: Session, cmd: u64) {
+    let at = sesc_sk_curve(s)
+    let .Some(i) = at else {
+        s.say("Pick a curve first")
+        return
+    }
+    let have = sesc_sk_exact(s, i)
+    let .Some(c) = have else {
+        s.say("This curve does not work. Change its points first")
+        return
+    }
+    let why = ""
+    let next = sesc_worked(c, cmd, s.sk.sk.shapes[i].n, s.sk.rebuild, s.sk.pick, s.doc.env) catch {
+        NbError { msg } => {
+            why = msg.clone()
+            c.clone()
+        }
+    }
+    if why != "" {
+        s.say(why)
+        return
+    }
+    let sh = s.sk.sk.shapes[i].clone()
+    sh.pts.clear()
+    for p in next.cps { sh.pts.push(v2(p.x, p.y)) }
+    sh.n = next.degree
+    sh.knots = .Some(next.knots.clone())
+    sh.w = if next.w.len() > 0 { .Some(next.w.clone()) } else { .None }
+    if sesc_sk_replace(mut s, i, move sh) { s.sk.rebuild = sesc_rebuild_none() }
+}
+
+/// How the picked bridge joins at its start or its end: 0 position, 1 tangent, 2 curvature.
+pub fn sesc_sk_join(s: Session, last: bool) -> u64 {
+    if sesc_sk_bridge(s) is .Some(i) { return if last { s.sk.sk.shapes[i].n / 3 % 3 } else { s.sk.sk.shapes[i].n % 3 } }
+    0
+}
+
+pub fn sesc_sk_set_join(mut s: Session, last: bool, how: u64) {
+    let at = sesc_sk_bridge(s)
+    let .Some(i) = at else { return }
+    if how > 2 || how == sesc_sk_join(s, last) { return }
+    let a = if last { sesc_sk_join(s, false) } else { how }
+    let b = if last { how } else { sesc_sk_join(s, true) }
+    let next = s.sk.sk.clone()
+    next.shapes[i].n = a + 3 * b
+    let _ = sesc_sk_change(mut s, move next)
+}
+
+/// The names of the ways a bridge joins, as the 3D bridge has them.
+pub fn sesc_joins() -> Vec<str> { feat_slots(FK_CURVE)[2].opts.clone() }
+
+/// The end of an open line or curve of the sketch that is nearest to `p`, within `tol`.
+priv fn sesc_sk_end_at(sk: Sketch, p: V2, tol: f64, but: SkRef) -> SkRef {
+    let best = skr_none()
+    let reach = tol
+    for i in 0..sk.shapes.len() {
+        for last in [false, true] {
+            if sk_end_ref(sk, i, last) is .Some(r) {
+                if ses_ref_same(r, but) { continue }
+                if sesc_sk_spot(sk, r) is .Some(q) {
+                    if q.dist(p) < reach {
+                        reach = q.dist(p)
+                        best = r
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Where an end is.
+priv fn sesc_sk_spot(sk: Sketch, r: SkRef) -> Option<V2> {
+    let e = skn_end(sk, r) catch { NbError { .. } => return .None }
+    .Some(v2(e.p.x, e.p.y))
+}
+
+/// The pointer moved while the Bridge tool of the sketch is open.
+pub fn sesc_sk_hover(mut s: Session, p: V2, tol: f64) {
+    let r = sesc_sk_end_at(s.sk.sk, p, tol * 1.5, s.sk.join)
+    s.sk.cur = p
+    s.sk.have_cur = true
+    if !ses_ref_same(r, s.sk.hov) { s.sk.hov = r }
+    s.view_dirty = true
+}
+
+/// A click with the Bridge tool: the first end, then the second one makes the bridge.
+pub fn sesc_sk_click(mut s: Session, p: V2, tol: f64) {
+    let r = sesc_sk_end_at(s.sk.sk, p, tol * 1.5, s.sk.join)
+    s.view_dirty = true
+    if r.shape == 0 {
+        s.say(if s.sk.join.shape == 0 { "Click an end of an open line or curve" } else { "Click another end of an open line or curve" })
+        return
+    }
+    if s.sk.join.shape == 0 {
+        s.sk.join = r
+        s.sk.hov = skr_none()
+        return
+    }
+    if s.sk.sk.shapes.len() >= SK_MAX_SHAPES {
+        s.say("A sketch holds at most $SK_MAX_SHAPES shapes")
+        return
+    }
+    let next = s.sk.sk.clone()
+    let id = next.add(sk_bridge(s.sk.join, r, 2u8, 2u8, 1.0))
+    let i = next.shapes.len() - 1
+    let why = ""
+    let _ = skn_curve(next, i) catch {
+        NbError { msg } => {
+            why = msg.clone()
+            brl_polyline([])
+        }
+    }
+    if why != "" {
+        s.say(why)
+        return
+    }
+    ses_sketch_mark(mut s)
+    s.sk.sk = move next
+    // Selected, so that its joins and its tension are in the panel.
+    ses_sketch_set_tool(mut s, CMD_SK_PICK)
+    if s.sk.sk.index_of(id) is .Some(at) { ses_sk_select(mut s, skr(at + 1, SES_SK_ALL, 0), false) }
+}
+
+/// The lines of shape `i` for drawing, as pairs of points. A bridge has its points from the shapes it joins.
+pub fn sesc_sk_lines(sk: Sketch, i: u64) -> Vec<V2> {
+    if sk.shapes[i].kind != SK_BRIDGE {
+        let one = Sketch.new()
+        let _ = one.add(sk.shapes[i].clone())
+        let (segs, _) = sk_segments(one)
+        return segs.clone()
+    }
+    let out: Vec<V2> = []
+    let ps = sk_bridge_points(sk, i)
+    for k in 1..ps.len() {
+        out.push(ps[k - 1])
+        out.push(ps[k])
+    }
+    out
+}
+
+// ---------------- drawing ----------------
+
+priv fn sesc_dot(mut s: Session, p: V3, r: f64, color: u32, q: f64) {
+    if ses_screen(s.cam, s.vw * q, s.vh * q, p) is .Some(at) {
+        s.canvas.disc2(at.x, at.y, r * q, color, 255)
+        s.canvas.ring2(at.x, at.y, (r + 1.5) * q, s.theme.win, 255, 1.2 * q)
+    }
+}
+
+priv fn sesc_stroke(mut s: Session, pts: [V3], color: u32, alpha: u8, width: f64, front: bool) {
+    for k in 1..pts.len() { s.canvas.line3(s.cam, pts[k - 1], pts[k], color, alpha, width, front) }
+}
+
+/// The comb: a line out of the curve at even steps, as long as the curve bends, and a line over their ends.
+priv fn sesc_draw_comb(mut s: Session, c: BrlCurve, fr: Frame, q: f64) {
+    let left = NB_MAX_WORK
+    let n = clampf(sesc_spans(c).to_f64() * 12.0, 60.0, 400.0).to_u64()
+    let raw = nb_comb(c, n, 1.0, mut left) catch { NbError { .. } => return }
+    let most: f64 = 0.0
+    let box = Aabb.empty()
+    for i in 0..(raw.len() / 2) {
+        most = maxf(most, raw[i * 2].dist(raw[i * 2 + 1]))
+        box = box.add(raw[i * 2])
+    }
+    let size = box.diag()
+    if !(most > 0.000000001) || !(size > 0.0) || !(most < 1.0e12) { return }
+    // The longest line is a fifth of the curve; a curve that is almost straight keeps short ones.
+    let k = minf(size * 0.2 / most, size * size * 2.0)
+    let tips: Vec<V3> = []
+    for i in 0..(raw.len() / 2) {
+        let a = raw[i * 2]
+        let b = a.madd(raw[i * 2 + 1].sub(a), k)
+        let wa = fr.at(a.x, a.y, a.z)
+        let wb = fr.at(b.x, b.y, b.z)
+        s.canvas.line3(s.cam, wa, wb, s.theme.ok, 130, q, false)
+        tips.push(wb)
+    }
+    sesc_stroke(mut s, tips, s.theme.ok, 255, 1.5 * q, false)
+}
+
+/// The control polygon.
+priv fn sesc_draw_net(mut s: Session, cps: [V3], q: f64) { sesc_stroke(mut s, cps, s.theme.hud, 200, q, false) }
+
+/// Makes the points of the curves that changed. The camera does not matter, so a turn of the view is quick.
+priv fn sesc_lines_now(mut s: Session) {
+    let next: Vec<SescLine> = []
+    for i in 0..s.doc.curves.len() {
+        let key = s.doc.curves[i].key
+        let had = NONE
+        for k in 0..s.curves.lines.len() { if s.curves.lines[k].key == key { had = k } }
+        next.push(if had != NONE { s.curves.lines[had].clone() } else { SescLine { key, pts: skn_points(s.doc.curves[i].curve, CHORD_TOL, 2000) } })
+    }
+    s.curves.lines = move next
+}
+
+/// All 3D curves, and what belongs to the one that is being edited.
+pub fn sesc_draw(mut s: Session, q: f64) {
+    sesc_lines_now(mut s)
+    let on = if sesc_step(s) is .Some(_) { s.live.step } else { 0u64 }
+    for i in 0..s.curves.lines.len() {
+        let open = on != 0 && s.doc.curves[i].id == on
+        let pts = s.curves.lines[i].pts.clone()
+        let col = if open { s.theme.pick_select } else { s.theme.accent }
+        // Faint behind a body, clear in front of it.
+        sesc_stroke(mut s, pts, col, if open { 160 } else { 70 }, 1.5 * q, false)
+        sesc_stroke(mut s, pts, col, 255, if open { 2.5 * q } else { 2.0 * q }, true)
+    }
+    if s.sketching || !s.live.on { return }
+    if on != 0 && s.doc.curve_of(on) is .Some(c) {
+        if s.curves.comb { sesc_draw_comb(mut s, c, Frame.world(), q) }
+        sesc_draw_net(mut s, c.cps, q)
+    }
+    let ps = sesc_points(s)
+    for i in 0..ps.len() { sesc_dot(mut s, ps[i], if i == s.live.curve.hov { 5.5 } else { 4.0 }, if i == s.live.curve.hov { s.theme.pick_hover } else { s.theme.pick_select }, q) }
+    if sesc_joining(s) {
+        let all = sesc_ends(s)
+        for i in 0..all.len() {
+            let taken = s.live.curve.has_end && s.live.curve.end.step == all[i].end.step && s.live.curve.end.last == all[i].end.last
+            let over = false
+            if s.live.curve.hov_end is .Some(h) { over = h.step == all[i].end.step && h.last == all[i].end.last }
+            sesc_dot(mut s, all[i].p, if taken || over { 5.5 } else { 4.0 }, if taken { s.theme.pick_select } else if over { s.theme.pick_hover } else { s.theme.accent }, q)
+        }
+    }
+}
+
+/// In an open sketch: the polygon and the comb of the picked curve, and the ends for the Bridge tool.
+pub fn sesc_draw_sketch(mut s: Session, q: f64) {
+    let fr = s.sk.frame
+    if sesc_sk_picked(s) is .Some(i) {
+        if sesc_sk_exact(s, i) is .Some(c) {
+            if s.curves.comb { sesc_draw_comb(mut s, c, fr, q) }
+            if s.sk.sk.shapes[i].kind == SK_CURVE {
+                let net: Vec<V3> = []
+                for p in c.cps { net.push(fr.at(p.x, p.y, 0.0)) }
+                sesc_draw_net(mut s, net, q)
+                for p in net { sesc_dot(mut s, p, 3.0, s.theme.pick_select, q) }
+            }
+        }
+    }
+    if s.sk.tool == CMD_SK_CURVE && s.sk.pts.len() > 0 {
+        let pts = s.sk.pts.clone()
+        if s.sk.have_cur && s.sk.cur.dist(pts[pts.len() - 1]) > 0.0001 { pts.push(s.sk.cur) }
+        let net: Vec<V3> = []
+        for p in pts { net.push(fr.at2(p)) }
+        sesc_draw_net(mut s, net, q)
+        if s.curves.comb && pts.len() > 2 {
+            let c = skn_shape_curve(sk_curve(pts, s.sk.degree, false)) catch { NbError { .. } => return }
+            sesc_draw_comb(mut s, c, fr, q)
+        }
+    }
+    if s.sk.tool != CMD_SK_BRIDGE { return }
+    for i in 0..s.sk.sk.shapes.len() {
+        for last in [false, true] {
+            if sk_end_ref(s.sk.sk, i, last) is .Some(r) {
+                if sesc_sk_spot(s.sk.sk, r) is .Some(p) {
+                    let taken = ses_ref_same(r, s.sk.join)
+                    let over = ses_ref_same(r, s.sk.hov)
+                    sesc_dot(mut s, fr.at2(p), if taken || over { 5.5 } else { 4.0 }, if taken { s.theme.pick_select } else if over { s.theme.pick_hover } else { s.theme.accent }, q)
+                }
+            }
+        }
+    }
+    if s.sk.join.shape != 0 && s.sk.hov.shape != 0 {
+        // The bridge that a click makes.
+        let all = s.sk.sk.clone()
+        let _ = all.add(sk_bridge(s.sk.join, s.sk.hov, 2u8, 2u8, 1.0))
+        let ps = sk_bridge_points(all, all.shapes.len() - 1)
+        let line: Vec<V3> = []
+        for p in ps { line.push(fr.at2(p)) }
+        sesc_stroke(mut s, line, s.theme.pick_select, 255, 2.0 * q, false)
+    }
+}

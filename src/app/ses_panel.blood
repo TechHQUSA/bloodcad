@@ -14,6 +14,8 @@ const SES_PICK_BASE: u8 = 10u8
 const SES_PICK_IMPORT: u8 = 11u8
 const SES_PICK_PATH: u8 = 12u8
 const SES_PICK_MIRROR: u8 = 13u8
+const SES_PICK_LEAD: u8 = 14u8
+const SES_PICK_JOIN: u8 = 15u8
 
 /// A choice row and what it changes. `arg` is the slot of a SES_PICK_SLOT row.
 struct SesPickRow { tag: u8, row: SesChoice, arg: u64 = 0 }
@@ -83,6 +85,14 @@ priv fn ses_rows(s: Session) -> Vec<SesPickRow> {
     if s.sketching {
         if s.sk.op == CMD_SK_MIRROR { out.push(ses_row(SES_PICK_MIRROR, "Mirror", ses_mirror_ways(s), s.sk.op_way)) }
         if s.sk.op == 0 && s.sk.stage == SES_STAGE_PATH && s.sk.edit_step == 0 { out.push(ses_row(SES_PICK_PATH, "Plane of the path", ["Front", "Side", "As profile"], s.sk.side)) }
+        if s.sk.op == 0 && s.sk.stage == SES_STAGE_PATH && s.sk.edit_step == 0 {
+            let leads = sesc_leads(s, NONE)
+            if leads.len() > 0 { out.push(ses_row(SES_PICK_LEAD, "Path", ses_lead_names(s, "Draw it here", leads), 0)) }
+        }
+        if sesc_sk_bridge(s) is .Some(_) {
+            out.push(ses_row(SES_PICK_JOIN, "Start joins", sesc_joins(), sesc_sk_join(s, false)))
+            out.push(SesPickRow { arg: 1, ..ses_row(SES_PICK_JOIN, "End joins", sesc_joins(), sesc_sk_join(s, true)) })
+        }
         return out
     }
     // The print check has its own section in the window, with the printer and the material.
@@ -144,14 +154,34 @@ priv fn ses_rows(s: Session) -> Vec<SesPickRow> {
             let names: Vec<str> = if kind == FK_PLANE { ["Top (XY)", "Front (XZ)", "Side (YZ)"] } else { ["Up (Z)", "Back (Y)", "Right (X)"] }
             out.push(ses_row(SES_PICK_BASE, if kind == FK_PLANE { "Starts from" } else { "Direction" }, move names, cur))
         }
+        if kind == FK_SWEEP {
+            let leads = sesc_leads(s, i)
+            if leads.len() > 0 || f.path is .Some(_) {
+                let first = if sesc_has_drawn(f) { "Drawn path" } else { "" }
+                out.push(ses_row(SES_PICK_LEAD, "Path", ses_lead_names(s, first, leads), ses_frame_pick(leads, f.path, if first == "" { 0u64 } else { 1u64 })))
+            }
+        }
         // Every slot with named values is a choice, never a number.
         let defs = feat_slots(kind)
         for k in 0..defs.len() {
-            if defs[k].unit != DOC_SLOT_CHOICE { continue }
+            if defs[k].unit != DOC_SLOT_CHOICE || !ses_slot_shown(f, k) { continue }
             let cur = clampf(ses_slot_value(s, i, k), 0.0, defs[k].hi).to_u64()
+            if kind == FK_CURVE && k == 1 {
+                // The third kind is a bridge: it has its own tool.
+                out.push(SesPickRow { arg: k, ..ses_row(SES_PICK_SLOT, defs[k].label, [defs[k].opts[0].clone(), defs[k].opts[1].clone()], cur) })
+                continue
+            }
             out.push(SesPickRow { arg: k, ..ses_row(SES_PICK_SLOT, defs[k].label, defs[k].opts.clone(), cur) })
         }
     }
+    out
+}
+
+/// The names of the 3D curves in `ids`, after `first` when it is not "".
+priv fn ses_lead_names(s: Session, first: str, ids: [u64]) -> Vec<str> {
+    let out: Vec<str> = []
+    if first != "" { out.push(first.clone()) }
+    for id in ids { out.push(ses_step_name(s, id)) }
     out
 }
 
@@ -164,6 +194,7 @@ priv fn ses_slot_shown(f: Feature, k: u64) -> bool {
     if f.kind == FK_GF_BIN && k == 9 { return !f.sketch.is_empty() }
     if f.kind == FK_GF_BIN && k == 10 { return !f.sketch.is_empty() && f.flag_on(3) }
     if f.kind == FK_PLANE && k == 1 { return true }
+    if f.kind == FK_CURVE { return sesc_slot_shown(f, k) }
     true
 }
 
@@ -197,6 +228,8 @@ priv fn ses_fields(s: Session) -> Vec<SesField> {
             }
             out.push(SesField { label: ses_slot_label(s.doc.d.features[i], k, defs[k].label), value, suffix: ses_suffix(defs[k].unit), error, slot: k })
         }
+        let more = sesc_more_fields(s)
+        for k in 0..more.len() { out.push(more[k].clone()) }
     }
     out
 }
@@ -229,6 +262,7 @@ pub fn ses_panel(s: Session) -> SesPanel {
         if !state.is_empty() { p.hint = "$state ${p.hint}" }
         p.buttons.push(ses_button(CMD_SK_FINISH, "Finish sketch", true))
         p.buttons.push(ses_button(CMD_CANCEL, "Cancel", false))
+        if sesc_sk_picked(s) is .Some(i) { sesc_buttons(mut p, s.sk.sk.shapes[i].kind == SK_CURVE, s.curves.comb) }
         if s.sk.tool == CMD_SK_AIRFOIL { p.buttons.push(ses_button(CMD_SK_DAT, "From a .dat file...", false)) }
         if s.sk.con != 0 { p.buttons.push(ses_button(CMD_SK_CON_DELETE, "Remove constraint", false)) }
         if s.sk.con == 0 && s.sk.solve.failed.len() > 0 && ses_con_at_id(s.sk.sk, s.sk.solve.failed[0]) is .Some(c) {
@@ -240,15 +274,16 @@ pub fn ses_panel(s: Session) -> SesPanel {
         ses_place_panel(s, mut p)
     } else if s.live.on {
         p.hint = ses_live_hint(s)
-        p.title = feat_title(ses_kind_of_tool(s.live.tool))
+        p.title = if ses_kind_of_tool(s.live.tool) == FK_CURVE { sesc_title(s.live.tool) } else { feat_title(ses_kind_of_tool(s.live.tool)) }
         if ses_step_index(s) is .Some(i) {
             let kind = s.doc.d.features[i].kind
-            p.title = if s.live.many.len() > 0 { "${feat_title(kind)} ${s.live.many.len()} bodies" } else if s.live.is_new { feat_title(kind) } else { s.doc.d.features[i].name.clone() }
+            p.title = if s.live.many.len() > 0 { "${feat_title(kind)} ${s.live.many.len()} bodies" } else if s.live.is_new { if kind == FK_CURVE { sesc_title(s.live.tool) } else { feat_title(kind) } } else { s.doc.d.features[i].name.clone() }
             if i < s.doc.errors.len() { p.error = s.doc.errors[i].clone() }
             if s.live.refused != "" { p.error = "Not kept: ${s.live.refused}. Change the step, or press Cancel." }
             if s.geo.accept { p.hint = "The model is still updating. The step is kept as soon as it works. Esc stops it." }
             let defs = feat_flags(kind)
             for k in 0..defs.len() {
+                if !sesc_flags_shown(s.doc.d.features[i]) { break }
                 p.flags.push(SesFlag { label: ses_label(defs[k].label), on: s.doc.d.features[i].flag_on(k) })
             }
             p.buttons.push(ses_button(CMD_ACCEPT, "OK", true))
@@ -268,8 +303,9 @@ pub fn ses_panel(s: Session) -> SesPanel {
             }
             if kind == FK_SWEEP {
                 p.buttons.push(ses_button(CMD_EDIT_SKETCH, "Edit profile", false))
-                p.buttons.push(ses_button(CMD_EDIT_PATH, "Edit path", false))
+                if s.doc.d.features[i].path is .None { p.buttons.push(ses_button(CMD_EDIT_PATH, "Edit path", false)) }
             }
+            if kind == FK_CURVE { sesc_buttons(mut p, !sesc_is_bridge(s.doc.d.features[i]), s.curves.comb) }
             if kind == FK_GF_BIN {
                 p.buttons.push(ses_button(CMD_GF_POCKETS, if s.doc.d.features[i].sketch.is_empty() { "Draw pockets" } else { "Edit pockets" }, false))
             }
@@ -296,6 +332,7 @@ pub fn ses_live_hint(s: Session) -> str {
     let kind = ses_kind_of_tool(s.live.tool)
     if ses_step_index(s) is .Some(i) { kind = s.doc.d.features[i].kind }
     let waiting = s.live.step == 0
+    if kind == FK_CURVE { return sesc_hint(s) }
     if kind == FK_MOVE {
         let what = if s.live.grab == 2 { "turn" } else if s.live.grab == 3 { "resize" } else { "move" }
         if s.live.follow { return "Move the mouse to $what, click to keep. X, Y, Z lock an axis; type an exact value" }
@@ -365,6 +402,7 @@ pub fn ses_set_slot(mut s: Session, k: u64, text: str) {
         s.live.bad[k] = ""
         s.live.errs[k] = ""
         ses_touch(mut s)
+        sesc_before_change(mut s, i, k)
         // A typed Move value must not be overwritten by the next mouse movement.
         if s.live.grab != 0 && s.typed == "" { s.live.follow = false }
         while s.doc.d.features[i].x.len() < defs.len() {
@@ -393,6 +431,10 @@ pub fn ses_set_field(mut s: Session, i: u64, text: str) {
         s.typed = ""
         let fields = ses_fields(s)
         if i >= fields.len() { return }
+        if fields[i].slot >= SESC_SLOT_DEGREE {
+            sesc_set_rebuild(mut s, fields[i].slot, text)
+            return
+        }
         if ses_placing(s) { ses_place_set(mut s, i, text) } else { ses_set_slot(mut s, fields[i].slot, text) }
     }
 }
@@ -407,8 +449,9 @@ pub fn ses_toggle_flag(mut s: Session, i: u64) {
     }
     if ses_step_index(s) is .Some(at) {
         let defs = feat_flags(s.doc.d.features[at].kind)
-        if i >= defs.len() { return }
+        if i >= defs.len() || !sesc_flags_shown(s.doc.d.features[at]) { return }
         ses_touch(mut s)
+        sesc_before_change(mut s, at, 0)
         while s.doc.d.features[at].flag.len() < defs.len() {
             let d = defs[s.doc.d.features[at].flag.len()].def
             s.doc.d.features[at].flag.push(d)
@@ -458,6 +501,15 @@ pub fn ses_choose(mut s: Session, i: u64, option: u64) {
         ses_path_side(mut s, option)
         return
     }
+    if tag == SES_PICK_JOIN {
+        sesc_sk_set_join(mut s, rows[i].arg == 1, option)
+        return
+    }
+    if tag == SES_PICK_LEAD && s.sketching {
+        let leads = sesc_leads(s, NONE)
+        if option > 0 && option <= leads.len() { ses_sweep_along(mut s, leads[option - 1]) }
+        return
+    }
     if tag == SES_PICK_IMPORT {
         ses_import_as(mut s, ses_import_picked(s), option == 1)
         return
@@ -475,6 +527,10 @@ pub fn ses_choose(mut s: Session, i: u64, option: u64) {
             } else {
                 s.doc.d.features[at].text = ""
             }
+        } else if tag == SES_PICK_LEAD {
+            let leads = sesc_leads(s, at)
+            let first = if sesc_has_drawn(s.doc.d.features[at]) { 1u64 } else { 0u64 }
+            if option < first { sesc_set_path(mut s, at, .None) } else if option - first < leads.len() { sesc_set_path(mut s, at, .Some(leads[option - first])) }
         } else if tag == SES_PICK_THREAD {
             ses_touch(mut s)
             s.doc.d.features[at].text = move name
