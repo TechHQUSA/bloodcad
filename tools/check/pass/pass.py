@@ -5,13 +5,20 @@
     tools/check/pass/run.sh change sketch        two groups
     tools/check/pass/run.sh change:22,24         two commands of a group
     tools/check/pass/run.sh --shots              also the pictures (the shot lines), into out/pass/shots
+    tools/check/pass/run.sh --strict             the gate for a change: every finding needs an explanation
     tools/check/pass/run.sh faults               which faults of docs/click-through.md are still there
     tools/check/pass/run.sh faults:12,13         the same for two faults, after a fix
+    tools/check/pass/run.sh faults --expect-gone 12,13   the gate for a fix: these two are gone, all others are there
+                                                 (--expect-gone none: no fault is gone)
+
+Exit code: 0. 1 when --strict or --expect-gone does not hold. 2 when nothing ran or a script could not run (the program
+stopped, an action has a `miss` that no fault explains, a picture failed), so the run says nothing about the program.
 
 Each scenario is one run of `bloodcad --trace FILE --run SCRIPT` with its own process, so a trap costs one
-scenario. The traces go into out/pass/GROUP. out/pass/findings.txt has every finding with its script,
-out/pass/summary.txt the state at each mark of each scenario, out/pass/texts.txt every hint and message.
-A finding is a place to look at, not always a fault.
+scenario. The traces are out/pass/GROUP_COMMAND_NAME.jsonl: the program changes files only in the folder of its trace.
+out/pass/findings.txt has every finding with its script and what explains it, out/pass/summary.txt the state at each
+mark of each scenario, out/pass/texts.txt every hint and message. A finding is a place to look at, not always a fault.
+A scenario is skipped when its command has no button in the state that it needs.
 
 A group file has blocks:
 
@@ -37,7 +44,17 @@ A group file has blocks:
     shot = name | SCRIPT        a picture
 
 faults.txt runs only when it is named. A block of it has kind = fault and the number of the fault in the table of
-docs/click-through.md. The expression after a script is true while the program has the fault.
+docs/click-through.md. gen/mkfaults.py writes it from gen/flist.py; its head lists what the expressions can use. The
+expression after a script is true while the program has the fault. More lines of a block:
+
+    fixed = EXPRESSION          true only when the program does what the column "What should happen" says. Before the
+                                first script it is for all scripts of the block, after a script for this one.
+                                "gone" is not "fixed": the program can do another wrong thing now
+    fixed = ? QUESTION          nobody has decided what is right, or a trace cannot show it
+    explains = KIND | COMMANDS | PART     the findings of the other groups that come from this fault: KIND as in
+                                findings.txt, COMMANDS 20,22 or *, PART a regular expression in "group command / scenario:
+                                detail". --strict takes them only while the fault is still there
+    right = KIND | COMMANDS | REASON | PART     (before the first block) findings that are no fault
 
 {in} is the folder with the files to read, {out} the one for the files that a scenario writes, {id} a name of its own
 for them. {face} {side} {edge} {edge2} {bed} {off} are places on the box of 40 x 30 x 20 mm that the view of the scenario
@@ -47,6 +64,7 @@ face of the box, U and V mm from the middle. A scenario whose name starts with
 front, right, top or iso uses the places of that view. A `want` is a Python expression on the last kept line of
 the trace: see `names`.
 """
+import argparse
 import concurrent.futures
 import glob
 import json
@@ -57,14 +75,19 @@ import subprocess
 import sys
 import zipfile
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
+# The folder of the group files: test_pass.py has its own.
+HERE = os.environ.get("SCRIPTS", os.path.dirname(os.path.abspath(__file__)))
 BIN = os.path.abspath(os.environ.get("BIN", os.path.join(ROOT, "out", "bloodcad_next")))
 OUT = os.path.abspath(os.environ.get("OUT", os.path.join(ROOT, "out", "pass")))
-SIZE = os.environ.get("SIZE", "1280x800")
+# The window of the scripts of faults.txt.
+NORMAL = ("1280x800", ["--mac"])
+SIZE = os.environ.get("SIZE", NORMAL[0])
 # The layout of the macOS window (its three buttons take room in the top bar). LAYOUT= gives the other one.
 LAYOUT = os.environ.get("LAYOUT", "--mac").split()
+# A script may change files only in the folder of its trace, which is OUT: all of these are in it.
 FILES = os.path.join(OUT, "in")
+WRITES = os.path.join(OUT, "files")
 # The working folder of the program: Save photo writes there when the project has no file yet.
 WORK = os.path.join(OUT, "work")
 
@@ -93,6 +116,28 @@ def in_face(view, u, v):
     else:
         p = (u, v, 20)
     return ":".join(f"{x:g}" for x in p)
+
+
+def read(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+def stop(text):
+    """The run says nothing about the program."""
+    print(text, file=sys.stderr)
+    sys.exit(2)
+
+
+def numbers(text):
+    """12,13 as a set."""
+    if not re.fullmatch(r"\d+(,\d+)*", text):
+        stop(f"cannot read the numbers: {text}")
+    return {int(x) for x in text.split(",")}
+
+
+def count(n, what):
+    return f"{n} {what}" + ("" if n == 1 else "s")
 
 
 # ---- a line of the trace -------------------------------------------------------------------------------------
@@ -203,19 +248,35 @@ def join(*parts):
     return ",".join(p for p in parts if p)
 
 
+class Rule:
+    """A line `explains` or `right`: the findings that have this reason."""
+
+    def __init__(self, where, text, block=None):
+        part = [x.strip() for x in text.split("|", 2 if block else 3)]
+        if len(part) != (3 if block else 4):
+            stop(f"{where}: cannot read: {text}")
+        self.kind, self.cmds, self.part = part[0], None if part[1] == "*" else numbers(part[1]), re.compile(part[-1])
+        self.fault = block.cmd if block else None
+        self.reason = f"F{block.cmd} {block.name}" if block else f"right: {part[2]}"
+
+    def fits(self, case, what, detail):
+        return what == self.kind and (self.cmds is None or case.block.cmd in self.cmds) and bool(self.part.search(f"{case.block.group} {case.id}: {detail}"))
+
+
 class Block:
     def __init__(self, group, cmd, name):
         self.group, self.cmd, self.name = group, cmd, name
-        self.keys, self.more, self.shots = {}, [], []
+        self.keys, self.more, self.shots, self.rules = {}, [], [], []
 
     def get(self, key, default=""):
         return self.keys.get(key, default)
 
 
-def load(path, pieces):
+def load(path, pieces, right=None):
+    """The blocks of a group file. `right` takes the rules that stand before the first one."""
     group = os.path.splitext(os.path.basename(path))[0]
     blocks, now = [], None
-    for n, raw in enumerate(open(path, encoding="utf-8"), 1):
+    for n, raw in enumerate(read(path).splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -228,20 +289,29 @@ def load(path, pieces):
             now = Block(group, int(m.group(1)), m.group(2))
             blocks.append(now)
             continue
+        m = re.match(r"right\s*=\s*(.*)$", line)
+        if m and now is None and right is not None:
+            right.append(Rule(f"{path}:{n}", m.group(1)))
+            continue
         if now is None:
-            sys.exit(f"{path}:{n}: a line before the first command")
+            stop(f"{path}:{n}: a line before the first command")
         if line.startswith("--"):
             part = [x.strip() for x in line[2:].split("|")] + ["", ""]
-            now.more.append((part[0], part[1], part[2]))
+            now.more.append([part[0], part[1], part[2], ""])
             continue
         m = re.match(r"(\w+)\s*=\s*(.*)$", line)
         if not m:
-            sys.exit(f"{path}:{n}: cannot read: {line}")
-        if m.group(1) == "shot":
-            name, script = [x.strip() for x in m.group(2).split("|", 1)]
+            stop(f"{path}:{n}: cannot read: {line}")
+        key, text = m.groups()
+        if key == "shot":
+            name, script = [x.strip() for x in text.split("|", 1)]
             now.shots.append((name, script))
+        elif key == "explains":
+            now.rules.append(Rule(f"{path}:{n}", text, now))
+        elif key == "fixed" and now.more:
+            now.more[-1][3] = text
         else:
-            now.keys[m.group(1)] = m.group(2)
+            now.keys[key] = text
     return blocks
 
 
@@ -251,7 +321,7 @@ def fill(text, pieces, view, block):
     own["start"] = block.get("start", str(block.cmd))
     own["ok"] = block.get("ok", "113")
     own["in"] = FILES
-    own["out"] = os.path.join(OUT, "files")
+    own["out"] = WRITES
     own["turn"] = str(VIEWS[view][0])
 
     def put(m):
@@ -264,7 +334,7 @@ def fill(text, pieces, view, block):
         for where in (VIEWS[view][1], own, pieces):
             if k in where:
                 return where[k]
-        sys.exit(f"{block.group} {block.cmd} {block.name}: no piece {{{k}}}")
+        stop(f"{block.group} {block.cmd} {block.name}: no piece {{{k}}}")
 
     for _ in range(12):
         new = re.sub(r"\{([\w:.-]+)\}", put, text)
@@ -277,12 +347,16 @@ def fill(text, pieces, view, block):
 class Case:
     """One scenario: `marks` names lines of the trace by the place of their action."""
 
-    def __init__(self, block, kind, script, marks=None, want="", view="iso"):
-        self.block, self.kind, self.marks, self.want, self.view = block, kind, marks or {}, want, view
+    def __init__(self, block, kind, script, marks=None, want="", view="iso", fixed=""):
+        self.block, self.kind, self.marks, self.want, self.view, self.fixed = block, kind, marks or {}, want, view, fixed
         self.name = f"{block.cmd:03d}_" + re.sub(r"[^\w.-]+", "_", kind)
         self.script = script.replace("{id}", self.name)
-        self.file = os.path.join(OUT, block.group, f"{self.name}.jsonl")
-        self.found, self.lines, self.no_button = [], [], False
+        self.file = os.path.join(OUT, f"{block.group}_{self.name}.jsonl")
+        self.found, self.lines, self.skipped = [], [], False
+        # The exit codes of the starts that failed before the script began.
+        self.lost = []
+        # (faults) What `fixed` gives now, and why it could not be read.
+        self.is_fixed, self.why = None, ""
 
     @property
     def id(self):
@@ -369,7 +443,7 @@ def build(block, pieces, titles):
         case("again", [("before", "{base},{pick}"), (None, start), ("kept", start)], want=block.get("back"))
         case("empty", [("before", ""), ("started", start), (None, "look")])
         ways("{base},{pick}")
-    for name, script, w in block.more:
+    for name, script, w, fixed in block.more:
         m = re.match(r"(iso|front|right|top|bed)\b", name)
         view = m.group(1) if m else ("bed" if kind == "draw" else "iso")
         # `<` marks the state that must come back, `>` the state to compare with it.
@@ -379,26 +453,42 @@ def build(block, pieces, titles):
                 marks[a] = len(acts)
             else:
                 acts.append(a)
-        out.append(Case(block, name, ",".join(acts), marks, w, view))
+        out.append(Case(block, name, ",".join(acts), marks, w, view, fixed or block.get("fixed")))
     return out
 
 
 # ---- a run ---------------------------------------------------------------------------------------------------
 
 
+def start(args, trace):
+    """Runs the program: its exit code (None: no answer), its output, and the exit codes of the starts that failed.
+
+    With many programs at once macOS can stop one at its first frame (seen: a SIGSEGV in its cache of shaders). There is no
+    trace then, so the script did not begin: a second start is fair."""
+    lost = []
+    while True:
+        try:
+            p = subprocess.run([BIN, "--trace", trace, *args], capture_output=True, text=True, timeout=600, cwd=WORK)
+        except subprocess.TimeoutExpired:
+            return None, "no answer after 600 s", lost
+        except OSError as e:
+            stop(f"the program cannot run: {e}")
+        if p.returncode >= 0 or os.path.exists(trace) or lost:
+            return p.returncode, (p.stderr + p.stdout).strip(), lost
+        lost.append(p.returncode)
+
+
 def run(case):
-    os.makedirs(os.path.dirname(case.file), exist_ok=True)
-    cmd = [BIN, "--trace", case.file, "--run", case.script, "--size", SIZE, *LAYOUT]
-    try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=600, cwd=WORK)
-        code, err = p.returncode, (p.stderr + p.stdout).strip()
-    except subprocess.TimeoutExpired:
-        code, err = -1, "no answer after 600 s"
+    size, layout = NORMAL if case.block.get("kind") == "fault" else (SIZE, LAYOUT)
+    code, err, case.lost = start(["--run", case.script, "--size", size, *layout], case.file)
+    if not os.path.exists(case.file):
+        case.bad("TRAP", f"exit {code} before the first action, {'two times' if case.lost else 'no trace'}: {err[-400:]}")
+        return case
     raw = []
     try:
-        for x in open(case.file, encoding="utf-8"):
+        for x in read(case.file).splitlines():
             raw.append(json.loads(x))
-    except (OSError, ValueError) as e:
+    except ValueError as e:
         case.bad("TRAP", f"the trace cannot be read: {e}")
     acts = split(case.script)
     if code != 0 or len(raw) != len(acts) + 1:
@@ -430,9 +520,9 @@ def doc_diff(a, b):
                 out.append(f"{x[name]}: " + ", ".join(k for k in x if x[k] != y.get(k)))
     if a["marker"] != b["marker"]:
         out.append("the marker")
+    # The trace has only a mark of the data (ShtDoc.data).
     if not out and a["data"] != b["data"]:
-        x, y = json.loads(a["data"]), json.loads(b["data"])
-        out.append("the project data: " + ", ".join(k for k in x if x[k] != y.get(k)))
+        out.append("the project data differs")
     return "; ".join(out)
 
 
@@ -447,23 +537,139 @@ def file_size(path):
     return os.path.getsize(path) if os.path.isfile(path) else -1
 
 
+# ---- what the expressions of faults.txt can use, beside L, near, same and said (check_fault) ----
+
+
+def words(line, part=""):
+    """The texts that the window shows (after `look` or `seen`), only those with `part`."""
+    return [t.text for t in line.seen.texts if part in t.text]
+
+
+def shows(line, text):
+    """How many times the window shows the whole text, in one piece or in lines."""
+    return " ".join(t.text for t in line.seen.texts if t.cut in ("", "lines")).count(text)
+
+
+def shapes(line):
+    """The shapes of the open sketch, -1 when none is open."""
+    return line.sketch.shapes if line.sketch else -1
+
+
+def num(line, i):
+    """The number in field i of the panel."""
+    return float(line.panel.fields[i].value)
+
+
+def straight(line):
+    """The view looks straight at the plane of the open sketch, within 0.01 rad."""
+    if not line.sketch:
+        return False
+    n, yaw, pitch = line.sketch.normal, line.view.yaw, line.view.pitch
+    return n.x * math.sin(yaw) * math.cos(pitch) - n.y * math.cos(yaw) * math.cos(pitch) + n.z * math.sin(pitch) > math.cos(0.01)
+
+
+def same_view(a, b):
+    a, b = a.view, b.view
+    return a.flat == b.flat and math.cos(a.yaw - b.yaw) > 1 - 1e-6 and near(a.pitch, b.pitch, 0.001) and near(a.dist, b.dist, 0.1) and all(near(getattr(a.target, k), getattr(b.target, k), 0.1) for k in "xyz")
+
+
+# How a sentence starts that says what to do.
+ACTS = set("add change choose click close delete draw drag export finish give hide keep lay make move open pick place press put remove rename save select set show start switch take try turn type undo use zoom".split())
+
+
+def tells(text):
+    """The message names the next action: a part of it starts with a word like Set, Click or Undo."""
+    return any(part.split()[0].lower() in ACTS for part in re.split(r"[.:;,!]\s+", text) if part.split())
+
+
+def covers(line, body):
+    """The bar beside the selection hides a part of the box that the body has on the screen."""
+    area = line.seen.view
+    cmds = {b.cmd for b in line.quick}
+    bar = [b for b in line.seen.buttons if b.cmd in cmds and area.x <= b.x < area.x + area.w and area.y <= b.y < area.y + area.h]
+    if not bar:
+        raise ValueError("no bar beside the selection")
+    view = {**vars(line.view), "target": vars(line.view.target)}
+    at = [project(view, (x, y, z)) for x in (body.lo.x, body.hi.x) for y in (body.lo.y, body.hi.y) for z in (body.lo.z, body.hi.z)]
+    xs, ys = [p[0] + area.x for p in at], [p[1] + area.y for p in at]
+    return min(b.x for b in bar) < max(xs) and max(b.x + b.w for b in bar) > min(xs) and min(b.y for b in bar) < max(ys) and max(b.y + b.h for b in bar) > min(ys)
+
+
 def check_fault(case):
-    """A script of faults.txt: its expression is true while the program has the fault."""
+    """A script of faults.txt: its expression is true while the program has the fault, `fixed` when it does what it should."""
     L = wrap(case.lines)
-    for i, line in enumerate(L):
-        if line.miss:
-            case.bad("MISS", f"line {i}: {line.miss}")
 
     def same(body, line):
         """The body is in that line too, in the same place."""
         q = [x for x in line.doc.bodies if x.id == body.id]
         return bool(q) and all(repr(getattr(q[0], k)) == repr(getattr(body, k)) for k in ("shape", "lo", "hi", "shown", "reference", "group", "placed"))
 
-    try:
-        if eval(case.want, {"__builtins__": {}, "L": L, "near": near, "same": same, "all": all, "any": any, "len": len, "sum": sum, "abs": abs}):
-            case.bad("FAULT", "still there")
-    except Exception as e:  # a panel or a body that the expression reads is not there now
-        case.bad("CHANGED", f"look at it: {type(e).__name__}: {e}")
+    def said(a, b=None):
+        """What the program says in line a, or in the lines a to b: its messages and the errors in the panel, each text once."""
+        a, b = (n + len(L) if n < 0 else n for n in (a, a if b is None else b))
+        if not 0 <= a <= b < len(L):
+            raise IndexError(f"no lines {a} to {b}")
+        out = [x for line in L[a : b + 1] for x in [line.toast, line.panel.error] + [f.error for f in line.panel.fields] if x]
+        return " / ".join(dict.fromkeys(out))
+
+    env = {f.__name__: f for f in (near, same, said, words, shows, shapes, num, straight, same_view, tells, covers, abs, all, any, len, max, min, round, set, sorted, str, sum)}
+    env.update(__builtins__={}, L=L)
+
+    def value(text):
+        """The value of an expression, or why it has none: what it reads is not there."""
+        try:
+            return bool(eval(text, env)), ""
+        except Exception as e:
+            return False, f"{type(e).__name__}: {e}"
+
+    if case.fixed and not case.fixed.startswith("?"):
+        case.is_fixed, case.why = value(case.fixed)
+    there, why = value(case.want)
+    if there:
+        case.bad("FAULT", "still there")
+        if case.is_fixed:
+            case.bad("CHANGED", "the script is fixed and has the fault: one of the two expressions is wrong")
+    if case.is_fixed:
+        # A right fix can take away the button or the field that the script uses.
+        return
+    for i, line in enumerate(L):
+        if line.miss:
+            case.bad("MISS", f"line {i}: {line.miss}")
+    if why:
+        case.bad("CHANGED", why)
+
+
+class Fault:
+    """A block of faults.txt and what its scripts show now."""
+
+    def __init__(self, block, cases):
+        self.block, self.cases, self.name = block, cases, f"F{block.cmd}"
+        asked = [c.fixed for c in cases if c.fixed.startswith("?")] + [block.get("fixed")]
+        self.question = next((x[1:].strip() for x in asked if x.startswith("?")), "")
+
+    @property
+    def state(self):
+        """there, gone, look (a script does not show it), none (no script)."""
+        what = {w for c in self.cases for w, _ in c.found}
+        return "none" if not self.cases else "look" if "CHANGED" in what and "FAULT" in what else "there" if "FAULT" in what else "look" if what else "gone"
+
+    @property
+    def unfixed(self):
+        """The scripts that do not do what they should."""
+        return [c for c in self.cases if c.is_fixed is False]
+
+    def text(self):
+        asks = f" Question: {self.question}" if self.question else ""
+        if self.state == "none":
+            return f"no script.{asks}"
+        if self.state == "there":
+            gone = [c.kind for c in self.cases if not c.found]
+            return f"still there, {len(self.cases) - len(gone)} of {len(self.cases)} scripts" + (f" (gone: {', '.join(gone)})" if gone else "")
+        if self.state == "look":
+            return "look at it: " + "; ".join(f"{c.kind}: {what}: {detail}" for c in self.cases for what, detail in c.found if what != "FAULT")
+        if self.unfixed:
+            return "gone, but not fixed (" + ", ".join(c.kind + (f": {c.why}" if c.why else "") for c in self.unfixed) + ")"
+        return f"gone.{asks}" if asks else "gone and fixed"
 
 
 def check(case):
@@ -487,7 +693,7 @@ def check(case):
 
     for i, d in enumerate(L):
         if case.kind == "by button" and d["miss"].endswith(f"no button on the screen runs command {case.block.cmd}"):
-            case.no_button = True
+            case.skipped = True
             return
         if d["miss"]:
             case.bad("MISS", f"{acts[i - 1]}: {d['miss']}")
@@ -515,8 +721,8 @@ def check(case):
                 once("SAME PLACE", tuple(who), f"{after(i)}: {' and '.join(who)} are the same shape in the same place")
         if d["seen"]:
             for t in d["seen"]["texts"]:
-                # A sentence may take two lines, a label may not.
-                if t["cut"] and not (t["cut"] == "lines" and len(t["text"]) > 48):
+                # A sentence may take two lines, a label may not. The side panel scrolls, so it may end inside a row.
+                if t["cut"] and not (t["cut"] == "lines" and len(t["text"]) > 48) and not (t["cut"] == "all" and not d["dialog"]):
                     once("CUT", t["text"], f"{t['cut']}: {t['text']!r} at {t['x']:.0f} {t['y']:.0f}, {t['w']:.0f} x {t['h']:.0f}")
             for t in d["seen"]["layout"]:
                 once("LAYOUT", t, t)
@@ -592,7 +798,7 @@ def check(case):
         try:
             env = names(wrap(kept if kept is not None else L[-1]), wrap(before or L[min(begin, len(L) - 1)]), case.view)
             env["L"] = wrap(L)
-            env["out"] = lambda ending: file_size(os.path.join(OUT, "files", f"{case.name}.{ending}"))
+            env["out"] = lambda ending: file_size(os.path.join(WRITES, f"{case.name}.{ending}"))
             env["m"] = Obj(m)
             env["said"] = " / ".join(d["toast"] for d in L[begin:] if d["toast"])
             if not eval(case.want, {"__builtins__": {}, **env}):
@@ -618,7 +824,7 @@ def check_ways(cases):
         want = state_key(plain(ref, ref.lines[ref.marks["started"]]), ("view", "readout"))
         for k in ("by button", "by key", "by name"):
             c = d.get(k)
-            if not c or not c.lines or c.no_button or c.marks["pressed"] >= len(c.lines):
+            if not c or not c.lines or c.skipped or c.marks["pressed"] >= len(c.lines):
                 continue
             got = state_key(plain(c, c.lines[c.marks["pressed"]]), ("view", "readout"))
             if got != want:
@@ -643,8 +849,6 @@ def brief(d):
 
 def fixtures():
     """The files that some scripts read."""
-    os.makedirs(FILES, exist_ok=True)
-    os.makedirs(os.path.join(OUT, "files"), exist_ok=True)
 
     def box(x0, y0, z0, x1, y1, z1, skip=()):
         q = {
@@ -690,12 +894,19 @@ def fixtures():
     for name, body in text.items():
         with open(os.path.join(FILES, name), "w") as f:
             f.write(body)
+    # A folder that nobody may write to.
+    locked = os.path.join(FILES, "locked")
+    os.makedirs(locked, exist_ok=True)
+    os.chmod(locked, 0o555)
     # The program writes the project, STEP and 3MF files itself.
     made = os.path.join(FILES, "part")
     script = f"10,113,reply:save:{made}.bloodcad,do:102," + ",".join(f"reply:save:{made}.{e},do:{c}" for e, c in (("step", 187), ("3mf", 106), ("igs", 188), ("brep", 189), ("glb", 190), ("obj", 107), ("dxf", 191), ("svg", 192)))
-    r = subprocess.run([BIN, "--trace", os.path.join(FILES, "make.jsonl"), "--run", script], capture_output=True, text=True, timeout=300, cwd=WORK)
-    if r.returncode != 0:
-        sys.exit(f"the files for the scripts cannot be made: {r.stderr}")
+    try:
+        r = subprocess.run([BIN, "--trace", os.path.join(OUT, "make.jsonl"), "--run", script], capture_output=True, text=True, timeout=300, cwd=WORK)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        stop(f"the program cannot run: {e}")
+    if r.returncode != 0 or r.stderr:
+        stop(f"the files for the scripts cannot be made: {r.stderr}")
     # What a stopped window leaves: the journal of its document. A scenario can remove its own.
     doc = zipfile.ZipFile(f"{made}.bloodcad").read("doc.json").decode()
     bare = json.dumps({**json.loads(doc), "features": [], "cursor": 0, "next_id": 1})
@@ -710,10 +921,10 @@ def fixtures():
 
 def command_titles():
     """Number and title of each command, from the table in ses_cmds.blood."""
-    src = open(os.path.join(ROOT, "src", "app", "ses_cmds.blood"), encoding="utf-8").read()
+    src = read(os.path.join(ROOT, "src", "app", "ses_cmds.blood"))
     nums = {}
     for f in ("session.blood", "ses_core.blood", "ses_cmds.blood", "ses_curve.blood", "ses_con.blood", "ses_fx.blood"):
-        for k, v in re.findall(r"const (CMD_\w+): u64 = (\d+)", open(os.path.join(ROOT, "src", "app", f), encoding="utf-8").read()):
+        for k, v in re.findall(r"const (CMD_\w+): u64 = (\d+)", read(os.path.join(ROOT, "src", "app", f))):
             nums[k] = v
     out = {}
     for k, title in re.findall(r"ses_(?:cmd|key|plain)\((CMD_\w+), \"([^\"]+)\"", src):
@@ -725,18 +936,19 @@ def command_titles():
     return out
 
 
-def report(cases):
+def report(cases, reasons):
     hints, says = {}, {}
     with open(os.path.join(OUT, "summary.txt"), "w", encoding="utf-8") as f, open(os.path.join(OUT, "findings.txt"), "w", encoding="utf-8") as g:
         for c in cases:
-            f.write(f"\n{c.block.group} {c.id}: {len(c.lines)} lines, {len(c.found)} findings\n    {c.script}\n")
+            f.write(f"\n{c.block.group} {c.id}: {len(c.lines)} lines, {len(c.found)} findings{', skipped' if c.skipped else ''}\n    {c.script}\n")
             for mark, n in c.marks.items():
                 if n < len(c.lines):
                     f.write(f"    {mark:<10} {brief(c.lines[n])}\n")
             if c.lines and (len(c.lines) - 1) not in c.marks.values():
                 f.write(f"    {'end':<10} {brief(c.lines[-1])}\n")
             for what, detail in c.found:
-                g.write(f"{what:<13} {c.block.group} {c.id}: {detail}\n              {c.script}\n")
+                why = reasons.get((c, what, detail), "")
+                g.write(f"{what:<13} {c.block.group} {c.id}: {detail}\n              {c.script}\n" + (f"              <- {why}\n" if why else ""))
                 f.write(f"    FINDING {what}: {detail}\n")
             for d in c.lines:
                 hints.setdefault(d["hint"], c.id)
@@ -756,71 +968,181 @@ def report(cases):
             f.write(f"{len(t):4d} {t}    <- {says[t]}\n")
 
 
-def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    pieces, groups = {}, {}
-    for f in sorted(f for f in os.listdir(HERE) if f.endswith(".txt")):
-        groups[f[:-4]] = load(os.path.join(HERE, f), pieces)
+def play(cases, pool):
+    """Runs and checks the scenarios."""
+    if any(FILES in c.script for c in cases) and not os.path.exists(os.path.join(OUT, "make.jsonl")):
+        fixtures()
+    # What an earlier run left would hide a scenario that writes nothing now.
+    for group, cmd in sorted({(c.block.group, c.block.cmd) for c in cases}):
+        for f in glob.glob(os.path.join(OUT, f"{group}_{cmd:03d}_*.jsonl")) + glob.glob(os.path.join(WRITES, f"{cmd:03d}_*")):
+            os.remove(f)
+    list(pool.map(run, cases))
+    for c in cases:
+        check(c)
+    check_ways(cases)
+
+
+def shoot(picture):
+    """Makes a picture. "" or why it does not show what its script says."""
+    block, name, script = picture
+    base = f"{block.group}_{block.cmd:03d}_{re.sub(r'[^a-zA-Z0-9]+', '_', name)}"
+    path, trace = os.path.join(OUT, "shots", base + ".png"), os.path.join(OUT, f"shot_{base}.jsonl")
+    for f in (path, trace):
+        if os.path.exists(f):
+            os.remove(f)
+    code, err, _ = start(["--shot", path, "--run", script, "--size", SIZE, *LAYOUT, "--headless-daemon"], trace)
+    if code != 0 or not os.path.exists(path) or not os.path.exists(trace):
+        return path, f"exit {code} {err[-200:]}"
+    return path, "; ".join(f"{d['act']}: {d['miss']}" for d in map(json.loads, read(trace).splitlines()) if d["miss"])
+
+
+def options(argv):
+    p = argparse.ArgumentParser(prog="tools/check/pass/run.sh", allow_abbrev=False, description="Runs the scripts of the groups and checks what a person would see. The head of pass.py has the details.",
+                                epilog="exit code: 0, 1 when --strict or --expect-gone does not hold, 2 when nothing ran or a script could not run")
+    p.add_argument("groups", nargs="*", metavar="group[:cmd,cmd]", help="without one: every group but faults")
+    p.add_argument("--shots", action="store_true", help="also the pictures")
+    p.add_argument("--strict", action="store_true", help="every finding must come from a fault that is still there, or be right")
+    p.add_argument("--expect-gone", metavar="N[,N]", help="exactly these faults must be gone and fixed, all others still there (none: no fault is gone)")
+    return p.parse_args(argv)
+
+
+def choose(o, groups, faults):
+    """The groups with their commands (None = all), and the faults that must be gone (None = not asked)."""
     wanted = {}
-    for a in args:
+    for a in o.groups:
         g, _, c = a.partition(":")
         if g not in groups:
-            sys.exit(f"no group {g}: {', '.join(groups)}")
-        wanted[g] = {int(x) for x in c.split(",")} if c else None
+            stop(f"no group {g}: {', '.join(groups)}")
+        cmds = numbers(c) if c else None
+        odd = sorted((cmds or set()) - {b.cmd for b in groups[g]})
+        if odd:
+            stop(f"no {'fault' if g == 'faults' else 'command'} {odd[0]} in {g}")
+        wanted[g] = wanted.get(g, set()) | cmds if cmds and wanted.get(g, 0) is not None else None
+    if o.expect_gone is None:
+        return wanted or {g: None for g in groups if g != "faults"}, None
+    gone = set() if o.expect_gone == "none" else numbers(o.expect_gone)
+    if gone - set(faults):
+        stop(f"no fault {min(gone - set(faults))} in faults")
+    if wanted.get("faults"):
+        stop("--expect-gone looks at every fault: name the group faults without numbers")
+    if not wanted and o.strict:
+        wanted = {g: None for g in groups}
+    return {**wanted, "faults": None}, gone
+
+
+def judge(faults, gone):
+    """What is not as --expect-gone says."""
+    out = []
+    for f in faults:
+        here = f.block.cmd in gone
+        if f.state == "none" and here:
+            out.append(f"{f.name} has no script: look at it by hand")
+        elif f.state == "look":
+            out.append(f"{f.name}: look at it")
+        elif f.state == "there" and here:
+            out.append(f"{f.name} is still there")
+        elif f.state == "gone" and not here:
+            out.append(f"{f.name} is gone, and nobody said so")
+        elif f.state == "gone" and f.unfixed:
+            out.append(f"{f.name} is gone, but not fixed")
+    return out
+
+
+def main(argv):
+    o = options(argv)
+    pieces, groups, right = {}, {}, []
+    for f in sorted(f for f in os.listdir(HERE) if f.endswith(".txt")):
+        groups[f[:-4]] = load(os.path.join(HERE, f), pieces, right)
+    faults = {b.cmd: b for b in groups.get("faults", [])}
+    for b in faults.values():
+        if not b.get("fixed") and not (b.more and all(x[3] for x in b.more)):
+            stop(f"faults.txt: F{b.cmd} {b.name} has no `fixed`")
+    wanted, gone = choose(o, groups, faults)
     titles = command_titles()
+    blocks = [b for g in groups if g in wanted for b in groups[g] if not wanted[g] or b.cmd in wanted[g]]
     cases, pictures = [], []
-    for g, blocks in groups.items():
-        if g not in wanted if wanted else g == "faults":
-            continue
-        for b in blocks:
-            if wanted and wanted[g] and b.cmd not in wanted[g]:
-                continue
-            cases += build(b, pieces, titles)
-            for name, script in b.shots:
-                view = re.match(r"(iso|front|right|top|bed)\b", name)
-                pictures.append((b, name, ",".join(fill(script, pieces, view.group(1) if view else "iso", b)).replace("{id}", "shot")))
-    os.makedirs(WORK, exist_ok=True)
-    fixtures()
-    # What an earlier run left would hide a scenario that writes nothing now.
-    for d, c in sorted({(d, c.block.cmd) for c in cases for d in (c.block.group, "files")}):
-        for f in glob.glob(os.path.join(OUT, d, f"{c:03d}_*")):
-            os.remove(f)
-    for f in glob.glob(os.path.join(WORK, "bloodcad-photo-*.png")):
+    for b in blocks:
+        cases += build(b, pieces, titles)
+        for name, script in b.shots if o.shots else []:
+            view = re.match(r"(iso|front|right|top|bed)\b", name)
+            pictures.append((b, name, ",".join(fill(script, pieces, view.group(1) if view else "iso", b)).replace("{id}", "shot")))
+    if not cases:
+        stop("no script ran: " + (", ".join(o.groups) or "the group files are empty"))
+    for d in (FILES, WRITES, WORK, os.path.join(OUT, "shots")):
+        os.makedirs(d, exist_ok=True)
+    for f in glob.glob(os.path.join(WORK, "bloodcad-photo-*.png")) + glob.glob(os.path.join(OUT, "make.jsonl")):
         os.remove(f)
+
+    # What explains a finding.
+    rules = right + [r for b in faults.values() for r in b.rules]
     with concurrent.futures.ThreadPoolExecutor(max(2, (os.cpu_count() or 4) - 2)) as pool:
-        list(pool.map(run, cases))
-        for c in cases:
-            check(c)
-        check_ways(cases)
-        if "--shots" in sys.argv:
-            os.makedirs(os.path.join(OUT, "shots"), exist_ok=True)
+        play(cases, pool)
+        found = [(c, what, detail, [r for r in rules if r.fits(c, what, detail)]) for c in cases if c.block.get("kind") != "fault" for what, detail in c.found]
+        ran = {b.cmd: b for b in blocks if b.get("kind") == "fault"}
+        proofs = []
+        if o.strict:
+            # A fault explains a finding only while it is there.
+            for n in sorted({r.fault for *_, fits in found for r in fits if r.fault} - set(ran)):
+                ran[n] = faults[n]
+                proofs += build(faults[n], pieces, titles)
+            play(proofs, pool)
+        made = list(pool.map(shoot, pictures))
+    state = {n: Fault(b, [c for c in cases + proofs if c.block is b]) for n, b in ran.items()}
+    report(cases, {(c, what, detail): ", ".join(r.reason for r in fits) or "not explained" for c, what, detail, fits in found})
 
-            def shoot(p):
-                b, name, script = p
-                path = os.path.join(OUT, "shots", f"{b.group}_{b.cmd:03d}_{re.sub(r'[^a-zA-Z0-9]+', '_', name)}.png")
-                r = subprocess.run([BIN, "--shot", path, "--run", script, "--size", SIZE, *LAYOUT, "--headless-daemon"], capture_output=True, text=True, timeout=600, cwd=WORK)
-                return path if r.returncode == 0 else f"{path}: exit {r.returncode} {r.stderr[-200:]}"
-
-            for p in pool.map(shoot, pictures):
-                print(p)
-    report(cases)
-    for b in dict.fromkeys(c.block for c in cases if c.block.get("kind") == "fault"):
-        own = [c for c in cases if c.block is b]
-        bad = [c for c in own if c.found]
-        what = {w for c in bad for w, _ in c.found}
-        print(f"F{b.cmd} {b.name}: " + (f"{'still there' if 'FAULT' in what else 'look at it (' + ', '.join(sorted(what)) + ')'}, {len(bad)} of {len(own)} scripts" if bad else "gone"))
-    bare = sorted({c.block.cmd for c in cases if c.no_button})
-    if bare:
-        print(f"no button in the state that they need: {' '.join(map(str, bare))}")
-    by = {}
-    for c in cases:
-        for what, _ in c.found:
+    for path, why in made:
+        print(path + (f": {why}" if why else ""))
+    shown = [state[b.cmd] for b in blocks if b.get("kind") == "fault"]
+    for f in shown:
+        print(f"{f.name} {f.block.name}: {f.text()}")
+    if shown:
+        k = [f.state for f in shown]
+        done = [f for f in shown if f.state == "gone"]
+        good = [f for f in done if not f.unfixed and not f.question]
+        print(f"{count(len(shown), 'fault')}: {k.count('there')} still there, {len(good)} gone and fixed, {sum(1 for f in done if f.unfixed)} gone but not fixed, "
+              f"{sum(1 for f in done if f.question and not f.unfixed)} gone with a question, {k.count('look')} to look at, {k.count('none')} without a script")
+    mine = [c for c in cases if c.block.get("kind") != "fault"]
+    if mine:
+        by, bare = {}, sorted({c.block.cmd for c in mine if c.skipped})
+        for _, what, _, _ in found:
             by[what] = by.get(what, 0) + 1
-    clean = sum(1 for c in cases if not c.found)
-    print(f"{len(cases)} scenarios of {len({(c.block.group, c.block.cmd) for c in cases})} commands, {clean} without a finding. " + ", ".join(f"{k} {v}" for k, v in sorted(by.items())))
+        clean = sum(1 for c in mine if not c.found and not c.skipped)
+        commands = len({(c.block.group, c.block.cmd) for c in mine})
+        if bare:
+            print(f"skipped: {len(bare)} by button, there is none on the screen: {' '.join(map(str, bare))}")
+        print(f"{count(len(mine), 'scenario')} of {count(commands, 'command')}: {clean} without a finding, {len(bare)} skipped, {len(mine) - clean - len(bare)} with findings. " + ", ".join(f"{k} {v}" for k, v in sorted(by.items())))
+        with open(os.path.join(OUT, "totals.json"), "w", encoding="utf-8") as f:
+            json.dump({"scenarios": len(mine), "commands": commands, "clean": clean, "skipped": len(bare), "findings": len(found), "kinds": by, "right": sum(1 for *_, fits in found if fits and fits[0].fault is None), "pictures": len(made)}, f)
+    lost = [f"{c.block.group} {c.id} (exit {c.lost[0]})" for c in cases + proofs if c.lost]
+    if lost:
+        print(f"started again: {len(lost)}, the program stopped before its first action: {'; '.join(lost)}")
     print(f"findings: {os.path.join(OUT, 'findings.txt')}")
-    return 0
+
+    code = 0
+    if o.strict:
+        open_ = [(c, what, detail, fits) for c, what, detail, fits in found if not any(r.fault is None or state[r.fault].state in ("there", "none") for r in fits)]
+        for c, what, detail, fits in open_:
+            print(f"not explained: {what:<13} {c.block.group} {c.id}: {detail}")
+            for r in fits:
+                print(f"    F{r.fault} explains it, and F{r.fault} is {'gone' if state[r.fault].state == 'gone' else 'not to be seen: look at it'}")
+        ok = sum(1 for *_, fits in found if any(r.fault is None for r in fits))
+        there = sorted({r.fault for *_, fits in found for r in fits if r.fault and state[r.fault].state in ("there", "none")})
+        print(f"strict: {count(len(found), 'finding')}: {len(found) - len(open_) - ok} from faults that are still there ({' '.join(f'F{n}' for n in there) or 'none'}), {ok} right, {len(open_)} not explained")
+        code = 1 if open_ else code
+    if gone is not None:
+        wrong = judge(shown, gone)
+        for text in wrong:
+            print(f"not as expected: {text}")
+        if not wrong:
+            print(f"as expected: {' '.join(f'F{n}' for n in sorted(gone)) or 'no fault'} gone, every other one still there")
+        code = 1 if wrong else code
+    broken = [f"{c.block.group} {c.id}: {detail}" for c, what, detail, fits in found if what == "TRAP" or what == "MISS" and not fits]
+    broken += [f"{c.block.group} {c.id}: {detail}" for c in cases + proofs if c.block.get("kind") == "fault" for what, detail in c.found if what in ("TRAP", "MISS")]
+    broken += [f"{path}: {why}" for path, why in made if why]
+    for text in broken:
+        print(f"could not run: {text}")
+    return 2 if broken else code
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

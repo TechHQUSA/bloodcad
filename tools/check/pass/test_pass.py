@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Tests of pass.py with a small stand-in for the program: python3 -B tools/check/pass/test_pass.py
+
+The stand-in knows the actions of the group files below and writes the lines of a trace. The program itself has its own
+tests in src/app/shell_trace.blood."""
+import contextlib
+import importlib.util
+import io
+import math
+import os
+import stat
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# 940 adds a body, 941 changes only the data of the project, 942 stops the program, 943 misses, 944 opens a question,
+# 945 opens a panel with an error, 947 has no button, 948 has one that no press reaches. With 946 in the script the first
+# start stops before the trace, with 949 every start.
+PROGRAM = f"#!{sys.executable} -ISB" + r'''
+import json, os, sys
+a = sys.argv[1:]
+opt = lambda k: a[a.index(k) + 1]
+script = opt("--run").split(",")
+if "949" in script or "946" in script and not os.path.exists(opt("--trace") + ".once"):
+    open(opt("--trace") + ".once", "w").close()
+    os.kill(os.getpid(), 9)
+bodies, data, undo, redo, dialog = 0, 0, [], [], ""
+out = open(opt("--trace"), "w")
+def line(n, act, miss="", toast="", error="", fields=[]):
+    body = lambda i: {"id": i, "name": f"Box {i}", "shown": True, "reference": False, "placed": False, "group": "", "triangles": 12, "volume": 1.0,
+                      "lo": {"x": i * 9, "y": 0, "z": 0}, "hi": {"x": i * 9 + 1, "y": 1, "z": 1}, "problem": "", "gap": "", "shape": "a"}
+    out.write(json.dumps({"n": n, "act": act, "miss": miss, "title": "t", "hint": "h", "hint_len": 1, "hint_room": [9, 9], "toast": toast, "dialog": dialog,
+        "tool": 1, "live": 0, "typed": "", "panel": {"title": "", "hint": "", "error": error, "fields": fields, "flags": [], "choices": [], "buttons": [], "more": []},
+        "quick": [], "off": [], "lit": [], "doc": {"data": f"{data:08x}", "marker": 0, "steps": [], "bodies": [body(i) for i in range(bodies)]}, "dirty": False, "path": "",
+        "undo": len(undo), "redo": len(redo), "sel": [], "readout": "", "view": {"name": "Iso", "flat": False, "w": 800, "h": 600, "target": {"x": 0, "y": 0, "z": 0}, "yaw": 0.0, "pitch": 0.5, "dist": 470.0},
+        "sketch": None, "modes": {"edges": True, "snap": True, "check": False, "comb": False, "photo": False, "studio": 0, "finish": 0, "printed": False, "theme": "Steel"}, "check": [], "asked": 0, "files": [], "seen": None}) + "\n")
+line(0, "")
+for n, act in enumerate(script, 1):
+    miss, toast, cmd, dialog = "", "", act.split(":")[-1], ""
+    if act.startswith("press:947"): miss = "no button on the screen runs command 947"
+    elif act.startswith("press:948"): miss = "no press reaches the button of command 948"
+    elif cmd in ("940", "947", "948"):
+        undo.append((bodies, data)); redo = []; bodies += 1; toast = "made"
+    elif cmd == "941":
+        undo.append((bodies, data)); redo = []; data += 1; toast = "data"
+    elif cmd == "942": out.close(); sys.exit(3)
+    elif cmd == "943": miss = "the panel has no field Width"
+    elif cmd == "944": dialog = "Save changes?"
+    elif cmd == "945":
+        line(n, act, error="Too small", fields=[{"label": "Width", "value": "x", "suffix": "mm", "error": e, "enabled": True} for e in ("", "Not a number")])
+        continue
+    elif cmd == "110" and undo:
+        redo.append((bodies, data)); bodies = undo.pop()[0]
+    elif cmd == "111" and redo:
+        undo.append((bodies, data)); bodies, data = redo.pop()
+    line(n, act, miss, toast)
+'''
+
+
+def runner(groups, folder):
+    """The runner as a module, with these group files and the stand-in."""
+    scripts = os.path.join(folder, "scripts")
+    os.makedirs(scripts, exist_ok=True)
+    for name, text in groups.items():
+        with open(os.path.join(scripts, name + ".txt"), "w", encoding="utf-8") as f:
+            f.write(text)
+    program = os.path.join(folder, "program")
+    with open(program, "w", encoding="utf-8") as f:
+        f.write(PROGRAM)
+    os.chmod(program, os.stat(program).st_mode | stat.S_IXUSR)
+    os.environ.update(BIN=program, OUT=os.path.join(folder, "out"), SCRIPTS=scripts)
+    spec = importlib.util.spec_from_file_location("passrun", os.path.join(HERE, "pass.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+ONE = "== 940 One\nkind = now\nundos = 0\n"
+GOOD = "-- a body | 940 | n == 1\n"
+WRONG = "-- no body | 940 | n == 0\n"
+FAULTS = """right = WANT | 940 | the test wants it | / as it should be:
+== 1 there
+kind = fault
+fixed = L[-1].dialog != ''
+explains = WANT | 940 | / no body:
+-- it | 940 | len(L[-1].doc.bodies) == 1
+-- twice | 940,940 | len(L[-1].doc.bodies) == 2
+== 2 gone
+kind = fault
+fixed = len(L[-1].doc.bodies) == 1
+explains = WANT | * | / two bodies:
+-- it | 940 | len(L[-1].doc.bodies) == 7
+-- twice | 940,940 | len(L[-1].doc.bodies) == 7
+fixed = len(L[-1].doc.bodies) == 2
+== 3 half
+kind = fault
+fixed = len(L[-1].doc.bodies) == 9
+-- it | 940 | len(L[-1].doc.bodies) == 7
+-- well | 940 | len(L[-1].doc.bodies) == 7
+fixed = len(L[-1].doc.bodies) == 1
+== 4 open
+kind = fault
+fixed = ? Must it ask first?
+-- it | 940 | len(L[-1].doc.bodies) == 7
+== 5 unseen
+kind = fault
+fixed = ? Is it so in the live window?
+"""
+STILL = "== 1 there\nkind = fault\nfixed = L[-1].dialog != ''\n-- it | 940 | len(L[-1].doc.bodies) == 1\n"
+
+
+class Pass(unittest.TestCase):
+    def go(self, groups, *args):
+        """The exit code and what the runner prints."""
+        with tempfile.TemporaryDirectory() as folder:
+            self.module = runner(groups, folder)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                try:
+                    code = self.module.main(list(args))
+                except SystemExit as e:
+                    code = e.code
+            path = os.path.join(folder, "out", "findings.txt")
+            self.findings = ""
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    self.findings = f.read()
+            return code, out.getvalue()
+
+    def test_a_clean_run_is_0(self):
+        code, out = self.go({"one": ONE + GOOD}, "one")
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"6 scenarios of 1 command: 6 without a finding, 0 skipped, 0 with findings")
+
+    def test_findings_alone_are_0(self):
+        code, out = self.go({"one": ONE + WRONG}, "one")
+        self.assertEqual(code, 0, out)
+        self.assertIn("WANT 1", out)
+
+    def test_nothing_ran_is_2(self):
+        for args in (["one:999"], ["one:940,999"], ["none"], ["one", "--strikt"], ["one:x"], ["one", "--expect-gone", "x"]):
+            code, out = self.go({"one": ONE + GOOD, "faults": FAULTS}, *args)
+            self.assertEqual(code, 2, (args, out))
+        self.assertEqual(self.go({"one": "# empty\n"}, "one")[0], 2)
+
+    def test_a_script_that_cannot_run_is_2(self):
+        for extra, what in (("-- stops | 940,942,940 |\n", "TRAP"), ("-- misses | 943 |\n", "MISS")):
+            code, out = self.go({"one": ONE + extra}, "one")
+            self.assertEqual(code, 2, out)
+            self.assertIn(what, self.findings)
+
+    def test_a_start_that_stops_is_tried_again(self):
+        """macOS can stop the program at its first frame when many run at once. That says nothing about the script."""
+        code, out = self.go({"one": ONE + "-- slow start | 946,940 | n == 1\n"}, "one")
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"started again: 1, .*one 940 One / slow start \(exit -9\)")
+        code, out = self.go({"one": ONE + "-- no start | 949,940 | n == 1\n"}, "one")
+        self.assertEqual(code, 2, out)
+        self.assertRegex(self.findings, r"TRAP +one 940 One / no start: exit -9 before the first action, two times")
+        # A stop in the script is the program's fault: no second try.
+        code, out = self.go({"one": ONE + "-- stops | 940,942,940 |\n"}, "one")
+        self.assertEqual(code, 2, out)
+        self.assertNotIn("started again", out)
+
+    def test_only_the_data_differs(self):
+        code, out = self.go({"one": "== 941 Data\nkind = now\n"}, "one")
+        self.assertEqual(code, 0, out)
+        self.assertIn("UNDO          one 941 Data / main: not the earlier state: the project data differs", self.findings)
+
+    def test_a_command_without_a_button_is_skipped(self):
+        code, out = self.go({"one": "== 947 Bare\nkind = now\nundos = 0\n"}, "one")
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"5 scenarios of 1 command: 4 without a finding, 1 skipped, 0 with findings")
+        self.assertRegex(out, r"skipped: 1 by button, there is none on the screen: 947")
+        # A button that no press reaches is another thing.
+        code, out = self.go({"one": "== 948 Covered\nkind = now\nundos = 0\n"}, "one")
+        self.assertEqual(code, 2, out)
+
+    def test_strict(self):
+        code, out = self.go({"one": ONE + GOOD + WRONG, "faults": STILL}, "one", "--strict")
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out, r"not explained: WANT +one 940 One / no body: n == 0")
+        explains = STILL.replace("-- it", "explains = WANT | 940 | / no body:\n-- it")
+        code, out = self.go({"one": ONE + GOOD + WRONG, "faults": explains}, "one", "--strict")
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"strict: 1 finding: 1 from faults that are still there \(F1\), 0 right, 0 not explained")
+        # A fault of another command, of another kind, or a fault that is gone, explains nothing.
+        for line in ("explains = WANT | 941 | / no body:", "explains = MISS | 940 | / no body:"):
+            self.assertEqual(self.go({"one": ONE + WRONG, "faults": STILL.replace("-- it", line + "\n-- it")}, "one", "--strict")[0], 1)
+        code, out = self.go({"one": ONE + "-- two bodies | 940,940 | n == 7\n", "faults": FAULTS}, "one", "--strict")
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out, r"not explained: WANT .*two bodies.*\n.*F2 explains it, and F2 is gone")
+        code, out = self.go({"one": ONE + "-- as it should be | 940 | n == 0\n", "faults": FAULTS}, "one", "--strict")
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"strict: 1 finding: 0 from faults .*1 right, 0 not explained")
+
+    def test_the_states_of_the_faults(self):
+        code, out = self.go({"faults": FAULTS}, "faults")
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"(?m)^F1 there: still there, 2 of 2 scripts$")
+        self.assertRegex(out, r"(?m)^F2 gone: gone and fixed$")
+        self.assertRegex(out, r"(?m)^F3 half: gone, but not fixed \(it\)$")
+        self.assertRegex(out, r"(?m)^F4 open: gone. Question: Must it ask first\?$")
+        self.assertRegex(out, r"(?m)^F5 unseen: no script. Question: Is it so in the live window\?$")
+        self.assertRegex(out, r"5 faults: 1 still there, 1 gone and fixed, 1 gone but not fixed, 1 gone with a question, 0 to look at, 1 without a script")
+
+    def test_a_fault_that_is_there_in_part(self):
+        code, out = self.go({"faults": FAULTS.replace("len(L[-1].doc.bodies) == 2\n== 2", "len(L[-1].doc.bodies) == 7\n== 2")}, "faults:1")
+        self.assertRegex(out, r"(?m)^F1 there: still there, 1 of 2 scripts \(gone: twice\)$")
+
+    def test_expect_gone(self):
+        two = FAULTS[FAULTS.index("== 1 there") : FAULTS.index("== 3 half")]
+        for text, given, code, words in (
+            (two, "2", 0, "as expected"), (two, "none", 1, "F2 is gone, and nobody said so"), (two, "1", 1, "F1 is still there"), (two, "1,2", 1, "F1 is still there"),
+            (two, "9", 2, "no fault 9"), (FAULTS, "2,3,4", 1, "F3 is gone, but not fixed"), (FAULTS.replace("== 9\n", "== 1\n"), "2,3,4", 0, "Question: Must it ask first"),
+            (FAULTS.replace("== 9\n", "== 1\n"), "2,3,4,5", 1, "F5 has no script"),
+        ):
+            got, out = self.go({"faults": text, "one": ONE + WRONG}, "faults", "--expect-gone", given)
+            self.assertEqual(got, code, (given, out))
+            self.assertIn(words, out)
+        # Every fault is looked at, also when a group is named, and never only a part of them.
+        self.assertEqual(self.go({"faults": two, "one": ONE + GOOD}, "--expect-gone", "2")[0], 0)
+        self.assertEqual(self.go({"faults": two, "one": ONE + GOOD}, "one", "--expect-gone", "2")[0], 0)
+        self.assertEqual(self.go({"faults": two}, "faults:2", "--expect-gone", "2")[0], 2)
+
+    def test_an_expression_that_cannot_be_read(self):
+        text = "== 1 changed\nkind = fault\nfixed = L[-1].doc.bodies[0].id == 7\n-- it | 940 | L[-1].doc.bodies[5].id == 0\n"
+        code, out = self.go({"faults": text}, "faults")
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"F1 changed: look at it: .*IndexError")
+        self.assertEqual(self.go({"faults": text}, "faults", "--expect-gone", "1")[0], 1)
+        self.assertEqual(self.go({"faults": text}, "faults", "--expect-gone", "none")[0], 1)
+        # An error in `fixed` is not "fixed", and both at once is a wrong line in the file.
+        text = "== 1 wrong\nkind = fault\nfixed = L[-1].doc.bodies[5].id == 0\n-- it | 940 | False\n"
+        self.assertRegex(self.go({"faults": text}, "faults")[1], r"F1 wrong: gone, but not fixed \(it: IndexError")
+        text = "== 1 both\nkind = fault\nfixed = True\n-- it | 940 | True\n"
+        self.assertRegex(self.go({"faults": text}, "faults")[1], r"F1 both: look at it: .*fixed and has the fault")
+
+    def test_a_fault_needs_its_fixed_line(self):
+        code, out = self.go({"faults": "== 1 bare\nkind = fault\n-- it | 940 | False\n"}, "faults")
+        self.assertEqual(code, 2, out)
+        self.assertIn("no `fixed`", out)
+
+    def test_what_the_program_says(self):
+        """said(n): the message of a line and the errors in its panel. said(n, m): the lines n to m, each text once."""
+        for expression in ("said(1) == 'made'", "said(1, 2) == 'made / data'", "said(3) == 'Too small / Not a number'", "said(-1) == 'data'",
+                           "said(-2, -1) == 'Too small / Not a number / data'", "said(2, -1) == 'data / Too small / Not a number'", "said(0) == ''"):
+            code, out = self.go({"faults": f"== 1 says\nkind = fault\nfixed = False\n-- it | 940,941,945,941 | {expression}\n"}, "faults")
+            self.assertRegex(out, r"F1 says: still there", expression)
+        # A line that is not there is an error, never silence.
+        for line in ("5", "-6", "1, 5"):
+            self.assertRegex(self.go({"faults": f"== 1 says\nkind = fault\nfixed = said({line}) == ''\n-- it | 940,941,945,941 | False\n"}, "faults")[1], r"gone, but not fixed \(it: IndexError")
+
+    def test_a_right_fix_may_stop_the_script(self):
+        """The fix can take away the button or the field that the script uses: then the miss is no error."""
+        text = "== 1 less\nkind = fault\nfixed = %s\n-- it | 943 | False\n"
+        code, out = self.go({"faults": text % "True"}, "faults")
+        self.assertEqual(code, 0, out)
+        self.assertRegex(out, r"F1 less: gone and fixed")
+        code, out = self.go({"faults": text % "False"}, "faults")
+        self.assertEqual(code, 2, out)
+        self.assertRegex(out, r"F1 less: look at it: it: MISS: line 1: the panel has no field Width")
+        # The other expression can then read what is not there.
+        code, out = self.go({"faults": text.replace("| False", "| L[1].panel.fields[0].value == '5'") % "True"}, "faults")
+        self.assertRegex(out, r"F1 less: gone and fixed")
+
+    def test_the_helpers_of_the_expressions(self):
+        m = runner({"one": ONE}, tempfile.mkdtemp(prefix="pass-test-"))
+        half = math.pi / 2
+
+        def line(yaw, pitch, normal=None, dist=470.0, x=0.0):
+            view = {"yaw": yaw, "pitch": pitch, "dist": dist, "flat": False, "w": 780.0, "h": 706.0, "target": {"x": x, "y": 0.0, "z": 0.0}}
+            return m.wrap({"view": view, "sketch": normal and {"normal": dict(zip("xyz", normal)), "shapes": 2}})
+
+        for yaw, pitch, normal in ((0.0, half, (0, 0, 1)), (1.0, half, (0, 0, 1)), (0.0, -half, (0, 0, -1)), (0.0, 0.0, (0, -1, 0)), (half, 0.0, (1, 0, 0)), (-half, 0.0, (-1, 0, 0)), (math.pi, 0.0, (0, 1, 0))):
+            self.assertTrue(m.straight(line(yaw, pitch, normal)), normal)
+            self.assertTrue(m.straight(line(yaw, pitch + 0.005, normal)), normal)
+            self.assertFalse(m.straight(line(yaw, pitch + 0.02, normal)), normal)
+            self.assertFalse(m.straight(line(yaw, pitch, [-a for a in normal])), normal)
+        self.assertFalse(m.straight(line(0.0, half)))
+        self.assertEqual((m.shapes(line(0, 0, (0, 0, 1))), m.shapes(line(0, 0))), (2, -1))
+        self.assertTrue(m.same_view(line(1, 0.5), line(1, 0.5)))
+        for other in (line(1, 0.51), line(1.01, 0.5), line(1, 0.5, dist=480.0), line(1, 0.5, x=1.0)):
+            self.assertFalse(m.same_view(line(1, 0.5), other))
+
+        panel = m.wrap({"panel": {"fields": [{"value": "12.5"}, {"value": "x"}]}})
+        self.assertEqual(m.num(panel, 0), 12.5)
+        self.assertRaises(ValueError, m.num, panel, 1)
+
+        seen = m.wrap({"seen": {"texts": [{"text": x, "cut": c} for x, c in (("The size is too la…", "end"), ("The size is", ""), ("too large", ""), ("Chamfer", "box"), ("The size is too large", "lines"))]}})
+        self.assertEqual([m.shows(seen, x) for x in ("The size is too large", "Chamfer", "The size")], [2, 0, 2])
+
+        for text in ("Set Use as to Solid first", "The lines cross. Move a point first", "Could not read a.stl. Choose another file", "This tool takes one body: select Box 1", "Too large, use 10 mm or less"):
+            self.assertTrue(m.tells(text), text)
+        for text in ("", "This is a reference body. A step cannot change it.", "Needs a step that was deleted", "That size does not work", "This tool cannot use what was selected.",
+                     "The size is too large for this edge", "Could not open: Could not read /a/set.bloodcad", "Could not export: there is no visible body"):
+            self.assertFalse(m.tells(text), text)
+
+    def test_the_bar_beside_the_selection(self):
+        m = runner({"one": ONE}, tempfile.mkdtemp(prefix="pass-test-"))
+        view = {"yaw": 0.0, "pitch": math.pi / 2, "dist": 470.0, "flat": True, "w": 780.0, "h": 706.0, "target": {"x": 0.0, "y": 0.0, "z": 0.0}}
+        body = m.wrap({"lo": {"x": -20, "y": -15, "z": 0}, "hi": {"x": 20, "y": 15, "z": 20}})
+        # The middle of the view is 600, 421 in the window, and the body is 95 x 71 points there.
+        for x, y, hides in ((600, 421, True), (640, 400, True), (650, 421, False), (600, 458, False), (560, 330, False), (560, 380, True)):
+            buttons = [{"cmd": c, "x": x + k * 40.0, "y": float(y), "w": 38.0, "h": 26.0, "lit": False} for k, c in enumerate((31, 32))]
+            # The same command has a button in the tool list too.
+            buttons.append({"cmd": 31, "x": 16.0, "y": 390.0, "w": 90.0, "h": 28.0, "lit": False})
+            line = m.wrap({"view": view, "quick": [{"cmd": 31}, {"cmd": 32}], "seen": {"view": {"x": 210.0, "y": 68.0, "w": 780.0, "h": 706.0}, "buttons": buttons}})
+            self.assertEqual(m.covers(line, body), hides, (x, y))
+        line.quick = []
+        self.assertRaises(ValueError, m.covers, line, body)
+
+    def test_split_and_places(self):
+        m = runner({"one": ONE}, tempfile.mkdtemp(prefix="pass-test-"))
+        self.assertEqual(m.split("a,b\\,c,,d"), ["a", "b,c", "d"])
+        self.assertEqual(m.split("a,b\\,c", True), ["a", "b\\,c"])
+        # The program changes files only in the folder of the trace: all that a scenario writes is there.
+        for path in (m.FILES, m.WORK, m.WRITES):
+            self.assertEqual(os.path.dirname(path), m.OUT)
+
+
+if __name__ == "__main__":
+    unittest.main()

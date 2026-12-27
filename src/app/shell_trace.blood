@@ -5,6 +5,14 @@
 /// a script that stops the program leaves the lines up to the action that did it. The trace only reads: the
 /// same script without it makes the same document. `tools/check/pass` tests every command with it.
 ///
+/// While a script runs the program changes files only in the folder of the trace FILE and below, whatever way the
+/// script takes (`sht_why`): the answer of a file panel, Save on a project from another folder, Save photo, the
+/// buttons of "Unsaved work found". It never changes a `.bloodcad` or `.bendwright` folder, and nothing at all
+/// without a trace. It may read every file. An old FILE is emptied first only when its name ends in `.jsonl`.
+///
+/// An action that cannot do its work says why in `miss`. With a wrong name, number or letter, or for a button that
+/// no press can reach, it does nothing at all. A file that the script may not change is on the error stream too.
+///
 /// The actions of `shell_script_step` work on the session. These are new:
 ///
 /// Positions in points inside the 3D view. MODS is `-`, or letters: `s` Shift, `o` Option, `c` Cmd, `t` Ctrl.
@@ -20,7 +28,8 @@
 /// Through the real events of the window. Each one is followed by one turn of the window's loop, so the file
 /// commands are carried out too. A letter `r` in MODS is the right mouse button.
 ///   `do:CMD`           run command CMD           `press:CMD`     press its button (panel, toolbar, bars, menu, list)
-///   `tap:TEXT[:N[:MODS]]`  press where TEXT stands (its place N, from 0)   `field:LABEL`  press in a field of the panel
+///   `tap:TEXT[:N[:MODS]]`  scroll to TEXT and press on it (its place N, from 0; without N the first one that a
+///                      press reaches)          `field:LABEL`    press in a field of the panel
 ///   `key:NAME[:MODS]`  a key: a character, or esc enter tab space back del left right up down
 ///   `type:TEXT`        text into the field that has the focus
 ///   `vclick:MODS:x:y`  `vdrag:MODS:x0:y0:x1:y1`  `vover:x:y`     as click, drag and move, through the window
@@ -28,7 +37,7 @@
 ///   `voice:CMD`        press the button as an assistive tool does
 ///   `hover:CMD`        the pointer on the button, without a press (its tip is in the next `look`)
 ///   `reply:save:PATH`  `reply:open:PATH`         the answer of the next file panel (without one: Cancel)
-///   `wait:MS`          time passes               `offered:FILE`  offer the unsaved work in FILE
+///   `wait:MS`          time passes               `offered:DIR`   offer the unsaved work in the folder DIR
 ///   `look`             draw the window; the line lists its texts and buttons (`seen`)
 ///   `seen`             the same for the frame that is on the screen now, without a new one
 namespace bw
@@ -95,14 +104,17 @@ struct ShtModes { edges: bool, snap: bool, check: bool, comb: bool, photo: bool,
 @derive(std.Json)
 struct ShtAsk { kind: str, title: str, name: str, folder: str, endings: Vec<str> }
 /// A text on the screen. `cut`: "" = whole, "end" = shortened with "…", "lines" = it wrapped into more than one
-/// line, "box" = the edge of its box cuts it.
+/// line, "box" = the edge of its box hides a part of it, "all" = its list hides all of it, but not its whole row.
 @derive(std.Json)
 struct ShtText { text: str, x: f64, y: f64, w: f64, h: f64, size: f64, cut: str }
 /// A button on the screen. `lit`: it is drawn as the one that is on now.
 @derive(Copy, std.Json)
 struct ShtPlace { cmd: u64, x: f64, y: f64, w: f64, h: f64, lit: bool }
+/// Where the view stands in the window.
+@derive(Copy, std.Json)
+struct ShtBox { x: f64, y: f64, w: f64, h: f64 }
 @derive(std.Json)
-struct ShtSeen { texts: Vec<ShtText>, buttons: Vec<ShtPlace>, layout: Vec<str>, tip: str, focus: bool }
+struct ShtSeen { view: ShtBox, texts: Vec<ShtText>, buttons: Vec<ShtPlace>, layout: Vec<str>, tip: str, focus: bool }
 
 @derive(std.Json)
 struct ShtLine {
@@ -128,6 +140,8 @@ struct ShtLine {
     lit: Vec<u64>
     doc: ShtDoc
     dirty: bool
+    /// The window would write a copy of the unsaved work now. The next start after a crash offers it.
+    copy: bool
     path: str
     undo: u64
     redo: u64
@@ -137,7 +151,8 @@ struct ShtLine {
     sketch: Option<ShtSketch>
     modes: ShtModes
     check: Vec<str>
-    /// The file command that waits for the window, 0 = none. The session actions of a script drop it.
+    /// The file command that the action asked for first, 0 = none. The window carries it out or asks "Save changes?"
+    /// first (`dialog`); after an action on the session nothing carries it out.
     asked: u64
     files: Vec<ShtAsk>
     seen: Option<ShtSeen>
@@ -147,6 +162,8 @@ struct ShtLine {
 struct ShtRun {
     /// The trace file, "" = none.
     file: str
+    /// The folder of the trace: the only one where the script may change files. "" = none.
+    root: str
     n: u64
     /// `Session.toast_seq` after the last line: a higher number is a new message.
     toast: u64
@@ -154,6 +171,9 @@ struct ShtRun {
     now: u64
     miss: str
     asked: u64
+    copy: bool
+    /// The theme that the window has.
+    theme: str
     saves: u64
     opens: u64
     seen: Option<ShtSeen>
@@ -293,6 +313,23 @@ fn sht_dialog(s: Shell) -> str {
     ""
 }
 
+/// True when the window would write a copy of the unsaved work after this action. A script has no folder for the copy,
+/// so `shell_journal_due` gets a name that nothing uses. The window has its own state again after the question.
+fn sht_copies(mut s: Shell) -> bool {
+    let dir = std.mem.replace(mut s.jdir, "copy")
+    let key = std.mem.replace(mut s.j_key, "")
+    let at = s.j_at
+    let was = s.j_due
+    // It sees the change, and later the hand rests.
+    let _ = shell_journal_due(mut s, 0)
+    let due = shell_journal_due(mut s, SHELL_JOURNAL_QUIET_NS)
+    s.jdir = move dir
+    s.j_key = move key
+    s.j_at = at
+    s.j_due = was
+    due
+}
+
 /// What shows now. It reads the session, not `Shell.view`: a script does not refresh that after each action.
 fn sht_line(s: Shell, r: ShtRun, act: str, files: Vec<ShtAsk>) -> ShtLine {
     let off: Vec<ShtOff> = []
@@ -304,9 +341,10 @@ fn sht_line(s: Shell, r: ShtRun, act: str, files: Vec<ShtAsk>) -> ShtLine {
             if groups[g].tools[t].active { lit.push(groups[g].tools[t].cmd) }
         }
     }
+    // The palette and the question about unsaved changes hide the bar (`shell_draw_quick`).
     let quick: Vec<ShtButton> = []
     let q = s.ses.quick()
-    if q.on { for i in 0..q.tools.len() { quick.push(ShtButton { cmd: q.tools[i].cmd, label: q.tools[i].label.clone(), primary: false, enabled: q.tools[i].enabled }) } }
+    if q.on && !s.palette && s.confirm == 0 { for i in 0..q.tools.len() { quick.push(ShtButton { cmd: q.tools[i].cmd, label: q.tools[i].label.clone(), primary: false, enabled: q.tools[i].enabled }) } }
     let check: Vec<str> = []
     if s.ses.check_on { for i in 0..s.ses.checks.len() { check.push("${s.ses.checks[i].level} ${s.ses.checks[i].text}") } }
     let sides = (SHELL_LEFT_W + SHELL_RIGHT_W).to_f64()
@@ -329,6 +367,7 @@ fn sht_line(s: Shell, r: ShtRun, act: str, files: Vec<ShtAsk>) -> ShtLine {
         lit
         doc: sht_doc(s.ses)
         dirty: s.ses.doc.dirty
+        copy: r.copy
         path: s.ses.path.clone()
         undo: s.ses.doc.undo_stack.len()
         redo: s.ses.doc.redo_stack.len()
@@ -361,6 +400,36 @@ fn sht_is_lit(s: Shell, w: ui.Scene<ShellMsg>, at: ui.Id) -> bool {
     w.slab.v.decl.styles[st].bg == .Some(shell_rgb(thm_lit(s.ses.theme)))
 }
 
+/// False when the list or panel around a text leaves nothing of it on the screen.
+fn sht_in_clip(sh: ui.Window, run: ui.engine.TextRun) -> bool {
+    let clip = std.simd.f32x4.to_array(run.clip)
+    if (run.align & ui.engine.RUN_CLIP_INDEX) != 0u8 {
+        let slot = clip[0].to_bits().to_u64()
+        if slot >= sh.core.fb.clips.len() { return true }
+        clip = std.simd.f32x4.to_array(sh.core.fb.clips[slot].rect)
+    } else if clip[2] <= 0.0 {
+        return true
+    }
+    let box = std.simd.f32x4.to_array(run.rect)
+    box[0] < clip[0] + clip[2] && box[0] + box[2] > clip[0] && box[1] < clip[1] + clip[3] && box[1] + box[3] > clip[1]
+}
+
+/// True when a list hides `text` (at height `y`), but a part of the row that holds the text is in sight.
+fn sht_row_shows(w: ui.Scene<ShellMsg>, text: str, y: f32) -> bool {
+    let all = sht_texts(w, text)
+    for i in 0..all.len() {
+        let .Some(b) = w.rect_of(all[i]) else { continue }
+        if y + 1.0 < b.y || y > b.y + b.h { continue }
+        let .Some(at) = w.slab.v.decl.find(all[i]) else { continue }
+        let up = w.slab.v.decl.parent[at.to_u64()].to_u64()
+        if up >= w.slab.v.decl.len() { continue }
+        let .Some(row) = w.rect_of(w.slab.v.decl.id[up]) else { continue }
+        let .Some(c) = sht_place(w, all[i]) else { continue }
+        if row.y + 1.0 < c.y + c.h && row.y + row.h > c.y + 1.0 { return true }
+    }
+    false
+}
+
 /// Everything the last frame of the window shows.
 fn sht_look(s: Shell, w: ui.Scene<ShellMsg>, sh: ui.Window) -> ShtSeen {
     let texts: Vec<ShtText> = []
@@ -381,9 +450,13 @@ fn sht_look(s: Shell, w: ui.Scene<ShellMsg>, sh: ui.Window) -> ShtSeen {
         let plain = text.replace("\u{200A}", "")
         if plain.trim().is_empty() { continue }
         let box = std.simd.f32x4.to_array(run.rect)
+        let hidden = !sht_in_clip(sh, run)
+        if hidden && !sht_row_shows(w, plain, box[1]) { continue }
         let size = run.size_milli.to_f64() / 16.0
         let cut = ""
-        if plain.ends_with("…") {
+        if hidden {
+            cut = "all"
+        } else if plain.ends_with("…") {
             cut = "end"
         } else if box[3].to_f64() > size * 1.9 {
             cut = "lines"
@@ -412,7 +485,9 @@ fn sht_look(s: Shell, w: ui.Scene<ShellMsg>, sh: ui.Window) -> ShtSeen {
         if f.rule is .PillPadAsymmetry { continue }
         layout.push("${f.rule.slug()}: ${f.detail} at ${ses_num(f.rect.x.to_f64())} ${ses_num(f.rect.y.to_f64())} size ${ses_num(f.rect.w.to_f64())} ${ses_num(f.rect.h.to_f64())}")
     }
-    ShtSeen { texts, buttons, layout, tip: s.tip.clone(), focus: !w.focused().is_none() && w.focused() != shell_vp_id() }
+    let view = ShtBox { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    if w.rect_of(shell_vp_id()) is .Some(b) { view = ShtBox { x: b.x.to_f64(), y: b.y.to_f64(), w: b.w.to_f64(), h: b.h.to_f64() } }
+    ShtSeen { view, texts, buttons, layout, tip: s.tip.clone(), focus: !w.focused().is_none() && w.focused() != shell_vp_id() }
 }
 
 /// The buttons of `Session.panel` in the place where they are drawn.
@@ -469,17 +544,27 @@ fn sht_present(s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window) needs { u
 
 /// The turns of the window's loop after an event. An action that waits for the next turn (New after its Save)
 /// gets it at once, as in `shell_live`.
-fn sht_turn(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, now: u64) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
-    sht_turn_one(mut s, mut w, mut sh, now)
-    for _ in 0..4u64 { if s.todo != 0 { sht_turn_one(mut s, mut w, mut sh, now) } }
+fn sht_turn(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
+    sht_turn_one(mut s, mut w, mut sh, mut r)
+    for _ in 0..4u64 { if s.todo != 0 { sht_turn_one(mut s, mut w, mut sh, mut r) } }
 }
 
-/// One turn: a frame, the file command that was asked for, the picture of the view, the message and the tip,
-/// then a second frame only when one of these changed. It is a copy of the order in `shell_live`, which needs a
-/// real window: a change there must come here too.
-fn sht_turn_one(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, now: u64) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
+/// Gives the window the theme of the session. `shell_live` also writes it to the settings: here they stay as
+/// they are.
+fn sht_theme(s: Shell, mut sh: ui.Window, mut r: ShtRun) -> bool needs { ui.WindowHost } {
+    if s.ses.theme.name == r.theme { return false }
+    r.theme = s.ses.theme.name.clone()
+    let _ = sh.set_theme(shell_token(s.ses.theme))
+    true
+}
+
+/// One turn: a frame, the file command that was asked for, the picture of the view, the message, the tip and the
+/// theme, then a second frame only when one of these changed. It is a copy of the order in `shell_live`, which
+/// needs a real window: a change there must come here too.
+fn sht_turn_one(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
     sht_present(s, mut w, mut sh)
     let changed = false
+    if r.asked == 0 { r.asked = if s.todo != 0 { s.todo } else { s.ses.request } }
     let action = shell_take_request(mut s)
     if action != 0 {
         shell_run_action(mut s, action, "")
@@ -498,8 +583,9 @@ fn sht_turn_one(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, now:
         shell_upload(mut s, mut sh)
         changed = true
     }
-    if shell_tick_toast(mut s, now) { changed = true }
+    if shell_tick_toast(mut s, r.now) { changed = true }
     if shell_hover_tip(mut s, w) { changed = true }
+    if sht_theme(s, mut sh, mut r) { changed = true }
     if changed {
         shell_sync(mut s)
         w.invalidate()
@@ -513,7 +599,7 @@ fn sht_send(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: S
     w.input_with(mut s, .Tick { now_ns: r.now }, shell_draw, shell_on)
     let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: r.now }
     let _ = sh.route_event_with(ev, mut w, mut s, shell_draw, shell_on)
-    sht_turn(mut s, mut w, mut sh, r.now)
+    sht_turn(mut s, mut w, mut sh, mut r)
 }
 
 fn sht_fx(x: f64) -> i32 { (clampf(x, 0.0 - 8000.0, 8000.0) * 16.0).to_i32() }
@@ -529,6 +615,7 @@ fn sht_press(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: 
 /// rest. A text that shows for the first time is measured in one frame and wrapped by that measure in the next.
 fn sht_fresh(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun) needs { ui.WindowHost } {
     shell_sync(mut s)
+    let _ = sht_theme(s, mut sh, mut r)
     for _ in 0..3u64 {
         w.invalidate()
         r.now += 400_000_000
@@ -537,25 +624,198 @@ fn sht_fresh(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: 
     }
 }
 
-/// Scrolls the panel that holds `id` until the middle of `id` is on the screen.
-fn sht_reveal(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun, id: ui.Id) -> Option<ui.Rect> needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
-    for k in 0..60u64 {
-        let .Some(b) = w.rect_of(id) else { return .None }
-        let mid = b.y + b.h / 2.0
-        let side = b.x < SHELL_LEFT_W || b.x > s.win_w - SHELL_RIGHT_W
-        let top = shell_top_h(s) + 4.0
-        let end = s.win_h - SHELL_STATUS_H - 4.0
-        // The lists of bodies and steps stand above the panel, and OK can stand below it.
-        if b.x > s.win_w - SHELL_RIGHT_W { if w.rect_of(shell_body_id()) is .Some(p) {
-            if b.y >= p.y - 400.0 && k == 0 && mid > p.y + p.h && mid < end { return .Some(b) }
-            if mid >= p.y { end = p.y + p.h }
-        } }
-        if !side || (mid >= top && mid <= end) || k == 59 { return .Some(b) }
-        sht_send(mut s, mut w, mut sh, mut r, 40, ui.engine.EV_MOVE, 0u32, sht_fx((b.x + b.w / 2.0).to_f64()), sht_fx(((top + end) / 2.0).to_f64()))
-        sht_send(mut s, mut w, mut sh, mut r, 40, ui.engine.EV_SCROLL, ui.engine.WHEEL_PRECISE, 0, sht_fx(if mid > end { 0.0 - 40.0 } else { 40.0 }))
+/// The nodes that hold `text`, in the order of the window: also those that are scrolled away or covered.
+fn sht_texts(w: ui.Scene<ShellMsg>, text: str) -> Vec<ui.Id> {
+    let out: Vec<ui.Id> = []
+    for i in 0..w.slab.v.decl.len() {
+        let lo = w.slab.v.decl.text_at[i].to_u64()
+        let hi = lo + w.slab.v.decl.text_len[i].to_u64()
+        if hi == lo || hi > w.slab.v.decl.bytes.len() { continue }
+        // Capitals of a heading stand apart with thin spaces.
+        if std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of()[lo..hi]).replace("\u{200A}", "") == text { out.push(w.slab.v.decl.id[i]) }
     }
-    w.rect_of(id)
+    out
 }
+
+/// True when a press on the middle of node `id` goes to the node or to a control that holds it: nothing covers
+/// it, and it is not scrolled away.
+fn sht_hits(w: ui.Scene<ShellMsg>, id: ui.Id) -> bool {
+    let .Some(b) = w.rect_of(id) else { return false }
+    let .Some(got) = w.pick(.Control, b.x + b.w / 2.0, b.y + b.h / 2.0) else { return false }
+    let .Some(at) = w.slab.v.decl.find(id) else { return false }
+    for _ in 0..w.slab.v.decl.len() {
+        if at.to_u64() >= w.slab.v.decl.len() { return false }
+        if w.slab.v.decl.id[at.to_u64()].bits == got.target.owner.key { return true }
+        at = w.slab.v.decl.parent[at.to_u64()]
+    }
+    false
+}
+
+/// The place on the screen where node `id` can show: what the lists and panels around it leave open. A list
+/// that is scrolled away itself leaves nothing, then the place of that list counts.
+fn sht_place(w: ui.Scene<ShellMsg>, id: ui.Id) -> Option<ui.Rect> {
+    let .Some(at) = w.slab.v.decl.find(id) else { return .None }
+    for _ in 0..w.slab.v.decl.len() {
+        if at.to_u64() >= w.slab.shown.clip.len() || at.to_u64() >= w.slab.v.decl.len() { return .None }
+        let c = w.slab.shown.clip[at.to_u64()]
+        if c.w >= 8.0 && c.h >= 8.0 { return .Some(c) }
+        at = w.slab.v.decl.parent[at.to_u64()]
+    }
+    .None
+}
+
+/// Turns the wheel over the list or panel that holds node `id`, as a hand does, until a press reaches the middle
+/// of the node. False when none can: something covers it, or it is no button.
+fn sht_reveal(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun, id: ui.Id) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
+    for _ in 0..80u64 {
+        if sht_hits(w, id) { return true }
+        let .Some(b) = w.rect_of(id) else { return false }
+        let .Some(c) = sht_place(w, id) else { return false }
+        let mid = b.y + b.h / 2.0
+        if mid >= c.y && mid <= c.y + c.h { return false }
+        sht_send(mut s, mut w, mut sh, mut r, 40, ui.engine.EV_MOVE, 0u32, sht_fx((c.x + c.w / 2.0).to_f64()), sht_fx((c.y + c.h / 2.0).to_f64()))
+        sht_send(mut s, mut w, mut sh, mut r, 40, ui.engine.EV_SCROLL, ui.engine.WHEEL_PRECISE, 0, sht_fx(if mid > c.y { 0.0 - 40.0 } else { 40.0 }))
+        let .Some(now) = w.rect_of(id) else { return false }
+        if (now.y - b.y).abs() < 0.5 { return false }
+    }
+    false
+}
+
+/// A press on the middle of node `id`. False when no press can reach it: then nothing is pressed.
+fn sht_press_on(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun, id: ui.Id, bits: u32) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
+    if !sht_reveal(mut s, mut w, mut sh, mut r, id) { return false }
+    let .Some(b) = w.rect_of(id) else { return false }
+    sht_press(mut s, mut w, mut sh, mut r, (b.x + b.w / 2.0).to_f64(), (b.y + b.h / 2.0).to_f64(), bits)
+    true
+}
+
+// ---- the files that a script may change --------------------------------------
+
+/// "" when a script may change the file at `path`, else why not. It may in the folder `root` of its trace, after
+/// the links and `..` of the path. The folders where the program keeps its own files hold the unsaved work of
+/// the owner, so they are never open. A run without a trace has no such folder (`root` is "").
+fn sht_why(root: str, path: str) -> str needs { std.sys.Fs } {
+    if root.is_empty() { return "$path is not touched: a script may change files only with --trace" }
+    let full = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return "$path is no place for a file" }
+    if full != root && !full.starts_with(if root.ends_with("/") { root.clone() } else { "$root/" }) { return "$path is not in the folder of the trace ($root)" }
+    for part in shell_lower(full).split("/") {
+        if part == ".bloodcad" || part == ".bendwright" { return "$path belongs to the program itself: a script may not touch it" }
+    }
+    ""
+}
+
+/// Keeps the first refusal of an action.
+shareable service ShtRefused { fn note(why: str); fn take() -> str }
+
+layer ShtRefused.Kept: ShtRefused {
+    let kept: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+    fn note(why: str) { std.sync.Shared.with_mutex<str, ()>(kept, |mut k: str| { if k.is_empty() { k = why.clone() } }) }
+    fn take() -> str { std.sync.Shared.with_mutex<str, str>(kept, |mut k: str| -> str { std.mem.take(mut k) }) }
+}
+
+/// Notes a path where a script may not change files, and says if it may.
+fn sht_may(root: str, path: str) -> bool needs { std.sys.Fs, ShtRefused } {
+    let why = sht_why(root, path)
+    if !why.is_empty() { ShtRefused.note(why) }
+    why.is_empty()
+}
+
+fn sht_pass(root: str, path: str) needs { std.sys.Fs, ShtRefused } fails { std.sys.IoError } {
+    if !sht_may(root, path) { fail std.sys.io_of(std.os.EACCES, path) }
+}
+
+fn sht_pass_os(root: str, path: std.path.OsPath) needs { std.sys.Fs, ShtRefused } fails { std.sys.IoError } {
+    // A name that is no text cannot be compared: "" is refused.
+    sht_pass(root, if path.is_valid_utf8() { path.to_str_lossy() } else { "" })?
+}
+
+/// The files of the computer while a script runs. The program reads all of them and changes only those that
+/// `sht_why` allows, whatever way it takes: a file panel, Save on a project from another folder, Save photo, the
+/// buttons of "Unsaved work found". Every operation of `std.sys.Fs` that takes a path and changes something
+/// stands here. The others go on as they are: they read, or they work on a file that `open` let through.
+layer ShtFiles(move root: str): std.sys.Fs needs { std.sys.Fs, ShtRefused } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        sht_pass(root, path)?
+        std.sys.Fs.write(path, bytes)?
+    }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } {
+        sht_pass_os(root, path)?
+        std.sys.Fs.write_os(path, bytes)?
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if !sht_reads(how) { sht_pass(root, path)? }
+        std.sys.Fs.open(path, how)?
+    }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        if !sht_reads(how) { sht_pass_os(root, path)? }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    fn remove(path: str) fails { std.sys.IoError } {
+        sht_pass(root, path)?
+        std.sys.Fs.remove(path)?
+    }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        sht_pass_os(root, path)?
+        std.sys.Fs.remove_os(path)?
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        sht_pass(root, path)?
+        std.sys.Fs.remove_tree(path)?
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        sht_pass(root, from)?
+        sht_pass(root, to)?
+        std.sys.Fs.rename(from, to)?
+    }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        sht_pass_os(root, from)?
+        sht_pass_os(root, to)?
+        std.sys.Fs.rename_os(from, to)?
+    }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } {
+        sht_pass(root, from)?
+        sht_pass(root, to)?
+        std.sys.Fs.exchange(from, to)?
+    }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        sht_pass(root, to)?
+        std.sys.Fs.copy_file_with(from, to, opts)?
+    }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        // A second name in the folder would open the file outside.
+        sht_pass_os(root, from)?
+        sht_pass_os(root, to)?
+        std.sys.Fs.link_os(from, to)?
+    }
+    fn symlink(target: str, link: str) fails { std.sys.IoError } {
+        sht_pass(root, link)?
+        std.sys.Fs.symlink(target, link)?
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        sht_pass(root, path)?
+        std.sys.Fs.make_dir_all(path)?
+    }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        sht_pass(root, path)?
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } {
+        sht_pass_os(root, path)?
+        std.sys.Fs.create_dir_mode_os(path, mode)?
+    }
+    fn set_times(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        sht_pass(root, path)?
+        std.sys.Fs.set_times(path, atime, mtime)?
+    }
+    fn set_times_nofollow(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        sht_pass(root, path)?
+        std.sys.Fs.set_times_nofollow(path, atime, mtime)?
+    }
+    ..
+}
+
+/// True when a file that is opened in this way stays as it is. `ReadCreate` makes a file.
+fn sht_reads(how: std.sys.OpenHow) -> bool { how == .Read || how == .ReadNonBlock || how == .ReadNonBlockNoFollow }
 
 // ---- the actions -------------------------------------------------------------
 
@@ -621,6 +881,52 @@ fn sht_rest(text: str, n: u64) -> str {
 }
 
 fn sht_num(a: Vec<str>, i: u64) -> f64 { if i < a.len() { std.num.parse_f64(a[i]) ?? 0.0 } else { 0.0 } }
+
+/// Actions (their names with spaces) with numbers in the parts `from` to `to`, after the name.
+struct ShtNumbers { ops: str, from: u64, to: u64, whole: bool }
+
+/// The part of an action that names the held keys, 0 = none.
+fn sht_mods_at(op: str) -> u64 {
+    for name in ["click", "drag", "wheel", "notch", "at", "pull", "tug", "vclick", "vdrag"] { if op == name { return 1 } }
+    if op == "key" { 2 } else if op == "tap" { 3 } else if op == "twice" { 4 } else { 0 }
+}
+
+/// Why the numbers and held keys of an action cannot be read, "" = they can. A part that is left out is another
+/// fault.
+fn sht_odd(op: str, a: Vec<str>) -> str {
+    let m = sht_mods_at(op)
+    if m > 0 && m < a.len() && a[m] != "-" {
+        let ok = !a[m].is_empty()
+        for c in a[m].chars() { if c != 's' && c != 'o' && c != 'c' && c != 't' && c != 'r' { ok = false } }
+        if !ok { return "'${a[m]}' is no held key: - or letters of soctr" }
+    }
+    let all: Vec<ShtNumbers> = [
+        ShtNumbers { ops: "c s 2 m vover", from: 1, to: 2, whole: false },
+        ShtNumbers { ops: "d vwheel", from: 1, to: 4, whole: false },
+        ShtNumbers { ops: "arrow wait", from: 1, to: 1, whole: false },
+        ShtNumbers { ops: "over twice", from: 1, to: 3, whole: false },
+        ShtNumbers { ops: "click vclick", from: 2, to: 3, whole: false },
+        ShtNumbers { ops: "at notch", from: 2, to: 4, whole: false },
+        ShtNumbers { ops: "drag vdrag wheel", from: 2, to: 5, whole: false },
+        ShtNumbers { ops: "tug", from: 2, to: 6, whole: false },
+        ShtNumbers { ops: "pull", from: 2, to: 7, whole: false },
+        ShtNumbers { ops: "f g b e do press voice hover", from: 1, to: 1, whole: true },
+        ShtNumbers { ops: "k o h", from: 1, to: 2, whole: true },
+        ShtNumbers { ops: "tap", from: 2, to: 2, whole: true },
+    ]
+    for i in 0..all.len() {
+        let mine = false
+        for name in all[i].ops.split(" ") { if name == op { mine = true } }
+        if !mine { continue }
+        for k in all[i].from..all[i].to + 1 {
+            if k >= a.len() { return "" }
+            let ok = if all[i].whole { (std.num.parse_u64(a[k]) ?? std.u64.MAX) != std.u64.MAX } else { (std.num.parse_f64(a[k]) ?? std.f64.INFINITY).is_finite() }
+            if !ok { return "'${a[k]}' is no number" }
+        }
+    }
+    ""
+}
+
 fn sht_point(a: Vec<str>, i: u64) -> V3 { V3 { x: sht_num(a, i), y: sht_num(a, i + 1), z: sht_num(a, i + 2) } }
 
 /// Where the view shows a point of the model, in points inside the view.
@@ -731,7 +1037,7 @@ fn sht_hand(mut s: Shell, mut r: ShtRun, op: str, a: Vec<str>, text: str) -> boo
 }
 
 /// The actions that go through the window. False = `text` is another action.
-fn sht_window(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun, op: str, a: Vec<str>, text: str) -> bool needs { ui.WindowHost, ui.desktop.Host, ui.desktop.MemoryDesktopCtrl, std.sys.Fs, std.tasks.Tasks } {
+fn sht_window(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun, op: str, a: Vec<str>, text: str) -> bool needs { ui.WindowHost, ui.desktop.Host, ui.desktop.MemoryDesktopCtrl, ShtRefused, std.sys.Fs, std.tasks.Tasks } {
     let none: i32 = 0
     if op == "seen" {
         r.seen = .Some(sht_look(s, w, sh))
@@ -739,12 +1045,20 @@ fn sht_window(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r:
     }
     if op == "reply" && a.len() >= 3 {
         let path = sht_rest(text, 2)
-        if a[1] == "save" { ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(path)) } else { ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([path])) }
+        if a[1] != "save" {
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([path]))
+            return true
+        }
+        if sht_may(r.root, path) { ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(path)) }
         return true
     }
     if op == "offered" && a.len() >= 2 {
-        s.offer = sht_rest(text, 1)
-        s.offer_path = shell_journal_path(s.offer)
+        // Discard and Recover delete the files of this folder.
+        let dir = sht_rest(text, 1)
+        if sht_may(r.root, dir) {
+            s.offer_path = shell_journal_path(dir)
+            s.offer = move dir
+        }
         return true
     }
     let known: Vec<str> = ["do", "press", "tap", "field", "key", "type", "vclick", "vdrag", "vover", "vwheel", "voice", "hover", "wait", "look"]
@@ -769,16 +1083,15 @@ fn sht_window(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r:
             left -= part
             r.now += part * 1_000_000
             w.input_with(mut s, .Tick { now_ns: r.now }, shell_draw, shell_on)
-            sht_turn(mut s, mut w, mut sh, r.now)
+            sht_turn(mut s, mut w, mut sh, mut r)
         }
         return true
     }
     if op == "do" {
         shell_command(mut s, sht_num(a, 1).to_u64())
-        r.asked = s.ses.request
         shell_sync(mut s)
         w.invalidate()
-        sht_turn(mut s, mut w, mut sh, r.now)
+        sht_turn(mut s, mut w, mut sh, mut r)
         return true
     }
     if op == "press" || op == "voice" || op == "hover" {
@@ -787,11 +1100,13 @@ fn sht_window(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r:
             r.miss = "no button on the screen runs command $cmd"
             return true
         }
-        let .Some(b) = sht_reveal(mut s, mut w, mut sh, mut r, id) else {
-            r.miss = "the button of command $cmd is gone"
+        let on = sht_reveal(mut s, mut w, mut sh, mut r, id)
+        if !on && op != "voice" {
+            r.miss = "no press reaches the button of command $cmd"
             return true
         }
         if op == "hover" {
+            let .Some(b) = w.rect_of(id) else { return true }
             sht_send(mut s, mut w, mut sh, mut r, 700, ui.engine.EV_MOVE, 0u32, sht_fx((b.x + b.w / 2.0).to_f64()), sht_fx((b.y + b.h / 2.0).to_f64()))
             return true
         }
@@ -802,7 +1117,7 @@ fn sht_window(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r:
             let high = (id.bits >> 32).to_u32().to_i32()
             sht_send(mut s, mut w, mut sh, mut r, 700, ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS, low, high)
         } else {
-            sht_press(mut s, mut w, mut sh, mut r, (b.x + b.w / 2.0).to_f64(), (b.y + b.h / 2.0).to_f64(), 0u32)
+            let _ = sht_press_on(mut s, mut w, mut sh, mut r, id, 0u32)
         }
         if s.last_cmd != cmd {
             r.miss = "the press did not run command $cmd"
@@ -811,28 +1126,22 @@ fn sht_window(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r:
         return true
     }
     if op == "tap" && a.len() >= 2 {
-        let now = sht_look(s, w, sh)
-        let skip = sht_num(a, 2).to_u64()
-        for i in 0..now.texts.len() {
-            if now.texts[i].text != a[1] { continue }
-            if skip > 0 {
-                skip -= 1
-                continue
-            }
-            let t = now.texts[i].clone()
-            sht_press(mut s, mut w, mut sh, mut r, t.x + t.w / 2.0, t.y + t.h / 2.0, if a.len() > 3 { sht_bits(a[3]) } else { 0u32 })
-            return true
+        let all = sht_texts(w, a[1])
+        let n = sht_num(a, 2).to_u64()
+        // Without a number: the first one that a press reaches now. A question covers the buttons behind it.
+        if a.len() < 3 { for i in 0..all.len() { if sht_hits(w, all[all.len() - 1 - i]) { n = all.len() - 1 - i } } }
+        if n >= all.len() {
+            r.miss = "the window does not show ${a[1]}"
+        } else if !sht_press_on(mut s, mut w, mut sh, mut r, all[n], if a.len() > 3 { sht_bits(a[3]) } else { 0u32 }) {
+            r.miss = "no press reaches ${a[1]}"
         }
-        r.miss = "the window does not show ${a[1]}"
         return true
     }
     if op == "field" && a.len() >= 2 {
         for i in 0..s.view.panel.fields.len() {
             if s.view.panel.fields[i].label != a[1] { continue }
-            if sht_reveal(mut s, mut w, mut sh, mut r, shell_field_id(i)) is .Some(b) {
-                sht_press(mut s, mut w, mut sh, mut r, (b.x + b.w / 2.0).to_f64(), (b.y + b.h / 2.0).to_f64(), 0u32)
-                return true
-            }
+            if !sht_press_on(mut s, mut w, mut sh, mut r, shell_field_id(i), 0u32) { r.miss = "no press reaches the field ${a[1]}" }
+            return true
         }
         r.miss = "the panel has no field ${a[1]}"
         return true
@@ -863,7 +1172,7 @@ fn sht_window(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r:
         r.now += 200_000_000
         w.input_with(mut s, .Tick { now_ns: r.now }, shell_draw, shell_on)
         w.input_with(mut s, .Commit { text: sht_rest(text, 1) }, shell_draw, shell_on)
-        sht_turn(mut s, mut w, mut sh, r.now)
+        sht_turn(mut s, mut w, mut sh, mut r)
         return true
     }
     let .Some(v) = w.rect_of(shell_vp_id()) else {
@@ -911,8 +1220,13 @@ fn sht_known(op: str, n: u64) -> bool {
     false
 }
 
+/// The commands that are not in the table: only a panel, a menu or a question has a button for them.
+fn sht_panel_commands() -> Vec<u64> {
+    [CMD_KEEP_WAITING, CMD_LOFT_ADD, CMD_GF_POCKETS, CMD_RECENT, CMD_RECOVER, CMD_RECOVER_DROP, CMD_SK_CON_DELETE, CMD_SK_CON_DROP, CMD_CURVE_RAISE, CMD_CURVE_REBUILD]
+}
+
 /// One action of a script.
-fn sht_act(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun, text: str) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.MemoryDesktopCtrl, std.sys.Fs, std.tasks.Tasks } {
+fn sht_act(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun, text: str) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.MemoryDesktopCtrl, ShtRefused, std.sys.Fs, std.tasks.Tasks } {
     if text.starts_with("r:") {
         // The recent projects listed in a folder, only to show them: nothing is written.
         shell_recent_load(mut s, text.replace("r:", ""))
@@ -929,6 +1243,16 @@ fn sht_act(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: Sh
     }
     let a = text.split(":")
     let op = a[0].clone()
+    r.miss = sht_odd(op, a)
+    if r.miss.is_empty() && (a.len() == 1 || op == "do") {
+        let id = sht_num(a, a.len() - 1).to_u64()
+        // A word alone is no command: `sht_window` or `sht_hand` knows it.
+        let there = id == 0 && op != "0" && op != "do"
+        for i in 0..s.commands.len() { if s.commands[i].id == id { there = true } }
+        for c in sht_panel_commands() { if c == id { there = true } }
+        if !there { r.miss = "there is no command $id" }
+    }
+    if !r.miss.is_empty() { return }
     if sht_window(mut s, mut w, mut sh, mut r, op, a, text) { return }
     if !sht_hand(mut s, mut r, op, a, text) {
         if !sht_known(op, a.len()) { r.miss = "no such action" }
@@ -965,15 +1289,34 @@ fn sht_files(mut r: ShtRun) -> Vec<ShtAsk> needs { ui.desktop.MemoryDesktopCtrl 
     out
 }
 
-/// Runs a script. With a `file`, line 0 is the state before it and each action adds one line. File panels do
-/// not open: they get the answers of `reply:`. False = the trace cannot be written.
-fn sht_run(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, script: str, file: str) -> bool needs { ui.WindowHost, std.sys.Fs, std.tasks.Tasks } {
-    provide { ui.desktop.Host.Memory } {
-        let r = ShtRun { file: file.clone(), n: 0, toast: s.ses.toast_seq, now: 1_000_000_000, miss: "", asked: 0, saves: 0, opens: 0, seen: .None }
+/// Runs a script. With a `file`, line 0 is the state before it and each action adds one line. The program may
+/// change files only in the folder of this file, and none without it. False = the trace cannot be written.
+fn sht_run(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, script: str, file: str) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if file.is_empty() { return sht_script(mut s, mut w, mut sh, script, "", "") }
+    let full = std.sys.Fs.resolve(file) catch { std.sys.IoError { .. } => return false }
+    // The run empties the file first: only an old trace may be there.
+    if (std.sys.Fs.exists(full) ?? true) && !shell_lower(full).ends_with(".jsonl") {
+        std.sys.Stdio.eprintln("$full is there already and is no trace: a trace ends in .jsonl")
+        return false
+    }
+    let root = std.path.parent(full) catch { std.NotFound { .. } => return false }
+    sht_script(mut s, mut w, mut sh, script, full, root)
+}
+
+/// The same with the folder `root` where files may change. File panels do not open: they get the answers of
+/// `reply:`.
+fn sht_script(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, script: str, file: str, root: str) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    provide { ui.desktop.Host.Memory, ShtRefused.Kept, ShtFiles(root.clone()) } {
+        let r = ShtRun { file: file.clone(), root: root.clone(), n: 0, toast: s.ses.toast_seq, now: 1_000_000_000, miss: "", asked: 0, copy: false, theme: "", saves: 0, opens: 0, seen: .None }
         let ok = true
         if !file.is_empty() {
             std.sys.Fs.write(file, std.bytes.of_str("")) catch { std.sys.IoError { .. } => { ok = false } }
+            r.copy = sht_copies(mut s)
             if ok { ok = sht_add(file, std.json.encode(sht_line(s, r, "", []))) }
+            if !ok {
+                std.sys.Stdio.eprintln(ShtRefused.take())
+                return false
+            }
         }
         let acts = sht_actions(script)
         for i in 0..acts.len() {
@@ -983,8 +1326,14 @@ fn sht_run(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, script: s
             r.seen = .None
             r.toast = s.ses.toast_seq
             sht_act(mut s, mut w, mut sh, mut r, acts[i])
+            let no = ShtRefused.take()
+            if !no.is_empty() {
+                if r.miss.is_empty() { r.miss = no.clone() }
+                std.sys.Stdio.eprintln("${acts[i]}: $no")
+            }
             if !file.is_empty() && ok {
                 let files = sht_files(mut r)
+                r.copy = sht_copies(mut s)
                 ok = sht_add(file, std.json.encode(sht_line(s, r, acts[i], files)))
             }
         }
@@ -1012,27 +1361,49 @@ priv fn sht_t_end(s: Shell) -> ShtEnd {
 /// The end of a script in a window without a screen, and the lines of its trace.
 priv struct ShtT { end: ShtEnd, lines: Vec<ShtLine> }
 
-priv fn sht_t_run(script: str, file: str) -> ShtT needs { ui.WindowHost, std.sys.Fs, std.tasks.Tasks } {
+priv fn sht_t_run(script: str, file: str) -> ShtT needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let sh = ui.Window.headless(.Dark)
     let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
     let s = shell_new(Session.new())
     s.ses.set_viewport(700.0, 730.0, 1.0)
     assert sht_run(mut s, mut w, mut sh, script, file)
+    ShtT { end: sht_t_end(s), lines: if file.is_empty() { [] } else { sht_t_lines(file) } }
+}
+
+/// The same with the folder where files may change, also for a run without a trace.
+priv fn sht_t_in(script: str, file: str, root: str) -> ShtT needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+    let s = shell_new(Session.new())
+    s.ses.set_viewport(700.0, 730.0, 1.0)
+    assert sht_script(mut s, mut w, mut sh, script, file, root)
+    ShtT { end: sht_t_end(s), lines: if file.is_empty() { [] } else { sht_t_lines(file) } }
+}
+
+/// False when the program refuses to write the trace.
+priv fn sht_t_try(script: str, file: str) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+    let s = shell_new(Session.new())
+    s.ses.set_viewport(700.0, 730.0, 1.0)
+    sht_run(mut s, mut w, mut sh, script, file)
+}
+
+/// The lines of a trace.
+priv fn sht_t_lines(file: str) -> Vec<ShtLine> needs { std.sys.Fs } {
     let lines: Vec<ShtLine> = []
-    if !file.is_empty() {
-        let text = std.sys.Fs.read_text(file) catch { std.sys.IoError { .. } => { assert false; "" }, std.Malformed { .. } => { assert false; "" } }
-        for part in text.split("\n") {
-            if part.is_empty() { continue }
-            let one: ShtLine = std.json.decode(part) catch { std.json.Bad { .. } => { assert false; return ShtT { end: sht_t_end(s), lines: [] } } }
-            lines.push(move one)
-        }
+    let text = std.sys.Fs.read_text(file) catch { std.sys.IoError { .. } => { assert false; "" }, std.Malformed { .. } => { assert false; "" } }
+    for part in text.split("\n") {
+        if part.is_empty() { continue }
+        let one: ShtLine = std.json.decode(part) catch { std.json.Bad { .. } => { assert false; return lines } }
+        lines.push(move one)
     }
-    ShtT { end: sht_t_end(s), lines }
+    lines
 }
 
 test "trace: a script with and without a trace makes the same document" {
-    let plain = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks } { sht_t_run(SHT_T_SCRIPT, "").end }
-    let traced = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks } { sht_t_run(SHT_T_SCRIPT, "/t.jsonl") }
+    let plain = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } { sht_t_in(SHT_T_SCRIPT, "", "/").end }
+    let traced = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } { sht_t_in(SHT_T_SCRIPT, "/t.jsonl", "/") }
     assert plain.data == traced.end.data
     assert plain.shapes == traced.end.shapes && plain.shapes.len() == 2
     assert plain.cam == traced.end.cam && plain.sel == traced.end.sel
@@ -1049,7 +1420,7 @@ test "trace: a script with and without a trace makes the same document" {
 }
 
 test "trace: an undo brings back the document of the line before, and a redo the one after" {
-    let lines = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks } { sht_t_run("10,113,at:-:0:0:20,22,set:Distance:7,113,110,111", "/t.jsonl").lines }
+    let lines = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } { sht_t_run("10,113,at:-:0:0:20,22,set:Distance:7,113,110,111", "/t.jsonl").lines }
     let docs: Vec<str> = []
     for i in 0..lines.len() { docs.push(std.json.encode(lines[i].doc)) }
     assert lines[3].undo == 1 && lines[6].undo == 2 && lines[6].doc.steps.len() == 2
@@ -1057,12 +1428,12 @@ test "trace: an undo brings back the document of the line before, and a redo the
     assert docs[8] == docs[6] && docs[8] != docs[7]
     assert lines[6].doc.bodies[0].hi.z == 27.0 && lines[6].doc.bodies[0].problem == "" && lines[6].doc.steps[1].state == "ok"
     // The message of an action stands only on its line.
-    let quiet = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks } { sht_t_run("110,121", "/t.jsonl").lines }
+    let quiet = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } { sht_t_run("110,121", "/t.jsonl").lines }
     assert quiet[1].toast == "Nothing to undo" && quiet[2].toast == "" && quiet[2].view.name == "Front"
 }
 
 test "trace: the keys - and =, Option with a drag, the right button and a disabled tool" {
-    let lines = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks } { sht_t_run("key:-,key:=,key:5,key:c,key:esc,10,113,do:30,voice:127,key:s:c", "/t.jsonl").lines }
+    let lines = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } { sht_t_run("key:-,key:=,key:5,key:c,key:esc,10,113,do:30,voice:127,key:s:c", "/t.jsonl").lines }
     let far = lines[0].view.dist
     assert lines[1].view.dist > far * 1.1 && (lines[2].view.dist - far).abs() < 0.001
     assert lines[3].view.flat && lines[4].tool == CMD_CYLINDER && lines[5].doc.steps.len() == 0
@@ -1073,8 +1444,8 @@ test "trace: the keys - and =, Option with a drag, the right button and a disabl
     // Without an answer the file panel is cancelled. The line says what it offered.
     assert lines[10].files.len() == 1 && lines[10].files[0].kind == "save" && lines[10].path == "" && lines[10].dirty
     // Option holds a point of a 3D curve on its normal.
-    let curve = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks } { sht_t_run("47,at:-:0:0:0,at:-:30:0:0,at:-:30:30:0,tug:o:30:0:0:0:-60", "/t.jsonl").lines }
-    let flat = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks } { sht_t_run("47,at:-:0:0:0,at:-:30:0:0,at:-:30:30:0,tug:-:30:0:0:0:-60", "/t.jsonl").lines }
+    let curve = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } { sht_t_run("47,at:-:0:0:0,at:-:30:0:0,at:-:30:30:0,tug:o:30:0:0:0:-60", "/t.jsonl").lines }
+    let flat = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } { sht_t_run("47,at:-:0:0:0,at:-:30:0:0,at:-:30:30:0,tug:-:30:0:0:0:-60", "/t.jsonl").lines }
     assert curve[5].doc.data != curve[4].doc.data && flat[5].doc.data != flat[4].doc.data
     assert curve[5].doc.data != flat[5].doc.data
 }
@@ -1103,7 +1474,7 @@ test "trace: the room for a hint is what the view draws" {
 
 test "trace: Shift takes a second body, by a double click in the view and by its name in the list" {
     let two = "10,113,10,at:-:60:0:0,113,114"
-    let lines = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks } { sht_t_run("$two,twice:0:0:20,twice:60:0:20:s,114,tap:Box 1,tap:Box 2:0:s,tap:Box 2", "/t.jsonl").lines }
+    let lines = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } { sht_t_run("$two,twice:0:0:20,twice:60:0:20:s,114,tap:Box 1,tap:Box 2:0:s,tap:Box 2", "/t.jsonl").lines }
     let count: Vec<u64> = []
     for i in 0..lines.len() {
         assert lines[i].miss == ""
@@ -1111,6 +1482,22 @@ test "trace: Shift takes a second body, by a double click in the view and by its
         count.push(lines[i].sel.len())
     }
     assert count[7..13].to_vec() == [1u64, 2u64, 0u64, 1u64, 2u64, 1u64]
+}
+
+test "trace: a line says that the window would write a copy of the unsaved work" {
+    let lines = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } { sht_t_run("look,10,113,reply:save:/a.bloodcad,do:102,121,11", "/t.jsonl").lines }
+    let copies = ""
+    for i in 0..lines.len() { copies.push(if lines[i].copy { "1" } else { "0" }) }
+    // The start, a step, OK, its file is written, a turn of the view is no change, a second step.
+    assert lines[5].miss == "" && !lines[5].dirty
+    assert copies == "00111001"
+}
+
+test "trace: the place of the view in the window" {
+    let lines = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } { sht_t_run("look", "/t.jsonl").lines }
+    let .Some(f) = lines[1].seen else { fail std.NotFound {} }
+    assert f.view.x == SHELL_LEFT_W.to_f64() && f.view.y > 0.0
+    assert f.view.w == lines[1].view.w && f.view.h == lines[1].view.h
 }
 
 /// The top of a text in the frame of a line, or -1.
@@ -1122,7 +1509,7 @@ priv fn sht_t_top(line: ShtLine, text: str) -> f64 {
 }
 
 test "trace: two fingers scroll the panel under the pointer, and move the view when it is there" {
-    let lines = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks } { sht_t_run("40,look,vwheel:800:400:0:-60,look,vwheel:350:300:30:0", "/t.jsonl").lines }
+    let lines = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } { sht_t_run("40,look,vwheel:800:400:0:-60,look,vwheel:350:300:30:0", "/t.jsonl").lines }
     for i in 0..lines.len() { assert lines[i].miss == "" }
     let before = sht_t_top(lines[2], "Floor")
     let after = sht_t_top(lines[4], "Floor")
@@ -1132,7 +1519,7 @@ test "trace: two fingers scroll the panel under the pointer, and move the view w
 }
 
 test "trace: the pointer on a button shows its tip and does not press it" {
-    let lines = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks } { sht_t_run("hover:$CMD_NEW,look,hover:$CMD_COMBINE,look,hover:9999", "/t.jsonl").lines }
+    let lines = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } { sht_t_run("hover:$CMD_NEW,look,hover:$CMD_COMBINE,look,hover:9999", "/t.jsonl").lines }
     for i in 0..lines.len() { assert lines[i].dialog == "" && lines[i].toast == "" && lines[i].asked == 0 }
     assert lines[2].miss == "" && (lines[2].seen is .Some(f) && f.tip == "New (Cmd+N)")
     assert lines[4].miss == "" && (lines[4].seen is .Some(g) && !g.tip.is_empty() && g.tip != "New (Cmd+N)")
@@ -1169,4 +1556,364 @@ test "trace: the actions of a script" {
     }
     assert !sht_known("d", 3) && !sht_known("q", 2) && !sht_known("zz", 1)
     assert shell_shot_args(["--trace", "t.jsonl", "--run", "10"]).trace == "t.jsonl"
+}
+
+/// Unsaved work with one mesh file in `dir`, as a stopped window leaves it.
+priv fn sht_t_left(dir: str) needs { std.sys.Fs } {
+    let s = shell_new(Session.new())
+    s.ses.set_viewport(900.0, 600.0, 1.0)
+    s.jdir = dir.clone()
+    s.ses.import_mesh("part", prim_box(v3(0.0, 0.0, 0.0), v3(2.0, 3.0, 4.0)))
+    shell_journal_write(mut s)
+}
+
+/// Every file under `dir` with a mark of its bytes.
+priv fn sht_t_files(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = std.fs_ops.walk_dir(dir)?
+    let out: Vec<str> = []
+    for i in 0..all.len() {
+        let at = all[i].path.clone()
+        if shell_plain_file(at) { out.push("$at ${std.hash.fnv1a(std.sys.Fs.read(at)?)}") }
+    }
+    out.sort()
+    std.text.join(out, "\n")
+}
+
+/// A window that has the offer already, and a folder for its own unsaved work: what no action of a script can do.
+/// With such a folder Recover deletes the files that it brought back.
+priv fn sht_t_offer(dir: str, script: str, file: str) needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+    let s = shell_new(Session.new())
+    s.ses.set_viewport(700.0, 730.0, 1.0)
+    s.offer = dir.clone()
+    s.jdir = "/run/mine"
+    assert sht_run(mut s, mut w, mut sh, script, file)
+}
+
+test "trace: a script cannot throw away unsaved work outside of the folder of its trace" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        sht_t_left("/home/.bloodcad/journal-1")
+        sht_t_left("/run/left")
+        std.sys.Fs.symlink("/home/.bloodcad/journal-1", "/run/link")?
+        let before = sht_t_files("/home")?
+        assert before.contains("doc.json") && before.contains(".bwm") && before.contains("path.txt")
+        for dir in ["/home/.bloodcad/journal-1", "/run/../home/.bloodcad/journal-1", "/run/link", "/runaway", "/run/none/../../home/.bloodcad/journal-1"] {
+            for answer in ["Discard", "Recover"] {
+                let lines = sht_t_run("offered:$dir,look,tap:$answer,look", "/run/t.jsonl").lines
+                // A missing folder before `..` leaves the place unknown.
+                let why = if dir.contains("none") { "is no place for a file" } else { "is not in the folder of the trace (/run)" }
+                assert lines[1].miss == "$dir $why" && lines[1].dialog == ""
+                assert lines[3].miss == "the window does not show $answer"
+                assert sht_t_files("/home")? == before
+            }
+        }
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("/home/.bloodcad/journal-1 is not in the folder of the trace (/run)")
+        // The guard of the files alone: the window has the offer already.
+        for answer in ["Discard", "Recover"] {
+            sht_t_offer("/home/.bloodcad/journal-1", "look,tap:$answer", "/run/t.jsonl")
+            assert sht_t_files("/home")? == before
+            let lines = sht_t_lines("/run/t.jsonl")
+            assert lines[2].miss.starts_with("/home/.bloodcad/journal-1/") && lines[2].miss.ends_with(" is not in the folder of the trace (/run)")
+            // The same offer in the folder of the trace is deleted: the test can fail.
+            sht_t_offer("/run/left", "look,tap:$answer", "/run/t.jsonl")
+            assert !doc_journal_exists("/run/left")
+            sht_t_left("/run/left")
+        }
+        // A trace in the home folder does not open the folder of the program.
+        let lines = sht_t_run("offered:/home/.bloodcad/journal-1,look,tap:Discard", "/home/t.jsonl").lines
+        assert lines[1].miss != "" && doc_journal_exists("/home/.bloodcad/journal-1")
+        // Beside the trace both answers work.
+        let kept = sht_t_run("offered:/run/left,look,tap:Recover", "/run/t.jsonl").lines
+        assert kept[1].miss == "" && kept[2].dialog == "Unsaved work found" && kept[3].miss == "" && kept[3].toast == "Recovered unsaved work"
+        assert doc_journal_exists("/run/left")
+        let gone = sht_t_run("offered:/run/../run/left,look,tap:Discard", "/run/t.jsonl").lines
+        assert gone[1].miss == "" && gone[3].miss == "" && !doc_journal_exists("/run/left")
+    }
+}
+
+test "trace: the program writes only in the folder of the trace" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.Fs.make_dir_all("/run")?
+        let old = Session.new()
+        old.command(CMD_BOX)
+        old.command(CMD_ACCEPT)
+        shell_write_project(mut old, "/work/lid.bloodcad")?
+        let before = sht_t_files("/work")?
+        // A project, a picture and an export with a name outside.
+        for cmd in [CMD_SAVE, CMD_SAVE_AS, CMD_SCREENSHOT, CMD_EXPORT_STL] {
+            for path in ["/work/lid.bloodcad", "/work/new.bloodcad", "/run/../work/new.bloodcad"] {
+                let lines = sht_t_run("11,113,reply:save:$path,do:$cmd", "/run/t.jsonl").lines
+                assert lines[3].miss == "$path is not in the folder of the trace (/run)"
+                assert lines[4].files.len() == 1 && lines[4].path == "" && lines[4].toast == ""
+                assert sht_t_files("/work")? == before
+            }
+        }
+        // The guard alone: a project from outside may be read, and Save has its name already.
+        let lines = sht_t_run("reply:open:/work/lid.bloodcad,do:$CMD_OPEN,11,113,do:$CMD_SAVE", "/run/t.jsonl").lines
+        assert lines[2].miss == "" && lines[2].path == "/work/lid.bloodcad" && lines[2].doc.bodies.len() == 1
+        assert lines[5].miss == "/work/lid.bloodcad is not in the folder of the trace (/run)"
+        assert lines[5].toast.starts_with("Could not save") && lines[5].dirty && lines[5].files.len() == 0
+        assert sht_t_files("/work")? == before
+        // A photo without a project goes to the working folder, which is not the one of the trace here.
+        let photo = sht_t_run("10,113,141,wait:3000,do:$CMD_PHOTO_SAVE", "/run/t.jsonl").lines
+        assert photo[5].miss == "bloodcad-photo-1.png is not in the folder of the trace (/run)"
+        assert photo[5].toast.starts_with("Could not save the photo") && !std.sys.Fs.exists("bloodcad-photo-1.png")?
+        // In the folder all of it works.
+        let good = sht_t_run("10,113,reply:save:/run/lid.bloodcad,do:$CMD_SAVE,141,wait:3000,do:$CMD_PHOTO_SAVE", "/run/t.jsonl").lines
+        for i in 0..good.len() { assert good[i].miss == "" }
+        assert std.sys.Fs.exists("/run/lid.bloodcad")? && std.sys.Fs.exists("/run/lid-photo-1.png")?
+    }
+}
+
+test "trace: a script without a trace writes no file, and makes the same document" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        sht_t_left("/run/left")
+        let before = sht_t_files("/run")?
+        let script = "offered:/run/left,look,tap:Discard,10,113,reply:save:/run/lid.bloodcad,do:102,11,113"
+        let plain = sht_t_run(script, "").end
+        assert sht_t_files("/run")? == before && plain.path == ""
+        let traced = sht_t_run(script, "/run/t.jsonl").end
+        assert traced.path == "/run/lid.bloodcad" && !doc_journal_exists("/run/left")
+        assert plain.data == traced.data && plain.shapes == traced.shapes && plain.shapes.len() == 2
+    }
+}
+
+test "trace: a file that is no trace is not overwritten" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/run")?
+        std.sys.Fs.make_dir_all("/home/.bloodcad")?
+        std.sys.Fs.write("/run/notes.txt", std.bytes.of_str("keep"))?
+        std.sys.Fs.symlink("/run/notes.txt", "/run/link.jsonl")?
+        for file in ["/run/notes.txt", "/run/link.jsonl", "/run/../run/notes.txt"] {
+            assert !sht_t_try("10", file)
+            assert std.sys.Fs.read_text("/run/notes.txt")? == "keep"
+        }
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("/run/notes.txt is there already and is no trace: a trace ends in .jsonl")
+        // Nor does the folder of the program take one.
+        assert !sht_t_try("10", "/home/.bloodcad/t.jsonl") && !std.sys.Fs.exists("/home/.bloodcad/t.jsonl")?
+        assert !sht_t_try("10", "/none/t.jsonl")
+        // An old trace is replaced, and a new file may have any name.
+        std.sys.Fs.write("/run/old.jsonl", std.bytes.of_str("old"))?
+        assert sht_t_run("10", "/run/old.jsonl").lines.len() == 2
+        assert sht_t_run("10", "/run/new.txt").lines.len() == 2
+    }
+}
+
+const SHT_T_CHANGES: u64 = 20
+
+/// One of the ways to change a file of `/out`, also with the help of one in `/run`.
+priv fn sht_t_change(way: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let a = "/out/a.txt"
+    let b = "/run/b.txt"
+    let n = "/out/new"
+    let a_os = std.path.OsPath.from_str(a)
+    let b_os = std.path.OsPath.from_str(b)
+    let n_os = std.path.OsPath.from_str(n)
+    let text = std.bytes.of_str("changed")
+    if way == 0 { std.sys.Fs.write(a, text)? }
+    if way == 1 { std.sys.Fs.write_os(a_os, text)? }
+    if way == 2 { std.sys.Fs.remove(a)? }
+    if way == 3 { std.sys.Fs.remove_os(a_os)? }
+    if way == 4 { std.sys.Fs.remove_tree("/out")? }
+    if way == 5 { std.sys.Fs.rename(a, "/run/c.txt")? }
+    if way == 6 { std.sys.Fs.rename(b, a)? }
+    if way == 7 { std.sys.Fs.rename_os(a_os, b_os)? }
+    if way == 8 { std.sys.Fs.rename_os(b_os, a_os)? }
+    if way == 9 { std.sys.Fs.exchange(a, b)? }
+    if way == 10 { std.sys.Fs.exchange(b, a)? }
+    if way == 11 { let _ = std.sys.Fs.copy_file_with(b, a, std.sys.CopyOptions {})? }
+    if way == 12 { std.sys.Fs.link_os(a_os, std.path.OsPath.from_str("/run/new"))? }
+    if way == 13 { std.sys.Fs.link_os(b_os, n_os)? }
+    if way == 14 { std.sys.Fs.symlink(b, n)? }
+    if way == 15 { std.sys.Fs.make_dir_all("/out/new/deep")? }
+    if way == 16 { std.sys.Fs.create_dir_mode(n, 448u32)? }
+    if way == 17 { std.sys.Fs.create_dir_mode_os(n_os, 448u32)? }
+    if way == 18 { std.sys.Fs.set_times(a, .Now, .Now)? }
+    if way == 19 { std.sys.Fs.set_times_nofollow(a, .Now, .Now)? }
+}
+
+test "trace: every operation that changes a file is refused outside of the folder" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/out/sub")?
+        std.sys.Fs.make_dir_all("/run")?
+        std.sys.Fs.write("/out/a.txt", std.bytes.of_str("keep"))?
+        std.sys.Fs.write("/run/b.txt", std.bytes.of_str("mine"))?
+        let before = sht_t_files("/out")?
+        provide { ShtRefused.Kept, ShtFiles("/run") } {
+            for way in 0..SHT_T_CHANGES {
+                let done = true
+                sht_t_change(way) catch { std.sys.IoError { .. } => { done = false } }
+                assert !done && ShtRefused.take().ends_with(" is not in the folder of the trace (/run)")
+            }
+            let hows: Vec<std.sys.OpenHow> = [.WriteOnly, .WriteOnlyNoFollow, .ReadWrite, .ReadWriteCreate, .ReadWriteCreateNoFollow, .ReadCreate, .Truncate, .Append, .CreateNew, .ReadWriteNoFollow, .ReadWriteCreateNew, .ReadWriteCreateTrunc]
+            for i in 0..hows.len() {
+                for path in ["/out/a.txt", "/out/new"] {
+                    let done: u64 = 0
+                    try {
+                        std.sys.Fs.close(std.sys.Fs.open(path, hows[i])?)?
+                        done += 1
+                    } catch { std.sys.IoError { .. } => { assert ShtRefused.take() != "" } }
+                    try {
+                        std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), hows[i], 384u32)?)?
+                        done += 1
+                    } catch { std.sys.IoError { .. } => { assert ShtRefused.take() != "" } }
+                    assert done == 0
+                }
+            }
+            // Reading goes on.
+            assert std.sys.Fs.read_text("/out/a.txt")? == "keep" && std.sys.Fs.list("/out")?.len() == 2
+            std.sys.Fs.close(std.sys.Fs.open("/out/a.txt", .Read)?)?
+            assert ShtRefused.take() == ""
+        }
+        assert sht_t_files("/out")? == before && std.sys.Fs.list("/out")?.len() == 2 && std.sys.Fs.read_text("/run/b.txt")? == "mine"
+        assert std.sys.Fs.list("/run")?.len() == 1
+    }
+}
+
+test "trace: the request of a key and of a button is in the line" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/run")?
+        let l = sht_t_run("10,113,reply:save:/run/a.bloodcad,key:s:c,10,113,key:s:c,10,113,do:$CMD_NEW,tap:Cancel,do:$CMD_FIT", "/run/t.jsonl").lines
+        // The first Save asks where to save.
+        assert l[4].asked == CMD_SAVE_AS && l[4].files.len() == 1 && l[4].path == "/run/a.bloodcad"
+        assert l[7].asked == CMD_SAVE && l[7].files.len() == 0 && !l[7].dirty
+        // New asks first: the line names it although nothing ran.
+        assert l[10].asked == CMD_NEW && l[10].dialog != "" && l[10].doc.steps.len() == 3
+        assert l[11].asked == 0 && l[11].dialog == "" && l[12].asked == 0
+    }
+}
+
+test "trace: the quick bar is empty while the palette or a question hides it" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/run")?
+        let l = sht_t_run("10,113,at:-:0:0:20,look,key:k:c,look,key:esc,look,do:$CMD_NEW,look,tap:Cancel,look", "/run/t.jsonl").lines
+        for i in [3u64, 4u64, 7u64, 8u64, 11u64, 12u64] { assert l[i].quick.len() > 3 }
+        assert l[5].quick.len() == 0 && l[6].quick.len() == 0 && l[9].quick.len() == 0 && l[10].quick.len() == 0
+    }
+}
+
+test "trace: a word where a number belongs is a miss, and the action does nothing" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/run")?
+        let bad: Vec<str> = [
+            "click:-:3O0:300", "drag:-:1:2:3:x", "wheel:-:1:2:3:up", "notch:-:1:2:nan", "at:-:0:0:2O", "twice:0:y:0", "over:0:0:inf",
+            "pull:-:0:0:0:1:1:1z", "tug:-:0:0:0:1:", "arrow:five", "vclick:-:x:1", "vdrag:-:1:1:1:x", "vover:1:x", "vwheel:1:1:0:x",
+            "wait:soon", "do:save", "do:1.5", "press:OK", "voice:-3", "hover:x", "tap:OK:first", "c:5:x", "s:x:5", "2:x:x", "m:1:x", "d:1:2:3:x",
+            "f:x:5", "g:x", "k:0:x", "o:x:0", "h:0:x", "b:x", "e:x",
+        ]
+        let script = "10,113"
+        for i in 0..bad.len() { script.push(",${bad[i]}") }
+        let l = sht_t_run(script, "/run/t.jsonl").lines
+        for i in 0..bad.len() {
+            assert l[i + 3].miss.ends_with(" is no number")
+            assert l[i + 3].doc.data == l[2].doc.data && l[i + 3].view.dist == l[2].view.dist && l[i + 3].sel.len() == l[2].sel.len()
+        }
+        // Correct numbers of every form, and a part that may be left out.
+        let good = sht_t_run("10,113,click:-:300.5:300,notch:-:300:300:-1,arrow:+5,wait:1e2,tap:Box 1,tap:Box 1:0,c:0:0,k:0:0,b:0,e:0", "/run/t.jsonl").lines
+        for i in 0..good.len() { assert !good[i].miss.contains("number") }
+    }
+}
+
+/// The trace of a script in a small window: the side panel is taller than its place.
+priv fn sht_t_small(script: str) -> Vec<ShtLine> needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+    let s = shell_new(Session.new())
+    s.ses.set_viewport(500.0, 560.0, 1.0)
+    assert sht_run(mut s, mut w, mut sh, script, "/run/t.jsonl")
+    sht_t_lines("/run/t.jsonl")
+}
+
+test "trace: tap scrolls to the text, and does not press what covers it" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/run")?
+        // The eighth printer is below the seven rows of its list, and there the material stands.
+        let l = sht_t_run("10,113,$CMD_CHECK,tap:Generic 220,look,tap:Voron 2.4 350,look", "/run/t.jsonl").lines
+        assert l[6].miss == "" && sht_t_shows(l[7], "Voron 2.4 350") && !sht_t_shows(l[7], "Generic 220") && !sht_t_shows(l[7], "PETG")
+        // The same where the list itself is partly below the window.
+        let small = sht_t_small("10,113,$CMD_CHECK,tap:Generic 220,look,tap:Voron 2.4 350,look,tap:PLA,tap:PA-CF,look")
+        assert small[6].miss == "" && sht_t_shows(small[7], "Voron 2.4 350") && !sht_t_shows(small[7], "Generic 220")
+        assert small[8].miss == "" && small[9].miss == "" && sht_t_shows(small[10], "PA-CF") && !sht_t_shows(small[10], "PLA")
+        // A question covers the window: the text shows, and a press on it would answer the question.
+        let c = sht_t_run("10,113,do:$CMD_NEW,look,tap:Box 1,look,tap:Cancel,tap:Box 1,look", "/run/t.jsonl").lines
+        assert sht_t_shows(c[4], "Box 1") && c[5].miss == "no press reaches Box 1" && c[6].dialog == c[4].dialog && c[6].dialog != ""
+        assert c[7].miss == "" && c[8].miss == "" && c[9].dialog == "" && c[9].sel.len() == 1
+        // A text that is no button.
+        let t = sht_t_run("10,113,$CMD_CHECK,tap:Volume 24 cm3,tap:No such text", "/run/t.jsonl").lines
+        assert t[4].miss == "no press reaches Volume 24 cm3" && t[5].miss == "the window does not show No such text"
+    }
+}
+
+/// True when the window shows this text, whole or cut.
+priv fn sht_t_shows(l: ShtLine, text: str) -> bool {
+    if l.seen is .Some(now) { for i in 0..now.texts.len() { if now.texts[i].text == text { return true } } }
+    false
+}
+
+test "trace: the theme of the window follows the command" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/run")?
+        let names = thm_list()
+        for way in ["do:$CMD_THEME", "$CMD_THEME,look"] {
+            let sh = ui.Window.headless(.Dark)
+            let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+            let s = shell_new(Session.new())
+            s.ses.set_viewport(700.0, 730.0, 1.0)
+            let light = false
+            for i in 0..names.len() {
+                assert sht_run(mut s, mut w, mut sh, way, "")
+                let bright = shell_token(s.ses.theme) is ui.tokens.Theme.Light
+                assert bright == (sh.core.theme is ui.tokens.Theme.Light)
+                if bright { light = true }
+            }
+            assert light
+        }
+    }
+}
+
+test "trace: a command that does not exist and a wrong letter for a held key are misses" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/run")?
+        let bad: Vec<str> = ["999", "do:999", "press:999", "0", "click:S:300:300", "at:x:0:0:20", "drag:-s:1:1:9:9", "key:z:cmd", "twice:0:0:20:q", "tap:Box 1:0:x", "vclick::1:1"]
+        let script = "10,113"
+        for i in 0..bad.len() { script.push(",${bad[i]}") }
+        let l = sht_t_run(script, "/run/t.jsonl").lines
+        for i in 0..bad.len() { assert l[i + 3].miss != "" && l[i + 3].doc.data == l[2].doc.data && l[i + 3].sel.len() == l[2].sel.len() }
+        assert l[3].miss == "there is no command 999" && l[7].miss == "'S' is no held key: - or letters of soctr"
+        let good = sht_t_run("10,113,click:-:300:300,click:so:300:300,vclick:r:300:300,do:$CMD_FIT,tap:Box 1:0:s,key:z:c,key:z:cs", "/run/t.jsonl").lines
+        for i in 0..good.len() { assert good[i].miss == "" }
+        // Every command of the table is one.
+        let all = ses_commands()
+        let cmds = ""
+        for i in 0..all.len() { cmds.push("${all[i].id},$CMD_CANCEL,") }
+        let every = sht_t_run(cmds, "/run/t.jsonl").lines
+        assert every.len() == all.len() * 2 + 1
+        for i in 0..every.len() { assert every[i].miss == "" }
+        // These are not in the table: only a panel, a menu or a question has a button for them.
+        let more = sht_t_run("$CMD_KEEP_WAITING,$CMD_LOFT_ADD,$CMD_GF_POCKETS,$CMD_RECENT,$CMD_RECOVER,$CMD_RECOVER_DROP,$CMD_SK_CON_DELETE,$CMD_SK_CON_DROP,$CMD_CURVE_RAISE,$CMD_CURVE_REBUILD", "/run/t.jsonl").lines
+        assert more.len() == 11
+        for i in 0..more.len() { assert more[i].miss == "" }
+    }
+}
+
+test "trace: a row that its list hides is not in the texts of the window" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/run")?
+        let l = sht_t_run("10,113,$CMD_CHECK,tap:Generic 220,look", "/run/t.jsonl").lines
+        assert sht_t_shows(l[5], "Creality K1") && !sht_t_shows(l[5], "Voron 2.4 350")
+        // The list of commands ends 6 points below the top of a row: its text is hidden, but the row is in sight.
+        // The side panel has the same two texts.
+        let p = sht_t_run("look,key:k:c,look", "/run/t.jsonl").lines
+        assert sht_t_cuts(p[1], "Chamfer") == "." && sht_t_cuts(p[3], "Chamfer") == ".all."
+        assert sht_t_cuts(p[1], "Shell") == "." && sht_t_cuts(p[3], "Shell") == "."
+    }
+}
+
+/// How each text of this name on the screen is cut, with a dot after each.
+priv fn sht_t_cuts(l: ShtLine, text: str) -> str {
+    let out = ""
+    if l.seen is .Some(now) { for i in 0..now.texts.len() { if now.texts[i].text == text { out.push("${now.texts[i].cut}.") } } }
+    out
 }
