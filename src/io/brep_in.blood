@@ -1,0 +1,821 @@
+/// OpenCascade BREP text reader ("CASCADE Topology V1" to V3). The curve, surface and shape tables
+/// are read, then the shapes are walked from the root with their locations and fill a `BrlModel`.
+/// The file has no unit: lengths are millimetres. Stored triangles and 2D curves are passed over.
+namespace bw
+
+priv const BRPI_VE: u8 = 1u8
+priv const BRPI_ED: u8 = 2u8
+priv const BRPI_WI: u8 = 3u8
+priv const BRPI_FA: u8 = 4u8
+priv const BRPI_SH: u8 = 5u8
+priv const BRPI_SO: u8 = 6u8
+priv const BRPI_CO: u8 = 7u8
+
+/// How a curve of the table can be used. 0: not read. 1: a line. 2: a model curve.
+priv const BRPI_C_NONE: u8 = 0u8
+priv const BRPI_C_LINE: u8 = 1u8
+priv const BRPI_C_CURVE: u8 = 2u8
+
+/// One shape of the table. Vertex: `p`. Edge: curve `geo` (0: none) at location `loc`, from `t0`
+/// to `t1`; `flag`: it has no length. Face: surface `geo` at location `loc`.
+priv struct BrpiShape { kind: u8, p: V3, geo: u64, loc: u64, t0: f64, t1: f64, flag: bool, sub: u64, nsub: u64 }
+
+/// A use of a shape in another: `o` is one of `+ - i e`.
+@derive(Copy)
+priv struct BrpiSub { o: u8, shape: u64, loc: u64 }
+
+priv struct BrpiFile {
+    version: u64
+    locs: Vec<M4>
+    curves: Vec<BrlCurve>
+    ckind: Vec<u8>
+    surfs: Vec<BrlSurf>
+    sok: Vec<bool>
+    /// The curves of swept surfaces; `BrlSurf.curve` of a table surface is an index here.
+    inl: Vec<BrlCurve>
+    shapes: Vec<BrpiShape>
+    subs: Vec<BrpiSub>
+    notes: Vec<str>
+}
+
+priv fn brpi_bad(what: str) -> IoError { IoError { msg: "BREP: $what" } }
+
+priv fn brpi_ws(data: [u8], mut at: u64) {
+    while at < data.len() && (data[at] == ' ' || data[at] == '\n' || data[at] == '\r' || data[at] == '\t') { at += 1 }
+}
+
+priv fn brpi_f(data: [u8], mut at: u64) -> f64 fails { IoError } {
+    brpi_ws(data, mut at)
+    let from = at
+    while at < data.len() && ((data[at] >= '0' && data[at] <= '9') || data[at] == '+' || data[at] == '-' || data[at] == '.' || data[at] == 'e' || data[at] == 'E') { at += 1 }
+    if from == at { fail brpi_bad("a number is missing") }
+    std.num.parse_f64_bytes(data[from..at]) catch { std.Malformed { .. } => fail brpi_bad("a number is not readable") }
+}
+
+priv fn brpi_u(data: [u8], mut at: u64) -> u64 fails { IoError } {
+    brpi_ws(data, mut at)
+    let x: u64 = 0
+    let digits: u64 = 0
+    while at < data.len() && data[at] >= '0' && data[at] <= '9' {
+        if digits >= 12 { fail brpi_bad("a count is too long") }
+        x = x * 10 + (data[at] - '0').to_u64()
+        digits += 1
+        at += 1
+    }
+    if digits == 0 { fail brpi_bad("a count is missing") }
+    x
+}
+
+priv fn brpi_v3(data: [u8], mut at: u64) -> V3 fails { IoError } {
+    let x = brpi_f(data, mut at)?
+    let y = brpi_f(data, mut at)?
+    let z = brpi_f(data, mut at)?
+    v3(x, y, z)
+}
+
+/// Moves `at` behind the next word and returns where the word starts.
+priv fn brpi_word(data: [u8], mut at: u64) -> u64 {
+    brpi_ws(data, mut at)
+    let from = at
+    while at < data.len() && !(data[at] == ' ' || data[at] == '\n' || data[at] == '\r' || data[at] == '\t') { at += 1 }
+    from
+}
+
+priv fn brpi_is(data: [u8], from: u64, to: u64, word: str) -> bool {
+    if to < from || to - from != word.len() { return false }
+    for i in 0..word.len() {
+        if data[from + i] != word.byte(i) { return false }
+    }
+    true
+}
+
+/// Moves `at` behind the next word that is `word`.
+priv fn brpi_seek(data: [u8], mut at: u64, word: str) fails { IoError } {
+    loop {
+        let from = brpi_word(data, mut at)
+        if from == at { fail brpi_bad("the part \"$word\" is missing") }
+        if brpi_is(data, from, at, word) { return }
+    }
+}
+
+/// The inverse of a move (a turn, a shift, a mirror, a scale).
+priv fn brpi_inv(a: M4) -> M4 fails { IoError } {
+    let m = a.m
+    let c00 = m[5] * m[10] - m[6] * m[9]
+    let c01 = m[6] * m[8] - m[4] * m[10]
+    let c02 = m[4] * m[9] - m[5] * m[8]
+    let det = m[0] * c00 + m[1] * c01 + m[2] * c02
+    if !(det.abs() > 0.000000000001) { fail brpi_bad("a location cannot be turned back") }
+    let k = 1.0 / det
+    let r: [f64; 12] = [
+        c00 * k, (m[2] * m[9] - m[1] * m[10]) * k, (m[1] * m[6] - m[2] * m[5]) * k, 0.0,
+        c01 * k, (m[0] * m[10] - m[2] * m[8]) * k, (m[2] * m[4] - m[0] * m[6]) * k, 0.0,
+        c02 * k, (m[1] * m[8] - m[0] * m[9]) * k, (m[0] * m[5] - m[1] * m[4]) * k, 0.0,
+    ]
+    r[3] = 0.0 - (r[0] * m[3] + r[1] * m[7] + r[2] * m[11])
+    r[7] = 0.0 - (r[4] * m[3] + r[5] * m[7] + r[6] * m[11])
+    r[11] = 0.0 - (r[8] * m[3] + r[9] * m[7] + r[10] * m[11])
+    M4 { m: r }
+}
+
+priv fn brpi_locations(data: [u8], mut at: u64, mut f: BrpiFile) fails { IoError } {
+    let n = brpi_u(data, mut at)?
+    if n > BRL_MAX_ENTITIES { fail brpi_bad("the file has too many locations") }
+    f.locs.push(M4.identity())
+    for i in 0..n {
+        let kind = brpi_u(data, mut at)?
+        if kind == 1 {
+            let m: [f64; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            for k in 0..12u64 {
+                m[k] = brpi_f(data, mut at)?
+                if !brl_fin(m[k]) { fail brpi_bad("a location has a number that is out of range") }
+            }
+            f.locs.push(M4 { m })
+        } else if kind == 2 {
+            let acc = M4.identity()
+            let steps: u64 = 0
+            loop {
+                let idx = brpi_u(data, mut at)?
+                if idx == 0 { break }
+                if idx > i { fail brpi_bad("a location uses one that comes after it") }
+                brpi_ws(data, mut at)
+                let neg = at < data.len() && data[at] == '-'
+                if neg { at += 1 }
+                let pow = brpi_u(data, mut at)?
+                steps += pow + 1
+                if pow > 64 || steps > 4096 { fail brpi_bad("a location has too many steps") }
+                let one = if neg { brpi_inv(f.locs[idx])? } else { f.locs[idx] }
+                for k in 0..pow { acc = acc.mul(one) }
+            }
+            f.locs.push(acc)
+        } else {
+            fail brpi_bad("a location has a kind that is not known")
+        }
+    }
+}
+
+/// The flat knots of a B-spline of the file, and how many of its first points come again at the
+/// end (a periodic one). `nk` pairs of knot and multiplicity are read.
+priv struct BrpiKnots { flat: Vec<f64>, wrap: u64 }
+
+priv fn brpi_knots(data: [u8], mut at: u64, deg: u64, npoles: u64, nk: u64, periodic: bool) -> BrpiKnots fails { IoError } {
+    if nk < 2 || nk > BRL_MAX_POLES + BRL_MAX_DEGREE + 1 { fail brpi_bad("a B-spline has a wrong knot count") }
+    let vals: Vec<f64> = []
+    let mults: Vec<u64> = []
+    let total: u64 = 0
+    for i in 0..nk {
+        let k = brpi_f(data, mut at)?
+        let m = brpi_u(data, mut at)?
+        if m < 1 || m > deg + 1 { fail brpi_bad("a B-spline has a wrong knot list") }
+        total += m
+        if total > BRL_MAX_POLES + BRL_MAX_DEGREE + 1 { fail brpi_bad("a B-spline has a wrong knot list") }
+        vals.push(k)
+        mults.push(m)
+    }
+    let flat: Vec<f64> = []
+    if !periodic {
+        for i in 0..nk {
+            for j in 0..mults[i] { flat.push(vals[i]) }
+        }
+        return BrpiKnots { flat: move flat, wrap: 0 }
+    }
+    // A periodic B-spline: knots from the far end come before the first, and the first after the last.
+    let m1 = mults[0]
+    if mults[nk - 1] != m1 || total - m1 != npoles { fail brpi_bad("a periodic B-spline has a wrong knot list") }
+    let wrap = deg + 1 - m1
+    let period = vals[nk - 1] - vals[0]
+    let body: Vec<f64> = []
+    for i in 0..nk {
+        for j in 0..mults[i] { body.push(vals[i]) }
+    }
+    let inner = body.len() - m1
+    if wrap > inner - m1 + m1 { fail brpi_bad("a periodic B-spline has too few knots") }
+    for i in 0..wrap { flat.push(body[inner - wrap + i] - period) }
+    for x in body { flat.push(x) }
+    for i in 0..wrap { flat.push(body[m1 + i] + period) }
+    BrpiKnots { flat: move flat, wrap }
+}
+
+priv struct BrpiCurve { c: BrlCurve, kind: u8 }
+
+priv fn brpi_no_curve() -> BrpiCurve { BrpiCurve { c: brl_line(zero3(), V3.axis(0)), kind: BRPI_C_NONE } }
+
+/// The frame numbers of a circle and of the round surfaces: centre, axis, x and y.
+priv struct BrpiAx { o: V3, z: V3, x: V3, y: V3 }
+
+priv fn brpi_ax(data: [u8], mut at: u64) -> BrpiAx fails { IoError } {
+    let o = brpi_v3(data, mut at)?
+    let z = brpi_v3(data, mut at)?
+    let x = brpi_v3(data, mut at)?
+    let y = brpi_v3(data, mut at)?
+    BrpiAx { o, z, x, y }
+}
+
+/// Reads one 3D curve.
+priv fn brpi_curve(data: [u8], mut at: u64, depth: u64) -> BrpiCurve fails { IoError } {
+    if depth > 16 { fail brpi_bad("curves are nested too deep") }
+    let kind = brpi_u(data, mut at)?
+    if kind == 1 {
+        let o = brpi_v3(data, mut at)?
+        let d = brpi_v3(data, mut at)?
+        return BrpiCurve { c: brl_line(o, d), kind: BRPI_C_LINE }
+    }
+    if kind == 2 || kind == 3 {
+        let ax = brpi_ax(data, mut at)?
+        let ra = brpi_f(data, mut at)?
+        let rb = if kind == 3 { brpi_f(data, mut at)? } else { ra }
+        if !(ra > 0.0) || !(rb > 0.0) { fail brpi_bad("a circle has no radius") }
+        return BrpiCurve { c: brl_ellipse(ax.o, ax.x.norm().scale(ra), ax.y.norm().scale(rb)), kind: BRPI_C_CURVE }
+    }
+    if kind == 4 || kind == 5 {
+        let _ = brpi_ax(data, mut at)?
+        let _ = brpi_f(data, mut at)?
+        if kind == 5 { let _ = brpi_f(data, mut at)? }
+        return brpi_no_curve()
+    }
+    if kind == 6 || kind == 7 {
+        let rational = brpi_u(data, mut at)? != 0
+        let periodic = if kind == 7 { brpi_u(data, mut at)? != 0 } else { false }
+        let deg = brpi_u(data, mut at)?
+        if deg < 1 || deg > BRL_MAX_DEGREE { fail brpi_bad("a B-spline curve has a degree that is out of range") }
+        let n = if kind == 7 { brpi_u(data, mut at)? } else { deg + 1 }
+        let nk = if kind == 7 { brpi_u(data, mut at)? } else { 2 }
+        if n < 2 || n > BRL_MAX_POLES { fail brpi_bad("a B-spline curve has a wrong point count") }
+        let cps: Vec<V3> = []
+        let w: Vec<f64> = []
+        for i in 0..n {
+            cps.push(brpi_v3(data, mut at)?)
+            if rational { w.push(brpi_f(data, mut at)?) }
+        }
+        let flat: Vec<f64> = []
+        if kind == 6 {
+            for i in 0..(deg + 1) { flat.push(0.0) }
+            for i in 0..(deg + 1) { flat.push(1.0) }
+        } else {
+            let kn = brpi_knots(data, mut at, deg, n, nk, periodic)?
+            for i in 0..kn.wrap {
+                cps.push(cps[i % n])
+                if rational { w.push(w[i % n]) }
+            }
+            flat = kn.flat.clone()
+        }
+        let c = brl_bspline(deg, move flat, move cps, move w)?
+        return BrpiCurve { c: move c, kind: BRPI_C_CURVE }
+    }
+    if kind == 8 {
+        let _ = brpi_f(data, mut at)?
+        let _ = brpi_f(data, mut at)?
+        return brpi_curve(data, mut at, depth + 1)?
+    }
+    if kind == 9 {
+        let _ = brpi_f(data, mut at)?
+        let _ = brpi_v3(data, mut at)?
+        let _ = brpi_curve(data, mut at, depth + 1)?
+        return brpi_no_curve()
+    }
+    fail brpi_bad("a curve has a kind that is not known")
+}
+
+priv struct BrpiSurf { s: BrlSurf, ok: bool }
+
+priv fn brpi_no_surf() -> BrpiSurf { BrpiSurf { s: brl_surf_frame(BRL_PLANE, zero3(), V3.axis(0), V3.axis(1), V3.axis(2), 0.0, 0.0), ok: false } }
+
+/// Reads one surface. The curve of a swept surface goes to `inl`.
+priv fn brpi_surf(data: [u8], mut at: u64, mut inl: Vec<BrlCurve>, depth: u64) -> BrpiSurf fails { IoError } {
+    if depth > 16 { fail brpi_bad("surfaces are nested too deep") }
+    let kind = brpi_u(data, mut at)?
+    if kind >= 1 && kind <= 5 {
+        let ax = brpi_ax(data, mut at)?
+        let r: f64 = 0.0
+        let r2: f64 = 0.0
+        let bk = BRL_PLANE
+        if kind == 2 {
+            bk = BRL_CYL
+            r = brpi_f(data, mut at)?
+        } else if kind == 3 {
+            bk = BRL_CONE
+            r = brpi_f(data, mut at)?
+            let half = brpi_f(data, mut at)?
+            if !(half.abs() < 1.5607) { fail brpi_bad("a cone has an angle that is out of range") }
+            r2 = half.tan()
+        } else if kind == 4 {
+            bk = BRL_SPHERE
+            r = brpi_f(data, mut at)?
+        } else if kind == 5 {
+            bk = BRL_TORUS
+            r = brpi_f(data, mut at)?
+            r2 = brpi_f(data, mut at)?
+        }
+        let bad = ((bk == BRL_CYL || bk == BRL_SPHERE || bk == BRL_TORUS) && !(r > 0.0)) || (bk == BRL_CONE && !(r >= 0.0)) || (bk == BRL_TORUS && !(r2 > 0.0))
+        if bad { fail brpi_bad("a round surface has no radius") }
+        return BrpiSurf { s: brl_surf_frame(bk, ax.o, ax.x, ax.y, ax.z, r, r2), ok: true }
+    }
+    if kind == 6 || kind == 7 {
+        let o = if kind == 7 { brpi_v3(data, mut at)? } else { zero3() }
+        let d = brpi_v3(data, mut at)?
+        let c = brpi_curve(data, mut at, depth + 1)?
+        if c.kind != BRPI_C_CURVE || !(d.len2() > 0.0) { return brpi_no_surf() }
+        let t0 = brl_curve_lo(c.c)
+        let t1 = brl_curve_hi(c.c)
+        let ci = inl.len()
+        inl.push(c.c.clone())
+        let s = if kind == 6 { brl_extrude(ci, t0, t1, d) } else { brl_revolve(ci, t0, t1, o, d) }
+        return BrpiSurf { s: move s, ok: true }
+    }
+    if kind == 8 || kind == 9 {
+        let urat = brpi_u(data, mut at)? != 0
+        let vrat = brpi_u(data, mut at)? != 0
+        let uper = if kind == 9 { brpi_u(data, mut at)? != 0 } else { false }
+        let vper = if kind == 9 { brpi_u(data, mut at)? != 0 } else { false }
+        let udeg = brpi_u(data, mut at)?
+        let vdeg = brpi_u(data, mut at)?
+        if udeg < 1 || udeg > BRL_MAX_DEGREE || vdeg < 1 || vdeg > BRL_MAX_DEGREE { fail brpi_bad("a B-spline surface has a degree that is out of range") }
+        let nu = if kind == 9 { brpi_u(data, mut at)? } else { udeg + 1 }
+        let nv = if kind == 9 { brpi_u(data, mut at)? } else { vdeg + 1 }
+        let nuk = if kind == 9 { brpi_u(data, mut at)? } else { 2 }
+        let nvk = if kind == 9 { brpi_u(data, mut at)? } else { 2 }
+        if nu < 2 || nv < 2 || nu > BRL_MAX_POLES || nv > BRL_MAX_POLES || nu * nv > BRL_MAX_POLES { fail brpi_bad("a B-spline surface has a wrong point count") }
+        let rational = urat || vrat
+        let raw: Vec<V3> = []
+        let raww: Vec<f64> = []
+        for i in 0..(nu * nv) {
+            raw.push(brpi_v3(data, mut at)?)
+            if rational { raww.push(brpi_f(data, mut at)?) }
+        }
+        let uk: Vec<f64> = []
+        let vk: Vec<f64> = []
+        let uwrap: u64 = 0
+        let vwrap: u64 = 0
+        if kind == 8 {
+            for i in 0..(udeg + 1) { uk.push(0.0) }
+            for i in 0..(udeg + 1) { uk.push(1.0) }
+            for i in 0..(vdeg + 1) { vk.push(0.0) }
+            for i in 0..(vdeg + 1) { vk.push(1.0) }
+        } else {
+            let ku = brpi_knots(data, mut at, udeg, nu, nuk, uper)?
+            let kv = brpi_knots(data, mut at, vdeg, nv, nvk, vper)?
+            uk = ku.flat.clone()
+            vk = kv.flat.clone()
+            uwrap = ku.wrap
+            vwrap = kv.wrap
+        }
+        let tu = nu + uwrap
+        let tv = nv + vwrap
+        if tu * tv > BRL_MAX_POLES { fail brpi_bad("a B-spline surface has too many points") }
+        let cps: Vec<V3> = Vec.with_capacity<V3>(tu * tv)
+        let w: Vec<f64> = []
+        for i in 0..tu {
+            for j in 0..tv {
+                let k = (i % nu) * nv + (j % nv)
+                cps.push(raw[k])
+                if rational { w.push(raww[k]) }
+            }
+        }
+        let s = brl_bsurf(udeg, vdeg, tu, tv, move uk, move vk, move cps, move w)?
+        return BrpiSurf { s: move s, ok: true }
+    }
+    if kind == 10 {
+        for i in 0..4u64 { let _ = brpi_f(data, mut at)? }
+        return brpi_surf(data, mut at, mut inl, depth + 1)?
+    }
+    if kind == 11 {
+        let _ = brpi_f(data, mut at)?
+        let _ = brpi_surf(data, mut at, mut inl, depth + 1)?
+        return brpi_no_surf()
+    }
+    fail brpi_bad("a surface has a kind that is not known")
+}
+
+/// Reads the two letters that say how smooth an edge is.
+priv fn brpi_regularity(data: [u8], mut at: u64) fails { IoError } {
+    brpi_ws(data, mut at)
+    if at + 2 > data.len() { fail brpi_bad("the file ends inside an edge") }
+    at += 2
+}
+
+priv fn brpi_shape(data: [u8], mut at: u64, mut f: BrpiFile, total: u64) fails { IoError } {
+    let from = brpi_word(data, mut at)
+    let sh = BrpiShape { kind: BRPI_CO, p: zero3(), geo: 0, loc: 0, t0: 0.0, t1: 1.0, flag: false, sub: f.subs.len(), nsub: 0 }
+    if brpi_is(data, from, at, "Ve") {
+        sh.kind = BRPI_VE
+        let _ = brpi_f(data, mut at)?
+        sh.p = brpi_v3(data, mut at)?
+        loop {
+            let _ = brpi_f(data, mut at)?
+            let val = brpi_u(data, mut at)?
+            if val == 0 { break }
+            if val == 1 {
+                let _ = brpi_u(data, mut at)?
+                let _ = brpi_u(data, mut at)?
+            } else if val == 2 {
+                for k in 0..3u64 { let _ = brpi_u(data, mut at)? }
+            } else if val == 3 {
+                let _ = brpi_f(data, mut at)?
+                let _ = brpi_u(data, mut at)?
+                let _ = brpi_u(data, mut at)?
+            } else {
+                fail brpi_bad("a vertex has data of a kind that is not known")
+            }
+        }
+    } else if brpi_is(data, from, at, "Ed") {
+        sh.kind = BRPI_ED
+        let _ = brpi_f(data, mut at)?
+        let _ = brpi_u(data, mut at)?
+        let _ = brpi_u(data, mut at)?
+        sh.flag = brpi_u(data, mut at)? != 0
+        loop {
+            let val = brpi_u(data, mut at)?
+            if val == 0 { break }
+            if val == 1 {
+                let c = brpi_u(data, mut at)?
+                let l = brpi_u(data, mut at)?
+                let t0 = brpi_f(data, mut at)?
+                let t1 = brpi_f(data, mut at)?
+                if sh.geo == 0 {
+                    sh.geo = c
+                    sh.loc = l
+                    sh.t0 = t0
+                    sh.t1 = t1
+                }
+            } else if val == 2 || val == 3 {
+                let _ = brpi_u(data, mut at)?
+                if val == 3 {
+                    let _ = brpi_u(data, mut at)?
+                    brpi_regularity(data, mut at)?
+                }
+                let _ = brpi_u(data, mut at)?
+                let _ = brpi_u(data, mut at)?
+                let _ = brpi_f(data, mut at)?
+                let _ = brpi_f(data, mut at)?
+                if f.version >= 2 {
+                    let more: u64 = if val == 3 { 8 } else { 4 }
+                    for k in 0..more { let _ = brpi_f(data, mut at)? }
+                }
+            } else if val == 4 {
+                brpi_regularity(data, mut at)?
+                for k in 0..4u64 { let _ = brpi_u(data, mut at)? }
+            } else if val == 5 {
+                let _ = brpi_u(data, mut at)?
+                let _ = brpi_u(data, mut at)?
+            } else if val == 6 || val == 7 {
+                let _ = brpi_u(data, mut at)?
+                if val == 7 {
+                    let _ = brpi_u(data, mut at)?
+                    brpi_regularity(data, mut at)?
+                }
+                let _ = brpi_u(data, mut at)?
+                let _ = brpi_u(data, mut at)?
+            } else {
+                fail brpi_bad("an edge has data of a kind that is not known")
+            }
+        }
+    } else if brpi_is(data, from, at, "Fa") {
+        sh.kind = BRPI_FA
+        let _ = brpi_u(data, mut at)?
+        let _ = brpi_f(data, mut at)?
+        sh.geo = brpi_u(data, mut at)?
+        sh.loc = brpi_u(data, mut at)?
+        // A stored triangulation: "2" and its number.
+        let peek = at
+        let w = brpi_word(data, mut peek)
+        if peek - w == 1 && data[w] == '2' {
+            at = peek
+            let _ = brpi_u(data, mut at)?
+        }
+    } else if brpi_is(data, from, at, "Wi") {
+        sh.kind = BRPI_WI
+    } else if brpi_is(data, from, at, "Sh") {
+        sh.kind = BRPI_SH
+    } else if brpi_is(data, from, at, "So") {
+        sh.kind = BRPI_SO
+    } else if brpi_is(data, from, at, "CS") || brpi_is(data, from, at, "Co") {
+        sh.kind = BRPI_CO
+    } else {
+        fail brpi_bad("a shape has a kind that is not known")
+    }
+    // The flags, then the shapes it is made of.
+    let _ = brpi_word(data, mut at)
+    let pos = f.shapes.len()
+    loop {
+        brpi_ws(data, mut at)
+        if at >= data.len() { fail brpi_bad("the file ends inside a shape") }
+        let o = data[at]
+        at += 1
+        if o == '*' { break }
+        if !(o == '+' || o == '-' || o == 'i' || o == 'e') { fail brpi_bad("a shape has a part with a direction that is not known") }
+        let idx = brpi_u(data, mut at)?
+        let loc = brpi_u(data, mut at)?
+        // Shape number k is the one read at place total - k: only earlier shapes can be parts.
+        if idx < 1 || idx > total || total - idx >= pos { fail brpi_bad("a shape has a part that does not come before it") }
+        if loc >= f.locs.len() { fail brpi_bad("a shape has a location that is not in the file") }
+        if f.subs.len() >= STPI_MAX_VALUES { fail brpi_bad("the file has too many shape parts") }
+        f.subs.push(BrpiSub { o, shape: total - idx, loc })
+        sh.nsub += 1
+    }
+    f.shapes.push(move sh)
+}
+
+priv struct BrpiRoot { f: BrpiFile, root: BrpiSub }
+
+priv fn brpi_parse(data: [u8]) -> BrpiRoot fails { IoError } {
+    if data.len() > BRL_MAX_BYTES { fail brpi_bad("the file is larger than 64 MB") }
+    let f = BrpiFile { version: 1, locs: [], curves: [], ckind: [], surfs: [], sok: [], inl: [], shapes: [], subs: [], notes: [] }
+    let at: u64 = 0
+    // The head: "CASCADE Topology V1, ..." inside the first lines.
+    let found = false
+    for k in 0..4u64 {
+        let from = brpi_word(data, mut at)
+        if brpi_is(data, from, at, "CASCADE") {
+            found = true
+            break
+        }
+    }
+    if !found { fail brpi_bad("this is not a BREP file") }
+    let _ = brpi_word(data, mut at)
+    let vw = brpi_word(data, mut at)
+    if at - vw >= 2 && data[vw] == 'V' && data[vw + 1] >= '1' && data[vw + 1] <= '9' { f.version = (data[vw + 1] - '0').to_u64() }
+    brpi_seek(data, mut at, "Locations")?
+    brpi_locations(data, mut at, mut f)?
+    brpi_seek(data, mut at, "Curves")?
+    let nc = brpi_u(data, mut at)?
+    if nc > BRL_MAX_ENTITIES { fail brpi_bad("the file has too many curves") }
+    for i in 0..nc {
+        let c = brpi_curve(data, mut at, 0)?
+        f.ckind.push(c.kind)
+        f.curves.push(c.c.clone())
+    }
+    brpi_seek(data, mut at, "Surfaces")?
+    let ns = brpi_u(data, mut at)?
+    if ns > BRL_MAX_ENTITIES { fail brpi_bad("the file has too many surfaces") }
+    for i in 0..ns {
+        let s = brpi_surf(data, mut at, mut f.inl, 0)?
+        f.sok.push(s.ok)
+        f.surfs.push(s.s.clone())
+    }
+    brpi_seek(data, mut at, "TShapes")?
+    let n = brpi_u(data, mut at)?
+    if n == 0 { fail brpi_bad("the file has no shape") }
+    if n > BRL_MAX_ENTITIES { fail brpi_bad("the file has more than 2,000,000 shapes") }
+    for i in 0..n { brpi_shape(data, mut at, mut f, n)? }
+    // The root: "+1 0". A file without it has its last shape as the root.
+    let root = BrpiSub { o: '+', shape: n - 1, loc: 0 }
+    brpi_ws(data, mut at)
+    if at < data.len() && (data[at] == '+' || data[at] == '-') {
+        at += 1
+        let idx = brpi_u(data, mut at)?
+        let loc = brpi_u(data, mut at)?
+        if idx < 1 || idx > n || loc >= f.locs.len() { fail brpi_bad("the root shape is not in the file") }
+        root = BrpiSub { o: '+', shape: n - idx, loc }
+    }
+    BrpiRoot { f: move f, root }
+}
+
+// ---- From the tables to the model.
+
+priv struct BrpiCtx {
+    m: BrlModel
+    /// The locations met on the way down; 0 is "not moved".
+    mats: Vec<M4>
+    mkey: Map<u64, u64>
+    vmap: Map<u64, u64>
+    emap: Map<u64, u64>
+    fmap: Map<u64, u64>
+    cmap: Map<u64, u64>
+    loose: Vec<u64>
+}
+
+priv fn brpi_same(a: M4, b: M4) -> bool {
+    for i in 0..12u64 {
+        if (a.m[i] - b.m[i]).abs() > 0.000000000001 { return false }
+    }
+    true
+}
+
+/// The place `mat` followed by location `loc` of the file.
+priv fn brpi_mat(f: BrpiFile, mut cx: BrpiCtx, mat: u64, loc: u64) -> u64 fails { IoError } {
+    if loc == 0 { return mat }
+    let key = (mat << 24u64) | loc
+    if cx.mkey.lookup(key) is .Some(i) { return i }
+    let m = cx.mats[mat].mul(f.locs[loc])
+    let id = NONE
+    let look = if cx.mats.len() < 256 { cx.mats.len() } else { 256 }
+    for i in 0..look {
+        if brpi_same(cx.mats[i], m) {
+            id = i
+            break
+        }
+    }
+    if id == NONE {
+        if cx.mats.len() >= 1000000 { fail brpi_bad("the file has too many placed parts") }
+        id = cx.mats.len()
+        cx.mats.push(m)
+    }
+    cx.mkey.insert(key, id)
+    id
+}
+
+priv fn brpi_key(pos: u64, mat: u64) -> u64 { (pos << 24u64) | mat }
+
+priv fn brpi_vertex(f: BrpiFile, mut cx: BrpiCtx, pos: u64, mat: u64) -> u64 {
+    if cx.vmap.lookup(brpi_key(pos, mat)) is .Some(i) { return i }
+    let i = cx.m.points.len()
+    cx.m.points.push(cx.mats[mat].point(f.shapes[pos].p))
+    cx.vmap.insert(brpi_key(pos, mat), i)
+    i
+}
+
+/// The model edge of the edge at `pos`, or `NONE` for an edge without length or without ends.
+priv fn brpi_edge(f: BrpiFile, mut cx: BrpiCtx, pos: u64, mat: u64) -> u64 fails { IoError } {
+    if cx.emap.lookup(brpi_key(pos, mat)) is .Some(i) { return i }
+    let a = NONE
+    let b = NONE
+    for k in 0..f.shapes[pos].nsub {
+        let sb = f.subs[f.shapes[pos].sub + k]
+        if f.shapes[sb.shape].kind != BRPI_VE { continue }
+        let vm = brpi_mat(f, mut cx, mat, sb.loc)?
+        if sb.o == '+' && a == NONE { a = brpi_vertex(f, mut cx, sb.shape, vm) }
+        if sb.o == '-' && b == NONE { b = brpi_vertex(f, mut cx, sb.shape, vm) }
+    }
+    if a == NONE { a = b }
+    if b == NONE { b = a }
+    let out = NONE
+    if a != NONE && !f.shapes[pos].flag {
+        let e = BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a, b }
+        let c = f.shapes[pos].geo
+        if c > f.curves.len() || f.shapes[pos].loc >= f.locs.len() { fail brpi_bad("an edge has a curve that is not in the file") }
+        if c == 0 || f.ckind[c - 1] == BRPI_C_NONE {
+            if cx.m.skipped.len() < 20 { brl_skip(mut cx.m, "an edge has no curve that can be read; it is straight") }
+        } else if f.ckind[c - 1] == BRPI_C_CURVE {
+            let cm = brpi_mat(f, mut cx, mat, f.shapes[pos].loc)?
+            let ckey = brpi_key(c, cm)
+            let ci = cx.m.curves.len()
+            if cx.cmap.lookup(ckey) is .Some(old) {
+                ci = old
+            } else {
+                cx.m.curves.push(brl_curve_xf(f.curves[c - 1], cx.mats[cm]))
+                cx.cmap.insert(ckey, ci)
+            }
+            e = BrlEdge { curve: ci, t0: f.shapes[pos].t0, t1: f.shapes[pos].t1, a, b }
+        }
+        out = cx.m.edges.len()
+        cx.m.edges.push(e)
+    }
+    cx.emap.insert(brpi_key(pos, mat), out)
+    out
+}
+
+/// The model face of the face at `pos`, or `NONE` when its surface is not read.
+priv fn brpi_face(f: BrpiFile, mut cx: BrpiCtx, pos: u64, mat: u64) -> u64 fails { IoError } {
+    if cx.fmap.lookup(brpi_key(pos, mat)) is .Some(i) { return i }
+    let si = f.shapes[pos].geo
+    if si < 1 || si > f.surfs.len() || f.shapes[pos].loc >= f.locs.len() { fail brpi_bad("a face has a surface that is not in the file") }
+    let out = NONE
+    if !f.sok[si - 1] {
+        brl_skip(mut cx.m, "a face has a surface of a kind that is not read; it is left out")
+    } else {
+        let sm = brpi_mat(f, mut cx, mat, f.shapes[pos].loc)?
+        let s = brl_surf_xf(f.surfs[si - 1], cx.mats[sm])
+        if s.kind == BRL_EXTRUDE || s.kind == BRL_REVOLVE {
+            let ci = cx.m.curves.len()
+            cx.m.curves.push(brl_curve_xf(f.inl[s.curve], cx.mats[sm]))
+            s.curve = ci
+        }
+        let loops: Vec<Vec<BrlUse>> = []
+        for k in 0..f.shapes[pos].nsub {
+            let wb = f.subs[f.shapes[pos].sub + k]
+            if f.shapes[wb.shape].kind != BRPI_WI || wb.o == 'i' || wb.o == 'e' { continue }
+            let wm = brpi_mat(f, mut cx, mat, wb.loc)?
+            let uses: Vec<BrlUse> = []
+            for j in 0..f.shapes[wb.shape].nsub {
+                let eb = f.subs[f.shapes[wb.shape].sub + j]
+                if f.shapes[eb.shape].kind != BRPI_ED || eb.o == 'i' || eb.o == 'e' { continue }
+                let em = brpi_mat(f, mut cx, wm, eb.loc)?
+                let ei = brpi_edge(f, mut cx, eb.shape, em)?
+                if ei != NONE { uses.push(BrlUse { edge: ei, rev: (eb.o == '-') != (wb.o == '-') }) }
+            }
+            if uses.len() > 0 { loops.push(move uses) }
+        }
+        let si2 = cx.m.surfs.len()
+        cx.m.surfs.push(move s)
+        out = cx.m.faces.len()
+        cx.m.faces.push(BrlFace { surf: si2, sense: 1u8, loops: move loops })
+    }
+    cx.fmap.insert(brpi_key(pos, mat), out)
+    out
+}
+
+priv fn brpi_shell_faces(f: BrpiFile, mut cx: BrpiCtx, pos: u64, mat: u64) -> Vec<u64> fails { IoError } {
+    let out: Vec<u64> = []
+    for k in 0..f.shapes[pos].nsub {
+        let sb = f.subs[f.shapes[pos].sub + k]
+        if f.shapes[sb.shape].kind != BRPI_FA { continue }
+        let fm = brpi_mat(f, mut cx, mat, sb.loc)?
+        let fi = brpi_face(f, mut cx, sb.shape, fm)?
+        if fi != NONE { out.push(fi) }
+    }
+    out
+}
+
+/// Walks the shape at `pos` and adds its solids, shells and loose faces as bodies.
+priv fn brpi_walk(f: BrpiFile, mut cx: BrpiCtx, pos: u64, mat: u64, depth: u64) fails { IoError } {
+    if depth > 64 { fail brpi_bad("the shapes are nested too deep") }
+    if cx.m.bodies.len() > BRL_MAX_ENTITIES { fail brpi_bad("the file has too many bodies") }
+    let kind = f.shapes[pos].kind
+    if kind == BRPI_SO {
+        let body = BrlBody { shells: [] }
+        for k in 0..f.shapes[pos].nsub {
+            let sb = f.subs[f.shapes[pos].sub + k]
+            if f.shapes[sb.shape].kind != BRPI_SH { continue }
+            let sm = brpi_mat(f, mut cx, mat, sb.loc)?
+            let faces = brpi_shell_faces(f, mut cx, sb.shape, sm)?
+            if faces.len() > 0 { body.shells.push(move faces) }
+        }
+        if body.shells.len() > 0 { cx.m.bodies.push(move body) }
+    } else if kind == BRPI_SH {
+        let faces = brpi_shell_faces(f, mut cx, pos, mat)?
+        if faces.len() > 0 {
+            let body = BrlBody { shells: [] }
+            body.shells.push(move faces)
+            cx.m.bodies.push(move body)
+        }
+    } else if kind == BRPI_FA {
+        let fi = brpi_face(f, mut cx, pos, mat)?
+        if fi != NONE { cx.loose.push(fi) }
+    } else if kind == BRPI_CO {
+        for k in 0..f.shapes[pos].nsub {
+            let sb = f.subs[f.shapes[pos].sub + k]
+            let sm = brpi_mat(f, mut cx, mat, sb.loc)?
+            brpi_walk(f, mut cx, sb.shape, sm, depth + 1)?
+        }
+    }
+}
+
+/// A BREP file as a model. Lengths are taken as millimetres.
+pub fn brpi_decode(text: [u8]) -> BrlModel fails { IoError } {
+    let r = brpi_parse(text)?
+    let cx = BrpiCtx {
+        m: brl_model_new(), mats: [], mkey: Map.new(), vmap: Map.new(), emap: Map.new(),
+        fmap: Map.new(), cmap: Map.new(), loose: [],
+    }
+    cx.mats.push(M4.identity())
+    if r.f.shapes.len() >= 1000000000 || r.f.locs.len() >= 16000000 { fail brpi_bad("the file is too large") }
+    let rm = brpi_mat(r.f, mut cx, 0, r.root.loc)?
+    brpi_walk(r.f, mut cx, r.root.shape, rm, 0)?
+    if cx.loose.len() > 0 {
+        let body = BrlBody { shells: [] }
+        body.shells.push(std.mem.replace(mut cx.loose, []))
+        cx.m.bodies.push(move body)
+    }
+    if cx.m.bodies.len() == 0 { fail brpi_bad("the file has no solid, shell or face that can be read") }
+    let m = std.mem.replace(mut cx.m, brl_model_new())
+    brl_model_check(m)?
+    m
+}
+
+priv fn brpi_sample(name: str, solids: u64, volume: f64, area: f64, mut bad: u64) needs { std.sys.Fs } {
+    let data = std.sys.Fs.read("tests/data/brep/$name.brep") catch { std.sys.IoError { .. } => [] }
+    let row = brpi_sample_row(name, data, solids, volume, area) catch { IoError { msg } => "FAIL $name $msg" }
+    if row.starts_with("FAIL") { bad += 1 }
+    let _ = dbg(row)
+}
+
+priv fn brpi_sample_row(name: str, data: [u8], solids: u64, volume: f64, area: f64) -> str fails { IoError } {
+    let m = brpi_decode(data)?
+    brl_sample_row(name, m, solids, volume, area)?
+}
+
+priv fn brpi_why(text: str) -> str {
+    let m = brpi_decode(std.bytes.of_str(text)) catch { IoError { msg } => return msg }
+    "read ${m.bodies.len()}"
+}
+
+test "brpi refuses text that is not BREP and text that is cut" {
+    assert brpi_why("solid x") == "BREP: this is not a BREP file"
+    assert brpi_why("CASCADE Topology V1, (c) Matra-Datavision\nLocations 0\nCurve2ds 0\nCurves 1\n2 0 0 0") == "BREP: a number is missing"
+    assert brpi_why("CASCADE Topology V1, (c)\nLocations 0\nCurve2ds 0\nCurves 0\nPolygon3D 0\nPolygonOnTriangulations 0\nSurfaces 0\nTriangulations 0\nTShapes 1\nVe\n1e-07\n0 0 0\n0 0\n\n0101101\n+1 0 *\n") == "BREP: a shape has a part that does not come before it"
+    assert brpi_why("CASCADE Topology V1, (c)\nLocations 0\nCurve2ds 0\nCurves 0\nPolygon3D 0\nPolygonOnTriangulations 0\nSurfaces 0\nTriangulations 0\nTShapes 1\nVe\n1e-07\n0 0 0\n0 0\n\n0101101\n*\n\n+1 0") == "BREP: the file has no solid, shell or face that can be read"
+}
+
+test "brpi turns a location back" {
+    let m = M4.rotate_about(v3(1.0, 2.0, 3.0), v3(0.3, 0.5, 0.8).norm(), 0.7).mul(M4.scale(v3(2.0, 2.0, 2.0)))
+    let p = v3(4.0, 0.0 - 5.0, 6.0)
+    assert brpi_inv(m)?.point(m.point(p)).dist(p) < 0.000000001
+}
+
+test "brpi reads the FreeCAD samples: closed, volume within 0.5 %" {
+    let bad: u64 = 0
+    provide { std.sys.Host } {
+        brpi_sample("box", 1, 24000.0, 5200.0, mut bad)
+        brpi_sample("box_hole", 1, 22429.2037, 5671.2389, mut bad)
+        brpi_sample("cylinder", 1, 7853.9816, 2199.1149, mut bad)
+        brpi_sample("cone", 1, 4356.3418, 1585.4065, mut bad)
+        brpi_sample("sphere", 1, 14137.1669, 2827.4334, mut bad)
+        brpi_sample("torus", 1, 9869.6044, 3947.8418, mut bad)
+        brpi_sample("box_fillet", 1, 22849.6044, 4563.8229, mut bad)
+        brpi_sample("bracket", 1, 12498.6726, 6275.1327, mut bad)
+        brpi_sample("two_solids", 2, 1603.1858, 1002.1239, mut bad)
+        brpi_sample("spline_prism", 1, 10046.4108, 2932.6985, mut bad)
+        brpi_sample("loft", 1, 9626.5689, 2695.8523, mut bad)
+    }
+    assert bad == 0
+}
