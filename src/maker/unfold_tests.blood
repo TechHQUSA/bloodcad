@@ -1,0 +1,578 @@
+/// Tests of the unfolder: brackets and channels made by extrude, bends, nets and bad input.
+namespace bw
+
+/// Extrudes a closed outline of straight edges along Z. The face of edge `i` has local id `2 + i`.
+priv fn uf_test_extrude(pts: [V2], depth: f64) -> Solid {
+    prim_extrude(Profile.of(loop_points(pts, 2)), Frame.world(), 0.0, depth)
+}
+
+/// The face made by profile edge `local`.
+priv fn uf_test_face(s: Solid, local: u64) -> u64 {
+    let l = s.faces_tagged(0, local)
+    if l.len() == 0 { return NONE }
+    l[0]
+}
+
+/// An L with sharp folds: outer legs `a` (along X) and `b` (along Y), thickness `t`.
+/// Edge ids: 2 outside of leg a, 4 inside of leg a, 5 inside of leg b, 7 outside of leg b.
+priv fn uf_test_l(a: f64, b: f64, t: f64, depth: f64) -> Solid {
+    let z: f64 = 0.0
+    uf_test_extrude([v2(z, z), v2(a, z), v2(a, t), v2(t, t), v2(t, b), v2(z, b)], depth)
+}
+
+/// A U channel with sharp folds: outer width `w`, outer height `h`. Edge 2 is the outside of the floor.
+priv fn uf_test_u(w: f64, h: f64, t: f64, depth: f64) -> Solid {
+    let z: f64 = 0.0
+    uf_test_extrude([v2(z, z), v2(w, z), v2(w, h), v2(w - t, h), v2(w - t, t), v2(t, t), v2(t, h), v2(z, h)], depth)
+}
+
+/// An L with a bend of inside radius `r`. Edge ids: 2 outside of leg a, 4 inside of leg a,
+/// 5 inside of the bend, 6 inside of leg b, 8 outside of leg b, 9 outside of the bend.
+priv fn uf_test_round_l(a: f64, b: f64, t: f64, r: f64, depth: f64) -> Solid {
+    let big = r + t
+    let c = v2(big, big)
+    let n: u64 = 16
+    let l = Loop2.new()
+    l.push(v2(big, 0.0), pedge_line(2))
+    l.push(v2(a, 0.0), pedge_line(3))
+    l.push(v2(a, t), pedge_line(4))
+    for i in 0..n {
+        let ang = PI * 1.5 - (PI / 2.0) * i.to_f64() / n.to_f64()
+        let p = if i == 0 { v2(big, t) } else { v2(c.x + r * ang.cos(), c.y + r * ang.sin()) }
+        l.push(p, pedge_arc(5, c, r))
+    }
+    l.push(v2(t, big), pedge_line(6))
+    l.push(v2(t, b), pedge_line(7))
+    l.push(v2(0.0, b), pedge_line(8))
+    for i in 0..n {
+        let ang = PI + (PI / 2.0) * i.to_f64() / n.to_f64()
+        let p = if i == 0 { v2(0.0, big) } else { v2(c.x + big * ang.cos(), c.y + big * ang.sin()) }
+        l.push(p, pedge_arc(9, c, big))
+    }
+    prim_extrude(Profile.of(move l), Frame.world(), 0.0, depth)
+}
+
+/// Half of a tube: inside radius `r`, thickness `t`. Edge 2 is the outside, 4 the inside.
+priv fn uf_test_half_shell(r: f64, t: f64, depth: f64) -> Solid {
+    let big = r + t
+    let n: u64 = 32
+    let l = Loop2.new()
+    for i in 0..n {
+        let ang = PI * i.to_f64() / n.to_f64()
+        let p = if i == 0 { v2(big, 0.0) } else { v2(big * ang.cos(), big * ang.sin()) }
+        l.push(p, pedge_arc(2, v2(0.0, 0.0), big))
+    }
+    l.push(v2(0.0 - big, 0.0), pedge_line(3))
+    for i in 0..n {
+        let ang = PI - PI * i.to_f64() / n.to_f64()
+        let p = if i == 0 { v2(0.0 - r, 0.0) } else { v2(r * ang.cos(), r * ang.sin()) }
+        l.push(p, pedge_arc(4, v2(0.0, 0.0), r))
+    }
+    l.push(v2(r, 0.0), pedge_line(5))
+    prim_extrude(Profile.of(move l), Frame.world(), 0.0, depth)
+}
+
+/// The larger side of the box around the outline.
+priv fn uf_test_long(p: UfPattern) -> f64 {
+    let lo = p.loops[0][0]
+    let hi = p.loops[0][0]
+    for q in p.loops[0] {
+        lo = v2(minf(lo.x, q.x), minf(lo.y, q.y))
+        hi = v2(maxf(hi.x, q.x), maxf(hi.y, q.y))
+    }
+    maxf(hi.x - lo.x, hi.y - lo.y)
+}
+
+priv fn uf_test_fails(s: Solid, seed: u64) -> str {
+    let p = uf_unfold(s, seed, UF_K_DEFAULT) catch { UfError { msg } => return msg }
+    let _ = p.area
+    ""
+}
+
+test "unfold: a sharp L bracket has the right flat length from both sides" {
+    let a: f64 = 40.0
+    let b: f64 = 25.0
+    let t: f64 = 2.0
+    let s = uf_test_l(a, b, t, 30.0)
+    assert s.problem() == ""
+    let want = (a - t) + (b - t) + (PI / 2.0) * UF_K_DEFAULT * t
+    let outer = uf_unfold(s, uf_test_face(s, 2), UF_K_DEFAULT)?
+    assert absf(outer.thickness - t) < 0.000001
+    assert absf(uf_test_long(outer) - want) < 0.05
+    assert absf(outer.area - want * 30.0) < 0.05 * 30.0
+    assert outer.loops.len() == 1
+    assert outer.loops[0].len() == 4
+    assert outer.bends.len() == 1
+    assert absf(outer.bends[0][0].dist(outer.bends[0][1]) - 30.0) < 0.000001
+    let inner = uf_unfold(s, uf_test_face(s, 5), UF_K_DEFAULT)?
+    assert absf(uf_test_long(inner) - want) < 0.05
+    assert absf(inner.area - outer.area) < 0.001
+    // The bend line lies where leg a ends.
+    let from_b = uf_unfold(s, uf_test_face(s, 7), UF_K_DEFAULT)?
+    assert absf(uf_test_long(from_b) - want) < 0.05
+}
+
+test "unfold: a U channel has the right flat length" {
+    let w: f64 = 50.0
+    let h: f64 = 20.0
+    let t: f64 = 1.5
+    let s = uf_test_u(w, h, t, 80.0)
+    assert s.problem() == ""
+    let k: f64 = 0.33
+    let want = (w - 2.0 * t) + 2.0 * (h - t) + PI * k * t
+    let p = uf_unfold(s, uf_test_face(s, 2), k)?
+    assert absf(uf_test_long(p) - maxf(want, 80.0)) < 0.05
+    assert absf(p.area - want * 80.0) < 0.05 * 80.0
+    assert p.bends.len() == 2
+    let q = uf_unfold(s, uf_test_face(s, 6), k)?
+    assert absf(q.area - p.area) < 0.001
+    assert absf(q.thickness - t) < 0.000001
+}
+
+test "unfold: a Z with one fold each way has the right flat length" {
+    let a: f64 = 30.0
+    let h: f64 = 20.0
+    let c: f64 = 15.0
+    let t: f64 = 2.0
+    let z: f64 = 0.0
+    let s = uf_test_extrude([v2(z, z), v2(a, z), v2(a, h - t), v2(a - t + c, h - t), v2(a - t + c, h), v2(a - t, h), v2(a - t, t), v2(z, t)], 10.0)
+    assert s.problem() == ""
+    let want = a + h + c - 4.0 * t + PI * UF_K_DEFAULT * t
+    let p = uf_unfold(s, uf_test_face(s, 2), UF_K_DEFAULT)?
+    assert absf(uf_test_long(p) - want) < 0.05
+    assert p.bends.len() == 2
+    let q = uf_unfold(s, uf_test_face(s, 7), UF_K_DEFAULT)?
+    assert absf(uf_test_long(q) - want) < 0.05
+}
+
+test "unfold: an L with a round bend follows the bend formula" {
+    let a: f64 = 40.0
+    let b: f64 = 30.0
+    let t: f64 = 2.0
+    let r: f64 = 3.0
+    let s = uf_test_round_l(a, b, t, r, 25.0)
+    assert s.problem() == ""
+    let want = (a - t - r) + (b - t - r) + (PI / 2.0) * (r + UF_K_DEFAULT * t)
+    let outer = uf_unfold(s, uf_test_face(s, 2), UF_K_DEFAULT)?
+    assert absf(outer.thickness - t) < 0.000001
+    assert absf(uf_test_long(outer) - want) < 0.05
+    assert outer.bends.len() == 1
+    assert outer.loops[0].len() == 4
+    let inner = uf_unfold(s, uf_test_face(s, 6), UF_K_DEFAULT)?
+    assert absf(uf_test_long(inner) - want) < 0.05
+    // The bend itself can be the seed.
+    let bend = uf_unfold(s, uf_test_face(s, 9), UF_K_DEFAULT)?
+    assert absf(uf_test_long(bend) - want) < 0.05
+    assert absf(bend.thickness - t) < 0.001
+    // The bend line is in the middle of the bend strip.
+    let strip = (PI / 2.0) * (r + UF_K_DEFAULT * t)
+    let m = outer.bends[0][0]
+    let along = if absf(outer.bends[0][0].x - outer.bends[0][1].x) < 0.001 { m.x } else { m.y }
+    let from_a = (a - t - r) + strip / 2.0
+    let from_b = (b - t - r) + strip / 2.0
+    assert absf(along - from_a) < 0.01 || absf(along - from_b) < 0.01
+}
+
+test "unfold: pattern area times thickness is near the body volume" {
+    let s = uf_test_round_l(40.0, 30.0, 2.0, 3.0, 25.0)
+    let p = uf_unfold(s, uf_test_face(s, 2), 0.5)?
+    assert absf(p.area * p.thickness - s.volume()) / s.volume() < 0.005
+    let l = uf_test_l(40.0, 25.0, 2.0, 30.0)
+    let q = uf_unfold(l, uf_test_face(l, 2), UF_K_DEFAULT)?
+    assert absf(q.area * q.thickness - l.volume()) / l.volume() < 0.03
+}
+
+test "unfold: a cylinder half shell rolls out to the neutral length" {
+    let r: f64 = 20.0
+    let t: f64 = 2.0
+    let s = uf_test_half_shell(r, t, 40.0)
+    assert s.problem() == ""
+    let want = PI * (r + UF_K_DEFAULT * t)
+    let outer = uf_unfold(s, uf_test_face(s, 2), UF_K_DEFAULT)?
+    assert absf(outer.thickness - t) < 0.001
+    assert absf(uf_test_long(outer) - want) < 0.05
+    assert absf(outer.area - want * 40.0) < 0.05 * 40.0
+    assert outer.loops[0].len() == 4
+    let inner = uf_unfold(s, uf_test_face(s, 4), UF_K_DEFAULT)?
+    assert absf(uf_test_long(inner) - want) < 0.05
+    let mid = uf_unfold(s, uf_test_face(s, 2), 0.5)?
+    assert absf(mid.area * mid.thickness - s.volume()) / s.volume() < 0.005
+}
+
+test "unfold: the flat body is a valid solid with the pattern volume" {
+    let s = uf_test_round_l(40.0, 30.0, 2.0, 3.0, 25.0)
+    let p = uf_unfold(s, uf_test_face(s, 2), UF_K_DEFAULT)?
+    let flat = uf_body(p)
+    assert flat.problem() == ""
+    assert absf(flat.volume() - p.area * p.thickness) < 0.001
+    let u = uf_test_u(50.0, 20.0, 1.5, 80.0)
+    let fu = uf_body(uf_unfold(u, uf_test_face(u, 2), UF_K_DEFAULT)?)
+    assert fu.problem() == ""
+    let sz = fu.bbox().size()
+    assert absf(sz.z - 1.5) < 0.000001
+    let none = uf_body(UfPattern { loops: [], bends: [], thickness: 1.0, area: 0.0 })
+    assert none.is_empty()
+}
+
+test "unfold: a plate with a hole keeps its outline and its hole" {
+    let p = Profile.of(loop_rect(v2(0.0, 0.0), v2(60.0, 40.0), 2))
+    p.add(loop_circle_n(v2(20.0, 20.0), 5.0, 6, 24).reversed())
+    let s = prim_extrude(p, Frame.world(), 0.0, 3.0)
+    let top = uf_test_face(s, 1)
+    let pat = uf_unfold(s, top, UF_K_DEFAULT)?
+    assert absf(pat.thickness - 3.0) < 0.000001
+    assert pat.loops.len() == 2
+    assert pat.bends.len() == 0
+    assert poly_area(pat.loops[0]) > 0.0
+    assert poly_area(pat.loops[1]) < 0.0
+    assert absf(pat.area - s.volume() / 3.0) < 0.001
+    let flat = uf_body(pat)
+    assert flat.problem() == ""
+    assert absf(flat.volume() - s.volume()) < 0.01
+}
+
+test "unfold: a flange that is bent out of a plate edge opens beside the plate" {
+    // A plate in XY with a narrower flange that stands up on one edge, joined with csg.
+    let plate = prim_box(v3(0.0, 0.0, 0.0), v3(60.0, 40.0, 2.0))
+    let flange = prim_box(v3(10.0, 38.0, 0.0), v3(50.0, 40.0, 22.0))
+    let s = csg_union(plate, flange)?
+    assert s.is_closed()
+    let seed = NONE
+    for i in 0..s.faces.len() {
+        if s.faces[i].kind == PLANE && s.faces[i].n.z < 0.0 - 0.9 && s.face_area(i) > 100.0 { seed = i }
+    }
+    assert seed != NONE
+    let p = uf_unfold(s, seed, UF_K_DEFAULT)?
+    assert absf(p.thickness - 2.0) < 0.000001
+    let strip = (PI / 2.0) * UF_K_DEFAULT * 2.0
+    // The plate keeps its full depth beside the flange: two corners of 10 x 2.
+    let want = 60.0 * (40.0 - 2.0) + 2.0 * 10.0 * 2.0 + 40.0 * strip + 40.0 * (22.0 - 2.0)
+    assert absf(p.area - want) < 0.01
+    assert p.bends.len() == 1
+    assert absf(p.bends[0][0].dist(p.bends[0][1]) - 40.0) < 0.000001
+    assert p.loops.len() == 1
+    // The outline has a slit of the sheet thickness on each side of the flange.
+    assert p.loops[0].len() == 10
+    assert poly_area(p.loops[0]) > 0.0
+    assert uf_body(p).problem() == ""
+    // The same pattern from the inside of the fold, and from the outside of the flange.
+    let top = NONE
+    let out = NONE
+    for i in 0..s.faces.len() {
+        if s.faces[i].kind == PLANE && s.faces[i].n.z > 0.9 && s.face_area(i) > 100.0 { top = i }
+        if s.faces[i].kind == PLANE && s.faces[i].n.y > 0.9 && s.face_area(i) > 500.0 { out = i }
+    }
+    assert top != NONE && out != NONE
+    let q = uf_unfold(s, top, UF_K_DEFAULT)?
+    assert absf(q.area - want) < 0.01
+    let r = uf_unfold(s, out, UF_K_DEFAULT)?
+    assert absf(r.area - want) < 0.01
+    assert r.bends.len() == 1
+}
+
+test "unfold: a flange cut narrower than its fold gives one pattern from every face" {
+    // An L with the two ends of its upright leg cut away: the outside faces stay whole faces,
+    // and the fold is a bend along the middle 40 of its 60 only.
+    let l = uf_test_l(40.0, 25.0, 2.0, 60.0)
+    let c1 = prim_box(v3(-1.0, 2.0, -1.0), v3(3.0, 26.0, 10.0))
+    let c2 = prim_box(v3(-1.0, 2.0, 50.0), v3(3.0, 26.0, 61.0))
+    let s = csg_subtract(csg_subtract(l, c1)?, c2)?
+    assert s.is_closed()
+    let strip = (PI / 2.0) * UF_K_DEFAULT * 2.0
+    let want = 38.0 * 60.0 + 2.0 * 2.0 * 10.0 + 40.0 * strip + 40.0 * 23.0
+    let seen: u64 = 0
+    for local in [2u64, 4u64, 5u64, 7u64] {
+        let f = uf_test_face(s, local)
+        if f == NONE { continue }
+        let p = uf_unfold(s, f, UF_K_DEFAULT)?
+        assert absf(p.area - want) < 0.01
+        assert p.bends.len() == 1
+        assert absf(p.bends[0][0].dist(p.bends[0][1]) - 40.0) < 0.000001
+        assert p.loops.len() == 1
+        assert poly_area(p.loops[0]) > 0.0
+        assert uf_body(p).problem() == ""
+        seen += 1
+    }
+    assert seen >= 3
+}
+
+/// The edge lengths of a loop, in order.
+priv fn uf_test_lens(lp: [V2]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..lp.len() { out.push(lp[i].dist(lp[(i + 1) % lp.len()])) }
+    out
+}
+
+/// True when `b`, read from some start (backwards with `back`), is `a`.
+priv fn uf_test_same_cycle(a: [f64], b: [f64], back: bool) -> bool {
+    let n = a.len()
+    if b.len() != n { return false }
+    for sh in 0..n {
+        let ok = true
+        for i in 0..n {
+            let j = if back { (sh + n - i) % n } else { (sh + i) % n }
+            if absf(a[i] - b[j]) > 0.001 { ok = false }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+test "unfold: a pattern taken from the other side is turned over" {
+    // The flange is off centre, so the pattern and its mirror image differ.
+    let plate = prim_box(v3(0.0, 0.0, 0.0), v3(60.0, 40.0, 2.0))
+    let flange = prim_box(v3(10.0, 38.0, 0.0), v3(35.0, 40.0, 22.0))
+    let s = csg_union(plate, flange)?
+    let bottom = NONE
+    let top = NONE
+    for i in 0..s.faces.len() {
+        if s.faces[i].kind == PLANE && s.faces[i].n.z < 0.0 - 0.9 && s.face_area(i) > 100.0 { bottom = i }
+        if s.faces[i].kind == PLANE && s.faces[i].n.z > 0.9 && s.face_area(i) > 100.0 { top = i }
+    }
+    assert bottom != NONE && top != NONE
+    let pt = uf_unfold(s, top, UF_K_DEFAULT)?
+    let pb = uf_unfold(s, bottom, UF_K_DEFAULT)?
+    assert absf(pt.area - pb.area) < 0.000001
+    assert poly_area(pt.loops[0]) > 0.0
+    assert poly_area(pb.loops[0]) > 0.0
+    let lt = uf_test_lens(pt.loops[0])
+    let lb = uf_test_lens(pb.loops[0])
+    assert uf_test_same_cycle(lt, lb, true)
+    assert !uf_test_same_cycle(lt, lb, false)
+    // The bend line keeps its place in the outline: the same distances to the nearest corners.
+    assert pt.bends.len() == 1 && pb.bends.len() == 1
+    let dt: f64 = 0.0
+    let db: f64 = 0.0
+    for e in 0..2u64 {
+        let nt: f64 = 1.0e9
+        let nb: f64 = 1.0e9
+        for q in pt.loops[0] { nt = minf(nt, q.dist(pt.bends[0][e])) }
+        for q in pb.loops[0] { nb = minf(nb, q.dist(pb.bends[0][e])) }
+        dt = dt + nt
+        db = db + nb
+    }
+    assert absf(dt - db) < 0.001
+    assert uf_body(pb).problem() == ""
+}
+
+test "unfold: a plate with a hundred holes unfolds in a short time" {
+    let p = Profile.of(loop_rect(v2(0.0, 0.0), v2(220.0, 220.0), 2))
+    for i in 0..10u64 {
+        for j in 0..10u64 {
+            p.add(loop_circle_n(v2(20.0 + 20.0 * i.to_f64(), 20.0 + 20.0 * j.to_f64()), 4.0, 10 + i * 10 + j, 24).reversed())
+        }
+    }
+    let s = prim_extrude(p, Frame.world(), 0.0, 2.0)
+    assert s.problem() == ""
+    let t0 = std.perf.now_ns()
+    let pat = uf_unfold(s, uf_test_face(s, 1), UF_K_DEFAULT)?
+    let ms = (std.perf.now_ns() - t0) / 1000000
+    let _ = dbg("unfold of ${s.ntri()} triangles: $ms ms")
+    assert pat.loops.len() == 101
+    assert absf(pat.area - s.volume() / 2.0) < 0.01
+    assert ms < 20000
+}
+
+test "unfold: a face across the thickness is refused as a seed" {
+    let s = uf_test_l(40.0, 25.0, 2.0, 30.0)
+    // Edge 3 is the end of leg a, face 0 and 1 are the two ends of the extrusion.
+    assert uf_test_fails(s, uf_test_face(s, 3)).contains("across its thickness")
+    assert uf_test_fails(s, uf_test_face(s, 0)).contains("across its thickness")
+    let plate = prim_box(v3(0.0, 0.0, 0.0), v3(60.0, 40.0, 2.0))
+    for i in 0..plate.faces.len() {
+        let msg = uf_test_fails(plate, i)
+        if absf(plate.faces[i].n.z) > 0.9 { assert msg == "" } else { assert msg.contains("across its thickness") }
+    }
+}
+
+test "unfold: narrow flanges bent both ways are refused with a reason" {
+    // A plate with one narrow flange up on one edge and one narrow flange down on the other:
+    // each side of the sheet has a fold that is a bend along a part of its edge only.
+    let plate = prim_box(v3(0.0, 0.0, 0.0), v3(60.0, 40.0, 2.0))
+    let up = prim_box(v3(10.0, 38.0, 0.0), v3(50.0, 40.0, 22.0))
+    let down = prim_box(v3(10.0, 0.0, -20.0), v3(50.0, 2.0, 2.0))
+    let s = csg_union(csg_union(plate, up)?, down)?
+    assert s.is_closed()
+    let n: u64 = 0
+    for i in 0..s.faces.len() {
+        if s.faces[i].kind == PLANE && absf(s.faces[i].n.z) > 0.9 && s.face_area(i) > 1000.0 {
+            assert uf_test_fails(s, i).contains("narrower")
+            n += 1
+        }
+    }
+    assert n == 2
+}
+
+test "unfold: a tube, a closed corner and a ball fail with a reason" {
+    let ring = Profile.of(loop_circle_n(v2(0.0, 0.0), 12.0, 2, 32))
+    ring.add(loop_circle_n(v2(0.0, 0.0), 10.0, 3, 32).reversed())
+    let tube = prim_extrude(ring, Frame.world(), 0.0, 30.0)
+    assert tube.problem() == ""
+    assert uf_test_fails(tube, uf_test_face(tube, 2)).contains("tube")
+    assert uf_test_fails(tube, uf_test_face(tube, 3)).contains("tube")
+    // A square tube: flat faces that close on themselves.
+    let sq = Profile.of(loop_rect(v2(0.0, 0.0), v2(30.0, 20.0), 2))
+    sq.add(loop_rect(v2(2.0, 2.0), v2(28.0, 18.0), 10).reversed())
+    let box_tube = prim_extrude(sq, Frame.world(), 0.0, 50.0)
+    assert uf_test_fails(box_tube, uf_test_face(box_tube, 2)).contains("closes on itself")
+    let ball = prim_sphere(v3(0.0, 0.0, 0.0), 10.0)
+    assert uf_test_fails(ball, 0).contains("two directions")
+}
+
+test "unfold: bad input fails with a reason and does not trap" {
+    let s = uf_test_l(40.0, 25.0, 2.0, 30.0)
+    assert uf_test_fails(s, 999) != ""
+    assert uf_test_fails(Solid.new(), 0) != ""
+    let bad_index = s.clone()
+    bad_index.tri[4] = 100000
+    assert uf_test_fails(bad_index, 2).contains("damaged")
+    let bad_face = s.clone()
+    bad_face.tface[0] = 77
+    assert uf_test_fails(bad_face, 2).contains("damaged")
+    let short = s.clone()
+    let _ = short.tri.pop() ?? 0
+    assert uf_test_fails(short, 2).contains("damaged")
+    let zero: f64 = 0.0
+    let nan = s.clone()
+    nan.pos[3] = v3(zero / zero, 1.0, 2.0)
+    assert uf_test_fails(nan, 2) != ""
+    let far = s.clone()
+    far.pos[3] = v3(1.0e300, 1.0, 2.0)
+    assert uf_test_fails(far, 2) != ""
+    let open = s.clone()
+    let _ = open.tri.pop() ?? 0
+    let _ = open.tri.pop() ?? 0
+    let _ = open.tri.pop() ?? 0
+    let _ = open.tface.pop() ?? 0
+    assert uf_test_fails(open, 2).contains("not closed")
+    let many = Solid.new()
+    let _ = many.vert(v3(0.0, 0.0, 0.0))
+    let _ = many.face(face_free(0))
+    many.tri = Vec.filled<u64>((UF_MAX_TRIS + 1) * 3, 0)
+    many.tface = Vec.filled<u64>(UF_MAX_TRIS + 1, 0)
+    assert uf_test_fails(many, 0).contains("too many")
+    assert uf_net(many, 0).len() == 0
+    assert uf_net(Solid.new(), 0).len() == 0
+    assert uf_net(bad_index, 0).len() == 0
+    assert uf_net(nan, 0).len() == 0
+    // A k-factor that is not a number falls back to the default; one out of range is clamped.
+    let p = uf_unfold(s, uf_test_face(s, 2), zero / zero)?
+    let q = uf_unfold(s, uf_test_face(s, 2), UF_K_DEFAULT)?
+    assert absf(p.area - q.area) < 0.000001
+    let hi = uf_unfold(s, uf_test_face(s, 2), 50.0)?
+    let one = uf_unfold(s, uf_test_face(s, 2), 1.0)?
+    assert absf(hi.area - one.area) < 0.000001
+    let k0 = uf_unfold(s, uf_test_face(s, 2), 0.0)?
+    assert absf(uf_test_long(k0) - (38.0 + 23.0)) < 0.001
+}
+
+test "unfold: overlapping triangles are found, touching ones are not" {
+    let a: Vec<V2> = [v2(0.0, 0.0), v2(10.0, 0.0), v2(0.0, 10.0), v2(10.0, 0.0), v2(10.0, 10.0), v2(0.0, 10.0)]
+    assert !uf_tris_overlap(a)
+    let b: Vec<V2> = [v2(0.0, 0.0), v2(10.0, 0.0), v2(0.0, 10.0), v2(2.0, 2.0), v2(3.0, 2.0), v2(2.0, 3.0)]
+    assert uf_tris_overlap(b)
+    // The second triangle is clockwise and crosses the first.
+    let c: Vec<V2> = [v2(0.0, 0.0), v2(10.0, 0.0), v2(0.0, 10.0), v2(4.0, -2.0), v2(4.0, 8.0), v2(6.0, -2.0)]
+    assert uf_tris_overlap(c)
+    let far: Vec<V2> = [v2(0.0, 0.0), v2(1.0, 0.0), v2(0.0, 1.0), v2(100.0, 100.0), v2(101.0, 100.0), v2(100.0, 101.0)]
+    assert !uf_tris_overlap(far)
+    // Many triangles in a row that only touch.
+    let row: Vec<V2> = []
+    for i in 0..400u64 {
+        let x = i.to_f64()
+        row.push(v2(x, 0.0))
+        row.push(v2(x + 1.0, 0.0))
+        row.push(v2(x, 1.0))
+    }
+    assert !uf_tris_overlap(row)
+    row.push(v2(200.2, 0.1))
+    row.push(v2(200.6, 0.1))
+    row.push(v2(200.2, 0.5))
+    assert uf_tris_overlap(row)
+}
+
+test "unfold: flanges that would land on each other are refused" {
+    // An L-shaped plate with a flange on each edge of its inner corner: flat, the two overlap.
+    let p1 = prim_box(v3(0.0, 0.0, 0.0), v3(60.0, 20.0, 2.0))
+    let p2 = prim_box(v3(0.0, 0.0, 0.0), v3(20.0, 60.0, 2.0))
+    let f1 = prim_box(v3(26.0, 18.0, 0.0), v3(60.0, 20.0, 30.0))
+    let f2 = prim_box(v3(18.0, 26.0, 0.0), v3(20.0, 60.0, 30.0))
+    let s = csg_union(csg_union(csg_union(p1, p2)?, f1)?, f2)?
+    assert s.is_closed()
+    let seed = NONE
+    for i in 0..s.faces.len() {
+        if s.faces[i].kind == PLANE && s.faces[i].n.z < 0.0 - 0.9 && s.face_area(i) > 100.0 { seed = i }
+    }
+    assert seed != NONE
+    assert uf_test_fails(s, seed).contains("overlap")
+}
+
+test "unfold: the outline of triangles has an outer loop first and holes after" {
+    // A square frame of 8 triangles around a square hole.
+    let o: Vec<V2> = [v2(0.0, 0.0), v2(10.0, 0.0), v2(10.0, 10.0), v2(0.0, 10.0)]
+    let h: Vec<V2> = [v2(3.0, 3.0), v2(7.0, 3.0), v2(7.0, 7.0), v2(3.0, 7.0)]
+    let tris: Vec<V2> = []
+    for i in 0..4u64 {
+        let j = (i + 1) % 4
+        tris.push(o[i])
+        tris.push(o[j])
+        tris.push(h[j])
+        tris.push(o[i])
+        tris.push(h[j])
+        tris.push(h[i])
+    }
+    let loops = uf_outline(tris)
+    assert loops.len() == 2
+    assert absf(poly_area(loops[0]) - 100.0) < 0.000001
+    assert absf(poly_area(loops[1]) + 16.0) < 0.000001
+    assert loops[0].len() == 4
+    assert uf_outline([]).len() == 0
+    let line = uf_simplify([v2(0.0, 0.0), v2(1.0, 0.0), v2(2.0, 0.0), v2(2.0, 0.0), v2(2.0, 2.0), v2(0.0, 2.0)])
+    assert line.len() == 4
+}
+
+test "unfold: the net of a box is one piece with all six faces" {
+    let s = prim_box(v3(0.0, 0.0, 0.0), v3(10.0, 20.0, 30.0))
+    let net = uf_net(s, 5)
+    assert net.len() == 1
+    assert absf(net[0].area - s.area()) < 0.000001
+    assert net[0].loops.len() == 1
+    assert absf(poly_area(net[0].loops[0]) - s.area()) < 0.000001
+    assert net[0].bends.len() == 5
+    assert net[0].thickness == 0.0
+    let paper = uf_body(net[0])
+    assert paper.problem() == ""
+    assert absf(paper.volume() - s.area() * UF_PAPER) < 0.000001
+}
+
+test "unfold: the nets of a cylinder and a ball cover the whole surface without overlap" {
+    let c = prim_cylinder(Frame.world(), 8.0, 20.0)
+    let net = uf_net(c, 0)
+    assert net.len() >= 1
+    assert net.len() <= 3
+    let total: f64 = 0.0
+    let outline: f64 = 0.0
+    let last_x: f64 = 0.0 - 1.0
+    for i in 0..net.len() {
+        total = total + net[i].area
+        for j in 0..net[i].loops.len() { outline = outline + poly_area(net[i].loops[j]) }
+        // The pieces stand in a row: each starts to the right of the one before.
+        let lo = net[i].loops[0][0].x
+        for q in net[i].loops[0] { lo = minf(lo, q.x) }
+        assert lo > last_x
+        last_x = lo
+    }
+    assert absf(total - c.area()) < 0.000001
+    assert absf(outline - c.area()) < 0.001
+    let b = prim_sphere(v3(0.0, 0.0, 0.0), 10.0)
+    let nb = uf_net_try(b, 0)?
+    let tb: f64 = 0.0
+    let ob: f64 = 0.0
+    for i in 0..nb.len() {
+        tb = tb + nb[i].area
+        for j in 0..nb[i].loops.len() { ob = ob + poly_area(nb[i].loops[j]) }
+    }
+    assert absf(tb - b.area()) < 0.000001
+    assert absf(ob - b.area()) < 0.01
+    assert nb.len() < b.ntri() / 4
+}
