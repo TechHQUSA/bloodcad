@@ -1475,7 +1475,6 @@ feel. Its rules passed a simulation, not a person.
     groups" now, move what you would look for elsewhere, and then decide again
     after stage 2, when you have used it. Moving a command later is a change of
     one table.
-
 2.  **A mockup first?** (Carried from the kernel design.) Recommendation: no
     separate mockup. Stage 2 behind the setting is the mockup: real tools, real
     parts, and pictures from `--shot --layout quiet` before anyone uses it. A
