@@ -36,7 +36,7 @@ Method note: the window takes real mouse clicks only (fault 1), so each click wa
 |---|---|---|---|---|
 | Edit | Select | V | | |
 | Add | Sketch | K | pass | live: enters sketch mode on the bed; see fault 5 |
-| Add | Box | B | pass |  |
+| Add | Box | B | pass | live: button and hotkey B; see fault 2 |
 | Add | Cylinder | C | pass |  |
 | Add | Sphere |  | pass | makes the body; see fault 2 |
 | Add | Cone |  | pass | makes the body; see fault 2 |
