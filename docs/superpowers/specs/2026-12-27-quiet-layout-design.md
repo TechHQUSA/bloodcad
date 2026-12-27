@@ -201,8 +201,9 @@ Each goal has a number that a test can check, and says how it can still fail.
     result of a replay arrives, the Steps chip shows the failure. (A slow replay
     runs in a second process, so the result can come many frames after the
     change.)
-    *   Measure: a trace script makes a box lower than its round needs. The chip
-        has the text "Steps 2, 1 failed" in the line of that change.
+    *   Measure: a trace script makes a box lower than its round needs. The next
+        `look` draws one frame, and in it the chip has the text "Steps 2, 1
+        failed".
     *   Can still fail: nobody looks at the chip. A message says it too, but the
         next message replaces it.
 
@@ -423,8 +424,8 @@ line. (Examples: "Fully defined", and the text of the panel "Imported body".)
 
 The first question at the end of this document is about this section.
 
-**The rule of the table: no tool of today's left panel gets a new heading.** The
-groups Add, Change, Maker, File and View are the groups of the program's own
+**The rule of the table: no tool of Add, Change and Maker gets a new heading.**
+The groups Add, Change, Maker, File and View are the groups of the program's own
 command table (`ses_cmds.blood`). Its groups Body and Edit, and its two commands
 that open a sketch again, go under Change. Its group Look goes under View. So a
 person who knows today's left panel finds each tool under the same word.
@@ -436,7 +437,7 @@ Two kinds of entries stand on the rail:
 *   **Groups** open a fly-out. Normal mode: Add, Change, Maker, File, View.
     Sketch mode: Draw, Edit, Rules, File, View.
 
-All 151 commands: 147 rows, and Undo, Redo, OK and Cancel, which are fixed
+All 151 commands: 147 have a row, and Undo, Redo, OK and Cancel are fixed
 buttons. The letter runs the row while the fly-out is open. Rows under "More"
 have no letter: the arrow keys reach them, and the prompt finds them by name.
 The rows show the titles of the program; some are shorter in these tables
@@ -455,14 +456,20 @@ Sketch mode (File and View stay as above):
 | Group | Key | Rows | In sight |
 |---|---|---|---|
 | Draw | `D` | 15 | Rectangle `R`, Circle `C`, Polygon `P`, Slot `S`, Rounded rectangle `U`, Line path `L`, Arc `A`, Open line `O`, Spline `I`, Curve `V`, Bridge `B`, Text `T`, Airfoil `F`, Airfoil file (.dat) `E`, SVG or DXF `X` |
-| Edit | `I` | 8 | Pick `P`, Trim `T`, Round corner `R`, Offset `O`, Mirror shapes `M`, Row of shapes `S`, Circle of shapes `C`, Finish sketch `F` |
+| Edit | `I` | 9 | Pick `P`, Trim `T`, Round corner `R`, Offset `O`, Mirror shapes `M`, Row of shapes `S`, Circle of shapes `C`, Finish sketch `F`, Sweep `W` |
 | Rules | `U` | 13 | Coincident `C`, Horizontal `H`, Vertical `V`, Parallel `P`, Perpendicular `E`, Equal `Q`, Distance `D`, Angle `A`, Radius `R`, Fix `F`, Tangent `T`, Midpoint `M`, Concentric `O` |
 
-96 rows are in sight and 51 are under "More". All 75 commands that have a button
-today are in sight or fixed. So are the planes and Save as, which have no button
-today. The constraints are in the command table (`ses_cmds.blood:72-74`), so the
-table has 150 rows. "Quiet layout on/off" is row 151, and it stays until stage 3
-ends.
+96 of the 147 commands with a row are in sight and 51 are under "More". All 75
+commands that have a button today are in sight or fixed. So are the planes and
+Save as, which have no button today. The constraints are in the command table
+(`ses_cmds.blood:72-74`), so the table has 150 commands. "Quiet layout on/off"
+is number 151, and it stays until stage 3 ends.
+
+One heading of today goes away: "Sketch" with Finish sketch, Sweep and Cancel
+(`ses_cmds.blood:203-205`). Finish and Cancel stand on the tool panel. Finish
+and Sweep have rows in Edit. So Sweep is the one command with two rows: in Add,
+and in Edit while a sketch is open, because the sketch can go on as the profile
+of the sweep.
 
 **Weak side of this table.** Change has 45 commands. The other choice is a new
 group "Arrange" with Move, Turn, Scale, Mirror, the two patterns, Duplicate,
@@ -703,6 +710,11 @@ line shows each accessibility event that arrives, and which node it names.
 *   The event does not arrive: the cause is in the `ui` package, which this
     project does not own. Then stage 1 reports it with the log, goal 6 waits for
     a corrected package, and the owner decides if stage 2 goes on without it.
+*   The event arrives with the id of the button, and nothing runs. This is not
+    expected: the trace sends the same event into the same dispatch of the
+    package, and there it works. The live loop can only draw a frame before it.
+    Then stage 1 stays open until the difference is found, and no other row is
+    built.
 
 **The new button** (`btn_at`, stage 1) has one button node with a name. Its
 symbol, word and letter are drawn but are not nodes. The state "on" or "open" is
@@ -710,8 +722,8 @@ part of the node. If it cannot run now, the reason is its value: "Shell, button,
 Add a shape first". The name is a required argument, so no button can be without
 one. It is the full title ("Round edge"), also where the rail shows a short word
 ("Round"). In the scratch package a click, the pointer over it and an
-accessibility press all reached it, and its picture was equal to that of today's
-button, pixel for pixel.
+accessibility press all reached it. For 10 kinds of rows, each at rest, under
+the pointer and pressed, its picture was equal to today's, byte for byte.
 
 **What stays closed.** Edges, faces, points and drawing in the 3D view cannot be
 reached by an assistive tool. This layout does not change that. So 51 of the 150
@@ -897,14 +909,20 @@ It opens no window.
 
 | Stage | What | Done when |
 |---|---|---|
-| 1. One accessible button | The button "Front" of today's top bar becomes the new kind. Tooltips on macOS. The bench line `turn` and the gate script | `blood test` passes. `tools/check/pass/run.sh faults:23,26` reports both gone. The picture of the old window is byte-equal before and after (`--shot FILE --demo --mac`, then `cmp`). In a live window 3 of 3 accessibility presses on Front turn the view, or the log says where they get lost |
+| 1. One accessible button | The button "Front" of today's top bar becomes the new kind. Tooltips on macOS. The bench line `turn` and the gate script | `blood test` passes. `run.sh faults:23,26` reports both gone. The full `run.sh` has no new finding, and only the 9 about a tip are gone (F26). The 134 pictures are the same as before, byte for byte. In a live window 3 of 3 accessibility presses on Front turn the view, or the log says where they get lost |
 | Gate | The speed of the larger view | `tools/check/pass/gate.sh` prints PASS, or the owner decides |
-| 2. Quiet behind the setting | Rail, fly-outs, bottom line, search, chips, tool panel, Fit | `blood test` passes in both layouts (goals 1, 2, 5, 6). `run.sh --layouts`: 0 differences. `SIZE=1000x640 LAYOUT="--mac --layout quiet" run.sh`: 0 findings CUT except user names (goal 4), and 0 findings DISABLED or SILENT that the old layout does not have. `SCRIPTS=tools/check/quiet run.sh`: 24 and 22 clicks (goal 3), the chip (goal 8). `gate.sh quiet`: a turn takes at most 1.05 times the turn of the old layout at the same view size. The find test: 4 of 5 |
+| 2. Quiet behind the setting | Rail, fly-outs, bottom line, search, chips, tool panel, Fit | `blood test` passes in both layouts (goals 1, 2, 5, 6). The old layout has no new finding, and its 134 pictures are the same as before. `run.sh --layouts`: 0 differences. `SIZE=1000x640 LAYOUT="--mac --layout quiet" run.sh`: 0 findings CUT except user names (goal 4), and 0 findings DISABLED or SILENT that the old layout does not have. `SCRIPTS=tools/check/quiet run.sh`: 24 and 22 clicks (goal 3), the chip (goal 8). `gate.sh quiet`: a turn takes at most 1.05 times the turn of the old layout at the same view size. The find test: 4 of 5 |
 | 3. Quiet is the default | First the default changes. Later the old layout goes | The pass in Quiet has no finding that stage 2 did not have. After the removal, `grep -rn -e CMD_LAYOUT -e shell_draw_toolbar -e shell_draw_status src/app` finds nothing |
-| Optional, after 2: colours | The Blood theme and a mono face (Appendix A) | The contrast tests of `theme_tests.blood` pass with the new values |
+| Optional, after 2: colours | The Blood theme, and a mono face for numbers and keys (Appendix A) | The contrast tests of `theme_tests.blood` pass with the new values. The pass in Quiet at 1000x640 still has 0 findings CUT except user names |
 
-`run.sh` and `gate.sh` stand in `tools/check/pass/`. The program is useful after
-each stage, and the work can stop there.
+`run.sh` and `gate.sh` stand in `tools/check/pass/`. "As before" compares two
+runs of `run.sh --shots`, each with its own folder in `OUT`: one with the
+program before the stage, one with the program after it. `diff` compares the two
+`findings.txt`, and `diff -rq -x 'look_14[1345]_*'` the two folders `shots`. The
+six pictures of the photo commands are left out, because their tracing follows
+the clock. The first commit of stage 1 makes the other pictures repeatable (#2).
+
+The program is useful after each stage, and the work can stop there.
 
 ### Stage 1: one accessible button
 
@@ -925,6 +943,7 @@ stage 3 removes them. The other worker's changes to `shell_trace.blood` and to
         pub open: bool = false
         /// Why it cannot run now, "" = it can. Spoken after the name.
         pub why: str = ""
+        /// `.Fill`, `.Fixed` or `btn_wide(..)`. Never `.Hug`: a long name makes it too wide.
         pub w: ui.Sizing = ui.Sizing.Fill
         pub h: f32 = 28.0
         pub pad: f32 = 8.0
@@ -933,6 +952,11 @@ stage 3 removes them. The other worker's changes to `shell_trace.blood` and to
 
     /// The node of the button. The pointer, a click and an accessibility press are on it.
     pub fn btn_id(parent: ui.Id, key: str, ix: u64) -> ui.Id { parent.child(key).index(ix).child("hit") }
+
+    /// The width of a button that is as wide as its label. `more` is all the rest: padding, symbol, gap.
+    pub fn btn_wide(mut v: ui.View<ShellMsg>, label: str, font: ui.Font, more: f32) -> ui.Sizing {
+        .Fixed { pt: v.measure_text(label, font) + more }
+    }
 
     /// One button. `face` is its background, border and corners. `body` draws its picture.
     pub fn btn_at(mut v: ui.View<ShellMsg>, key: str, ix: u64, b: Btn, face: ui.Style, move msg: ShellMsg,
@@ -949,26 +973,42 @@ stage 3 removes them. The other worker's changes to `shell_trace.blood` and to
     `v.describe(flags, b.why)` with `ui.CHECKED` for `on` and `ui.EXPANDED` for
     `open`. In front is a row "look" with `v.decorative()` and `body`.
 
-    Three things that a scratch package showed (2026-12-27):
+    A scratch package with this code showed five things (2026-12-27):
     *   **`button_box` paints its label.** Without more, the name stands behind
         the picture a second time. So `st` is `face` with a clear colour, a font
-        of 1 point and no padding. The pixels are then equal to those of today's
-        button, and `.Hug` gives today's width.
-    *   `v.on_input` works for `btn_drag_at` only after the row "look" is
-        closed.
+        of 1 point and no padding.
+    *   **The name still takes room.** The package measures no font below 6
+        points. A button with `.Hug` is at least as wide as its name at that
+        size: 94 points for 29 characters, in place of 45. So its width comes
+        from `btn_wide`.
+    *   **It paints a background of its own** when the style has none. So `st`
+        gets a clear one then.
+    *   In `btn_drag_at`, `v.on_input(grab)` stands directly after
+        `v.describe`, before the picture. Then the handler is on the button:
+        the pointer sends only `grab`, and an accessibility press only `msg`.
+        After the picture it would be on the picture, and the row would lose its
+        look under the pointer.
     *   `ui.DISABLED` is not used. Such a node takes no press and is never
         hovered.
 *   **Tests**: a small scene with one button of each kind. The accessibility
     list (`w.a11y.pack_full`) has one node with the name, and it is a button.
     `ui.Input.Activate` and a click in the middle send the message one time
-    each. `w.hovered()` is `btn_id`. A pointer press on the drag row sends the
-    message of `grab` and not `msg`.
+    each. `w.hovered()` is `btn_id`, also on a row that drags. A press of the
+    pointer there sends the message of `grab` and not `msg`. A name of 40
+    characters does not change the width of a button with a short label. The
+    pictures of 10 kinds of rows in 3 states equal those of a plain row.
 
 #### 2. `src/app/shell.blood` (Modify)
 *   **Type / Scope**: The button Front, the tooltips, the bench, a log.
 *   **Proposed Changes**:
+    *   First, in a commit of its own: directly before its `shell_sync` (line
+        2921), `shell_shot` sets `s.ses.doc.regen_ms` to 0 and
+        `s.ses.view_dirty` to true. Today every picture shows the replay time in
+        two places. So 11 of the 133 pictures changed in four runs of the same
+        program, and only in these two places. The pictures "before" come from
+        this commit.
     *   `shell_top_button` draws `CMD_VIEW_FRONT` with `btn_at`, name "Front
-        view". All other commands keep the row of today.
+        view", width `btn_wide`. All other commands keep the row of today.
     *   `shell_top_id(cmd: u64, mac: bool) -> ui.Id`: on macOS the bar is one
         level deeper (`topc`), so today no id fits and no tooltip comes (F26).
         For Front it gives the node "hit". Callers: `shell_hover_tip`,
@@ -977,7 +1017,9 @@ stage 3 removes them. The other worker's changes to `shell_trace.blood` and to
         of 40 turns of `sht_turn_one` with an orbit of 3 points before each.
     *   `shell_live`: with the environment variable `BLOODCAD_LOG_A11Y=1` it
         prints each accessibility event of a turn, with its id and the name of
-        the node that has this id.
+        the node that has this id. The events stay in the buffer of the loop
+        (`ev`) after `sh.poll_inputs_with`, but their number is not returned. So
+        the loop sets the kinds in the buffer to 0 before the call.
 *   **Tests**: in `shell_tests.blood`: with `chrome_left` 66 and with 0, the
     pointer on Fit gives the tooltip "Fit view (F)".
 
@@ -990,33 +1032,36 @@ stage 3 removes them. The other worker's changes to `shell_trace.blood` and to
     and in the fly-out Add.) `sht_look` leaves out texts of 1 point, and layout
     findings about them: they are not on the screen.
 
-    `voice:CMD` stays, but it is no proof. It takes the id of the button from
-    the program's own table, so it already works today, where the live press
-    fails (`10,113,voice:121` turns the view).
+    Both `say:` and `voice:CMD` send the event that macOS sends. But `voice:`
+    takes the id of the button from the program's own table. So it already works
+    today, where the live press fails (`10,113,voice:121` turns the view), and
+    it is no proof.
 *   **Tests**: `say:Front view` turns the view. `say:Right` misses with "2 nodes
     have this name": the button and its text, as every old row.
 
-#### 4. `tools/check/pass/gate.sh` (Create), `tools/check/pass/faults.txt` (Modify)
-*   **Type / Scope**: The gate, and a script for F23.
+#### 4. `tools/check/pass/gate.sh` (Create), `tools/check/pass/faults.txt`, `tools/check/pass/edit.txt` (Modify)
+*   **Type / Scope**: The gate, a script for F23, and one more picture.
 *   **Proposed Changes**: `gate.sh` as in "The speed gate"; its exit code is 0
     for PASS and 1 for FAIL. `faults.txt` gets a block for F23 with the script
     `10,113,say:Front view`. The fault is there while the last line has a `miss`
     or another view than Front. It is `fixed` when the view is Front and there
-    is no `miss`.
+    is no `miss`. In `edit.txt`, Select gets the picture `shot = the command
+    list | {box},key:k:c`, because none of today's 139 shows the list. It goes
+    in with the first commit of #2.
 *   **Tests**: these are tests.
 
 #### 5. `AGENTS.md`, `docs/ui-cookbook.md` (Modify)
 *   **Type / Scope**: The map and one rule.
 *   **Proposed Changes**: in `AGENTS.md` a row for `btn.blood`, and "A new
     button uses `btn_at`: a row with `on_click` is two nodes for an assistive
-    tool". In the cookbook, section 6: the three facts about `button_box`,
-    `v.on_input` and `ui.DISABLED`.
+    tool". In the cookbook, section 6: the five facts above about
+    `button_box`.
 *   **Tests**: none.
 
 #### Live check of stage 1
 
 In a test copy of the program: three accessibility presses on Front, each after
-a change to another view. If a press does nothing, the log gives one of two
+a change to another view. If a press does nothing, the log gives one of three
 answers, and "Accessibility" says what follows from each. In the same window, 10
 seconds of orbit with `BLOOD_UI_METAL_TRACE=1` show the time of a turn on a real
 screen.
@@ -1090,8 +1135,8 @@ default, and nobody sees Quiet without the setting.
 
     pub fn rail_tools(sketching: bool) -> Vec<u64>
     pub fn rail_groups(sketching: bool) -> Vec<RailGroup>
-    /// The group of a command, and if it is under "More". .None for Undo, Redo, OK and Cancel.
-    pub fn rail_where(cmd: u64) -> Option<(u64, bool)>
+    /// The group of a command in this mode, and if it is under "More". .None: it has no row there.
+    pub fn rail_where(cmd: u64, sketching: bool) -> Option<(u64, bool)>
     /// True while the keys of the groups count.
     pub fn rail_keys_on(s: Session) -> bool
     pub fn rail_id(ix: u64) -> ui.Id
@@ -1102,15 +1147,17 @@ default, and nobody sees Quiet without the setting.
     in the middle of a sketch edit. Each entry and row is a `btn_at`; a dim row
     has `why`. A fly-out starts at the height of its entry and moves up until it
     fits.
-*   **Tests**: every id of the command table is in one row, or is Undo, Redo, OK
-    or Cancel; 96 rows are in sight and 51 under "More". No key two times in a
-    group. No group key is a hotkey of the table. Every command with a button in
-    the old layout is in sight or fixed. No fly-out is wider than 650 or higher
-    than 544 points.
+*   **Tests**: every id of the command table has one row, or is Undo, Redo, OK
+    or Cancel; only Sweep has two. 96 commands are in sight and 51 under "More".
+    No key two times in a group. No group key is a hotkey of the table. Every
+    command with a button in the old layout is in sight or fixed. No fly-out is
+    wider than 650 or higher than 544 points.
 
 #### 8. `src/app/cmd_find.blood` (Create)
 *   **Type / Scope**: The search, for both layouts. Prefix `cmdf_`.
 *   **Proposed Changes**:
+    `cmdf_words(cmd: u64) -> str` holds the other words of a command with a
+    space between them, "" for most.
     `cmdf_class(title: str, others: str, query: str) -> u64` gives 1 to 5 as in
     "The prompt and the command list", 0 = no.
     `cmdf_list(commands: Vec<SesCmd>, can: Vec<bool>, query: str) -> Vec<u64>`
@@ -1127,8 +1174,8 @@ default, and nobody sees Quiet without the setting.
         `CMD_LAYOUT` (300, "Quiet layout on/off", group View) changes it.
     *   `ses_why_not(s: Session, id: u64) -> str`: "" when the command would do
         something now, else the message that it would give. It is a new table of
-        conditions; the handlers do not change. Its size is known: in the five
-        states of the test below, 68, 29, 27, 39 and 93 commands only give a
+        conditions; the handlers do not change. Its size is known: in the six
+        states of the test below, 68, 29, 27, 27, 39 and 93 commands only give a
         message, with 23 different texts. (The text of the 13 constraints counts
         as one.)
     *   `ses_is_on(s: Session, id: u64) -> bool`: the open tool, the current
@@ -1145,14 +1192,14 @@ default, and nobody sees Quiet without the setting.
         steps that were said already. A new one that is not the open step gives
         the message. If several are new, the message gives their number and the
         first one.
-*   **Tests**: all 150 commands run on a copy of the session in five states
-    (empty bed, a box, a selected box, two bodies, an open sketch). If only the
-    message changed, `ses_why_not` is this message, else it is "". Fit with an
-    empty `free` gives today's camera in each value, at 5 view sizes, two of
-    them higher than wide. With the Box panel open at 1000x640, the 8 corners of
-    the model stand in the free part. A box of 40x30x20 with a round of 5 and
-    then a height of 4 says "Step 2, Round edge 1: The size is too large for
-    this edge" one time.
+*   **Tests**: all 150 commands run on a copy of the session in six states
+    (empty bed, a box, a selected face, a selected body, two bodies, an open
+    sketch). If only the message changed, `ses_why_not` is this message, else it
+    is "". Fit with an empty `free` gives today's camera in each value, at 5
+    view sizes, two of them higher than wide. With the Box panel open at
+    1000x640, the 8 corners of the model stand in the free part. A box of
+    40x30x20 with a round of 5 and then a height of 4 says "Step 2, Round edge
+    1: The size is too large for this edge" one time.
 
 #### 10. `src/app/ses_scene.blood`, `src/app/ses_overlay.blood` (Modify)
 *   **Type / Scope**: The words in the picture.
@@ -1264,6 +1311,8 @@ default, and nobody sees Quiet without the setting.
         buttons, icon buttons, choices, drop-downs, flags, the rows of all
         lists, the marker of the history, the rows of the command list, the
         export menu and the recent projects, and the bar beside the selection.
+    *   `shell_hover_tip` also knows the entries and rows of the rail
+        (`rail_id`, `rail_row_id`), the bottom line and the chips.
     *   `shell_draw_steps` wraps the error of a step (F46).
     *   `shell_live` reads the layout at the start and saves it when it changes,
         as it does for the theme.
@@ -1283,15 +1332,19 @@ default, and nobody sees Quiet without the setting.
 *   **Type / Scope**: Scripts run in both layouts.
 *   **Proposed Changes**: the argument `--layout old|quiet` for `--shot` and
     `--trace`. Without it they use the old layout until stage 3, never the
-    setting of the user. `press:CMD` and `voice:CMD` open the group of the
-    command first, and its "More" when needed. New field `presses`: how many
-    presses the action took. `hint_room` uses the widths of the old sides
-    (`shell_trace.blood:312-320`); in Quiet it is an empty list, because the
-    hint is a text of the window there and `cut` says if it is whole. `off`
+    setting of the user. `press:CMD` and `voice:CMD` take a button that is on
+    the screen, in this order: open list or menu, bar beside the selection, tool
+    panel, rail, bottom line, open fly-out. If there is none, they open the
+    group of the command first, and its "More" when needed. New field `presses`:
+    how many presses the action took. `hint_room` uses the widths of the old
+    sides (`shell_trace.blood:312-320`); in Quiet it is an empty list, because
+    the hint is a text of the window there and `cut` says if it is whole. `off`
     lists the dim buttons of the left panel; in Quiet it lists every dim row of
     the rail and its groups, with the reason. Then two checks that `pass.py` has
     today test the rule for dim rows with every command: DISABLED (a dim tool
-    changed something) and SILENT (a dim tool said nothing).
+    changed something) and SILENT (a dim tool said nothing). `lit` stays as it
+    is, from `ses_toolbar`. The check HIGHLIGHT compares it with what is drawn,
+    so in Quiet it tests `ses_is_on`.
 *   **Tests**: `press:11` in Quiet opens the Cylinder tool with `presses` 2, in
     the old layout with 1.
 
@@ -1363,15 +1416,19 @@ drag of the tool panel. Fly-outs and the bottom line on a real screen at
     `--trace` and `pass.py` use Quiet when nothing else is said. The old layout
     is one command away. Scripts that click at a place in the view get new
     numbers, for example the one in `README.md:104`.
-*   **The old layout goes** when the owner agrees (question 5). Out go the left
+*   **The old layout goes** when the owner agrees. The proposed time: after
+    three real parts made with Quiet as the default and without a switch back.
+    Until then every change to a panel is tested two times. Out go the left
     panel, the top bar, the status bar, the right column and the frame lines in
     `shell.blood`; the words of `ses_hud`; `ses_toolbar`; the old column of
     `lay_of`; every `quiet: bool`; `CMD_LAYOUT` and the field `layout`; and the
     option `--layouts` of the pass.
-*   **Colours (optional).** The values of Appendix A go into the Blood theme,
-    and the texts of the window use `ui.FACE_MONO`. That face is 31 % wider, so
-    the two longest hints need new words and "How every hint and message fits"
-    must be measured again. The other themes keep their colours.
+*   **Colours (optional).** The values of Appendix A go into the Blood theme.
+    The mono face (`ui.FACE_MONO`) is only for numbers, sizes, the readout, keys
+    and chips. Hints, titles, messages and labels keep the text face, because
+    the mono face is 31 to 48 % wider: the longest hint would need 870 of 687
+    points, and the longest title 260 of 194. The longest chips need 477 points
+    in it, so the readout keeps 431. The other themes keep their colours.
 
 ## Open questions for the owner
 
@@ -1394,10 +1451,6 @@ drag of the tool panel. Fly-outs and the bottom line on a real screen at
     leaves the bed, the grid and the sky, and marks only what is active or
     selected. Recommendation: yes, but only after stage 2, so that you judge one
     change at a time.
-5.  **When does the old layout go?** Recommendation: when you have made three
-    real parts with Quiet as the default and did not switch back. Until then
-    every change to a panel is tested two times.
-
 ## Appendix A: Colours and type of the optional stage
 
 Read from the CSS of https://blood-lang.org in the built-in browser on
