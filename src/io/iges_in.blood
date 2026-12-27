@@ -1,0 +1,722 @@
+/// IGES reader (fixed 80-column text). It reads trimmed surfaces (entity 144): planes, NURBS
+/// surfaces, surfaces of revolution and tabulated cylinders, with outlines of lines, arcs, NURBS
+/// curves and polylines. An IGES file of this kind has no shared edges: two outline curves are
+/// paired when their ends and their middle agree within 0.01 mm, and faces that share an edge make
+/// one body. Lengths come out in millimetres.
+namespace bw
+
+/// Two points nearer than this (mm) are one point.
+pub const IGSI_PAIR: f64 = 0.01
+
+priv struct IgsiDe { kind: u64, pd: u64, xf: u64, form: u64, lines: u64 }
+
+priv struct IgsiFile {
+    des: Vec<IgsiDe>
+    /// Columns 1 to 64 of every line of the parameter section, one after another.
+    pd: Vec<u8>
+    pdelim: u8
+    rdelim: u8
+    /// Millimetres in one unit of the file.
+    scale: f64
+}
+
+priv fn igsi_bad(what: str) -> IoError { IoError { msg: "IGES: $what" } }
+
+/// The whole number in the 8 columns from `at`. 0 when there is none.
+priv fn igsi_field(data: [u8], at: u64, end: u64) -> u64 {
+    let x: u64 = 0
+    for i in 0..8u64 {
+        if at + i >= end { break }
+        let c = data[at + i]
+        if c >= '0' && c <= '9' { x = x * 10 + (c - '0').to_u64() }
+    }
+    x
+}
+
+/// Reads the delimiters and the unit from the global section `g`.
+priv fn igsi_global(g: [u8], mut f: IgsiFile) {
+    let at: u64 = 0
+    if g.len() >= 3 && g[0] == '1' && g[1] == 'H' {
+        f.pdelim = g[2]
+        at = 4
+    } else {
+        at = 1
+    }
+    if at + 2 < g.len() && g[at] == '1' && g[at + 1] == 'H' {
+        f.rdelim = g[at + 2]
+        at += 4
+    } else {
+        at += 1
+    }
+    // Fields 3 and up. Field 14 is the unit flag, field 15 the unit name.
+    let field: u64 = 3
+    let flag: u64 = 2
+    while at < g.len() && field <= 15 {
+        let from = at
+        let digits: u64 = 0
+        let n: u64 = 0
+        while at < g.len() && g[at] == ' ' { at += 1 }
+        while at < g.len() && g[at] >= '0' && g[at] <= '9' && digits < 9 {
+            n = n * 10 + (g[at] - '0').to_u64()
+            digits += 1
+            at += 1
+        }
+        let text = at
+        let value = n
+        if digits > 0 && at < g.len() && g[at] == 'H' {
+            text = at + 1
+            at = if at + 1 + n < g.len() { at + 1 + n } else { g.len() }
+        } else {
+            at = from
+            while at < g.len() && g[at] != f.pdelim && g[at] != f.rdelim { at += 1 }
+            text = from
+            n = at - from
+        }
+        if field == 14 && digits > 0 { flag = value }
+        if field == 15 && flag == 3 && n >= 1 && text + n <= g.len() {
+            let a = g[text]
+            let b = if n >= 2 { g[text + 1] } else { ' ' }
+            if a == 'I' { flag = 1 }
+            if a == 'M' && b == 'M' { flag = 2 }
+            if a == 'F' { flag = 4 }
+            if a == 'M' && b == 'I' { flag = if n >= 3 && g[text + 2] == 'L' { 8 } else { 5 } }
+            if a == 'M' && (b == ' ' || n == 1) { flag = 6 }
+            if a == 'K' { flag = 7 }
+            if a == 'U' && b == 'M' { flag = 9 }
+            if a == 'C' { flag = 10 }
+            if a == 'U' && b == 'I' { flag = 11 }
+        }
+        while at < g.len() && g[at] != f.pdelim && g[at] != f.rdelim { at += 1 }
+        if at < g.len() && g[at] == f.rdelim { break }
+        at += 1
+        field += 1
+    }
+    f.scale = 1.0
+    if flag == 1 { f.scale = 25.4 }
+    if flag == 4 { f.scale = 304.8 }
+    if flag == 5 { f.scale = 1609344.0 }
+    if flag == 6 { f.scale = 1000.0 }
+    if flag == 7 { f.scale = 1000000.0 }
+    if flag == 8 { f.scale = 0.0254 }
+    if flag == 9 { f.scale = 0.001 }
+    if flag == 10 { f.scale = 10.0 }
+    if flag == 11 { f.scale = 0.0000254 }
+}
+
+priv fn igsi_parse(data: [u8]) -> IgsiFile fails { IoError } {
+    if data.len() > BRL_MAX_BYTES { fail igsi_bad("the file is larger than 64 MB") }
+    let f = IgsiFile { des: [], pd: [], pdelim: ',', rdelim: ';', scale: 1.0 }
+    let g: Vec<u8> = []
+    let at: u64 = 0
+    let first = NONE
+    while at < data.len() {
+        let from = at
+        while at < data.len() && data[at] != '\n' && data[at] != '\r' { at += 1 }
+        let end = at
+        while at < data.len() && (data[at] == '\n' || data[at] == '\r') { at += 1 }
+        if end - from < 73 { continue }
+        let sec = data[from + 72]
+        if sec == 'G' {
+            if g.len() < 100000 {
+                for i in 0..72u64 { g.push(data[from + i]) }
+            }
+        } else if sec == 'D' {
+            if first == NONE {
+                first = from
+                continue
+            }
+            if f.des.len() >= BRL_MAX_ENTITIES { fail igsi_bad("the file has more than 2,000,000 entities") }
+            let fend = first + 72
+            f.des.push(IgsiDe {
+                kind: igsi_field(data, first, fend), pd: igsi_field(data, first + 8, fend), xf: igsi_field(data, first + 48, fend),
+                form: igsi_field(data, from + 32, end), lines: igsi_field(data, from + 24, end),
+            })
+            first = NONE
+        } else if sec == 'P' {
+            for i in 0..64u64 { f.pd.push(data[from + i]) }
+        } else if sec == 'T' {
+            break
+        }
+    }
+    if f.des.len() == 0 || f.pd.len() == 0 { fail igsi_bad("this is not an IGES file") }
+    igsi_global(g, mut f)
+    f
+}
+
+/// The numbers of entity `i`; `[0]` is the entity type.
+priv fn igsi_params(f: IgsiFile, i: u64) -> Vec<f64> fails { IoError } {
+    let out: Vec<f64> = []
+    let d = f.des[i]
+    if d.pd < 1 || (d.pd - 1) * 64 >= f.pd.len() { fail igsi_bad("an entity has no parameter data") }
+    let at = (d.pd - 1) * 64
+    let tok: Vec<u8> = []
+    loop {
+        if at >= f.pd.len() { fail igsi_bad("the parameter data of an entity has no end") }
+        tok.clear()
+        let holl = false
+        while at < f.pd.len() && f.pd[at] != f.pdelim && f.pd[at] != f.rdelim {
+            let c = f.pd[at]
+            if c == 'H' && tok.len() > 0 && !holl {
+                // A text: pass over its characters.
+                let n: u64 = 0
+                for k in 0..tok.len() {
+                    if tok[k] >= '0' && tok[k] <= '9' && n < 100000000 { n = n * 10 + (tok[k] - '0').to_u64() }
+                }
+                at = if at + n < f.pd.len() { at + n } else { f.pd.len() - 1 }
+                holl = true
+            } else if c != ' ' && !holl {
+                if tok.len() > 64 { fail igsi_bad("a number is too long") }
+                tok.push(if c == 'D' || c == 'd' { 'E' } else { c })
+            }
+            at += 1
+        }
+        if holl || tok.len() == 0 {
+            out.push(0.0)
+        } else {
+            let x = std.num.parse_f64_bytes(tok) catch { std.Malformed { .. } => fail igsi_bad("a number is not readable") }
+            out.push(x)
+        }
+        if out.len() > STPI_MAX_VALUES { fail igsi_bad("an entity has too many numbers") }
+        if at >= f.pd.len() { fail igsi_bad("the parameter data of an entity has no end") }
+        if f.pd[at] == f.rdelim { break }
+        at += 1
+    }
+    if out.len() == 0 || out[0] != d.kind.to_f64() { fail igsi_bad("the parameter data of an entity does not fit its directory entry") }
+    out
+}
+
+priv fn igsi_at(p: [f64], i: u64) -> f64 fails { IoError } {
+    if i >= p.len() { fail igsi_bad("an entity has too few numbers") }
+    p[i]
+}
+
+priv fn igsi_count(p: [f64], i: u64, max: u64) -> u64 fails { IoError } {
+    let x = igsi_at(p, i)?
+    if !(x >= 0.0 && x <= max.to_f64()) { fail igsi_bad("a count is out of range") }
+    x.to_u64()
+}
+
+/// The entity that the pointer `p[i]` names.
+priv fn igsi_ptr(f: IgsiFile, p: [f64], i: u64) -> u64 fails { IoError } {
+    let x = igsi_at(p, i)?.abs()
+    if !(x >= 1.0 && x <= 4000000.0) { fail igsi_bad("a pointer to an entity is out of range") }
+    let k = (x.to_u64() - 1) / 2
+    if k >= f.des.len() { fail igsi_bad("a pointer to an entity is out of range") }
+    k
+}
+
+priv fn igsi_v3(p: [f64], i: u64) -> V3 fails { IoError } {
+    v3(igsi_at(p, i)?, igsi_at(p, i + 1)?, igsi_at(p, i + 2)?)
+}
+
+priv struct IgsiXf { m: M4, on: bool }
+
+/// The transformation matrix (entity 124) of entity `i`.
+priv fn igsi_xf(f: IgsiFile, i: u64) -> IgsiXf fails { IoError } {
+    let x = f.des[i].xf
+    if x == 0 { return IgsiXf { m: M4.identity(), on: false } }
+    let k = (x - 1) / 2
+    if k >= f.des.len() || f.des[k].kind != 124 { fail igsi_bad("an entity has a matrix that is not in the file") }
+    let p = igsi_params(f, k)?
+    let m: [f64; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for j in 0..12u64 {
+        m[j] = igsi_at(p, j + 1)?
+        if !brl_fin(m[j]) { fail igsi_bad("a matrix has a number that is out of range") }
+    }
+    IgsiXf { m: M4 { m }, on: true }
+}
+
+/// One curve entity with the part of it in use. `ok` false: the type is not read.
+priv struct IgsiCurve { c: BrlCurve, t0: f64, t1: f64, ok: bool }
+
+priv fn igsi_curve(f: IgsiFile, i: u64) -> IgsiCurve fails { IoError } {
+    let kind = f.des[i].kind
+    let out = IgsiCurve { c: brl_line(zero3(), V3.axis(0)), t0: 0.0, t1: 1.0, ok: false }
+    if kind != 110 && kind != 100 && kind != 126 { return out }
+    let p = igsi_params(f, i)?
+    if kind == 110 {
+        let a = igsi_v3(p, 1)?
+        let b = igsi_v3(p, 4)?
+        out.c = brl_line(a, b.sub(a))
+    } else if kind == 100 {
+        let zt = igsi_at(p, 1)?
+        let cx = igsi_at(p, 2)?
+        let cy = igsi_at(p, 3)?
+        let sx = igsi_at(p, 4)? - cx
+        let sy = igsi_at(p, 5)? - cy
+        let ex = igsi_at(p, 6)? - cx
+        let ey = igsi_at(p, 7)? - cy
+        let r = (sx * sx + sy * sy).sqrt()
+        if !(r > 0.0) { fail igsi_bad("an arc has no radius") }
+        out.c = brl_ellipse(v3(cx, cy, zt), v3(r, 0.0, 0.0), v3(0.0, r, 0.0))
+        out.t0 = std.f64.atan2(sy, sx)
+        out.t1 = std.f64.atan2(ey, ex)
+        if out.t1 <= out.t0 + 0.000000001 { out.t1 += TAU }
+    } else {
+        let n = igsi_count(p, 1, BRL_MAX_POLES)? + 1
+        let deg = igsi_count(p, 2, BRL_MAX_DEGREE)?
+        if deg < 1 { fail igsi_bad("a NURBS curve has no degree") }
+        let nk = n + deg + 1
+        if p.len() < 7 + nk + n * 4 { fail igsi_bad("a NURBS curve has too few numbers") }
+        let knots: Vec<f64> = Vec.with_capacity<f64>(nk)
+        for j in 0..nk { knots.push(p[7 + j]) }
+        let w: Vec<f64> = []
+        let even = true
+        for j in 0..n {
+            w.push(p[7 + nk + j])
+            if w[j] != w[0] { even = false }
+        }
+        if even { w.clear() }
+        let cps: Vec<V3> = Vec.with_capacity<V3>(n)
+        let base = 7 + nk + n
+        for j in 0..n { cps.push(v3(p[base + j * 3], p[base + j * 3 + 1], p[base + j * 3 + 2])) }
+        let lo = knots[deg]
+        let hi = knots[n]
+        out.c = brl_bspline(deg, move knots, move cps, move w)?
+        out.t0 = lo
+        out.t1 = hi
+        if p.len() >= base + n * 3 + 2 {
+            let v0 = p[base + n * 3]
+            let v1 = p[base + n * 3 + 1]
+            if v0 >= lo && v1 <= hi && v1 > v0 {
+                out.t0 = v0
+                out.t1 = v1
+            }
+        }
+    }
+    let xf = igsi_xf(f, i)?
+    if xf.on {
+        let moved = brl_curve_xf(out.c, xf.m)
+        out.c = move moved
+    }
+    out.ok = true
+    out
+}
+
+/// One piece of a face outline. `line`: it is straight from `pa` to `pb`.
+priv struct IgsiSeg { c: BrlCurve, line: bool, t0: f64, t1: f64, pa: V3, pb: V3 }
+
+/// The pieces of the outline curve `i`. Returns 0, or the type of an entity that is not read.
+priv fn igsi_segments(f: IgsiFile, i: u64, depth: u64, mut out: Vec<IgsiSeg>) -> u64 fails { IoError } {
+    let kind = f.des[i].kind
+    if kind == 102 {
+        if depth > 8 { fail igsi_bad("composite curves are nested too deep") }
+        let p = igsi_params(f, i)?
+        let n = igsi_count(p, 1, BRL_MAX_ENTITIES)?
+        for k in 0..n {
+            let bad = igsi_segments(f, igsi_ptr(f, p, 2 + k)?, depth + 1, mut out)?
+            if bad != 0 { return bad }
+        }
+        return 0
+    }
+    if kind == 106 {
+        // A polyline: forms 11 (x, y pairs at one z) and 12 (x, y, z).
+        let p = igsi_params(f, i)?
+        let ip = igsi_count(p, 1, 3)?
+        let n = igsi_count(p, 2, BRL_MAX_POLES)?
+        if ip != 1 && ip != 2 { return kind }
+        let xf = igsi_xf(f, i)?
+        let prev = zero3()
+        for k in 0..n {
+            let q = if ip == 1 { v3(igsi_at(p, 4 + k * 2)?, igsi_at(p, 5 + k * 2)?, igsi_at(p, 3)?) } else { igsi_v3(p, 3 + k * 3)? }
+            if xf.on { q = xf.m.point(q) }
+            if k > 0 { out.push(IgsiSeg { c: brl_line(prev, q.sub(prev)), line: true, t0: 0.0, t1: 1.0, pa: prev, pb: q }) }
+            prev = q
+        }
+        return 0
+    }
+    let c = igsi_curve(f, i)?
+    if !c.ok { return kind }
+    let pa = brl_curve_at(c.c, c.t0)
+    let pb = brl_curve_at(c.c, c.t1)
+    out.push(IgsiSeg { c: c.c.clone(), line: kind == 110, t0: c.t0, t1: c.t1, pa, pb })
+    0
+}
+
+priv struct IgsiCtx {
+    m: BrlModel
+    w: Welder
+    tol: f64
+    /// Edges by the pair of their end points, and how many faces use each edge.
+    ekey: Map<u64, Vec<u64>>
+    used: Vec<u64>
+}
+
+priv fn igsi_seg_at(s: IgsiSeg, k: f64) -> V3 {
+    if s.line { return s.pa.lerp(s.pb, k) }
+    brl_curve_at(s.c, s.t0 + (s.t1 - s.t0) * k)
+}
+
+/// How far along edge `e` (0 to 1) the point nearest to `p` is.
+priv fn igsi_edge_frac(m: BrlModel, pts: [V3], e: u64, p: V3) -> f64 {
+    let ed = m.edges[e]
+    if ed.curve == NONE {
+        let a = pts[ed.a]
+        let d = pts[ed.b].sub(a)
+        let l = d.len2()
+        return if l > 0.0 { clampf(p.sub(a).dot(d) / l, 0.0, 1.0) } else { 0.0 }
+    }
+    let lo = minf(ed.t0, ed.t1)
+    let hi = maxf(ed.t0, ed.t1)
+    let t = clampf(brl_curve_nearest(m.curves[ed.curve], lo, hi, p, 0u8, zero3(), V3.axis(2)), lo, hi)
+    if ed.t1 != ed.t0 { (t - ed.t0) / (ed.t1 - ed.t0) } else { 0.0 }
+}
+
+priv fn igsi_edge_at(m: BrlModel, pts: [V3], e: u64, k: f64) -> V3 {
+    let ed = m.edges[e]
+    if ed.curve == NONE { return pts[ed.a].lerp(pts[ed.b], k) }
+    brl_curve_at(m.curves[ed.curve], ed.t0 + (ed.t1 - ed.t0) * k)
+}
+
+/// The edge of one outline piece: an edge that is already there when the ends and the middle
+/// agree, else a new one. `NONE` in `edge` for a piece without length.
+priv fn igsi_use(mut cx: IgsiCtx, s: IgsiSeg) -> BrlUse {
+    let a = cx.w.add(s.pa)
+    let b = cx.w.add(s.pb)
+    let pm = igsi_seg_at(s, 0.5)
+    if a == b && pm.dist(s.pa) <= cx.tol { return BrlUse { edge: NONE, rev: false } }
+    let key = if a < b { (a << 32u64) | b } else { (b << 32u64) | a }
+    let found = NONE
+    if cx.ekey.get_view(key) is .Some(lst) {
+        for k in 0..lst.len() {
+            let e = lst[k]
+            if cx.used[e] >= 2 { continue }
+            let fr = igsi_edge_frac(cx.m, cx.w.pts, e, pm)
+            if igsi_edge_at(cx.m, cx.w.pts, e, fr).dist(pm) > cx.tol { continue }
+            found = e
+            break
+        }
+    }
+    if found != NONE {
+        cx.used[found] = cx.used[found] + 1
+        let rev = cx.m.edges[found].a != a
+        if a == b { rev = igsi_edge_frac(cx.m, cx.w.pts, found, igsi_seg_at(s, 0.25)) > 0.5 }
+        return BrlUse { edge: found, rev }
+    }
+    let e = BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a, b }
+    if !s.line {
+        e = BrlEdge { curve: cx.m.curves.len(), t0: s.t0, t1: s.t1, a, b }
+        cx.m.curves.push(s.c.clone())
+    }
+    let ei = cx.m.edges.len()
+    cx.m.edges.push(e)
+    cx.used.push(1)
+    let lst: Vec<u64> = cx.ekey.remove(key) ?? []
+    lst.push(ei)
+    cx.ekey.insert(key, move lst)
+    BrlUse { edge: ei, rev: false }
+}
+
+/// A plane, cylinder, cone, sphere or torus of the solid entities (190 to 198).
+priv fn igsi_solid_surface(f: IgsiFile, i: u64, p: [f64]) -> BrlSurf fails { IoError } {
+    let kind = f.des[i].kind
+    let o = igsi_v3(igsi_params(f, igsi_ptr(f, p, 1)?)?, 1)?
+    let z = V3.axis(2)
+    let x = V3.axis(0)
+    let r: f64 = 0.0
+    let r2: f64 = 0.0
+    let bk = BRL_PLANE
+    let refd: u64 = 3
+    if kind == 190 {
+        z = igsi_v3(igsi_params(f, igsi_ptr(f, p, 2)?)?, 1)?
+    } else if kind == 196 {
+        bk = BRL_SPHERE
+        r = igsi_at(p, 2)?
+        if p.len() > 3 && p[3] != 0.0 { z = igsi_v3(igsi_params(f, igsi_ptr(f, p, 3)?)?, 1)? }
+        refd = 4
+    } else {
+        z = igsi_v3(igsi_params(f, igsi_ptr(f, p, 2)?)?, 1)?
+        r = igsi_at(p, 3)?
+        refd = 4
+        if kind == 192 { bk = BRL_CYL }
+        if kind == 194 {
+            bk = BRL_CONE
+            let half = igsi_at(p, 4)? * PI / 180.0
+            if !(half.abs() < 1.5607) { fail igsi_bad("a cone has an angle that is out of range") }
+            r2 = half.tan()
+            refd = 5
+        }
+        if kind == 198 {
+            bk = BRL_TORUS
+            r2 = igsi_at(p, 4)?
+            refd = 5
+        }
+    }
+    let bad = ((bk == BRL_CYL || bk == BRL_SPHERE || bk == BRL_TORUS) && !(r > 0.0)) || (bk == BRL_CONE && !(r >= 0.0)) || (bk == BRL_TORUS && !(r2 > 0.0))
+    if bad || !(z.len2() > 0.0) { fail igsi_bad("a round surface has no radius or no axis") }
+    z = z.norm()
+    if p.len() > refd && p[refd] != 0.0 { x = igsi_v3(igsi_params(f, igsi_ptr(f, p, refd)?)?, 1)? }
+    x = x.sub(z.scale(x.dot(z))).norm()
+    if x.len2() < 0.5 { x = z.any_perp().norm() }
+    brl_surf_frame(bk, o, x, z.cross(x), z, r, r2)
+}
+
+/// The model surface of entity `i`, or `NONE` with a note when its type is not read.
+priv fn igsi_surface(f: IgsiFile, mut cx: IgsiCtx, i: u64) -> u64 fails { IoError } {
+    let kind = f.des[i].kind
+    let xf = igsi_xf(f, i)?
+    if kind == 108 || (kind >= 190 && kind <= 198 && kind % 2 == 0) {
+        let p = igsi_params(f, i)?
+        let s = brl_surf_frame(BRL_PLANE, zero3(), V3.axis(0), V3.axis(1), V3.axis(2), 0.0, 0.0)
+        if kind == 108 {
+            let n = igsi_v3(p, 1)?
+            let l = n.len2()
+            if !(l > 0.0) { fail igsi_bad("a plane has no direction") }
+            let z = n.norm()
+            let x = z.any_perp().norm()
+            s = brl_surf_frame(BRL_PLANE, n.scale(igsi_at(p, 4)? / l), x, z.cross(x), z, 0.0, 0.0)
+        } else {
+            s = igsi_solid_surface(f, i, p)?
+        }
+        if xf.on {
+            let moved = brl_surf_xf(s, xf.m)
+            s = move moved
+        }
+        cx.m.surfs.push(move s)
+        return cx.m.surfs.len() - 1
+    }
+    if kind == 128 {
+        let p = igsi_params(f, i)?
+        let nu = igsi_count(p, 1, BRL_MAX_POLES)? + 1
+        let nv = igsi_count(p, 2, BRL_MAX_POLES)? + 1
+        let udeg = igsi_count(p, 3, BRL_MAX_DEGREE)?
+        let vdeg = igsi_count(p, 4, BRL_MAX_DEGREE)?
+        if udeg < 1 || vdeg < 1 || nu * nv > BRL_MAX_POLES { fail igsi_bad("a NURBS surface has a wrong size") }
+        let nuk = nu + udeg + 1
+        let nvk = nv + vdeg + 1
+        if p.len() < 10 + nuk + nvk + nu * nv * 4 { fail igsi_bad("a NURBS surface has too few numbers") }
+        let uk: Vec<f64> = Vec.with_capacity<f64>(nuk)
+        let vk: Vec<f64> = Vec.with_capacity<f64>(nvk)
+        for j in 0..nuk { uk.push(p[10 + j]) }
+        for j in 0..nvk { vk.push(p[10 + nuk + j]) }
+        let wb = 10 + nuk + nvk
+        let pb = wb + nu * nv
+        let cps: Vec<V3> = Vec.with_capacity<V3>(nu * nv)
+        let w: Vec<f64> = []
+        let even = true
+        // The file runs along u first; the model runs along v first.
+        for a in 0..nu {
+            for b in 0..nv {
+                let k = b * nu + a
+                cps.push(v3(p[pb + k * 3], p[pb + k * 3 + 1], p[pb + k * 3 + 2]))
+                w.push(p[wb + k])
+                if p[wb + k] != p[wb] { even = false }
+            }
+        }
+        if even { w.clear() }
+        let s = brl_bsurf(udeg, vdeg, nu, nv, move uk, move vk, move cps, move w)?
+        if xf.on {
+            let moved = brl_surf_xf(s, xf.m)
+            s = move moved
+        }
+        cx.m.surfs.push(move s)
+        return cx.m.surfs.len() - 1
+    }
+    if kind == 120 || kind == 122 {
+        let p = igsi_params(f, i)?
+        let c = igsi_curve(f, igsi_ptr(f, p, if kind == 120 { 2 } else { 1 })?)?
+        if !c.ok {
+            brl_skip(mut cx.m, "a swept surface has a curve of a type that is not read; its face is left out")
+            return NONE
+        }
+        let curve = if xf.on { brl_curve_xf(c.c, xf.m) } else { c.c.clone() }
+        let s = brl_surf_frame(BRL_PLANE, zero3(), V3.axis(0), V3.axis(1), V3.axis(2), 0.0, 0.0)
+        if kind == 122 {
+            let end = igsi_v3(p, 2)?
+            if xf.on { end = xf.m.point(end) }
+            let d = end.sub(brl_curve_at(curve, c.t0))
+            if !(d.len2() > 0.0) { fail igsi_bad("a tabulated cylinder has no direction") }
+            s = brl_extrude(cx.m.curves.len(), c.t0, c.t1, d)
+        } else {
+            let ax = igsi_curve(f, igsi_ptr(f, p, 1)?)?
+            if !ax.ok || ax.c.kind != BRL_LINE { fail igsi_bad("a surface of revolution has no axis line") }
+            let o = if xf.on { xf.m.point(ax.c.o) } else { ax.c.o }
+            let z = (if xf.on { xf.m.dir(ax.c.x) } else { ax.c.x }).norm()
+            if !(z.len2() > 0.5) { fail igsi_bad("a surface of revolution has no axis line") }
+            s = brl_revolve(cx.m.curves.len(), c.t0, c.t1, o, z)
+            // A line along the axis makes a true cylinder.
+            if curve.kind == BRL_LINE && curve.x.len2() > 0.0 {
+                let off = curve.o.sub(o)
+                let rad = off.sub(z.scale(off.dot(z)))
+                if curve.x.cross(z).len() <= curve.x.len() * 0.000000001 && rad.len() > 0.000000001 {
+                    let x = rad.norm()
+                    cx.m.surfs.push(brl_surf_frame(BRL_CYL, o, x, z.cross(x), z, rad.len(), 0.0))
+                    return cx.m.surfs.len() - 1
+                }
+            }
+        }
+        cx.m.curves.push(move curve)
+        cx.m.surfs.push(move s)
+        return cx.m.surfs.len() - 1
+    }
+    brl_skip(mut cx.m, "a surface of the IGES type $kind is not read; its face is left out")
+    NONE
+}
+
+/// The model face of the trimmed surface `i` (entity 144), or `NONE` when it is left out.
+priv fn igsi_face(f: IgsiFile, mut cx: IgsiCtx, i: u64) -> u64 fails { IoError } {
+    let p = igsi_params(f, i)?
+    let natural = igsi_at(p, 2)? == 0.0
+    let inner = igsi_count(p, 3, BRL_MAX_ENTITIES)?
+    // The outline pieces first, so that a face that is left out leaves no edges behind.
+    let loops: Vec<Vec<IgsiSeg>> = []
+    for k in 0..(inner + 1) {
+        if k == 0 && (natural || igsi_at(p, 4)? == 0.0) { continue }
+        let bi = igsi_ptr(f, p, 4 + k)?
+        if f.des[bi].kind != 142 {
+            brl_skip(mut cx.m, "a face has an outline of the IGES type ${f.des[bi].kind}, which is not read; it is left out")
+            return NONE
+        }
+        let bp = igsi_params(f, bi)?
+        if igsi_at(bp, 4)? == 0.0 {
+            brl_skip(mut cx.m, "a face has an outline without a curve in space; it is left out")
+            return NONE
+        }
+        let segs: Vec<IgsiSeg> = []
+        let bad = igsi_segments(f, igsi_ptr(f, bp, 4)?, 0, mut segs)?
+        if bad != 0 {
+            brl_skip(mut cx.m, "a face has an outline curve of the IGES type $bad, which is not read; it is left out")
+            return NONE
+        }
+        loops.push(move segs)
+    }
+    if natural && loops.len() > 0 {
+        brl_skip(mut cx.m, "a face has holes in a surface without an outline; it is left out")
+        return NONE
+    }
+    let si = igsi_surface(f, mut cx, igsi_ptr(f, p, 1)?)?
+    if si == NONE { return NONE }
+    let out: Vec<Vec<BrlUse>> = []
+    for li in 0..loops.len() {
+        let uses: Vec<BrlUse> = []
+        for k in 0..loops[li].len() {
+            let us = igsi_use(mut cx, loops[li][k])
+            if us.edge != NONE { uses.push(us) }
+        }
+        if uses.len() > 0 { out.push(move uses) }
+    }
+    cx.m.faces.push(BrlFace { surf: si, sense: 0u8, loops: move out })
+    cx.m.faces.len() - 1
+}
+
+priv fn igsi_root(mut parent: Vec<u64>, i: u64) -> u64 {
+    let r = i
+    while parent[r] != r { r = parent[r] }
+    let k = i
+    while parent[k] != r {
+        let next = parent[k]
+        parent[k] = r
+        k = next
+    }
+    r
+}
+
+/// An IGES file as a model. Lengths are in millimetres.
+pub fn igsi_decode(text: [u8]) -> BrlModel fails { IoError } {
+    let f = igsi_parse(text)?
+    let tol = IGSI_PAIR / f.scale
+    let cx = IgsiCtx { m: brl_model_new(), w: Welder.new(tol), tol, ekey: Map.new(), used: [] }
+    let other: u64 = 0
+    for i in 0..f.des.len() {
+        let kind = f.des[i].kind
+        if kind == 144 { let _ = igsi_face(f, mut cx, i)? }
+        if kind == 143 || kind == 186 { other = kind }
+    }
+    if cx.m.faces.len() == 0 {
+        if other != 0 { fail igsi_bad("the file has faces of the type $other only; trimmed surfaces (type 144) are read") }
+        fail igsi_bad("the file has no trimmed surface (type 144) that can be read")
+    }
+    if other != 0 { brl_skip(mut cx.m, "entities of the IGES type $other are not read") }
+    cx.m.points = cx.w.pts.clone()
+    // Faces that share an edge are one body.
+    let nf = cx.m.faces.len()
+    let parent: Vec<u64> = Vec.with_capacity<u64>(nf)
+    for i in 0..nf { parent.push(i) }
+    let owner: Vec<u64> = Vec.filled<u64>(cx.m.edges.len(), NONE)
+    for fi in 0..nf {
+        for li in 0..cx.m.faces[fi].loops.len() {
+            for k in 0..cx.m.faces[fi].loops[li].len() {
+                let e = cx.m.faces[fi].loops[li][k].edge
+                if owner[e] == NONE {
+                    owner[e] = fi
+                } else {
+                    let a = igsi_root(mut parent, owner[e])
+                    let b = igsi_root(mut parent, fi)
+                    if a != b { parent[b] = a }
+                }
+            }
+        }
+    }
+    let slot: Map<u64, u64> = Map.new()
+    for fi in 0..nf {
+        let r = igsi_root(mut parent, fi)
+        let bi = cx.m.bodies.len()
+        if slot.lookup(r) is .Some(old) {
+            bi = old
+        } else {
+            let body = BrlBody { shells: [] }
+            body.shells.push([])
+            cx.m.bodies.push(move body)
+            slot.insert(r, bi)
+        }
+        cx.m.bodies[bi].shells[0].push(fi)
+    }
+    let m = std.mem.replace(mut cx.m, brl_model_new())
+    if f.scale != 1.0 { brl_model_scale(mut m, f.scale) }
+    brl_model_check(m)?
+    m
+}
+
+priv fn igsi_sample(name: str, solids: u64, volume: f64, area: f64, mut bad: u64) needs { std.sys.Fs } {
+    let data = std.sys.Fs.read("tests/data/brep/$name.igs") catch { std.sys.IoError { .. } => [] }
+    let row = igsi_sample_row(name, data, solids, volume, area) catch { IoError { msg } => "FAIL $name $msg" }
+    if row.starts_with("FAIL") { bad += 1 }
+    let _ = dbg(row)
+}
+
+priv fn igsi_sample_row(name: str, data: [u8], solids: u64, volume: f64, area: f64) -> str fails { IoError } {
+    let m = igsi_decode(data)?
+    brl_sample_row(name, m, solids, volume, area)?
+}
+
+priv fn igsi_why(text: str) -> str {
+    let m = igsi_decode(std.bytes.of_str(text)) catch { IoError { msg } => return msg }
+    "read ${m.bodies.len()}"
+}
+
+test "igsi refuses text that is not IGES" {
+    assert igsi_why("solid x\nfacet normal 0 0 1\n") == "IGES: this is not an IGES file"
+    assert igsi_why("") == "IGES: this is not an IGES file"
+}
+
+test "igsi reads the FreeCAD samples: closed, volume within 0.5 %" {
+    let bad: u64 = 0
+    provide { std.sys.Host } {
+        igsi_sample("box", 1, 24000.0, 5200.0, mut bad)
+        igsi_sample("box_hole", 1, 22429.2037, 5671.2389, mut bad)
+        igsi_sample("cylinder", 1, 7853.9816, 2199.1149, mut bad)
+        igsi_sample("cone", 1, 4356.3418, 1585.4065, mut bad)
+        igsi_sample("sphere", 1, 14137.1669, 2827.4334, mut bad)
+        igsi_sample("torus", 1, 9869.6044, 3947.8418, mut bad)
+        igsi_sample("box_fillet", 1, 22849.6044, 4563.8229, mut bad)
+        igsi_sample("bracket", 1, 12498.6726, 6275.1327, mut bad)
+        igsi_sample("two_solids", 2, 1603.1858, 1002.1239, mut bad)
+        igsi_sample("spline_prism", 1, 10046.4108, 2932.6985, mut bad)
+        igsi_sample("loft", 1, 9626.5689, 2695.8523, mut bad)
+    }
+    assert bad == 0
+}
+
+priv fn igsi_test_scale(g: str) -> f64 {
+    let f = IgsiFile { des: [], pd: [], pdelim: ',', rdelim: ';', scale: 0.0 }
+    igsi_global(std.bytes.of_str(g), mut f)
+    f.scale
+}
+
+test "igsi reads the unit of the file" {
+    assert igsi_test_scale(",,3Hbox,8Hbox.iges,3Habc,3Habc,32,308,15,308,15,,1.,2,2HMM,1,0.01;") == 1.0
+    assert igsi_test_scale(",,3Hbox,8Hbox.iges,3Habc,3Habc,32,308,15,308,15,,1.,1,4HINCH,1,0.01;") == 25.4
+    assert igsi_test_scale("1H,,1H;,3Ha,b,8Hbox.iges,3Habc,3Habc,32,308,15,308,15,,1.,6,1HM,1,0.01;") == 1000.0
+    assert igsi_test_scale(",,3Hbox,8Hbox.iges,3Habc,3Habc,32,308,15,308,15,,1.,3,2HCM,1,0.01;") == 10.0
+    assert igsi_test_scale(",,;") == 1.0
+}
