@@ -81,6 +81,9 @@ pub const DOC_MAX_BODY_ID: u64 = 140737488355328
 pub const DOC_LIVE_TRIS: u64 = 20000000
 priv const DOC_UNDO_MAX: u64 = 100
 priv const DOC_CACHE_MAX: u64 = 400
+/// The longest time one replay may run steps, in milliseconds. After it the steps that are not in the
+/// cache get an error, which is not kept: the next replay goes on from there.
+pub const DOC_REPLAY_MS: u64 = 60000
 /// The cache drops results that the last replay did not use when it holds more triangles than this.
 pub const DOC_CACHE_TRIS: u64 = 3000000
 priv const DOC_BIG: f64 = 100000.0
@@ -448,6 +451,8 @@ pub struct Doc {
     pub place_rev: u64
     /// The most triangles all bodies may hold together (`DOC_LIVE_TRIS`).
     pub tri_budget: u64
+    /// The longest time one replay may run steps (`DOC_REPLAY_MS`).
+    pub replay_ms: u64
     /// The cache keys that the last two replays must keep with their mesh, and all keys they used.
     pub recent: Vec<Vec<u64>>
     pub recent_used: Vec<Vec<u64>>
@@ -476,6 +481,7 @@ pub fn Doc.new() -> Doc {
         last_id: 0,
         place_rev: 0,
         tri_budget: DOC_LIVE_TRIS,
+        replay_ms: DOC_REPLAY_MS,
         recent: [],
         recent_used: [],
         frame_cache: Map.new(),
@@ -727,6 +733,41 @@ pub fn doc_body_at(bodies: [Body], id: u64) -> u64 fails { DocError } {
     fail DocError { msg: "The body this step changes is gone" }
 }
 
+priv fn doc_csg_in(a: Solid, b: Solid, op: u8, mut left: u64) -> Solid fails { DocError } {
+    csg_boolean_in(a, b, op, mut left) catch { CsgError { msg } => fail DocError { msg } }
+}
+
+/// True when both profiles have the same points in the same order.
+priv fn doc_same_profile(a: Profile, b: Profile) -> bool {
+    if a.loops.len() != b.loops.len() { return false }
+    for l in 0..a.loops.len() {
+        if a.loops[l].pts.len() != b.loops[l].pts.len() { return false }
+        for k in 0..a.loops[l].pts.len() {
+            let p = a.loops[l].pts[k]
+            let q = b.loops[l].pts[k]
+            if p.x != q.x || p.y != q.y { return false }
+        }
+    }
+    true
+}
+
+/// The closed shapes of a sketch. A shape that lies exactly on an earlier one adds nothing and is left out.
+pub fn doc_profiles(sk: Sketch) -> Vec<Profile> {
+    let all = sk_profiles(sk)
+    let out: Vec<Profile> = []
+    for i in 0..all.len() {
+        let twin = false
+        for k in 0..out.len() {
+            if doc_same_profile(all[i], out[k]) {
+                twin = true
+                break
+            }
+        }
+        if !twin { out.push(all[i].clone()) }
+    }
+    out
+}
+
 pub fn doc_csg(a: Solid, b: Solid, op: u8) -> Solid fails { DocError } {
     csg_boolean(a, b, op) catch { CsgError { msg } => fail DocError { msg } }
 }
@@ -779,7 +820,7 @@ pub fn doc_apply_shape(f: Feature, bodies: [Body], move shape: Solid, mut step: 
 }
 
 priv fn doc_extrude(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocError } {
-    let profs = sk_profiles(f.sketch)
+    let profs = doc_profiles(f.sketch)
     if profs.len() == 0 { fail DocError { msg: "The sketch has no closed shape to extrude" } }
     let fr = doc_frame(f, bodies)
     let d = v[0]
@@ -801,6 +842,7 @@ priv fn doc_extrude(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocEr
         z1 = 0.0
     }
     let out = Solid.new()
+    let left = CSG_WORK_STEP
     // Parts whose boxes are apart cannot touch: they join without a boolean (hundreds of holes or pegs).
     let boxes: Vec<Aabb> = []
     for i in 0..profs.len() {
@@ -811,7 +853,7 @@ priv fn doc_extrude(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocEr
                 // Both ways: one drafted half to each side of the sketch plane.
                 let up = shp_extrude_draft(profs[i], fr, 0.0, z1, draft) catch { ShpError { msg } => fail DocError { msg } }
                 let down = shp_extrude_draft(profs[i], fr, 0.0, z0, draft) catch { ShpError { msg } => fail DocError { msg } }
-                part = doc_csg(up, down, CSG_UNION)?
+                part = doc_csg_in(up, down, CSG_UNION, mut left)?
             } else {
                 let za = if z1 == 0.0 { z1 } else { z0 }
                 let zb = if z1 == 0.0 { z0 } else { z1 }
@@ -832,14 +874,14 @@ priv fn doc_extrude(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocEr
         } else if apart {
             out.append(part)
         } else {
-            out = doc_csg(out, part, CSG_UNION)?
+            out = doc_csg_in(out, part, CSG_UNION, mut left)?
         }
     }
     out
 }
 
 priv fn doc_revolve(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocError } {
-    let profs = sk_profiles(f.sketch)
+    let profs = doc_profiles(f.sketch)
     if profs.len() == 0 { fail DocError { msg: "The sketch has no closed shape to revolve" } }
     let fr = doc_frame(f, bodies)
     let about_x = f.flag_on(0)
@@ -848,6 +890,7 @@ priv fn doc_revolve(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocEr
     let out = Solid.new()
     let boxes: Vec<Aabb> = []
     let budget: u64 = 0
+    let left = CSG_WORK_STEP
     for i in 0..profs.len() {
         let p = Profile.new()
         let far = 0.0
@@ -899,7 +942,7 @@ priv fn doc_revolve(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocEr
         } else if apart {
             out.append(part)
         } else {
-            out = doc_csg(out, part, CSG_UNION)?
+            out = doc_csg_in(out, part, CSG_UNION, mut left)?
         }
     }
     if !out.is_empty() && out.volume() < 0.0 { out.flip() }
@@ -1100,7 +1143,7 @@ priv fn doc_exec(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], mut s
         }
         let opt = GfOpt { clearance: v[7], depth: v[8], pockets: [] }
         // Each closed shape of the sketch is a pocket. The sketch is in the bin's top plane, its origin in the middle.
-        let profs = sk_profiles(f.sketch)
+        let profs = doc_profiles(f.sketch)
         for i in 0..profs.len() {
             if profs[i].loops.len() == 0 { continue }
             opt.pockets.push(GfPocket { outline: profs[i].loops[0].pts.clone(), depth: v[9], finger: if f.flag_on(3) { v[10] } else { 0.0 } })
@@ -1443,7 +1486,7 @@ priv fn doc_eval_params(d: DocData, mut err: str) -> Env {
 
 /// One pass over the steps. Stops early with `missing` set when it needs a mesh the cache dropped.
 /// `need` names dropped results to make again; with `strict` every dropped result is made again.
-priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool) -> DocWalk {
+priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64) -> DocWalk {
     let w = doc_walk_new()
     for r in 0..doc.recent.len() {
         for k in 0..doc.recent[r].len() { w.keep.insert(doc.recent[r][k], true) }
@@ -1546,6 +1589,10 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool) -> DocWalk {
         let again = false
         if known && (strict || need.contains(key)) { again = doc_step_light(doc, key) }
         if !known || again {
+            if (std.perf.now_ns() - t0) / 1000000 >= doc.replay_ms {
+                doc.errors[i] = "This project takes too long to build. Make a step simpler or switch it off."
+                continue
+            }
             for r in 0..rb.len() {
                 if !doc_walk_fetch(doc, mut w, rb[r]) {
                     w.missing = w.keys[rb[r]]
@@ -1723,7 +1770,7 @@ pub fn Doc.regen(mut doc: Doc) {
     let need: Map<u64, bool> = Map.new()
     let old = std.mem.replace(mut doc.bodies, [])
     let old_tags = std.mem.replace(mut doc.srcs, [])
-    let w = doc_walk(mut doc, need, false)
+    let w = doc_walk(mut doc, need, false, t0)
     let tries: u64 = 0
     while true {
         if w.missing == 0 {
@@ -1748,9 +1795,9 @@ pub fn Doc.regen(mut doc: Doc) {
         // A mesh that the cache dropped is made again from the nearest result it still holds.
         if tries <= 2 {
             doc_need_closure(doc, w, mut need)
-            w = doc_walk(mut doc, need, false)
+            w = doc_walk(mut doc, need, false, t0)
         } else {
-            w = doc_walk(mut doc, need, true)
+            w = doc_walk(mut doc, need, true, t0)
         }
     }
     let bodies = std.mem.replace(mut w.bodies, [])
