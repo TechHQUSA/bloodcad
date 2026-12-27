@@ -1,0 +1,260 @@
+/// Tests of the sketch: selected parts, constraints, dimensions, trim, copies, text and outlines from files.
+namespace bw
+
+/// An open sketch on the bed, seen from above, with the Pick tool.
+priv fn ses_sk_new(move shapes: Vec<SkShape>) -> Session {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    s.command(CMD_VIEW_TOP)
+    ses_sketch_on_bed(mut s)
+    s.snap_on = false
+    for i in 0..shapes.len() { let _ = s.sk.sk.add(shapes[i].clone()) }
+    s.command(CMD_SK_PICK)
+    s
+}
+
+priv fn ses_sk_at(s: Session, p: V2) -> V2 { ses_screen(s.cam, s.vw, s.vh, s.sk.frame.at2(p)) ?? v2(0.0, 0.0) }
+
+priv fn ses_sk_click(mut s: Session, p: V2, shift: bool) {
+    let q = ses_sk_at(s, p)
+    s.pointer_move(q.x, q.y)
+    s.pointer_down(q.x, q.y, SesMods { shift, ..SesMods.none() }, 1)
+    s.pointer_up(q.x, q.y)
+}
+
+priv fn ses_sk_drag(mut s: Session, a: V2, b: V2) {
+    let p = ses_sk_at(s, a)
+    let q = ses_sk_at(s, b)
+    s.pointer_move(p.x, p.y)
+    s.pointer_down(p.x, p.y, SesMods.none(), 1)
+    for i in 1..9u64 {
+        let m = p.add(q.sub(p).scale(i.to_f64() / 8.0))
+        s.pointer_move(m.x, m.y)
+    }
+    s.pointer_up(q.x, q.y)
+}
+
+priv fn ses_sk_has(s: Session, kind: u8) -> bool {
+    let q = s.quick()
+    for i in 0..q.tools.len() { if q.tools[i].cmd == ses_con_cmd(kind) { return true } }
+    false
+}
+
+priv fn ses_sk_tri() -> SkShape { sk_path([v2(0.0, 0.0), v2(40.0, 3.0), v2(12.0, 30.0)]) }
+
+test "sketch bar: only the constraints that fit the selected parts" {
+    let s = ses_sk_new([ses_sk_tri(), sk_circle(v2(70.0, 10.0), 8.0), sk_circle(v2(70.0, 40.0), 5.0)])
+    assert !s.quick().on
+    ses_sk_click(mut s, v2(20.0, 1.5), false)
+    assert s.sk.sel.len() == 1 && s.sk.sel[0].kind == SKR_SIDE
+    assert ses_sk_has(s, SKC_HORIZONTAL) && ses_sk_has(s, SKC_DISTANCE) && !ses_sk_has(s, SKC_PARALLEL) && !ses_sk_has(s, SKC_RADIUS)
+    // A line and a circle: tangent.
+    ses_sk_click(mut s, v2(78.0, 10.0), true)
+    assert s.sk.sel.len() == 2
+    assert ses_sk_has(s, SKC_TANGENT) && !ses_sk_has(s, SKC_HORIZONTAL) && !ses_sk_has(s, SKC_EQUAL)
+    s.command(ses_con_cmd(SKC_TANGENT))
+    assert s.sk.solve.failed.len() == 0 && sk_cons(s.sk.sk).len() == 1
+    // It is not offered twice.
+    assert !ses_sk_has(s, SKC_TANGENT)
+    // Two circles.
+    ses_sk_select(mut s, skr(2, SKR_RADIUS, 0), false)
+    ses_sk_select(mut s, skr(3, SKR_RADIUS, 0), true)
+    assert ses_sk_has(s, SKC_EQUAL) && ses_sk_has(s, SKC_CONCENTRIC)
+    s.command(ses_con_cmd(SKC_EQUAL))
+    assert ses_w3_near(s.sk.sk.shapes[1].r, s.sk.sk.shapes[2].r, 0.0001)
+    // Two points.
+    ses_sk_select(mut s, skr(1, SKR_POINT, 2), false)
+    ses_sk_select(mut s, skr(3, SKR_CENTRE, 0), true)
+    assert ses_sk_has(s, SKC_COINCIDENT) && ses_sk_has(s, SKC_DISTANCE)
+    s.command(ses_con_cmd(SKC_COINCIDENT))
+    assert s.sk.sk.shapes[0].pts[2].dist(s.sk.sk.shapes[2].a) < 0.0001
+    // One that does not fit says so.
+    s.command(ses_con_cmd(SKC_PARALLEL))
+    assert sk_cons(s.sk.sk).len() == 3
+    s.command(CMD_UNDO)
+    assert sk_cons(s.sk.sk).len() == 2
+}
+
+test "sketch dimension: click the label, type, Enter; the panel takes a formula" {
+    let s = ses_sk_new([ses_sk_tri()])
+    ses_sk_click(mut s, v2(20.0, 1.5), false)
+    s.command(ses_con_cmd(SKC_HORIZONTAL))
+    s.command(ses_con_cmd(SKC_DISTANCE))
+    // The new dimension waits for its size.
+    for c in "50".chars() { s.type_char(c) }
+    s.command(CMD_ACCEPT)
+    assert s.sketching
+    assert ses_w3_near(s.sk.sk.shapes[0].pts[0].dist(s.sk.sk.shapes[0].pts[1]), 50.0, 0.0001)
+    assert ses_w3_near(s.sk.sk.shapes[0].pts[0].y, s.sk.sk.shapes[0].pts[1].y, 0.0001)
+    // The label is where it can be clicked.
+    let ms = ses_con_marks(s)
+    let at = v2(0.0, 0.0)
+    for i in 0..ms.len() { if ms[i].dim { at = v2(ms[i].x, ms[i].y) } }
+    s.pointer_down(at.x, at.y, SesMods.none(), 1)
+    s.pointer_up(at.x, at.y)
+    assert s.sk.con != 0 && s.panel().title == "Distance"
+    s.type_char('3')
+    s.type_char('2')
+    s.command(CMD_ACCEPT)
+    assert ses_w3_near(s.sk.sk.shapes[0].pts[0].dist(s.sk.sk.shapes[0].pts[1]), 32.0, 0.0001)
+    // A formula from the panel.
+    s.pointer_down(at.x, at.y, SesMods.none(), 1)
+    s.pointer_up(at.x, at.y)
+    if s.sk.con == 0 { s.sk.con = sk_cons(s.sk.sk)[1].id }
+    s.set_field(0, "10 * 3")
+    assert ses_w3_near(s.sk.sk.shapes[0].pts[0].dist(s.sk.sk.shapes[0].pts[1]), 30.0, 0.0001)
+    s.command(CMD_DELETE)
+    assert sk_cons(s.sk.sk).len() == 1
+}
+
+test "sketch solver state: free sizes, then a conflict with names, then removed" {
+    let s = ses_sk_new([ses_sk_tri()])
+    ses_sk_select(mut s, skr(1, SKR_SIDE, 0), false)
+    s.command(ses_con_cmd(SKC_DISTANCE))
+    s.command(CMD_CANCEL)
+    assert std.text.starts_with(s.panel().hint, "Solved: 5 sizes")
+    ses_sk_select(mut s, skr(1, SKR_POINT, 0), false)
+    ses_sk_select(mut s, skr(1, SKR_POINT, 1), true)
+    s.command(ses_con_cmd(SKC_DISTANCE))
+    s.set_field(0, "12")
+    // The dimension is still picked: Enter ends that.
+    s.command(CMD_ACCEPT)
+    let p = s.panel()
+    assert std.text.starts_with(p.error, "Over-constrained:")
+    assert std.text.contains(p.error, "Distance 12")
+    let drop = 0u64
+    for i in 0..p.buttons.len() { if p.buttons[i].label == "Remove Distance 12" { drop = p.buttons[i].cmd } }
+    assert drop != 0
+    s.command(drop)
+    assert s.panel().error == ""
+}
+
+test "sketch drag: a point moves alone, a fixed one stays, constraints hold" {
+    let s = ses_sk_new([ses_sk_tri()])
+    ses_sk_drag(mut s, v2(12.0, 30.0), v2(20.0, 36.0))
+    assert s.sk.sk.shapes[0].pts[2].dist(v2(20.0, 36.0)) < 0.5
+    assert s.sk.sk.shapes[0].pts[0].dist(v2(0.0, 0.0)) < 0.0001
+    ses_sk_select(mut s, skr(1, SKR_POINT, 0), false)
+    s.command(ses_con_cmd(SKC_FIX))
+    ses_sk_drag(mut s, v2(0.0, 0.0), v2(0.0 - 10.0, 5.0))
+    assert s.sk.sk.shapes[0].pts[0].dist(v2(0.0, 0.0)) < 0.0001
+    ses_sk_select(mut s, skr(1, SKR_SIDE, 0), false)
+    s.command(ses_con_cmd(SKC_HORIZONTAL))
+    s.command(CMD_CANCEL)
+    let a = s.sk.sk.shapes[0].pts[1]
+    ses_sk_drag(mut s, a, a.add(v2(9.0, 8.0)))
+    // The side stays level with its fixed end.
+    assert ses_w3_near(s.sk.sk.shapes[0].pts[1].y, 0.0, 0.0001)
+    // A corner of a rectangle.
+    let r = ses_sk_new([sk_rect(v2(0.0, 0.0), v2(20.0, 10.0))])
+    ses_sk_drag(mut r, v2(20.0, 10.0), v2(30.0, 25.0))
+    let (lo, hi) = sk_shape_bbox(r.sk.sk.shapes[0])
+    assert lo.len() < 0.0001 && hi.dist(v2(30.0, 25.0)) < 0.5
+}
+
+test "sketch trim: two rectangles become one outline; arcs stay arcs" {
+    let s = ses_sk_new([sk_rect(v2(0.0, 0.0), v2(20.0, 20.0)), sk_rect(v2(10.0, 10.0), v2(35.0, 30.0))])
+    s.command(CMD_SK_TRIM)
+    ses_sk_click(mut s, v2(20.0, 14.0), false)
+    ses_sk_click(mut s, v2(10.0, 14.0), false)
+    assert s.sk.sk.shapes.len() == 1
+    assert !sk_is_open(s.sk.sk.shapes[0])
+    // 400 + 500 - 100
+    assert ses_w3_near(sk_area(s.sk.sk), 800.0, 0.0001)
+    s.command(CMD_UNDO)
+    s.command(CMD_UNDO)
+    assert s.sk.sk.shapes.len() == 2 && s.sk.sk.shapes[0].kind == SK_RECT
+    // A line through a circle: the upper half goes, one arc stays.
+    let c = ses_sk_new([sk_circle(v2(0.0, 0.0), 10.0), sk_open_path([v2(0.0 - 20.0, 0.0), v2(20.0, 0.0)])])
+    c.command(CMD_SK_TRIM)
+    ses_sk_click(mut c, v2(0.0, 10.0), false)
+    // Then the two ends of the line that stand out: a half disc.
+    ses_sk_click(mut c, v2(15.0, 0.0), false)
+    ses_sk_click(mut c, v2(0.0 - 15.0, 0.0), false)
+    assert c.sk.sk.shapes.len() == 1 && !sk_is_open(c.sk.sk.shapes[0])
+    assert ses_w3_near(sk_area(c.sk.sk), PI * 50.0, 0.6)
+    assert c.sk.sk.shapes[0].pts.len() <= 4
+    // A shape that nothing crosses goes whole.
+    ses_sk_click(mut c, v2(0.0, 0.0 - 10.0), false)
+    assert c.sk.sk.shapes.len() == 0 || sk_is_open(c.sk.sk.shapes[0])
+}
+
+test "sketch copies: offset, mirror, row and circle of the selected shape" {
+    let s = ses_sk_new([sk_circle(v2(20.0, 0.0), 4.0)])
+    ses_sk_click(mut s, v2(20.0, 0.0), false)
+    s.command(CMD_SK_OFFSET)
+    assert s.panel().title == "Offset"
+    s.set_field(0, "1.5")
+    s.command(CMD_ACCEPT)
+    assert s.sketching && s.sk.sk.shapes.len() == 2 && ses_w3_near(s.sk.sk.shapes[1].r, 5.5, 0.0001)
+    s.command(CMD_UNDO)
+    ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+    s.command(CMD_SK_MIRROR)
+    s.command(CMD_ACCEPT)
+    assert ses_w3_near(s.sk.sk.shapes[1].a.x, 0.0 - 20.0, 0.0001)
+    s.command(CMD_UNDO)
+    ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+    s.command(CMD_SK_ROUND)
+    s.set_field(0, "8")
+    s.set_field(0, "1")
+    assert s.toast == "Use 2 to 200 copies"
+    s.command(CMD_ACCEPT)
+    assert s.sk.sk.shapes.len() == 8
+    for i in 0..8u64 { assert ses_w3_near(s.sk.sk.shapes[i].a.len(), 20.0, 0.0001) }
+    s.command(CMD_UNDO)
+    ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+    s.command(CMD_SK_ROW)
+    s.set_field(1, "12")
+    // Esc drops the edit and keeps the sketch.
+    s.command(CMD_CANCEL)
+    assert s.sketching && s.sk.op == 0 && s.sk.sk.shapes.len() == 1
+    // A mirror line: another selected line.
+    let _ = s.sk.sk.add(sk_open_path([v2(30.0, 0.0 - 10.0), v2(30.0, 10.0)]))
+    ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+    ses_sk_select(mut s, skr(2, SKR_SIDE, 0), true)
+    s.command(CMD_SK_MIRROR)
+    assert s.sk.op_way == 2
+    s.command(CMD_ACCEPT)
+    assert s.sk.sk.shapes.len() == 3 && ses_w3_near(s.sk.sk.shapes[2].a.x, 40.0, 0.0001)
+}
+
+test "sketch text and outlines from a file" {
+    let s = ses_sk_new([])
+    s.command(CMD_SK_TEXT)
+    ses_sk_click(mut s, v2(5.0, 5.0), false)
+    assert s.sk.sk.shapes.len() == 1 && s.panel().fields[0].label == "Text"
+    s.set_field(0, "Hi 3")
+    s.set_field(1, "14")
+    assert sk_text_of(s.sk.sk.shapes[0]) == "Hi 3" && ses_w3_near(s.sk.sk.shapes[0].r, 14.0, 0.0001)
+    s.set_field(0, "")
+    assert sk_text_of(s.sk.sk.shapes[0]) == "Hi 3"
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100mm\" height=\"100mm\" viewBox=\"0 0 100 100\"><path d=\"M60 60 L80 60 L80 90 L60 90 Z\"/></svg>"
+    assert s.import_outline("part.svg", svg)
+    assert s.sk.sk.shapes.len() == 2 && s.sk.sel.len() == 1
+    let (lo, hi) = sk_shape_bbox(s.sk.sk.shapes[1])
+    assert lo.add(hi).len() < 0.001 && ses_w3_near(hi.x - lo.x, 20.0, 0.01)
+    assert !s.import_outline("bad.dxf", "nothing")
+    assert std.text.starts_with(s.toast, "Could not import bad.dxf")
+    // Without an open sketch it opens one.
+    let b = ses_w3_box()
+    ses_w3_face(mut b, V3.axis(2))
+    assert b.import_outline("part.svg", svg)
+    assert b.sketching && b.sk.has_face
+    b.command(CMD_SK_FINISH)
+    assert ses_w3_good(b)
+}
+
+test "sketch constraints stay with the step: a named value moves the solved body" {
+    let doc = Doc.new()
+    let _ = doc.set_param("w", "20")
+    let s = ses_w3_open(move doc)
+    ses_sketch_on_bed(mut s)
+    let _ = s.sk.sk.add(sk_rect(v2(0.0, 0.0), v2(10.0, 10.0)))
+    s.command(CMD_SK_PICK)
+    ses_sk_select(mut s, skr(1, SKR_SIDE, 0), false)
+    s.command(ses_con_cmd(SKC_DISTANCE))
+    s.set_field(0, "w")
+    s.command(CMD_SK_FINISH)
+    assert ses_w3_good(s)
+    assert ses_w3_near(s.doc.bodies[0].bbox().size().x, 20.0, 0.0001)
+}

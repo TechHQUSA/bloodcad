@@ -1,0 +1,527 @@
+/// Changes to drawn shapes: trim, offset, mirror, copies in a row or a circle, text, and outlines from a file.
+namespace bw
+
+// ---------------- outlines as sides ----------------
+
+/// An outline as points and the bulge of the side after each point (0 = straight).
+pub struct SesChain { pub pts: Vec<V2>, pub bul: Vec<f64>, pub open: bool }
+
+priv fn SesChain.sides(c: SesChain) -> u64 { if c.pts.len() == 0 { 0u64 } else if c.open { c.pts.len() - 1 } else { c.pts.len() } }
+priv fn SesChain.end(c: SesChain, k: u64) -> V2 { c.pts[(k + 1) % c.pts.len()] }
+
+/// The outline of a shape. A curve becomes short straight sides; a text has none.
+pub fn ses_chain_of(sh: SkShape) -> Option<SesChain> {
+    if !sk_valid(sh) || sh.kind == SK_TEXT { return .None }
+    let (lo, hi) = sk_shape_bbox(sh)
+    let pts: Vec<V2> = []
+    let bul: Vec<f64> = []
+    if sh.kind == SK_RECT {
+        pts = [lo, v2(hi.x, lo.y), hi, v2(lo.x, hi.y)]
+    } else if sh.kind == SK_CIRCLE {
+        pts = [v2(sh.a.x + sh.r, sh.a.y), v2(sh.a.x - sh.r, sh.a.y)]
+        bul = [1.0, 1.0]
+    } else if sh.kind == SK_SLOT {
+        let d = sh.b.sub(sh.a)
+        let p = (if d.len() > 0.000001 { d.norm() } else { v2(1.0, 0.0) }).perp().scale(sh.r)
+        pts = [sh.a.sub(p), sh.b.sub(p), sh.b.add(p), sh.a.add(p)]
+        bul = [0.0, 1.0, 0.0, 1.0]
+    } else if sh.kind == SK_RRECT {
+        let r = sk_rr_radius(sh)
+        let q: f64 = 0.41421356237309503
+        pts = [v2(lo.x + r, lo.y), v2(hi.x - r, lo.y), v2(hi.x, lo.y + r), v2(hi.x, hi.y - r), v2(hi.x - r, hi.y), v2(lo.x + r, hi.y), v2(lo.x, hi.y - r), v2(lo.x, lo.y + r)]
+        bul = [0.0, q, 0.0, q, 0.0, q, 0.0, q]
+    } else if sh.kind == SK_PATH {
+        pts = sh.pts.clone()
+        for k in 0..pts.len() { bul.push(skc_bulge(sh, k)) }
+    } else if sk_is_open(sh) {
+        pts = sk_open_points(sh)
+    } else {
+        let l = sk_loop(sh)
+        pts = l.pts.clone()
+    }
+    while bul.len() < pts.len() { bul.push(0.0) }
+    .Some(SesChain { pts: move pts, bul: move bul, open: sk_is_open(sh) })
+}
+
+/// The shape of an outline, or nothing when it has no size.
+priv fn ses_chain_shape(c: SesChain) -> Option<SkShape> {
+    let any = false
+    for b in c.bul { if absf(b) > 0.0000001 { any = true } }
+    let sh = if c.open { sk_open_path(c.pts) } else { sk_path(c.pts) }
+    if any { sh.bulge = .Some(c.bul.clone()) }
+    if sk_valid(sh) { .Some(move sh) } else { .None }
+}
+
+/// The point at part `t` of side `k`.
+priv fn ses_chain_at(c: SesChain, k: u64, t: f64) -> V2 {
+    let a = c.pts[k]
+    let b = c.end(k)
+    if skc_bulge_arc(a, b, c.bul[k]) is .Some(arc) { return arc.at(t) }
+    a.add(b.sub(a).scale(t))
+}
+
+/// Which part (0 to 1) of an arc the direction to `p` has. Outside of the arc: not 0 to 1.
+priv fn ses_arc_part(arc: SkcArc, p: V2) -> f64 {
+    let d = std.f64.atan2(p.y - arc.c.y, p.x - arc.c.x) - arc.a0
+    let turn = if arc.sweep >= 0.0 { d } else { 0.0 - d }
+    let x = std.f64.rem_euclid(turn, TAU)
+    // Just before the start counts as the start.
+    if TAU - x < 0.0000001 { x = 0.0 }
+    x / maxf(absf(arc.sweep), 0.000000001)
+}
+
+/// The nearest place of side `k` to `p`: its distance and its part.
+priv fn ses_side_near(c: SesChain, k: u64, p: V2) -> (f64, f64) {
+    let a = c.pts[k]
+    let b = c.end(k)
+    if skc_bulge_arc(a, b, c.bul[k]) is .Some(arc) {
+        let t = ses_arc_part(arc, p)
+        if t <= 1.0 { return (absf(arc.c.dist(p) - arc.r), t) }
+        return if p.dist(a) < p.dist(b) { (p.dist(a), 0.0) } else { (p.dist(b), 1.0) }
+    }
+    let d = b.sub(a)
+    let l2 = maxf(d.dot(d), 0.000000000001)
+    let t = clampf(p.sub(a).dot(d) / l2, 0.0, 1.0)
+    (p.dist(a.add(d.scale(t))), t)
+}
+
+/// The points where a line crosses a circle.
+priv fn ses_line_circle(a: V2, b: V2, c: V2, r: f64) -> Vec<V2> {
+    let u = b.sub(a).norm()
+    let m = a.add(u.scale(c.sub(a).dot(u)))
+    let h2 = r * r - m.sub(c).dot(m.sub(c))
+    // Only touching does not cut.
+    if h2 <= 0.000000001 { return [] }
+    let h = h2.sqrt()
+    [m.sub(u.scale(h)), m.add(u.scale(h))]
+}
+
+/// The parts of side `i` of `c` where side `j` of `d` crosses it.
+priv fn ses_side_cuts(c: SesChain, i: u64, d: SesChain, j: u64, mut out: Vec<f64>) {
+    let (a, b) = (c.pts[i], c.end(i))
+    let (p, q) = (d.pts[j], d.end(j))
+    let ca = skc_bulge_arc(a, b, c.bul[i])
+    let cd = skc_bulge_arc(p, q, d.bul[j])
+    let at: Vec<V2> = []
+    if ca is .Some(x) {
+        if cd is .Some(y) {
+            let g = y.c.sub(x.c)
+            let l = g.len()
+            if l < 0.000001 { return }
+            let along = (l * l + x.r * x.r - y.r * y.r) / (2.0 * l)
+            let h2 = x.r * x.r - along * along
+            if h2 <= 0.000000001 { return }
+            let m = x.c.add(g.scale(along / l))
+            let n = g.perp().scale(h2.sqrt() / l)
+            at = [m.add(n), m.sub(n)]
+        } else {
+            at = ses_line_circle(p, q, x.c, x.r)
+        }
+    } else if cd is .Some(y) {
+        at = ses_line_circle(a, b, y.c, y.r)
+    } else {
+        let u = b.sub(a)
+        let w = q.sub(p)
+        let k = u.cross(w)
+        if absf(k) < 0.000000001 * maxf(u.len() * w.len(), 0.000001) { return }
+        at = [a.add(u.scale(p.sub(a).cross(w) / k))]
+    }
+    for z in at {
+        let (e, t) = ses_side_near(d, j, z)
+        let (f, m) = ses_side_near(c, i, z)
+        let _ = t
+        if e < 0.000001 && f < 0.000001 { out.push(m) }
+    }
+}
+
+/// The outline from place `u` to place `w` (side number plus part). `w` can go past the end of a closed one.
+priv fn ses_chain_part(c: SesChain, u: f64, w: f64) -> SesChain {
+    let n = c.sides()
+    let out = SesChain { pts: [], bul: [], open: true }
+    let k = u.floor().to_u64()
+    while k.to_f64() < w - 0.000000001 {
+        let t0 = maxf(u - k.to_f64(), 0.0)
+        let t1 = minf(w - k.to_f64(), 1.0)
+        if t1 - t0 > 0.000000001 {
+            let side = k % n
+            out.pts.push(ses_chain_at(c, side, t0))
+            // The bulge is the tangent of a quarter of the turned angle.
+            out.bul.push((std.f64.atan(c.bul[side]) * (t1 - t0)).tan())
+            if k.to_f64() + 1.0 >= w - 0.000000001 {
+                out.pts.push(ses_chain_at(c, side, t1))
+                out.bul.push(0.0)
+            }
+        }
+        k += 1
+    }
+    out
+}
+
+/// The outline as points, with its arcs flattened.
+pub fn ses_chain_points(c: SesChain) -> Vec<V2> {
+    let out: Vec<V2> = []
+    for k in 0..c.sides() {
+        let m: u64 = 1
+        if skc_bulge_arc(c.pts[k], c.end(k), c.bul[k]) is .Some(arc) { m = skc_arc_segments(arc.r, arc.sweep) }
+        for i in 0..m { out.push(ses_chain_at(c, k, i.to_f64() / m.to_f64())) }
+    }
+    if c.open && c.pts.len() > 0 { out.push(c.pts[c.pts.len() - 1]) }
+    out
+}
+
+// ---------------- trim ----------------
+
+/// What a trim click takes away: the piece `gone` of shape `shape` (its place), and what stays.
+pub struct SesTrim { pub shape: u64, pub gone: SesChain, pub keep: Vec<SesChain> }
+
+pub fn ses_trim_at(sk: Sketch, p: V2, tol: f64) -> Option<SesTrim> {
+    let chains: Vec<Option<SesChain>> = []
+    let total: u64 = 0
+    for i in 0..sk.shapes.len() {
+        let c = ses_chain_of(sk.shapes[i])
+        if c is .Some(x) { total += x.sides() }
+        chains.push(move c)
+    }
+    let best = NONE
+    let best_d = tol
+    let at: f64 = 0.0
+    for i in 0..chains.len() {
+        if chains[i] is .Some(c) {
+            for k in 0..c.sides() {
+                let (d, t) = ses_side_near(c, k, p)
+                if d < best_d {
+                    best_d = d
+                    best = i
+                    at = k.to_f64() + t
+                }
+            }
+        }
+    }
+    if best == NONE { return .None }
+    let mine = chains[best].clone()
+    let .Some(c) = mine else { return .None }
+    // Too many sides to compare: nothing to trim against.
+    if c.sides() * total > 4000000 { return .None }
+    let cuts: Vec<f64> = []
+    let one: Vec<f64> = []
+    for i in 0..chains.len() {
+        if chains[i] is .Some(d) {
+            for a in 0..c.sides() {
+                for b in 0..d.sides() {
+                    if i == best && a == b { continue }
+                    one.clear()
+                    ses_side_cuts(c, a, d, b, mut one)
+                    let near = i == best && (a + 1 == b || b + 1 == a || a + b + 1 == c.sides())
+                    for t in one {
+                        // Neighbours of one outline meet at their corner: that is not a crossing.
+                        if near && (t < 0.000001 || t > 0.999999) { continue }
+                        cuts.push(a.to_f64() + t)
+                    }
+                }
+            }
+        }
+    }
+    let n = c.sides().to_f64()
+    let keep: Vec<SesChain> = []
+    if c.open {
+        let lo: f64 = 0.0
+        let hi = n
+        for u in cuts {
+            if u <= at && u > lo { lo = u }
+            if u > at && u < hi { hi = u }
+        }
+        if lo > 0.000001 { keep.push(ses_chain_part(c, 0.0, lo)) }
+        if hi < n - 0.000001 { keep.push(ses_chain_part(c, hi, n)) }
+        return .Some(SesTrim { shape: best, gone: ses_chain_part(c, lo, hi), keep: move keep })
+    }
+    let lo: f64 = 0.0 - 1.0e300
+    let hi: f64 = 1.0e300
+    for u in cuts {
+        for turn in [0.0 - n, 0.0f64, n] {
+            let x = u + turn
+            if x <= at && x > lo { lo = x }
+            if x > at && x < hi { hi = x }
+        }
+    }
+    // Nothing crosses it, or only one place: the whole shape goes.
+    if cuts.len() == 0 || hi - lo > n - 0.000001 { return .Some(SesTrim { shape: best, gone: move c, keep: [] }) }
+    if lo < 0.0 {
+        lo += n
+        hi += n
+    }
+    keep.push(ses_chain_part(c, hi, lo + n))
+    .Some(SesTrim { shape: best, gone: ses_chain_part(c, lo, hi), keep: move keep })
+}
+
+priv fn ses_chain_turn(c: SesChain) -> SesChain {
+    let n = c.pts.len()
+    let out = SesChain { pts: [], bul: [], open: true }
+    for i in 0..n {
+        out.pts.push(c.pts[n - 1 - i])
+        out.bul.push(if i + 1 < n { 0.0 - c.bul[n - 2 - i] } else { 0.0 })
+    }
+    out
+}
+
+/// `b` behind `a` when an end of one meets an end of the other.
+priv fn ses_chain_join(a: SesChain, b: SesChain) -> Option<SesChain> {
+    if a.pts.len() < 2 || b.pts.len() < 2 || a.pts.len() + b.pts.len() > SK_MAX_POINTS { return .None }
+    for ta in [false, true] {
+        for tb in [false, true] {
+            let x = if ta { ses_chain_turn(a) } else { a.clone() }
+            let y = if tb { ses_chain_turn(b) } else { b.clone() }
+            if x.pts[x.pts.len() - 1].dist(y.pts[0]) > 0.0001 { continue }
+            let _ = x.pts.pop() ?? v2(0.0, 0.0)
+            let _ = x.bul.pop() ?? 0.0
+            for i in 0..y.pts.len() {
+                x.pts.push(y.pts[i])
+                x.bul.push(y.bul[i])
+            }
+            return .Some(move x)
+        }
+    }
+    .None
+}
+
+/// Takes the piece at `p` away. Open pieces that meet end to end become one, and a ring of them becomes a
+/// closed shape again.
+pub fn ses_trim(mut s: Session, p: V2, tol: f64) {
+    let found = ses_trim_at(s.sk.sk, p, tol)
+    let .Some(t) = found else {
+        s.say("Click the piece of a line that must go")
+        return
+    }
+    ses_sketch_mark(mut s)
+    ses_sk_clear(mut s)
+    let _ = s.sk.sk.remove(s.sk.sk.shapes[t.shape].id)
+    for k in 0..t.keep.len() {
+        let c = t.keep[k].clone()
+        let more = true
+        while more {
+            more = false
+            for i in 0..s.sk.sk.shapes.len() {
+                if s.sk.sk.shapes[i].kind != SK_PATH || !sk_is_open(s.sk.sk.shapes[i]) { continue }
+                if ses_chain_of(s.sk.sk.shapes[i]) is .Some(d) {
+                    if ses_chain_join(c, d) is .Some(j) {
+                        c = j.clone()
+                        let _ = s.sk.sk.remove(s.sk.sk.shapes[i].id)
+                        more = true
+                        break
+                    }
+                }
+            }
+        }
+        let n = c.pts.len()
+        if n >= 3 && c.pts[0].dist(c.pts[n - 1]) < 0.0001 {
+            let _ = c.pts.pop() ?? v2(0.0, 0.0)
+            let _ = c.bul.pop() ?? 0.0
+            c.open = false
+        }
+        if ses_chain_shape(c) is .Some(sh) { let _ = s.sk.sk.add(sh.clone()) }
+    }
+    let _ = ses_solve(mut s, skr_none())
+    s.view_dirty = true
+}
+
+// ---------------- offset, mirror, copies ----------------
+
+/// The shapes that an open edit works on: the selected ones, without the mirror line.
+priv fn ses_op_shapes_in(s: Session) -> Vec<u64> {
+    let all = ses_sel_shapes(s)
+    if s.sk.op != CMD_SK_MIRROR || s.sk.op_way != 2 || all.len() < 2 { return all }
+    let out: Vec<u64> = []
+    let last = s.sk.sel[s.sk.sel.len() - 1].shape - 1
+    for i in all { if i != last { out.push(i) } }
+    out
+}
+
+/// The selected side that can be a mirror line: the last selected one, of another shape than the first.
+priv fn ses_mirror_line(s: Session) -> Option<SksLine> {
+    if ses_sel_shapes(s).len() < 2 { return .None }
+    sks_line(s.sk.sk, s.sk.sel[s.sk.sel.len() - 1])
+}
+
+pub fn ses_mirror_ways(s: Session) -> Vec<str> {
+    if ses_mirror_line(s) is .Some(_) { return ["Left-right", "Up-down", "Picked line"] }
+    ["Left-right", "Up-down"]
+}
+
+/// Opens an edit of the selected shapes. The panel has its sizes, and the result shows at once.
+pub fn ses_op_start(mut s: Session, cmd: u64) {
+    if s.sk.sel.len() == 0 && s.sk.sk.shapes.len() > 0 {
+        // Just drawn, or the only one: take the last shape.
+        let at = if s.sk.sk.index_of(s.sk.pick) is .Some(i) { i } else { s.sk.sk.shapes.len() - 1 }
+        ses_sketch_set_tool(mut s, CMD_SK_PICK)
+        ses_sk_select(mut s, skr(at + 1, SES_SK_ALL, 0), false)
+    }
+    if s.sk.sel.len() == 0 {
+        s.say("Draw a shape first")
+        return
+    }
+    ses_sketch_keep_tool(mut s)
+    s.sk.op = cmd
+    s.sk.op_way = if cmd == CMD_SK_MIRROR && ses_mirror_line(s) is .Some(_) { 2u64 } else { 0u64 }
+    let wide: f64 = 0.0
+    for i in ses_sel_shapes(s) {
+        let (lo, hi) = sk_shape_bbox(s.sk.sk.shapes[i])
+        wide = maxf(wide, hi.x - lo.x)
+    }
+    let step = maxf((wide * 1.25).ceil(), 1.0)
+    s.sk.op_x = if cmd == CMD_SK_OFFSET { [2.0f64] } else if cmd == CMD_SK_ROW { [3.0, step, 0.0] } else if cmd == CMD_SK_ROUND { [6.0, 360.0, 0.0, 0.0] } else { [] }
+    s.view_dirty = true
+}
+
+pub fn ses_op_labels(cmd: u64) -> Vec<str> {
+    if cmd == CMD_SK_OFFSET { return ["Distance"] }
+    if cmd == CMD_SK_ROW { return ["Count", "Step X", "Step Y"] }
+    if cmd == CMD_SK_ROUND { return ["Count", "Angle", "Centre X", "Centre Y"] }
+    []
+}
+
+pub fn ses_op_title(cmd: u64) -> str {
+    if cmd == CMD_SK_OFFSET { return "Offset" }
+    if cmd == CMD_SK_ROW { return "Row of copies" }
+    if cmd == CMD_SK_ROUND { return "Circle of copies" }
+    "Mirror"
+}
+
+pub fn ses_op_set(mut s: Session, i: u64, x: f64) {
+    if i >= s.sk.op_x.len() || !(x - x == 0.0) || absf(x) > 100000.0 {
+        s.say("That size does not work")
+        return
+    }
+    if i == 0 && s.sk.op != CMD_SK_OFFSET && (x < 2.0 || x > 200.0) {
+        s.say("Use 2 to 200 copies")
+        return
+    }
+    s.sk.op_x[i] = x
+    s.view_dirty = true
+}
+
+/// The new shapes of the open edit.
+pub fn ses_op_shapes(s: Session) -> Vec<SkShape> {
+    let out: Vec<SkShape> = []
+    if s.sk.op == 0 { return out }
+    for i in ses_op_shapes_in(s) {
+        let sh = s.sk.sk.shapes[i].clone()
+        if s.sk.op == CMD_SK_OFFSET {
+            let made = skc_offset(sh, s.sk.op_x[0])
+            for k in 0..made.len() { out.push(made[k].clone()) }
+        } else if s.sk.op == CMD_SK_MIRROR {
+            let c = v2(0.0, 0.0)
+            let dir = if s.sk.op_way == 1 { v2(1.0, 0.0) } else { v2(0.0, 1.0) }
+            if s.sk.op_way == 2 && ses_mirror_line(s) is .Some(l) {
+                c = l.a
+                dir = l.b.sub(l.a).norm()
+            }
+            sk_mirror(mut sh, c, dir)
+            out.push(move sh)
+        } else {
+            let n = std.f64.round(clampf(s.sk.op_x[0], 2.0, 200.0)).to_u64()
+            for k in 1..n {
+                if out.len() >= SK_MAX_SHAPES { break }
+                let one = sh.clone()
+                if s.sk.op == CMD_SK_ROW {
+                    sk_move(mut one, v2(s.sk.op_x[1], s.sk.op_x[2]).scale(k.to_f64()))
+                } else {
+                    // A full turn does not put the last copy on the first shape.
+                    let gaps = if absf(s.sk.op_x[1]) > 359.99 { n.to_f64() } else { (n - 1).to_f64() }
+                    sk_rotate(mut one, v2(s.sk.op_x[2], s.sk.op_x[3]), deg(s.sk.op_x[1] / gaps * k.to_f64()))
+                }
+                out.push(move one)
+            }
+        }
+    }
+    out
+}
+
+pub fn ses_op_apply(mut s: Session) {
+    let made = ses_op_shapes(s)
+    let good: Vec<SkShape> = []
+    for i in 0..made.len() { if sk_valid(made[i]) { good.push(made[i].clone()) } }
+    if good.len() == 0 {
+        s.say(if s.sk.op == CMD_SK_OFFSET { "Nothing is left at this distance" } else { "Nothing to add" })
+        return
+    }
+    if s.sk.sk.shapes.len() + good.len() > SK_MAX_SHAPES {
+        s.say("A sketch holds at most $SK_MAX_SHAPES shapes")
+        return
+    }
+    ses_sketch_mark(mut s)
+    s.sk.op = 0
+    ses_sk_clear(mut s)
+    for i in 0..good.len() {
+        let id = s.sk.sk.add(good[i].clone())
+        if s.sk.sk.index_of(id) is .Some(at) { ses_sk_select(mut s, skr(at + 1, SES_SK_ALL, 0), true) }
+    }
+    s.view_dirty = true
+}
+
+// ---------------- text and files ----------------
+
+/// Puts a text at `p`, selected, so its words and height are in the panel.
+pub fn ses_text_place(mut s: Session, p: V2) {
+    if s.sk.sk.shapes.len() >= SK_MAX_SHAPES { return }
+    ses_sketch_mark(mut s)
+    let id = s.sk.sk.add(sk_text(p, 10.0, 0.0, "Text"))
+    ses_sketch_set_tool(mut s, CMD_SK_PICK)
+    if s.sk.sk.index_of(id) is .Some(at) { ses_sk_select(mut s, skr(at + 1, SES_SK_ALL, 0), false) }
+}
+
+pub fn ses_text_set(mut s: Session, i: u64, text: str) {
+    if sk_text_of(s.sk.sk.shapes[i]) == text { return }
+    let sh = s.sk.sk.shapes[i].clone()
+    sh.text = .Some(text.clone())
+    if !sk_valid(sh) {
+        s.say("Type at least one letter, and not more than $SKT_MAX_CHARS")
+        return
+    }
+    ses_sketch_mark(mut s)
+    s.sk.sk.shapes[i] = move sh
+    s.view_dirty = true
+}
+
+/// Adds the outlines of an SVG or DXF file to the open sketch, with their middle at the middle of the
+/// sketch. Without an open sketch it opens one on the selected face or plane, else on the bed.
+pub fn Session.import_outline(mut s: Session, name: str, text: str) -> bool {
+    let low = shell_lower(name)
+    let why = ""
+    let loops: Vec<Vec<V2>> = []
+    let shapes: Vec<SkShape> = []
+    try {
+        loops = if std.text.ends_with(low, ".dxf") { dxf_import(text)? } else { svg_import(text)? }
+    } catch {
+        IoError { msg } => { why = msg.clone() }
+    }
+    if why.is_empty() {
+        shapes = sk_from_loops(loops) catch {
+            IoError { msg } => {
+                why = msg.clone()
+                []
+            }
+        }
+    }
+    if why.is_empty() && shapes.len() == 0 { why = "the file has no closed outline" }
+    if why.is_empty() && s.sketching && s.sk.sk.shapes.len() + shapes.len() > SK_MAX_SHAPES { why = "a sketch holds at most $SK_MAX_SHAPES shapes" }
+    if !why.is_empty() {
+        s.say("Could not import $name: $why")
+        return false
+    }
+    if !s.sketching { ses_sketch_start(mut s, CMD_SK_PICK, false) }
+    if !s.sketching { ses_sketch_on_bed(mut s) }
+    ses_sketch_set_tool(mut s, CMD_SK_PICK)
+    let all = Sketch.new()
+    for i in 0..shapes.len() { let _ = all.add(shapes[i].clone()) }
+    let (lo, hi) = sk_bbox(all)
+    ses_sketch_mark(mut s)
+    ses_sk_clear(mut s)
+    for i in 0..shapes.len() {
+        let sh = shapes[i].clone()
+        sk_move(mut sh, lo.add(hi).scale(0.0 - 0.5))
+        let _ = s.sk.sk.add(move sh)
+        ses_sk_select(mut s, skr(s.sk.sk.shapes.len(), SES_SK_ALL, 0), true)
+    }
+    s.say("Added ${shapes.len()} outlines from $name")
+    s.view_dirty = true
+    true
+}

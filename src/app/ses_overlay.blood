@@ -246,6 +246,68 @@ priv fn ses_shape_size(sh: SkShape) -> str {
     "${ses_num(hi.x - lo.x)} x ${ses_num(hi.y - lo.y)}"
 }
 
+/// One part of the open sketch, brighter than the rest.
+priv fn ses_draw_part(mut s: Session, r: SkRef, color: u32, q: f64) {
+    if r.shape == 0 || r.shape > s.sk.sk.shapes.len() { return }
+    let f = s.sk.frame
+    if sks_point(s.sk.sk, r) is .Some(p) {
+        if ses_px(s, q, f.at2(p)) is .Some(at) {
+            s.canvas.disc2(at.x, at.y, 4.5 * q, color, 255)
+            s.canvas.ring2(at.x, at.y, 6.5 * q, s.theme.win, 255, 1.5 * q)
+        }
+    } else if sks_line(s.sk.sk, r) is .Some(l) {
+        ses_stroke3(mut s, f.at2(l.a), f.at2(l.b), color, 255, 3.0 * q)
+    } else {
+        let one = Sketch.new()
+        let sh = s.sk.sk.shapes[r.shape - 1].clone()
+        if sh.kind == SK_PATH && r.kind == SKR_RADIUS && r.index < sh.pts.len() {
+            // The one arc of the path.
+            let arc = sk_open_path([sh.pts[r.index], sh.pts[(r.index + 1) % sh.pts.len()]])
+            arc.bulge = .Some([skc_bulge(sh, r.index), 0.0])
+            sh = move arc
+        }
+        let _ = one.add(move sh)
+        let (segs, _) = sk_segments(one)
+        for k in 0..segs.len() / 2 { ses_stroke3(mut s, f.at2(segs[k * 2]), f.at2(segs[k * 2 + 1]), color, 255, 2.5 * q) }
+    }
+}
+
+/// The part under the pointer, the selected parts, the piece that Trim takes, and the result of an open edit.
+priv fn ses_draw_parts(mut s: Session, q: f64) {
+    let f = s.sk.frame
+    if s.sk.tool == CMD_SK_PICK && s.sk.op == 0 && !s.ptr.down { ses_draw_part(mut s, s.sk.hov, s.theme.pick_hover, q) }
+    let sel = s.sk.sel.clone()
+    for r in sel { ses_draw_part(mut s, r, s.theme.pick_select, q) }
+    if s.sk.tool == CMD_SK_TRIM && s.sk.have_cur && ses_trim_at(s.sk.sk, s.sk.cur, ses_tolerance(s)) is .Some(t) {
+        let pts = ses_chain_points(t.gone)
+        ses_draw_outline(mut s, ses_loop_world(f, pts), !t.gone.open, s.theme.bad, 3.5 * q)
+    }
+    if s.sk.op == 0 { return }
+    let made = ses_op_shapes(s)
+    let all = Sketch.new()
+    for i in 0..made.len() { let _ = all.add(made[i].clone()) }
+    let (segs, _) = sk_segments(all)
+    for k in 0..segs.len() / 2 { ses_stroke3(mut s, f.at2(segs[k * 2]), f.at2(segs[k * 2 + 1]), s.theme.ok, 255, 2.0 * q) }
+}
+
+/// The labels of the constraints. One in conflict is red, the picked one is lit.
+priv fn ses_draw_cons(mut s: Session, q: f64) {
+    let ms = ses_con_marks(s)
+    for i in 0..ms.len() {
+        let th = s.theme.clone()
+        if ms[i].bad {
+            th.pick_select = th.bad
+            th.text = th.bad
+        } else if ms[i].id == s.sk.con {
+            th.win = thm_mix(th.win, th.pick_select, 0.35)
+        } else if !ms[i].dim {
+            th.pick_select = th.dim
+            th.text = th.dim
+        }
+        ses_tag(mut s.canvas, ms[i].x * q, ms[i].y * q, ms[i].text, q, th)
+    }
+}
+
 priv fn ses_draw_sketch(mut s: Session, q: f64) {
     let f = s.sk.frame
     let step = ses_grid_step(s) * 5.0
@@ -280,13 +342,14 @@ priv fn ses_draw_sketch(mut s: Session, q: f64) {
     ses_fill_areas(mut s)
     // The loft sections drawn before this one.
     for i in 0..s.sk.loft.len() {
-        let profs = sk_profiles(s.sk.loft[i].sketch)
+        let profs = sk_profiles(ses_solved(s.sk.loft[i].sketch, s.doc.env))
         if profs.len() == 0 { continue }
         ses_draw_outline(mut s, ses_loop_world(s.sk.loft[i].frame, profs[0].loops[0].pts), true, s.theme.accent, 2.0 * q)
     }
     for i in 0..s.sk.sk.shapes.len() {
         if !sk_valid(s.sk.sk.shapes[i]) { continue }
-        let picked = s.sk.tool == CMD_SK_PICK && s.sk.sk.shapes[i].id == s.sk.pick
+        let picked = false
+        for k in 0..s.sk.sel.len() { if s.sk.sel[k].shape == i + 1 && s.sk.sel[k].kind == SES_SK_ALL { picked = true } }
         let one = Sketch.new()
         let _ = one.add(s.sk.sk.shapes[i].clone())
         let (segs, _) = sk_segments(one)
@@ -294,10 +357,15 @@ priv fn ses_draw_sketch(mut s: Session, q: f64) {
         let ink = if picked { s.theme.pick_select } else if sk_is_open(s.sk.sk.shapes[i]) && !ses_wants_open(s) { s.theme.dim } else { s.theme.text }
         for k in 0..segs.len() / 2 { ses_stroke3(mut s, f.at2(segs[k * 2]), f.at2(segs[k * 2 + 1]), ink, 255, if picked { 2.5 * q } else { 1.5 * q }) }
     }
-    // Size labels on the shapes already drawn.
+    ses_draw_parts(mut s, q)
+    // Size labels on the shapes already drawn. A shape with constraints has the labels of those.
     if s.sk.sk.shapes.len() <= 12 {
+        let cs = sk_cons(s.sk.sk)
         for i in 0..s.sk.sk.shapes.len() {
             if !sk_valid(s.sk.sk.shapes[i]) { continue }
+            let held = false
+            for k in 0..cs.len() { if ses_con_has_value(cs[k].kind) && (cs[k].a.shape == i + 1 || cs[k].b.shape == i + 1) { held = true } }
+            if held { continue }
             let (a, b) = sk_shape_bbox(s.sk.sk.shapes[i])
             if ses_px(s, q, f.at2(v2((a.x + b.x) * 0.5, (a.y + b.y) * 0.5))) is .Some(at) {
                 let text = ses_shape_size(s.sk.sk.shapes[i])
@@ -305,6 +373,7 @@ priv fn ses_draw_sketch(mut s: Session, q: f64) {
             }
         }
     }
+    ses_draw_cons(mut s, q)
     let label = ""
     if ses_preview_shape(s) is .Some(sh) {
         let l = sk_loop(sh)
@@ -322,7 +391,7 @@ priv fn ses_draw_sketch(mut s: Session, q: f64) {
         if s.sk.have_cur { label = "${ses_num(s.sk.cur.dist(s.sk.pts[s.sk.pts.len() - 1]))} mm" }
     }
     if s.typed != "" { label = "${s.typed}_" }
-    if s.sk.have_cur && s.sk.tool != CMD_SK_PICK {
+    if s.sk.have_cur && s.sk.tool != CMD_SK_PICK && s.sk.tool != CMD_SK_TRIM {
         if ses_px(s, q, f.at2(s.sk.cur)) is .Some(at) {
             let col: u32 = if s.sk.snap == SK_SNAP_GRID || s.sk.snap == SK_SNAP_NONE { s.theme.text } else { s.theme.ok }
             s.canvas.ring2(at.x, at.y, 5.0 * q, col, 255, 1.5 * q)

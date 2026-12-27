@@ -1,0 +1,565 @@
+/// Parts of a sketch that can be selected (points, sides, circles, whole shapes) and the constraints
+/// between them. The bar offers only the constraints that fit what is selected.
+namespace bw
+
+/// A `SkRef.kind` for a whole shape. Only the selection uses it.
+pub const SES_SK_ALL: u8 = 0u8
+
+/// What the solver said after the last change. `failed` has the ids of the constraints in conflict.
+pub struct SesSolve { pub free: u64, pub failed: Vec<u64> }
+
+/// One label of a constraint on the screen, in viewport points. `bad`: it is in conflict.
+pub struct SesConMark { pub id: u64, pub x: f64, pub y: f64, pub text: str, pub dim: bool, pub bad: bool }
+
+pub fn ses_ref_same(a: SkRef, b: SkRef) -> bool { a.shape == b.shape && a.kind == b.kind && a.index == b.index }
+
+pub fn ses_con_name(kind: u8) -> str {
+    let names = ["Coincident", "Horizontal", "Vertical", "Parallel", "Perpendicular", "Equal", "Distance", "Angle", "Radius", "Fix", "Tangent", "Midpoint", "Concentric", "On line"]
+    if kind >= 1 && kind.to_u64() <= names.len() { return names[kind.to_u64() - 1].clone() }
+    "Constraint"
+}
+
+pub fn ses_con_has_value(kind: u8) -> bool { kind == SKC_DISTANCE || kind == SKC_ANGLE || kind == SKC_RADIUS }
+
+/// "Distance 20", or the name alone.
+pub fn ses_con_text(c: SkCon) -> str {
+    if !ses_con_has_value(c.kind) { return ses_con_name(c.kind) }
+    // A measured number is long: two decimals are enough to know it. A formula stays as it is.
+    let nan = std.f64.sqrt(0.0 - 1.0)
+    let x = std.num.parse_f64(c.value) ?? nan
+    "${ses_con_name(c.kind)} ${if x - x == 0.0 { ses_num(x) } else { c.value.clone() }}"
+}
+
+pub fn ses_con_at_id(sk: Sketch, id: u64) -> Option<SkCon> {
+    if id == 0 { return .None }
+    if sk.cons is .Some(cs) {
+        for i in 0..cs.len() { if cs[i].id == id { return .Some(cs[i].clone()) } }
+    }
+    .None
+}
+
+/// The sketch with its constraints solved, for drawing it outside the editor. As drawn when they cannot hold.
+pub fn ses_solved(sk: Sketch, env: Env) -> Sketch {
+    let out = sk.clone()
+    if sk_cons(sk).len() == 0 { return out }
+    doc_solve_sketch(mut out, env) catch { DocError { .. } => return sk.clone() }
+    out
+}
+
+// ---------------- picking parts ----------------
+
+priv fn ses_seg_dist(p: V2, a: V2, b: V2) -> f64 {
+    let d = b.sub(a)
+    let l2 = d.dot(d)
+    if l2 < 0.000000000001 { return p.dist(a) }
+    p.dist(a.add(d.scale(clampf(p.sub(a).dot(d) / l2, 0.0, 1.0))))
+}
+
+/// The part of the sketch at `p`: a point first, then a side or circle, then the shape around `p`.
+/// `centres`: the middles of rectangles count too (when something is added to the selection).
+pub fn ses_part_at(sk: Sketch, p: V2, tol: f64, centres: bool) -> SkRef {
+    let best = skr_none()
+    let best_d = tol
+    for i in 0..sk.shapes.len() {
+        if !sk_valid(sk.shapes[i]) { continue }
+        for k in 0..sks_points(sk.shapes[i]) {
+            if sks_point(sk, skr(i + 1, SKR_POINT, k)) is .Some(q) {
+                if q.dist(p) < best_d {
+                    best_d = q.dist(p)
+                    best = skr(i + 1, SKR_POINT, k)
+                }
+            }
+        }
+        let kind = sk.shapes[i].kind
+        if (kind == SK_RECT || kind == SK_RRECT) && !centres { continue }
+        let n = if kind == SK_PATH { sk.shapes[i].pts.len() } else { 1u64 }
+        for k in 0..n {
+            if sks_point(sk, skr(i + 1, SKR_CENTRE, k)) is .Some(q) {
+                if q.dist(p) < best_d {
+                    best_d = q.dist(p)
+                    best = skr(i + 1, SKR_CENTRE, k)
+                }
+            }
+        }
+    }
+    if best.shape != 0 { return best }
+    let hit = sk_pick(sk, p, tol)
+    let .Some(id) = hit else { return skr_none() }
+    let .Some(i) = sk.index_of(id) else { return skr_none() }
+    let kind = sk.shapes[i].kind
+    best = skr(i + 1, SES_SK_ALL, 0)
+    best_d = tol
+    if kind == SK_SPLINE || kind == SK_TEXT { return best }
+    if kind == SK_CIRCLE { return if absf(sk.shapes[i].a.dist(p) - sk.shapes[i].r) <= tol { skr(i + 1, SKR_RADIUS, 0) } else { best } }
+    let n = sks_points(sk.shapes[i])
+    for k in 0..n {
+        if kind == SK_PATH && skc_bulge(sk.shapes[i], k) != 0.0 {
+            if sks_circle(sk, skr(i + 1, SKR_RADIUS, k)) is .Some(c) {
+                let q = sk.shapes[i].pts[k]
+                let r = sk.shapes[i].pts[(k + 1) % n]
+                // On the arc's own half of the circle: nearer to its middle than its ends are.
+                if skc_bulge_arc(q, r, skc_bulge(sk.shapes[i], k)) is .Some(arc) {
+                    let m = arc.at(0.5)
+                    if absf(c.c.dist(p) - c.r) < best_d && p.dist(m) <= maxf(q.dist(m), r.dist(m)) + tol {
+                        best_d = absf(c.c.dist(p) - c.r)
+                        best = skr(i + 1, SKR_RADIUS, k)
+                    }
+                }
+            }
+            continue
+        }
+        if sks_line(sk, skr(i + 1, SKR_SIDE, k)) is .Some(l) {
+            let d = ses_seg_dist(p, l.a, l.b)
+            if d <= best_d {
+                best_d = d
+                best = skr(i + 1, SKR_SIDE, k)
+            }
+        }
+    }
+    if kind == SK_SLOT && best.kind == SES_SK_ALL {
+        for k in 0..2u64 {
+            let c = if k == 0 { sk.shapes[i].a } else { sk.shapes[i].b }
+            let o = if k == 0 { sk.shapes[i].b } else { sk.shapes[i].a }
+            if absf(c.dist(p) - sk.shapes[i].r) <= tol && p.sub(c).dot(c.sub(o)) > 0.0 { best = skr(i + 1, SKR_RADIUS, k) }
+        }
+    }
+    best
+}
+
+/// A place on the part, for its label and for the bar.
+pub fn ses_part_spot(sk: Sketch, r: SkRef) -> V2 {
+    if r.shape == 0 || r.shape > sk.shapes.len() { return v2(0.0, 0.0) }
+    if sks_point(sk, r) is .Some(p) { return p }
+    if sks_line(sk, r) is .Some(l) { return l.a.add(l.b).scale(0.5) }
+    if sks_circle(sk, r) is .Some(c) {
+        if sk.shapes[r.shape - 1].kind == SK_PATH && r.index < sk.shapes[r.shape - 1].pts.len() {
+            let n = sk.shapes[r.shape - 1].pts.len()
+            if skc_bulge_arc(sk.shapes[r.shape - 1].pts[r.index], sk.shapes[r.shape - 1].pts[(r.index + 1) % n], skc_bulge(sk.shapes[r.shape - 1], r.index)) is .Some(arc) { return arc.at(0.5) }
+        }
+        return c.c.add(v2(c.r * 0.7071067811865476, c.r * 0.7071067811865476))
+    }
+    let (lo, hi) = sk_shape_bbox(sk.shapes[r.shape - 1])
+    v2((lo.x + hi.x) * 0.5, hi.y)
+}
+
+/// The shapes that have a selected part, each once (places in `shapes`).
+pub fn ses_sel_shapes(s: Session) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.sk.sel.len() {
+        let at = s.sk.sel[i].shape
+        if at == 0 || at > s.sk.sk.shapes.len() { continue }
+        let seen = false
+        for k in 0..out.len() { if out[k] == at - 1 { seen = true } }
+        if !seen { out.push(at - 1) }
+    }
+    out
+}
+
+/// Drops the selection. Every change that adds or removes shapes does this: a part is named by place.
+pub fn ses_sk_clear(mut s: Session) {
+    s.sk.sel.clear()
+    s.sk.con = 0
+    s.sk.pick = 0
+    s.sk.hov = skr_none()
+}
+
+pub fn ses_sk_select(mut s: Session, r: SkRef, add: bool) {
+    s.sk.con = 0
+    s.typed = ""
+    s.view_dirty = true
+    if !add { s.sk.sel.clear() }
+    if r.shape == 0 || r.shape > s.sk.sk.shapes.len() {
+        if !add { s.sk.pick = 0 }
+        return
+    }
+    for i in 0..s.sk.sel.len() {
+        if ses_ref_same(s.sk.sel[i], r) {
+            let _ = s.sk.sel.remove(i) ?? r
+            s.sk.pick = if s.sk.sel.len() > 0 { s.sk.sk.shapes[s.sk.sel[s.sk.sel.len() - 1].shape - 1].id } else { 0u64 }
+            return
+        }
+    }
+    s.sk.sel.push(r)
+    s.sk.pick = s.sk.sk.shapes[r.shape - 1].id
+}
+
+// ---------------- solving ----------------
+
+/// Solves the open sketch and keeps what the solver says. True when every constraint holds.
+pub fn ses_solve(mut s: Session, held: SkRef) -> bool {
+    s.sk.solve = SesSolve { free: 0, failed: [] }
+    if sk_cons(s.sk.sk).len() == 0 { return true }
+    let rep = sks_solve(mut s.sk.sk, s.doc.env, held)
+    if !rep.ok && held.shape != 0 { rep = sks_solve(mut s.sk.sk, s.doc.env, skr_none()) }
+    // The newest first: most likely that is the one to change.
+    let failed: Vec<u64> = []
+    for i in 0..rep.failed.len() { failed.push(rep.failed[rep.failed.len() - 1 - i]) }
+    s.sk.solve = SesSolve { free: rep.free, failed: move failed }
+    s.view_dirty = true
+    rep.ok
+}
+
+/// Where the parts held by Fix are.
+priv fn ses_fixed_spots(sk: Sketch) -> Vec<V2> {
+    let out: Vec<V2> = []
+    let cs = sk_cons(sk)
+    for i in 0..cs.len() {
+        if cs[i].kind != SKC_FIX { continue }
+        if sks_point(sk, cs[i].a) is .Some(p) {
+            out.push(p)
+        } else if sks_line(sk, cs[i].a) is .Some(l) {
+            out.push(l.a)
+            out.push(l.b)
+        } else if sks_circle(sk, cs[i].a) is .Some(c) {
+            out.push(v2(c.r, 0.0))
+        }
+    }
+    out
+}
+
+/// Puts a changed sketch in place and solves it. False when the constraints do not allow the change:
+/// then the sketch is as it was. A sketch that already had a conflict takes every change.
+pub fn ses_try_change(mut s: Session, move next: Sketch, held: SkRef) -> bool {
+    let was_bad = s.sk.solve.failed.len() > 0
+    let before = s.sk.sk.clone()
+    s.sk.sk = move next
+    s.view_dirty = true
+    let ok = ses_solve(mut s, held)
+    if ok {
+        let a = ses_fixed_spots(before)
+        let b = ses_fixed_spots(s.sk.sk)
+        if a.len() == b.len() { for i in 0..a.len() { if a[i].dist(b[i]) > 0.00001 { ok = false } } }
+    }
+    if ok || was_bad { return true }
+    s.sk.sk = move before
+    let _ = ses_solve(mut s, skr_none())
+    false
+}
+
+/// One line about the solver for the panel, "" without constraints.
+pub fn ses_solve_text(s: Session) -> str {
+    if sk_cons(s.sk.sk).len() == 0 || s.sk.solve.failed.len() > 0 { return "" }
+    if s.sk.solve.free == 0 { return "Solved: every size is set." }
+    if s.sk.solve.free == 1 { return "Solved: 1 size or place is still free." }
+    "Solved: ${s.sk.solve.free} sizes or places are still free."
+}
+
+/// The conflict with the names of its constraints, or "".
+pub fn ses_conflict_text(s: Session) -> str {
+    if s.sk.solve.failed.len() == 0 { return "" }
+    let names = ""
+    for i in 0..s.sk.solve.failed.len() {
+        if i == 3 {
+            names.push(" and ${s.sk.solve.failed.len() - 3} more")
+            break
+        }
+        if ses_con_at_id(s.sk.sk, s.sk.solve.failed[i]) is .Some(c) {
+            if !names.is_empty() { names.push(", ") }
+            names.push(ses_con_text(c))
+        }
+    }
+    "Over-constrained: $names cannot all hold. Change or remove one."
+}
+
+// ---------------- which constraints fit ----------------
+
+priv fn ses_same_box(sk: Sketch, a: SkRef, b: SkRef) -> bool {
+    if a.shape != b.shape { return false }
+    let k = sk.shapes[a.shape - 1].kind
+    k == SK_RECT || k == SK_RRECT || k == SK_POLYGON
+}
+
+priv fn ses_box_side(sk: Sketch, r: SkRef) -> bool { ses_same_box(sk, r, r) && sk.shapes[r.shape - 1].kind != SK_POLYGON }
+
+/// A point of the side itself.
+priv fn ses_on_side(sk: Sketch, p: SkRef, l: SkRef) -> bool {
+    if p.shape != l.shape || p.kind != SKR_POINT { return false }
+    let n = sks_points(sk.shapes[l.shape - 1])
+    p.index == l.index || (n > 0 && p.index == (l.index + 1) % n)
+}
+
+priv fn ses_is_parallel(a: SksLine, b: SksLine) -> bool { absf(a.b.sub(a.a).norm().cross(b.b.sub(b.a).norm())) < 0.00001 }
+
+/// The pairs of parts that a constraint of this kind would join, empty when it does not fit the selection.
+pub fn ses_con_pairs(sk: Sketch, sel: [SkRef], kind: u8) -> Vec<(SkRef, SkRef)> {
+    let none = skr_none()
+    let out: Vec<(SkRef, SkRef)> = []
+    let pts: Vec<SkRef> = []
+    let lines: Vec<SkRef> = []
+    let rounds: Vec<SkRef> = []
+    for i in 0..sel.len() {
+        let r = sel[i]
+        if r.shape == 0 || r.shape > sk.shapes.len() { return [] }
+        if r.kind == SES_SK_ALL {
+            if sk.shapes[r.shape - 1].kind != SK_CIRCLE { return [] }
+            r = skr(r.shape, SKR_RADIUS, 0)
+        }
+        if sks_point(sk, r) is .Some(_) {
+            pts.push(r)
+        } else if sks_line(sk, r) is .Some(_) {
+            lines.push(r)
+        } else if sks_circle(sk, r) is .Some(_) {
+            rounds.push(r)
+        } else {
+            return []
+        }
+    }
+    let n = pts.len() + lines.len() + rounds.len()
+    if n == 0 { return [] }
+    let all_p = pts.len() == n
+    let all_l = lines.len() == n
+    let all_c = rounds.len() == n
+    if kind == SKC_HORIZONTAL || kind == SKC_VERTICAL {
+        if all_l { for l in lines { if !ses_box_side(sk, l) { out.push((l, none)) } } }
+        if all_p { for i in 1..n { if !ses_same_box(sk, pts[0], pts[i]) { out.push((pts[0], pts[i])) } } }
+    } else if kind == SKC_PARALLEL || kind == SKC_PERPENDICULAR {
+        if all_l && n >= 2 && (n == 2 || kind == SKC_PARALLEL) { for i in 1..n { if !ses_same_box(sk, lines[0], lines[i]) { out.push((lines[0], lines[i])) } } }
+    } else if kind == SKC_EQUAL {
+        if all_l { for i in 1..n { if !ses_same_box(sk, lines[0], lines[i]) || ses_box_side(sk, lines[0]) { out.push((lines[0], lines[i])) } } }
+        if all_c { for i in 1..n { if rounds[0].shape != rounds[i].shape || sk.shapes[rounds[0].shape - 1].kind == SK_PATH { out.push((rounds[0], rounds[i])) } } }
+    } else if kind == SKC_DISTANCE {
+        if n == 1 && all_l { out.push((lines[0], none)) }
+        if n == 2 && all_p { out.push((pts[0], pts[1])) }
+        if n == 2 && pts.len() == 1 && lines.len() == 1 && !ses_on_side(sk, pts[0], lines[0]) { out.push((pts[0], lines[0])) }
+        if n == 2 && all_l && sks_line(sk, lines[0]) is .Some(a) {
+            if sks_line(sk, lines[1]) is .Some(b) { if ses_is_parallel(a, b) { out.push((lines[0], lines[1])) } }
+        }
+    } else if kind == SKC_ANGLE {
+        if n == 2 && all_l && !ses_same_box(sk, lines[0], lines[1]) && sks_line(sk, lines[0]) is .Some(a) {
+            if sks_line(sk, lines[1]) is .Some(b) { if !ses_is_parallel(a, b) { out.push((lines[0], lines[1])) } }
+        }
+    } else if kind == SKC_RADIUS {
+        if all_c { for c in rounds { out.push((c, none)) } }
+    } else if kind == SKC_FIX {
+        for r in pts { out.push((r, none)) }
+        for r in lines { out.push((r, none)) }
+        for r in rounds { out.push((r, none)) }
+    } else if kind == SKC_TANGENT {
+        if n == 2 && lines.len() == 1 && rounds.len() == 1 { out.push((lines[0], rounds[0])) }
+        if n == 2 && all_c && rounds[0].shape != rounds[1].shape { out.push((rounds[0], rounds[1])) }
+    } else if kind == SKC_COINCIDENT {
+        if all_p { for i in 1..n { if pts[0].shape != pts[i].shape { out.push((pts[0], pts[i])) } } }
+        if n == 2 && pts.len() == 1 && lines.len() == 1 && !ses_on_side(sk, pts[0], lines[0]) { out.push((pts[0], lines[0])) }
+        if n == 2 && pts.len() == 1 && rounds.len() == 1 && pts[0].shape != rounds[0].shape { out.push((pts[0], rounds[0])) }
+    } else if kind == SKC_MIDPOINT {
+        if n == 2 && pts.len() == 1 && lines.len() == 1 && !ses_on_side(sk, pts[0], lines[0]) { out.push((pts[0], lines[0])) }
+    } else if kind == SKC_CONCENTRIC {
+        if n == 2 && all_c && rounds[0].shape != rounds[1].shape { out.push((rounds[0], rounds[1])) }
+    }
+    // One that is already there is not offered again.
+    let cs = sk_cons(sk)
+    let fresh: Vec<(SkRef, SkRef)> = []
+    for i in 0..out.len() {
+        let (a, b) = out[i]
+        let there = false
+        for k in 0..cs.len() {
+            if cs[k].kind != kind { continue }
+            if (ses_ref_same(cs[k].a, a) && ses_ref_same(cs[k].b, b)) || (ses_ref_same(cs[k].a, b) && ses_ref_same(cs[k].b, a)) { there = true }
+        }
+        if !there { fresh.push((a, b)) }
+    }
+    fresh
+}
+
+/// What the parts measure now, as the first value of a new dimension.
+priv fn ses_con_measure(sk: Sketch, kind: u8, a: SkRef, b: SkRef) -> f64 {
+    if kind == SKC_RADIUS {
+        if sks_circle(sk, a) is .Some(c) { return c.r }
+        return 0.0
+    }
+    if kind == SKC_ANGLE {
+        if sks_line(sk, a) is .Some(l) {
+            if sks_line(sk, b) is .Some(m) {
+                let u = l.b.sub(l.a)
+                let w = m.b.sub(m.a)
+                return to_deg(std.f64.atan2(u.cross(w), u.dot(w)))
+            }
+        }
+        return 0.0
+    }
+    let (p, q) = ses_con_ends(sk, a, b)
+    p.dist(q)
+}
+
+/// The two ends of a distance.
+priv fn ses_con_ends(sk: Sketch, a: SkRef, b: SkRef) -> (V2, V2) {
+    if sks_point(sk, a) is .Some(p) {
+        if sks_point(sk, b) is .Some(q) { return (p, q) }
+        if sks_line(sk, b) is .Some(l) { return (p, ses_foot(p, l)) }
+        return (p, p)
+    }
+    if sks_line(sk, a) is .Some(l) {
+        if sks_line(sk, b) is .Some(m) {
+            let p = l.a.add(l.b).scale(0.5)
+            return (p, ses_foot(p, m))
+        }
+        return (l.a, l.b)
+    }
+    (v2(0.0, 0.0), v2(0.0, 0.0))
+}
+
+priv fn ses_foot(p: V2, l: SksLine) -> V2 {
+    let d = l.b.sub(l.a).norm()
+    l.a.add(d.scale(p.sub(l.a).dot(d)))
+}
+
+/// Adds a constraint to the selected parts. A dimension starts with the size of now and waits for a number.
+pub fn ses_con_add(mut s: Session, kind: u8) {
+    let pairs = ses_con_pairs(s.sk.sk, s.sk.sel, kind)
+    if pairs.len() == 0 {
+        s.say("${ses_con_name(kind)} does not fit what is selected. Pick points, lines or circles first (Shift+click adds)")
+        return
+    }
+    ses_sketch_mark(mut s)
+    let last: u64 = 0
+    for i in 0..pairs.len() {
+        let (a, b) = pairs[i]
+        let value = if ses_con_has_value(kind) { expr_fmt(ses_con_measure(s.sk.sk, kind, a, b)) } else { "" }
+        last = s.sk.sk.add_con(kind, a, b, value)
+    }
+    if last == 0 { s.say("The sketch has too many constraints") }
+    if !ses_solve(mut s, skr_none()) { s.say(ses_conflict_text(s)) }
+    s.typed = ""
+    s.sk.con = if ses_con_has_value(kind) { last } else { 0u64 }
+}
+
+/// Removes a constraint.
+pub fn ses_con_remove(mut s: Session, id: u64) {
+    if ses_con_at_id(s.sk.sk, id) is .None { return }
+    ses_sketch_mark(mut s)
+    let _ = s.sk.sk.remove_con(id)
+    s.sk.con = 0
+    s.typed = ""
+    let _ = ses_solve(mut s, skr_none())
+    s.view_dirty = true
+}
+
+/// Gives a dimension a new value: a number or a formula.
+pub fn ses_con_set(mut s: Session, id: u64, text: str) {
+    let bad = false
+    let x = expr_eval(text, s.doc.env) catch {
+        ExprError { msg } => {
+            s.say(msg)
+            bad = true
+            0.0
+        }
+    }
+    if bad { return }
+    if ses_con_at_id(s.sk.sk, id) is .Some(c) {
+        if c.value == text { return }
+        if c.kind != SKC_ANGLE && !(x > 0.0) {
+            s.say("The size must be more than 0")
+            return
+        }
+        if text.len() > 512 { return }
+        ses_sketch_mark(mut s)
+        let cs = sk_cons(s.sk.sk)
+        for i in 0..cs.len() { if cs[i].id == id { cs[i] = SkCon { value: text.clone(), ..cs[i].clone() } } }
+        s.sk.sk.cons = .Some(move cs)
+        if !ses_solve(mut s, skr_none()) { s.say(ses_conflict_text(s)) }
+    }
+}
+
+// ---------------- the bar ----------------
+
+pub fn ses_con_cmd(kind: u8) -> u64 { CMD_SK_CON + kind.to_u64() }
+
+/// The tools that fit the selected parts, most likely first.
+pub fn ses_sk_offer(s: Session) -> SesOffer {
+    let out = SesOffer { first: [], more: [] }
+    if s.sk.sel.len() == 0 || s.sk.tool != CMD_SK_PICK || s.sk.op != 0 { return out }
+    let all: Vec<u64> = []
+    let order = [SKC_COINCIDENT, SKC_TANGENT, SKC_PARALLEL, SKC_PERPENDICULAR, SKC_HORIZONTAL, SKC_VERTICAL, SKC_DISTANCE, SKC_ANGLE, SKC_RADIUS, SKC_EQUAL, SKC_MIDPOINT, SKC_CONCENTRIC, SKC_FIX]
+    for k in order { if ses_con_pairs(s.sk.sk, s.sk.sel, k).len() > 0 { all.push(ses_con_cmd(k)) } }
+    let points = false
+    let closed = true
+    for i in 0..s.sk.sel.len() {
+        if s.sk.sel[i].kind == SKR_POINT || s.sk.sel[i].kind == SKR_CENTRE { points = true }
+        if s.sk.sel[i].shape > 0 && s.sk.sel[i].shape <= s.sk.sk.shapes.len() && sk_is_open(s.sk.sk.shapes[s.sk.sel[i].shape - 1]) { closed = false }
+    }
+    if !points {
+        if closed { all.push(CMD_SK_OFFSET) }
+        for c in [CMD_SK_MIRROR, CMD_SK_ROW, CMD_SK_ROUND] { all.push(c) }
+    }
+    for i in 0..all.len() { if i < 6 { out.first.push(all[i]) } else { out.more.push(all[i]) } }
+    out
+}
+
+/// Where the bar stands: at the part selected last.
+pub fn ses_sk_offer_at(s: Session) -> V3 {
+    if s.sk.sel.len() == 0 { return s.sk.frame.o }
+    s.sk.frame.at2(ses_part_spot(s.sk.sk, s.sk.sel[s.sk.sel.len() - 1]))
+}
+
+// ---------------- the labels ----------------
+
+priv fn ses_con_short(kind: u8) -> str {
+    let names = ["ON", "H", "V", "//", "90", "=", "", "", "", "FIX", "T", "MID", "O", "ON"]
+    if kind >= 1 && kind.to_u64() <= names.len() { return names[kind.to_u64() - 1].clone() }
+    "?"
+}
+
+/// The label of every constraint, where it is drawn and where it can be clicked.
+pub fn ses_con_marks(s: Session) -> Vec<SesConMark> {
+    let out: Vec<SesConMark> = []
+    let cs = sk_cons(s.sk.sk)
+    // A very full sketch shows the first ones only.
+    let count = if cs.len() < 120 { cs.len() } else { 120u64 }
+    for i in 0..count {
+        let bad = false
+        for k in 0..s.sk.solve.failed.len() { if s.sk.solve.failed[k] == cs[i].id { bad = true } }
+        let dim = ses_con_has_value(cs[i].kind)
+        let spots: Vec<V2> = []
+        let push = v2(0.0, 0.0 - 15.0)
+        if cs[i].kind == SKC_DISTANCE {
+            let (p, q) = ses_con_ends(s.sk.sk, cs[i].a, cs[i].b)
+            spots.push(p.add(q).scale(0.5))
+            if cs[i].b.shape == 0 {
+                // The length of a side stands outside of its shape.
+                let a = ses_px1(s, p)
+                let b = ses_px1(s, q)
+                let side = b.sub(a).norm().perp()
+                let (lo, hi) = sk_shape_bbox(s.sk.sk.shapes[cs[i].a.shape - 1])
+                let away = a.add(b).scale(0.5).sub(ses_px1(s, lo.add(hi).scale(0.5)))
+                push = side.scale(if side.dot(away) < 0.0 { 0.0 - 20.0 } else { 20.0 })
+            } else {
+                push = v2(0.0, 0.0)
+            }
+        } else if cs[i].kind == SKC_ANGLE {
+            spots.push(ses_part_spot(s.sk.sk, cs[i].a).add(ses_part_spot(s.sk.sk, cs[i].b)).scale(0.5))
+            push = v2(0.0, 0.0)
+        } else {
+            spots.push(ses_part_spot(s.sk.sk, cs[i].a))
+            if cs[i].kind == SKC_PARALLEL || cs[i].kind == SKC_EQUAL || cs[i].kind == SKC_PERPENDICULAR { spots.push(ses_part_spot(s.sk.sk, cs[i].b)) }
+            if dim { push = v2(22.0, 0.0 - 12.0) }
+        }
+        let text = ses_con_short(cs[i].kind)
+        if dim {
+            let x = expr_eval(cs[i].value, s.doc.env) catch { ExprError { .. } => 0.0 }
+            text = if cs[i].kind == SKC_RADIUS { "R${ses_num(x)}" } else if cs[i].kind == SKC_ANGLE { "${ses_num(x)} deg" } else { ses_num(x) }
+            if cs[i].id == s.sk.con && s.typed != "" { text = "${s.typed}_" }
+        }
+        for k in 0..spots.len() {
+            let at = ses_px1(s, spots[k]).add(push)
+            // Labels at one place stand side by side.
+            for j in 0..out.len() { if absf(out[j].x - at.x) < 16.0 && absf(out[j].y - at.y) < 12.0 { at = v2(out[j].x + 26.0, at.y) } }
+            out.push(SesConMark { id: cs[i].id, x: at.x, y: at.y, text: text.clone(), dim, bad })
+        }
+    }
+    out
+}
+
+/// A sketch point in viewport points. Behind the eye: far outside of the picture.
+priv fn ses_px1(s: Session, p: V2) -> V2 {
+    if ses_screen(s.cam, s.vw, s.vh, s.sk.frame.at2(p)) is .Some(q) { return q }
+    v2(0.0 - 10000.0, 0.0 - 10000.0)
+}
+
+/// The constraint whose label is at a viewport point, or 0.
+pub fn ses_con_at(s: Session, x: f64, y: f64) -> u64 {
+    let ms = ses_con_marks(s)
+    for i in 0..ms.len() {
+        if absf(ms[i].x - x) <= font_width(ms[i].text, 1) * 0.5 + 8.0 && absf(ms[i].y - y) <= 10.0 { return ms[i].id }
+    }
+    0
+}
