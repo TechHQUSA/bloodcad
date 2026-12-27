@@ -7,7 +7,7 @@ namespace bw
 
 /// The most unknown numbers in one solve, and the most rounds.
 pub const SKS_MAX_UNKNOWNS: u64 = 400
-pub const SKS_MAX_ROUNDS: u64 = 60
+pub const SKS_MAX_ROUNDS: u64 = 150
 /// A constraint holds when its error is below this (mm, or radians for an angle).
 pub const SKS_TOL: f64 = 0.000001
 
@@ -189,13 +189,13 @@ priv fn sks_shared(s: Sketch, side: SkRef, arc: SkRef) -> Option<V2> {
 }
 
 /// The error of a line tangent to a circle. `shared` is the point of `sks_shared`, if any.
-priv fn sks_tangent_error(l: SksLine, y: SksCircle, shared: Option<V2>) -> f64 {
+priv fn sks_tangent_error(l: SksLine, y: SksCircle, shared: Option<V2>, sgn: f64) -> f64 {
     if shared is .Some(p) {
         // The centre is square to the line at the shared point.
         let len = maxf(sks_line_len(l), 0.000000000001)
         return y.c.sub(p).dot(l.b.sub(l.a)) / len
     }
-    absf(sks_side_dist(y.c, l)) - y.r
+    sgn * sks_side_dist(y.c, l) - y.r
 }
 
 /// The signed distance of `p` from the line (positive on its left).
@@ -214,7 +214,7 @@ priv fn sks_wrap(a: f64) -> f64 {
 /// What the solver knows about one constraint before it starts: its value, a choice between
 /// two forms (tangent inside or outside), and the start positions of a fix.
 @derive(Copy)
-priv struct SksPrep { value: f64, mode: u8, p0: V2, p1: V2, r0: f64, bad: bool }
+priv struct SksPrep { value: f64, mode: u8, sgn: f64, len: f64, p0: V2, p1: V2, r0: f64, bad: bool }
 
 priv fn sks_needs_value(kind: u8) -> bool { kind == SKC_DISTANCE || kind == SKC_ANGLE || kind == SKC_RADIUS }
 
@@ -270,13 +270,15 @@ priv fn sks_errors(s: Sketch, c: SkCon, prep: SksPrep, mut out: Vec<f64>) -> boo
         let .Some(m) = lb else { return false }
         let u = l.b.sub(l.a)
         let w = m.b.sub(m.a)
+        // The errors are lengths (an angle error times the mean length of the two sides at the
+        // start), like every other error: the solver then weighs all constraints alike.
         let scale = maxf(u.len() * w.len(), 0.000000000001)
         if k == SKC_PARALLEL {
-            out.push(u.cross(w) / scale)
+            out.push(u.cross(w) / scale * prep.len)
         } else if k == SKC_PERPENDICULAR {
-            out.push(u.dot(w) / scale)
+            out.push(u.dot(w) / scale * prep.len)
         } else {
-            out.push(sks_wrap(std.f64.atan2(u.cross(w), u.dot(w)) - deg(prep.value)))
+            out.push(sks_wrap(std.f64.atan2(u.cross(w), u.dot(w)) - deg(prep.value)) * prep.len)
         }
         return true
     }
@@ -299,16 +301,16 @@ priv fn sks_errors(s: Sketch, c: SkCon, prep: SksPrep, mut out: Vec<f64>) -> boo
                 return true
             }
             let .Some(l) = lb else { return false }
-            out.push(absf(sks_side_dist(p, l)) - prep.value)
+            out.push(prep.sgn * sks_side_dist(p, l) - prep.value)
             return true
         }
         let .Some(l) = la else { return false }
         if lb is .Some(m) {
-            out.push(absf(sks_side_dist(l.a, m)) - prep.value)
+            out.push(prep.sgn * sks_side_dist(l.a, m) - prep.value)
             return true
         }
         if pb is .Some(q) {
-            out.push(absf(sks_side_dist(q, l)) - prep.value)
+            out.push(prep.sgn * sks_side_dist(q, l) - prep.value)
             return true
         }
         if c.b.shape != 0 { return false }
@@ -341,12 +343,12 @@ priv fn sks_errors(s: Sketch, c: SkCon, prep: SksPrep, mut out: Vec<f64>) -> boo
     if k == SKC_TANGENT {
         if la is .Some(l) {
             let .Some(y) = cb else { return false }
-            out.push(sks_tangent_error(l, y, sks_shared(s, c.a, c.b)))
+            out.push(sks_tangent_error(l, y, sks_shared(s, c.a, c.b), prep.sgn))
             return true
         }
         let .Some(x) = ca else { return false }
         if lb is .Some(m) {
-            out.push(sks_tangent_error(m, x, sks_shared(s, c.b, c.a)))
+            out.push(sks_tangent_error(m, x, sks_shared(s, c.b, c.a), prep.sgn))
             return true
         }
         let .Some(y) = cb else { return false }
@@ -377,7 +379,7 @@ priv fn sks_value(src: str, env: Env) -> Option<f64> {
 }
 
 priv fn sks_prepare(s: Sketch, c: SkCon, env: Env) -> SksPrep {
-    let prep = SksPrep { value: 0.0, mode: 0u8, p0: v2(0.0, 0.0), p1: v2(0.0, 0.0), r0: 0.0, bad: false }
+    let prep = SksPrep { value: 0.0, mode: 0u8, sgn: 1.0, len: 1.0, p0: v2(0.0, 0.0), p1: v2(0.0, 0.0), r0: 0.0, bad: false }
     if sks_needs_value(c.kind) {
         if sks_value(c.value, env) is .Some(x) {
             prep.value = x
@@ -393,6 +395,35 @@ priv fn sks_prepare(s: Sketch, c: SkCon, env: Env) -> SksPrep {
             prep.p1 = l.b
         }
         if sks_circle(s, c.a) is .Some(x) { prep.r0 = x.r }
+    }
+    if c.kind == SKC_PARALLEL || c.kind == SKC_PERPENDICULAR || c.kind == SKC_ANGLE {
+        if sks_line(s, c.a) is .Some(l) {
+            if sks_line(s, c.b) is .Some(m) { prep.len = clampf((sks_line_len(l) * sks_line_len(m)).sqrt(), 1.0, 1000.0) }
+        }
+    }
+    // A distance to a line keeps the side the part starts on, so the error has no kink.
+    if c.kind == SKC_DISTANCE || c.kind == SKC_TANGENT {
+        let d: f64 = 0.0
+        let pa = sks_point(s, c.a)
+        let pb = sks_point(s, c.b)
+        let la = sks_line(s, c.a)
+        let lb = sks_line(s, c.b)
+        if c.kind == SKC_TANGENT {
+            if la is .Some(l) {
+                if sks_circle(s, c.b) is .Some(y) { d = sks_side_dist(y.c, l) }
+            } else if lb is .Some(m) {
+                if sks_circle(s, c.a) is .Some(x) { d = sks_side_dist(x.c, m) }
+            }
+        } else if pa is .Some(p) {
+            if lb is .Some(l) { d = sks_side_dist(p, l) }
+        } else if la is .Some(l) {
+            if lb is .Some(m) {
+                d = sks_side_dist(l.a, m)
+            } else if pb is .Some(q) {
+                d = sks_side_dist(q, l)
+            }
+        }
+        if d < 0.0 { prep.sgn = 0.0 - 1.0 }
     }
     if c.kind == SKC_TANGENT {
         if sks_circle(s, c.a) is .Some(x) {
@@ -636,8 +667,10 @@ pub fn sks_solve(mut s: Sketch, env: Env, held: SkRef) -> SksReport {
     let cost = sks_cost(r)
     let lambda: f64 = 0.001
     let round: u64 = 0
+    let stall: u64 = 0
     while round < SKS_MAX_ROUNDS && n > 0 && sks_worst(r) > SKS_TOL * 0.001 {
         round += 1
+        let was = cost
         let jac = sks_jacobian(mut s, work, r, false)
         // The normal equations: (J^T J + lambda I) dx = -J^T r.
         let jtj: Vec<f64> = Vec.filled<f64>(n * n, 0.0)
@@ -689,8 +722,10 @@ pub fn sks_solve(mut s: Sketch, env: Env, held: SkRef) -> SksReport {
                 lambda = lambda * 5.0
             }
         }
-        let _ = dbg("round ${round} cost ${cost} lambda ${lambda} tries ${tries} better ${better} worst ${sks_worst(r)}")
         if !better { break }
+        // Stop when the errors no longer get smaller: the constraints cannot all hold.
+        stall = if cost > was * 0.999999 { stall + 1 } else { 0u64 }
+        if stall >= 4 { break }
     }
     report.worst = sks_worst(r)
     for k in 0..work.cons.len() {
