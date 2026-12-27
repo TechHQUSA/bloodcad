@@ -13,6 +13,11 @@ pub const SEC_MAX_COORD: f64 = 1000000.0
 /// Loose ends closer than this (mm) are joined.
 pub const SEC_JOIN_TOL: f64 = 0.01
 
+/// The most work of the outlines of one file: one for each pair of lines, and each point and triangle, that
+/// are compared, and `SEC_CUT_WORK` for each place where two lines cross, because that place takes memory.
+pub const SEC_WORK: u64 = 1000000000
+priv const SEC_CUT_WORK: u64 = 500
+
 priv const SEC_SAME: f64 = 0.000000001
 priv const SEC_MIN_AREA: f64 = 0.000000001
 priv const SEC_LINE: f64 = 0.0000001
@@ -406,6 +411,9 @@ priv fn sec_grid(blo: [V2], bhi: [V2]) -> SecGrid {
     let g = SecGrid { lo, cell: size, nx: 1, ny: 1, start: [], items: [] }
     loop {
         g.cell = size / res.to_f64()
+        // `col` and `row` stop at the last cell of the grid, so the counts must be open here.
+        g.nx = res + 1
+        g.ny = res + 1
         g.nx = g.col(hi.x) + 1
         g.ny = g.row(hi.y) + 1
         let total: u64 = 0
@@ -440,29 +448,30 @@ priv fn sec_grid(blo: [V2], bhi: [V2]) -> SecGrid {
 
 priv fn sec_orient2(a: V2, b: V2, c: V2) -> f64 { b.sub(a).cross(c.sub(a)) }
 
-/// Adds to `cuts` the places (0..1 along each piece) where pieces `i` and `j` cross or touch.
-priv fn sec_split_pair(sa: [V2], sb: [V2], i: u64, j: u64, mut cuts: Vec<Vec<f64>>) {
+/// Adds to `cuts` the places (0..1 along each piece) where pieces `i` and `j` cross or touch. Returns their number.
+priv fn sec_split_pair(sa: [V2], sb: [V2], i: u64, j: u64, mut cuts: Vec<Vec<f64>>) -> u64 {
     let a = sa[i]
     let r = sb[i].sub(a)
     let c = sa[j]
     let q = sb[j].sub(c)
     let lr = r.len()
     let lq = q.len()
-    if lr < SEC_LINE || lq < SEC_LINE { return }
+    if lr < SEC_LINE || lq < SEC_LINE { return 0 }
     let er = SEC_LINE / lr
     let eq = SEC_LINE / lq
+    let had = cuts[i].len() + cuts[j].len()
     let den = r.cross(q)
     let w = c.sub(a)
     if absf(den) > 0.000000000001 * lr * lq {
         let t = w.cross(q) / den
         let u = w.cross(r) / den
-        if t < 0.0 - er || t > 1.0 + er || u < 0.0 - eq || u > 1.0 + eq { return }
+        if t < 0.0 - er || t > 1.0 + er || u < 0.0 - eq || u > 1.0 + eq { return 0 }
         if t > er && t < 1.0 - er { cuts[i].push(t) }
         if u > eq && u < 1.0 - eq { cuts[j].push(u) }
-        return
+        return cuts[i].len() + cuts[j].len() - had
     }
     // Parallel. Only pieces on one line cut each other, at their ends.
-    if absf(r.cross(w)) / lr > SEC_LINE { return }
+    if absf(r.cross(w)) / lr > SEC_LINE { return 0 }
     let tc = w.dot(r) / (lr * lr)
     let td = sb[j].sub(a).dot(r) / (lr * lr)
     if tc > er && tc < 1.0 - er { cuts[i].push(tc) }
@@ -471,13 +480,16 @@ priv fn sec_split_pair(sa: [V2], sb: [V2], i: u64, j: u64, mut cuts: Vec<Vec<f64
     let ub = sb[i].sub(c).dot(q) / (lq * lq)
     if ua > eq && ua < 1.0 - eq { cuts[j].push(ua) }
     if ub > eq && ub < 1.0 - eq { cuts[j].push(ub) }
+    cuts[i].len() + cuts[j].len() - had
 }
 
 /// True when a front triangle of the grid covers `p`.
-priv fn sec_covered(g: SecGrid, p2: [V2], tris: [u64], p: V2) -> bool {
+priv fn sec_covered(g: SecGrid, p2: [V2], tris: [u64], p: V2, mut left: u64) -> bool {
     if p.x < g.lo.x || p.y < g.lo.y { return false }
     let c = g.row(p.y) * g.nx + g.col(p.x)
     for m in g.start[c]..g.start[c + 1] {
+        if left == 0 { return false }
+        left -= 1
         let t = g.items[m]
         let a = p2[tris[t * 3]]
         let b = p2[tris[t * 3 + 1]]
@@ -487,12 +499,25 @@ priv fn sec_covered(g: SecGrid, p2: [V2], tris: [u64], p: V2) -> bool {
     false
 }
 
+priv fn sec_too_much() -> IoError {
+    IoError { msg: "too many of its edges cross each other in this view. Make the model simpler, or draw a section." }
+}
+
 /// The shadow of a body along the frame's z, as closed loops in the frame's x and y. Outlines are
-/// counter-clockwise and holes (places the light passes through) clockwise.
-pub fn sec_outline(s: Solid, f: Frame) -> Vec<Vec<V2>> {
+/// counter-clockwise and holes (places the light passes through) clockwise. An open surface has no clear
+/// shadow and is refused. The messages are the end of a sentence like "Part 1 has no outline: ...".
+pub fn sec_outline(s: Solid, f: Frame) -> Vec<Vec<V2>> fails { IoError } {
+    let left = SEC_WORK
+    sec_outline_in(s, f, mut left)?
+}
+
+/// The same with a work budget, which the bodies of one file share. `left` goes down by the work.
+pub fn sec_outline_in(s: Solid, f: Frame, mut left: u64) -> Vec<Vec<V2>> fails { IoError } {
     let nv = s.pos.len()
     let nt = s.ntri()
     if nv == 0 || nt == 0 || s.tri.len() < nt * 3 { return [] }
+    let why = s.closed_problem()
+    if why != "" && why != "no volume" { fail IoError { msg: "it is an open surface. Close it with the Patch step first." } }
     let p2: Vec<V2> = Vec.with_capacity<V2>(nv)
     let size: f64 = 0.0
     for i in 0..nv {
@@ -547,6 +572,9 @@ pub fn sec_outline(s: Solid, f: Frame) -> Vec<Vec<V2>> {
     for c in 0..(sg.nx * sg.ny) {
         for m in sg.start[c]..sg.start[c + 1] {
             let i = sg.items[m]
+            let pairs = sg.start[c + 1] - m
+            if left <= pairs { fail sec_too_much() }
+            left -= pairs
             for m2 in (m + 1)..sg.start[c + 1] {
                 let j = sg.items[m2]
                 let ox = maxf(slo[i].x, slo[j].x)
@@ -554,7 +582,9 @@ pub fn sec_outline(s: Solid, f: Frame) -> Vec<Vec<V2>> {
                 if ox > minf(shi[i].x, shi[j].x) || oy > minf(shi[i].y, shi[j].y) { continue }
                 // A pair that shares several cells is done in the cell of the corner of its common box.
                 if sg.row(oy) * sg.nx + sg.col(ox) != c { continue }
-                sec_split_pair(sa, sb, i, j, mut cuts)
+                let spent = sec_split_pair(sa, sb, i, j, mut cuts) * SEC_CUT_WORK
+                if left <= spent { fail sec_too_much() }
+                left -= spent
             }
         }
     }
@@ -589,11 +619,14 @@ pub fn sec_outline(s: Solid, f: Frame) -> Vec<Vec<V2>> {
         let a = pts[ia]
         let b = pts[ib]
         let right = b.sub(a).perp().norm().scale(0.0 - side)
-        if sec_covered(tg, p2, tris, a.add(b).scale(0.5).add(right)) { continue }
+        if sec_covered(tg, p2, tris, a.add(b).scale(0.5).add(right), mut left) { continue }
+        if left == 0 { fail sec_too_much() }
         seg.push(ia)
         seg.push(ib)
     }
-    sec_walk(pts, seg)
+    let out = sec_walk(pts, seg)
+    if sec_area(out) < 0.0 { fail IoError { msg: "its faces cross each other or point the wrong way." } }
+    out
 }
 
 test "tidy drops repeats, the closing copy and points on a straight run" {
@@ -621,7 +654,8 @@ test "the grid lists every box in the cells it touches" {
         hi.push(v2(i.to_f64() + 0.5, 100.0))
     }
     let g = sec_grid(lo, hi)
-    assert g.nx >= 1 && g.ny >= 1
+    // Cells of 100 / 16 mm, and not one cell that holds everything.
+    assert g.nx >= 16 && g.ny >= 16 && g.start[g.nx * g.ny] <= 100 * 2 * g.ny
     assert g.start.len() == g.nx * g.ny + 1
     let c = g.row(50.0) * g.nx + g.col(42.2)
     let found = false
