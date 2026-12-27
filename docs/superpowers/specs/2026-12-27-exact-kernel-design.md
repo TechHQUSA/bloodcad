@@ -29,7 +29,7 @@ changes get their own document after this one.
 2.  **Slower replays.** An exact boolean between two NURBS faces costs far more
     arithmetic than a mesh boolean. The owner's first goal for the program was
     "fast on old hardware".
-3.  **Two kernels to keep correct.** Every tool has two paths until stage 6.
+3.  **Two kernels to keep correct.** Every tool that gets an exact form has two paths, for good: the exact one and the mesh one it falls back to.
     A fault can sit in one path and not show in the other.
 4.  **Mesh output changes.** A box with a rounded edge will give slightly
     different triangles when the mesh comes from the exact surface. Files that
@@ -98,9 +98,10 @@ part of the program.
     an exact body that FreeCAD accepts; a round has the asked radius within
     0.001 mm.
 8.  **No silent fallback.** Every body shows "exact" or "faceted". A faceted
-    body names the step that made it faceted and why. Measure: the four example
-    projects are 100 % exact bodies at the end of stage 6. The share is
-    reported at the end of every stage.
+    body names the step that made it faceted and why. Measure: the two
+    Gridfinity example projects are 100 % exact bodies at the end of stage 6.
+    The bolt and nut examples need exact threads; their share is reported and
+    has no pass mark. The share is reported at the end of every stage.
 9.  **Speed.** Stage 1 records the replay time of the four example projects and
     of the demo model as the baseline. Measure: with the exact path on, each
     replay takes at most 2 times its baseline, and a single step answers in at
@@ -224,15 +225,21 @@ ExBody
   tol    length tolerance of this body, in mm
 ```
 
-*   Face `i` of the exact body is entry `i` of the face table of its mesh. A
+*   Rule of every `ExBody`: it has one body, and its shells list the faces in
+    index order. The tessellator fills the face table in shell order, so face
+    `i` of the exact body is then entry `i` of the face table of its mesh. A
     click on the mesh gives the face index, and the face index gives the exact
     face. `FRef` and `ERef` keep working: they name faces by tag, and both forms
     carry the same tags.
 *   `ex_problem(body) -> str` is the validity check, like `Solid.problem()`:
     every edge is used by exactly two faces in opposite directions, every loop
     closes within `tol`, every vertex lies on its surfaces within `tol`, and the
-    volume is positive. Every exact tool ends with this check. A body that fails
-    it is never kept.
+    volume is positive. Every exact tool that makes a solid ends with this
+    check. A body that fails it is never kept.
+*   `ex_sheet_problem(body) -> str` is the check for an open sheet: the same
+    rules, but an edge may be used by one face, and there is no volume rule. An
+    open `ExBody` is allowed in two places only: as a reference body (which may
+    be open today too), and as an input of `xs_sew`.
 *   A `Body`, a `DocSet` (the cache of one step) and a `DocAsset` (an imported
     mesh) each get one new field: `exact: Option<ExBody>`. `None` means faceted.
     `DocStep` gets `faceted: str`: the reason, shown to the user.
@@ -252,7 +259,7 @@ ExBody
    ex_problem == ""? ---no---------> mesh tool (the code of today)
         | yes                               |
         v                               Solid, exact = None,
-   brl_mesh(body, 0.02) -> Solid        faceted = "why"
+   ex_mesh(body, 0.02) -> Solid         faceted = "why"
    exact = Some(body)                       |
         +----------------+------------------+
                          v
@@ -262,6 +269,10 @@ ExBody
      STEP/IGES/BREP, zebra, continuity  <- exact (or solid when faceted)
 ```
 
+*   **Meshing can fail too.** `ex_mesh` calls `brl_mesh_in` with what is left
+    of the step's budget (not the 20 s limit of the file readers). If the
+    tessellator leaves out a face, or the mesh does not pass `problem() == ""`,
+    the exact result is dropped and the step falls back to the mesh tool.
 *   **Work budget.** Each exact tool counts its work in steps of about 1 ns, as
     `BrlBudget` does for the readers, and fails when the count is used up. A
     step during a drag gets 30,000,000 (about 30 ms). A step on release or on
@@ -430,6 +441,19 @@ rate, limit exact booleans to the simple surfaces, or spend more time.
     plane-and-cylinder recognition that export already does stays, because it
     checks every point against the plane or cylinder within 0.00001 mm.
 
+### Alternative H: Only teach the writers more face kinds
+
+*   **Pros**: A few hours of work. The mesh kernel already tags a round on a
+    straight edge as a cylinder with its axis and radius; only the writer
+    refuses it, because the outline is not two whole circles. Fixing that gives
+    most of journey CUJ 1 with no second kernel.
+*   **Cons**: The mesh face table knows planes and cylinders only. Rounds on
+    curved edges, cones, spheres, lofts and imported surfaces stay facets.
+    Nothing for curves, continuity or exact booleans.
+*   **Reason for Rejection**: Not rejected as work: it is stage 0 of this plan,
+    because it is cheap and keeps its value for faceted bodies. Rejected as the
+    whole answer, because it meets none of goals 3 to 7.
+
 ### Alternative G: Keep exact bodies in the geometry process only
 
 *   **Pros**: The wire format between the window and the geometry process does
@@ -462,7 +486,8 @@ rate, limit exact booleans to the simple surfaces, or spend more time.
 Stages 1 to 3 are listed file by file. Stages 4 to 6 are listed by module with
 their pass criteria; their file-level list is written after stage 3.
 
-Time is an estimate for agent work with review, not a promise: stage 1 about
+Time is an estimate for agent work with review, not a promise: stage 0 about
+3 hours, stage 1 about
 6 hours, stage 2 about 10 hours, stage 3 about 10 hours, stage 4 two to four
 days, stage 5 one to three days, stage 6 one to two days.
 
@@ -475,6 +500,24 @@ days, stage 5 one to three days, stage 6 one to two days.
     workers must not edit it at the same time.
 *   The exact form of an old spline must be the same curve the mesh path draws
     today, or old projects change shape. File 6 below has the test for it.
+
+### Stage 0: partial cylinders in the writers
+
+About 3 hours. It needs no exact kernel and helps every faceted body for good.
+
+#### 0. `src/io/step_out.blood`, `src/io/iges_out.blood`, `src/io/brep_out.blood`, `src/io/x3d_tests.blood` (Modify)
+
+*   **Type / Scope**: Export.
+*   **Proposed Changes**: Today `stpo_cylinder` makes a true cylinder only when
+    the outline of a `CYL` face is two whole circles. A round on a straight
+    edge is already tagged `CYL` with its axis and radius, but its outline is
+    two arcs and two lines, so it is written as facets. The writer learns that
+    outline: two arcs on the cylinder and two lines along the axis give one
+    cylinder face. Every point is checked against the cylinder within
+    `STPO_ROUND`, as now. Tests: a box with one rounded edge writes 7 STEP
+    faces; FreeCAD reads it as one valid solid (added to `check_export.py`'s
+    list). This changes STEP, IGES and BREP output of today's rounds; STL, OBJ
+    and SVG do not change.
 
 ### Stage 1: curves
 
@@ -510,8 +553,8 @@ days, stage 5 one to three days, stage 6 one to two days.
     *   `nb_from_arc(o, x, y, a0, sweep) -> BrlCurve`: a circle or ellipse arc
         as a rational degree 2 curve.
     *   `nb_offset(c, plane_n, d, tol) -> BrlCurve fails { NbError }`.
-    *   `nb_nearest(c, p) -> f64`, `nb_cross(a, b, tol) -> Vec<NbHit>` (curve
-        with curve, parameters on both).
+    *   `nb_cross(a, b, tol) -> Vec<NbHit>` (curve with curve, parameters on
+        both). The nearest point on a curve is `brl_curve_param`, which exists.
     *   `nb_bridge(a_end, a_tan, a_curv, b_end, b_tan, b_curv, ga, gb, tension) -> BrlCurve`:
         degree 5 curve with G0, G1 or G2 at each end.
     *   `nb_comb(c, n, scale) -> Vec<V3>`: `n` pairs of points for the
@@ -530,11 +573,12 @@ days, stage 5 one to three days, stage 6 one to two days.
 #### 5. `src/doc/sketch.blood` (Modify)
 
 *   **Type / Scope**: Sketch data.
-*   **Proposed Changes**: Two shape kinds: `SK_CURVE = 7` (control points in
-    `pts`, degree in `n`, optional weights) and `SK_BRIDGE = 8` (joins the ends
+*   **Proposed Changes**: Two shape kinds: `SK_CURVE` (control points in
+    `pts`, degree in `n`, optional weights) and `SK_BRIDGE` (joins the ends
     of two other shapes; continuity of each end in `n`, tension in `r`). Two
     optional fields on `SkShape`, so old files still read: `w: Option<Vec<f64>>`
-    and `ends: Option<Vec<SkRef>>`. `sk_pick`, `sk_snap`, `sk_dims` and
+    and `ends: Option<Vec<SkRef>>`. The two kinds take the next two free numbers after
+    `SK_TEXT`. `sk_pick`, `sk_snap`, `sk_dims` and
     `sk_profiles` learn the two kinds (for the mesh path they sample the
     curve at `CHORD_TOL`).
 
@@ -551,7 +595,7 @@ days, stage 5 one to three days, stage 6 one to two days.
 #### 7. `src/doc/doc.blood`, `src/doc/doc_graph.blood`, `src/doc/doc_key.blood` (Modify)
 
 *   **Type / Scope**: Steps and replay.
-*   **Proposed Changes**: Step kind `FK_CURVE = 82`, reference geometry like
+*   **Proposed Changes**: Step kind `FK_CURVE` (the next free number in the Plane and Axis group), reference geometry like
     Plane and Axis. One optional field on `Feature`: `pts3: Option<Vec<V3>>`
     (control points or through points). `feat_new`, `feat_slots` (degree, kind:
     control points or through points), `feat_flags` (closed), `feat_title`.
@@ -630,8 +674,9 @@ days, stage 5 one to three days, stage 6 one to two days.
 
 *   **Type / Scope**: Blood module, prefix `ex_`, and its tests.
 *   **Proposed Changes**: `ExBody { m, tags, tol }`, `ExTag { feat, local }`,
-    `ExError { msg }`. `ex_problem(b) -> str`. `ex_mesh(b, tol) -> Solid fails { ExError }`
-    (calls `brl_mesh`, then writes the tags into the face table).
+    `ExError { msg }`. `ex_problem(b) -> str`, `ex_sheet_problem(b) -> str`. `ex_mesh(b, tol) -> Solid fails { ExError }`
+    (calls `brl_mesh_in` with the budget, fails on a left-out face or a mesh
+    that is not a valid solid, then writes the tags into the face table).
     `ex_volume(b, mut left) -> f64` and `ex_area` by integration over the faces,
     refined until two rounds agree to 1 part in 10,000,000. `ex_box`,
     `ex_cylinder`, `ex_cone`, `ex_sphere`, `ex_torus`, with the same arguments
@@ -767,7 +812,7 @@ days, stage 5 one to three days, stage 6 one to two days.
 *   **Proposed Changes**: Exact paths for Sweep, Loft, Patch and Sew. Loft and
     Patch get one choice slot per boundary: Position, Tangent, Curvature
     (default Position, so old steps do not change). Step kind
-    `FK_BRIDGE = 75`: two edge references, two continuity choices, tension.
+    `FK_BRIDGE` (the next free number in the Sew and Patch group): two edge references, two continuity choices, tension.
 
 #### 30. `src/render/zebra.blood` (Create), `src/render/raster.blood` (Modify), `src/render/post_tests.blood` (Modify)
 
@@ -810,6 +855,7 @@ days, stage 5 one to three days, stage 6 one to two days.
 
 ### Order of work
 
+0.  Stage 0.
 1.  Stage 1, files 1 to 4 first (no window code), then 5 to 12, then 13 to 15.
 2.  Stage 2, files 16 to 18 first (no replay code), then 19 to 24, then 25 to 27.
 3.  Stage 3.
