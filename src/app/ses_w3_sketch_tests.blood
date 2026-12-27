@@ -520,3 +520,132 @@ test "sketch round corner: a radius set later keeps the arc smooth, also without
     let (lo, hi) = sk_shape_bbox(sh)
     assert lo.len() < 0.001 && hi.dist(v2(40.0, 20.0)) < 0.001
 }
+
+/// A sketch on the bed with one rectangle, drawn with the Rectangle tool. The tool is still on.
+priv fn ses_sk_drawn() -> Session {
+    let s = ses_sk_new([])
+    s.command(CMD_SK_RECT)
+    ses_sk_drag(mut s, v2(0.0 - 10.0, 0.0 - 10.0), v2(10.0, 10.0))
+    assert s.sketching && s.sk.tool == CMD_SK_RECT && s.sk.sk.shapes.len() == 1
+    s
+}
+
+test "sketch cancel: Esc ends the tool, and then the window must ask before the shapes go" {
+    let s = ses_sk_drawn()
+    let was = std.json.encode(s.sk.sk)
+    s.toast = ""
+    s.command(CMD_CANCEL)
+    assert s.sketching && s.sk.tool == CMD_SK_PICK && s.tool == CMD_SK_PICK
+    assert s.toast.contains("shapes stay") && s.request == 0
+    // As often as it is pressed: nothing goes without an answer.
+    for i in 0..3u64 {
+        s.command(CMD_CANCEL)
+        assert s.sketching && s.request == CMD_CANCEL
+        s.request = 0
+        assert std.json.encode(s.sk.sk) == was && s.sk.undo.len() == 1
+    }
+    s.command(CMD_UNDO)
+    assert s.sketching && s.sk.sk.is_empty()
+    s.command(CMD_REDO)
+    s.command(CMD_SK_FINISH)
+    assert ses_w3_good(s) && s.doc.bodies.len() == 1
+}
+
+test "sketch cancel: an old sketch asks when it was changed, and only then" {
+    let s = ses_sk_drawn()
+    s.command(CMD_SK_FINISH)
+    s.command(CMD_ACCEPT)
+    let id = s.doc.d.features[0].id
+    s.click_step(id)
+    s.command(CMD_EDIT_SKETCH)
+    assert s.sketching && s.sk.edit_step == id
+    s.command(CMD_CANCEL)
+    assert !s.sketching && s.request == 0
+    // A tool that drew nothing ends first. Then the sketch closes.
+    s.click_step(id)
+    s.command(CMD_EDIT_SKETCH)
+    s.command(CMD_SK_CIRCLE)
+    s.command(CMD_CANCEL)
+    assert s.sketching && s.sk.tool == CMD_SK_PICK
+    s.command(CMD_CANCEL)
+    assert !s.sketching && s.request == 0
+    s.click_step(id)
+    s.command(CMD_EDIT_SKETCH)
+    ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+    s.set_field(0, "30")
+    assert s.sk.undo.len() == 1
+    s.command(CMD_CANCEL)
+    assert s.sketching && s.sk.sel.len() == 0 && s.request == 0
+    s.command(CMD_CANCEL)
+    assert s.sketching && s.request == CMD_CANCEL && s.sk.undo.len() == 1
+    s.request = 0
+    // The change was taken back: there is nothing to lose.
+    s.command(CMD_UNDO)
+    s.command(CMD_CANCEL)
+    assert !s.sketching && s.request == 0
+}
+
+test "sketch cancel: the answer closes the sketch, or keeps it and its undo list" {
+    let s = ses_sk_drawn()
+    s.command(CMD_CANCEL)
+    s.command(CMD_CANCEL)
+    s.request = 0
+    s.answer_cancel(false)
+    assert s.sketching && s.sk.sk.shapes.len() == 1 && s.sk.undo.len() == 1 && s.tool == CMD_SK_PICK
+    let rev = s.panel_rev
+    s.answer_cancel(true)
+    assert !s.sketching && s.tool == CMD_SELECT && s.doc.d.features.len() == 0 && s.doc.undo_stack.len() == 0
+    // The panel and the hint know it at once.
+    assert s.panel_rev != rev && s.hint == ses_hint(s)
+    // Without a sketch the answer does nothing.
+    s.answer_cancel(true)
+    assert !s.sketching
+    // An empty sketch closes at the first Esc, also with a tool on and after its only shape was deleted.
+    let e = ses_sk_drawn()
+    e.command(CMD_DELETE)
+    assert e.sk.sk.is_empty() && e.sk.tool == CMD_SK_RECT
+    e.command(CMD_CANCEL)
+    assert !e.sketching && e.request == 0
+}
+
+test "sketch cancel: the first section of a Loft and the profile of a Sweep are work too" {
+    for cmd in [CMD_LOFT, CMD_SWEEP] {
+        let s = Session.new()
+        s.set_viewport(900.0, 600.0, 1.0)
+        s.command(CMD_VIEW_TOP)
+        s.command(cmd)
+        assert s.sketching
+        // Nothing is drawn yet: this one closes at once.
+        s.command(CMD_CANCEL)
+        assert !s.sketching && s.request == 0
+        s.command(cmd)
+        ses_sk_drag(mut s, v2(0.0 - 10.0, 0.0 - 10.0), v2(10.0, 10.0))
+        s.command(CMD_SK_FINISH)
+        assert s.sketching && s.sk.sk.is_empty() && s.sk.loft.len() == 1
+        // The path of a Sweep has its first point already: that goes first.
+        if cmd == CMD_SWEEP { s.command(CMD_CANCEL) }
+        assert s.sk.pts.len() == 0 && s.request == 0
+        s.command(CMD_CANCEL)
+        assert s.sketching && s.request == CMD_CANCEL && s.sk.loft.len() == 1
+        s.request = 0
+        s.answer_cancel(false)
+        assert s.sketching && s.sk.loft.len() == 1 && s.tool == s.sk.tool
+        // Photo mode leaves an empty sketch, so it asks as well. The answer "no" goes back to the sketch.
+        s.command(CMD_PHOTO)
+        assert s.sketching && s.request == CMD_CANCEL
+        s.request = 0
+        s.answer_cancel(false)
+        assert s.sketching && !s.photo_on() && s.tool == s.sk.tool && s.sk.loft.len() == 1
+        s.command(CMD_PHOTO)
+        s.request = 0
+        s.answer_cancel(true)
+        assert !s.sketching && s.photo_on()
+    }
+    // A section that starts from a face, and one more section of a step: the model has them all.
+    let b = ses_w3_box()
+    ses_w3_face(mut b, V3.axis(2))
+    b.command(CMD_LOFT)
+    assert b.sketching && b.sk.loft.len() == 1
+    b.command(CMD_CANCEL)
+    assert !b.sketching && b.request == 0
+}
