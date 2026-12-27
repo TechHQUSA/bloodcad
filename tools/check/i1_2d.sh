@@ -13,6 +13,7 @@ mkdir -p "$OUT"
 # Inkscape writes a DXF through a Python extension. When the program cannot start it (it fails in
 # some sandboxes), the same extension runs with the Python that Inkscape ships.
 ink_dxf() {
+    rm -f "$2"
     "$INK" "$1" --export-extension=org.ekips.output.dxf_outlines -o "$2" 2>/dev/null || true
     if [ ! -s "$2" ]; then
         "$INK_RES/bin/python3" "$INK_RES/share/inkscape/extensions/dxf_outlines.py" --output="$2" "$1"
@@ -41,7 +42,8 @@ cat > "$OUT/shapes_src.svg" <<'EOF'
 </svg>
 EOF
 "$INK" "$OUT/shapes_src.svg" --actions="select-all;object-to-path;export-filename:$OUT/inkscape_shapes.svg;export-plain-svg;export-do"
-ink_dxf "$OUT/shapes_src.svg" "$OUT/inkscape_shapes.dxf"
+# The DXF extension of Inkscape leaves out a <polygon>, so it gets the file that holds paths only.
+ink_dxf "$OUT/inkscape_shapes.svg" "$OUT/inkscape_shapes.dxf"
 
 echo "4. FreeCAD reads ours.dxf and writes a DXF of its own"
 BW_I1_DIR="$OUT" "$FC" tools/check/i1_freecad.py
