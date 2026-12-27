@@ -12,6 +12,8 @@ priv const STPI_NULL: u8 = 6u8
 
 priv const STPI_MAX_VALUES: u64 = 16000000
 priv const STPI_MAX_DEPTH: u64 = 24
+/// Parts of one entity `#1=(A(..)B(..));`. The largest in the standard has about ten.
+priv const STPI_MAX_PARTS: u64 = 64
 priv const STPI_QUOTE: u8 = 39u8
 priv const STPI_DQUOTE: u8 = 34u8
 
@@ -81,6 +83,8 @@ priv struct StpiFile {
     parts: Vec<StpiPart>
     ents: Vec<StpiEnt>
     index: Map<u64, u64>
+    /// Values read so far, with those of the lists that are still open.
+    seen: u64
 }
 
 priv fn stpi_bad(what: str) -> IoError { IoError { msg: "STEP: $what" } }
@@ -242,6 +246,8 @@ priv fn stpi_list(data: [u8], mut at: u64, mut f: StpiFile, depth: u64) -> StpiV
         return StpiVal { k: STPI_LIST, x: 0.0, a: f.vals.len(), n: 0 }
     }
     loop {
+        if f.seen >= STPI_MAX_VALUES { fail stpi_bad("the file has too many values") }
+        f.seen += 1
         let v = stpi_value(data, mut at, mut f, depth + 1)?
         kids.push(v)
         stpi_ws(data, mut at)
@@ -256,7 +262,6 @@ priv fn stpi_list(data: [u8], mut at: u64, mut f: StpiFile, depth: u64) -> StpiV
         }
         fail stpi_bad("a comma or a closing bracket is missing")
     }
-    if f.vals.len() + kids.len() > STPI_MAX_VALUES { fail stpi_bad("the file has too many values") }
     let a = f.vals.len()
     for k in kids { f.vals.push(k) }
     StpiVal { k: STPI_LIST, x: 0.0, a, n: kids.len() }
@@ -330,7 +335,7 @@ priv fn stpi_read_part(data: [u8], mut at: u64, mut f: StpiFile) fails { IoError
 
 priv fn stpi_parse(data: [u8]) -> StpiFile fails { IoError } {
     if data.len() > BRL_MAX_BYTES { fail stpi_bad("the file is larger than 64 MB") }
-    let f = StpiFile { vals: [], parts: [], ents: [], index: Map.new() }
+    let f = StpiFile { vals: [], parts: [], ents: [], index: Map.new(), seen: 0 }
     let at: u64 = 0
     stpi_ws(data, mut at)
     if !(at + 12 <= data.len() && stpi_is(data, at, at + 12, "ISO-10303-21")) { fail stpi_bad("this is not a STEP file") }
@@ -365,6 +370,7 @@ priv fn stpi_parse(data: [u8]) -> StpiFile fails { IoError } {
                     at += 1
                     break
                 }
+                if f.parts.len() - first >= STPI_MAX_PARTS { fail stpi_bad("an entity has too many parts") }
                 stpi_read_part(data, mut at, mut f)?
             }
         } else {
@@ -394,6 +400,9 @@ priv fn stpi_part(f: StpiFile, id: u64, code: u64) -> StpiPart {
     }
     stpi_no_part()
 }
+
+/// False for an entity whose number comes again later in the file: the later one counts.
+priv fn stpi_last(f: StpiFile, i: u64) -> bool { (f.index.lookup(f.ents[i].id) ?? NONE) == i }
 
 /// The code of the first part of entity `id` that is known.
 priv fn stpi_kind(f: StpiFile, id: u64) -> u64 {
@@ -517,6 +526,7 @@ priv struct StpiCtx {
     pemap: Map<u64, u64>
     /// Radians in one angle unit of the file.
     ang: f64
+    left: BrlBudget
 }
 
 /// The model point of a VERTEX_POINT or a CARTESIAN_POINT.
@@ -586,12 +596,14 @@ priv fn stpi_curve(data: [u8], f: StpiFile, mut cx: StpiCtx, id: u64, depth: u64
         cx.m.curves.push(brl_ellipse(ax.o, ax.x.scale(ra), ax.y.scale(rb)))
     } else if kind == STPI_BSC_KNOTS || kind == STPI_BSC || kind == STPI_BEZIER_CURVE || kind == STPI_BSC_RATIONAL {
         let c = stpi_bspline_curve(f, id)?
+        cx.left.copied(c.cps.len())?
         out = cx.m.curves.len()
         cx.m.curves.push(move c)
     } else if kind == STPI_POLYLINE {
         let pl = stpi_arg(f, p, 1)
         let n = stpi_count(pl)
         if n < 2 || n > BRL_MAX_POLES { fail stpi_bad("a polyline has a wrong number of points") }
+        cx.left.copied(n)?
         let pts: Vec<V3> = Vec.with_capacity<V3>(n)
         for i in 0..n { pts.push(stpi_xyz(f, stpi_ref(stpi_item(f, pl, i))?)?) }
         out = cx.m.curves.len()
@@ -686,6 +698,7 @@ priv fn stpi_surf(data: [u8], f: StpiFile, mut cx: StpiCtx, id: u64, depth: u64)
         cx.m.surfs.push(brl_surf_frame(bk, ax.o, ax.x, ax.y, ax.z, r, r2))
     } else if kind == STPI_BSS_KNOTS || kind == STPI_BSS || kind == STPI_BEZIER_SURFACE || kind == STPI_BSS_RATIONAL {
         let s = stpi_bspline_surf(f, id)?
+        cx.left.copied(s.cps.len())?
         out = cx.m.surfs.len()
         cx.m.surfs.push(move s)
     } else if kind == STPI_EXTRUSION || kind == STPI_REVOLUTION {
@@ -728,6 +741,7 @@ priv fn stpi_edge(data: [u8], f: StpiFile, mut cx: StpiCtx, id: u64) -> u64 fail
     let same = stpi_true(data, stpi_arg(f, p, 4))
     let e = BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a, b }
     if ci != NONE {
+        cx.left.spend(brl_param_cost(cx.m.curves[ci]) * 2)?
         let pa = cx.m.points[a]
         let pb = cx.m.points[b]
         let lo = brl_curve_lo(cx.m.curves[ci])
@@ -759,6 +773,7 @@ priv fn stpi_edge(data: [u8], f: StpiFile, mut cx: StpiCtx, id: u64) -> u64 fail
 /// The uses of one FACE_BOUND. Empty for a loop that is one point.
 priv fn stpi_loop(data: [u8], f: StpiFile, mut cx: StpiCtx, bound: u64) -> Vec<BrlUse> fails { IoError } {
     let uses: Vec<BrlUse> = []
+    cx.left.visit()?
     let bp = stpi_part(f, bound, 0)
     if bp.code != STPI_FACE_BOUND { fail stpi_bad("a face has a bound that is not readable") }
     let flip = !stpi_true(data, stpi_arg(f, bp, 2))
@@ -770,6 +785,7 @@ priv fn stpi_loop(data: [u8], f: StpiFile, mut cx: StpiCtx, bound: u64) -> Vec<B
         let n = stpi_count(pl)
         if n < 3 { fail stpi_bad("a loop of points has less than 3 points") }
         for i in 0..n {
+            cx.left.visit()?
             let a = stpi_point(f, mut cx, stpi_ref(stpi_item(f, pl, i))?)?
             let b = stpi_point(f, mut cx, stpi_ref(stpi_item(f, pl, (i + 1) % n))?)?
             if a >= 4294967295 || b >= 4294967295 { fail stpi_bad("the file has too many points") }
@@ -788,6 +804,7 @@ priv fn stpi_loop(data: [u8], f: StpiFile, mut cx: StpiCtx, bound: u64) -> Vec<B
     if lp.code != STPI_EDGE_LOOP { fail stpi_bad("a face has a loop that is not readable") }
     let el = stpi_arg(f, lp, 1)
     for i in 0..stpi_count(el) {
+        cx.left.visit()?
         let op = stpi_part(f, stpi_ref(stpi_item(f, el, i))?, 0)
         if op.code != STPI_ORIENTED_EDGE { fail stpi_bad("a loop has an edge that is not readable") }
         let ei = stpi_edge(data, f, mut cx, stpi_ref(stpi_arg(f, op, 3))?)?
@@ -821,6 +838,7 @@ priv fn stpi_face(data: [u8], f: StpiFile, mut cx: StpiCtx, id: u64) -> u64 fail
 
 /// The faces of a CLOSED_SHELL, an OPEN_SHELL or an oriented shell.
 priv fn stpi_shell(data: [u8], f: StpiFile, mut cx: StpiCtx, id: u64) -> Vec<u64> fails { IoError } {
+    cx.left.visit()?
     let p = stpi_part(f, id, 0)
     if p.code == STPI_ORIENTED_SHELL {
         let inner = stpi_ref(stpi_arg(f, p, 2))?
@@ -830,6 +848,8 @@ priv fn stpi_shell(data: [u8], f: StpiFile, mut cx: StpiCtx, id: u64) -> Vec<u64
     let out: Vec<u64> = []
     let fl = stpi_arg(f, p, 1)
     for i in 0..stpi_count(fl) {
+        // Every use counts: a face is meshed for each body it is in.
+        cx.left.face()?
         let fi = stpi_face(data, f, mut cx, stpi_ref(stpi_item(f, fl, i))?)?
         if fi != NONE { out.push(fi) }
     }
@@ -865,16 +885,20 @@ priv fn stpi_unit(data: [u8], f: StpiFile, id: u64, depth: u64) -> f64 fails { I
 }
 
 /// A STEP file as a model. Lengths are in millimetres.
-pub fn stpi_decode(text: [u8]) -> BrlModel fails { IoError } {
+pub fn stpi_decode(text: [u8]) -> BrlModel fails { IoError } { stpi_decode_in(text, brl_budget())? }
+
+/// The same with limits of its own.
+pub fn stpi_decode_in(text: [u8], left: BrlBudget) -> BrlModel fails { IoError } {
     let f = stpi_parse(text)?
     let cx = StpiCtx {
         m: brl_model_new(), pmap: Map.new(), cmap: Map.new(), smap: Map.new(), emap: Map.new(),
-        fmap: Map.new(), pemap: Map.new(), ang: 1.0,
+        fmap: Map.new(), pemap: Map.new(), ang: 1.0, left: left.clone(),
     }
     // Units: the first context that names them.
     let scale: f64 = 1.0
     let assembly = false
     for i in 0..f.ents.len() {
+        if !stpi_last(f, i) { continue }
         let id = f.ents[i].id
         if stpi_kind(f, id) == STPI_ASSEMBLY { assembly = true }
         let up = stpi_part(f, id, STPI_UNIT_CONTEXT)
@@ -891,6 +915,7 @@ pub fn stpi_decode(text: [u8]) -> BrlModel fails { IoError } {
     if !(cx.ang > 0.000000001 && cx.ang < 1000.0) { cx.ang = 1.0 }
     // Solids first.
     for i in 0..f.ents.len() {
+        if !stpi_last(f, i) { continue }
         let id = f.ents[i].id
         let p = stpi_part(f, id, 0)
         if p.code == STPI_SOLID || p.code == STPI_SOLID_VOIDS {
@@ -920,6 +945,7 @@ pub fn stpi_decode(text: [u8]) -> BrlModel fails { IoError } {
     // A file with shells only.
     if cx.m.bodies.len() == 0 {
         for i in 0..f.ents.len() {
+            if !stpi_last(f, i) { continue }
             let id = f.ents[i].id
             if stpi_part(f, id, 0).code != STPI_SHELL { continue }
             let sh = stpi_shell(text, f, mut cx, id)?
@@ -983,7 +1009,7 @@ priv fn stpi_why(text: str) -> str {
 }
 
 test "stpi number forms" {
-    let f = StpiFile { vals: [], parts: [], ents: [], index: Map.new() }
+    let f = StpiFile { vals: [], parts: [], ents: [], index: Map.new(), seen: 0 }
     let data = std.bytes.of_str("(1.,-0.,1.E-07,+2.5,.5,9.184850993605E-16,#12,$,.T.,'it''s',(1,2))")
     let at: u64 = 1
     let v = stpi_list(data, mut at, mut f, 0)?
@@ -1026,4 +1052,18 @@ test "stpi reads the FreeCAD samples: closed, volume within 0.5 %" {
         stpi_sample("hollow", 1, 8695.2213, 3252.3893, mut bad)
     }
     assert bad == 0
+}
+
+test "stpi counts the values of lists that are still open" {
+    // Three brackets deep: the values of the outer lists are not in the table yet, but they count.
+    let f = StpiFile { vals: [], parts: [], ents: [], index: Map.new(), seen: STPI_MAX_VALUES - 5 }
+    let data = std.bytes.of_str("(1,2,(3,(4,5,6))))")
+    let at: u64 = 1
+    let why = ""
+    let _ = stpi_list(data, mut at, mut f, 0) catch { IoError { msg } => {
+        why = msg
+        stpi_null()
+    } }
+    assert why == "STEP: the file has too many values"
+    assert f.vals.len() == 0
 }

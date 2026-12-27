@@ -123,6 +123,7 @@ priv fn brpi_locations(data: [u8], mut at: u64, mut f: BrpiFile) fails { IoError
     let n = brpi_u(data, mut at)?
     if n > BRL_MAX_ENTITIES { fail brpi_bad("the file has too many locations") }
     f.locs.push(M4.identity())
+    let all: u64 = 0
     for i in 0..n {
         let kind = brpi_u(data, mut at)?
         if kind == 1 {
@@ -144,7 +145,8 @@ priv fn brpi_locations(data: [u8], mut at: u64, mut f: BrpiFile) fails { IoError
                 if neg { at += 1 }
                 let pow = brpi_u(data, mut at)?
                 steps += pow + 1
-                if pow > 64 || steps > 4096 { fail brpi_bad("a location has too many steps") }
+                all += pow + 1
+                if pow > 64 || steps > 4096 || all > BRL_MAX_USES { fail brpi_bad("the locations have too many steps") }
                 let one = if neg { brpi_inv(f.locs[idx])? } else { f.locs[idx] }
                 for k in 0..pow { acc = acc.mul(one) }
             }
@@ -581,8 +583,11 @@ priv struct BrpiCtx {
     vmap: Map<u64, u64>
     emap: Map<u64, u64>
     fmap: Map<u64, u64>
+    /// The model surfaces by table surface and place: faces on one surface share it.
+    smap: Map<u64, u64>
     cmap: Map<u64, u64>
     loose: Vec<u64>
+    left: BrlBudget
 }
 
 priv fn brpi_same(a: M4, b: M4) -> bool {
@@ -600,6 +605,7 @@ priv fn brpi_mat(f: BrpiFile, mut cx: BrpiCtx, mat: u64, loc: u64) -> u64 fails 
     let m = cx.mats[mat].mul(f.locs[loc])
     let id = NONE
     let look = if cx.mats.len() < 256 { cx.mats.len() } else { 256 }
+    cx.left.spend(look * 8 + 50)?
     for i in 0..look {
         if brpi_same(cx.mats[i], m) {
             id = i
@@ -631,6 +637,7 @@ priv fn brpi_edge(f: BrpiFile, mut cx: BrpiCtx, pos: u64, mat: u64) -> u64 fails
     let a = NONE
     let b = NONE
     for k in 0..f.shapes[pos].nsub {
+        cx.left.visit()?
         let sb = f.subs[f.shapes[pos].sub + k]
         if f.shapes[sb.shape].kind != BRPI_VE { continue }
         let vm = brpi_mat(f, mut cx, mat, sb.loc)?
@@ -653,6 +660,7 @@ priv fn brpi_edge(f: BrpiFile, mut cx: BrpiCtx, pos: u64, mat: u64) -> u64 fails
             if cx.cmap.lookup(ckey) is .Some(old) {
                 ci = old
             } else {
+                cx.left.copied(f.curves[c - 1].cps.len())?
                 cx.m.curves.push(brl_curve_xf(f.curves[c - 1], cx.mats[cm]))
                 cx.cmap.insert(ckey, ci)
             }
@@ -665,8 +673,27 @@ priv fn brpi_edge(f: BrpiFile, mut cx: BrpiCtx, pos: u64, mat: u64) -> u64 fails
     out
 }
 
+/// The model surface of table surface `si` at the place `sm`.
+priv fn brpi_placed_surf(f: BrpiFile, mut cx: BrpiCtx, si: u64, sm: u64) -> u64 fails { IoError } {
+    if cx.smap.lookup(brpi_key(si, sm)) is .Some(i) { return i }
+    cx.left.copied(f.surfs[si].cps.len())?
+    let s = brl_surf_xf(f.surfs[si], cx.mats[sm])
+    if s.kind == BRL_EXTRUDE || s.kind == BRL_REVOLVE {
+        cx.left.copied(f.inl[s.curve].cps.len())?
+        let ci = cx.m.curves.len()
+        cx.m.curves.push(brl_curve_xf(f.inl[s.curve], cx.mats[sm]))
+        s.curve = ci
+    }
+    let out = cx.m.surfs.len()
+    cx.m.surfs.push(move s)
+    cx.smap.insert(brpi_key(si, sm), out)
+    out
+}
+
 /// The model face of the face at `pos`, or `NONE` when its surface is not read.
 priv fn brpi_face(f: BrpiFile, mut cx: BrpiCtx, pos: u64, mat: u64) -> u64 fails { IoError } {
+    // A face that is there already counts too: it is meshed for each body it is in.
+    cx.left.face()?
     if cx.fmap.lookup(brpi_key(pos, mat)) is .Some(i) { return i }
     let si = f.shapes[pos].geo
     if si < 1 || si > f.surfs.len() || f.shapes[pos].loc >= f.locs.len() { fail brpi_bad("a face has a surface that is not in the file") }
@@ -675,19 +702,16 @@ priv fn brpi_face(f: BrpiFile, mut cx: BrpiCtx, pos: u64, mat: u64) -> u64 fails
         brl_skip(mut cx.m, "a face has a surface of the BREP kind ${f.skind[si - 1]}, which is not read; it is left out")
     } else {
         let sm = brpi_mat(f, mut cx, mat, f.shapes[pos].loc)?
-        let s = brl_surf_xf(f.surfs[si - 1], cx.mats[sm])
-        if s.kind == BRL_EXTRUDE || s.kind == BRL_REVOLVE {
-            let ci = cx.m.curves.len()
-            cx.m.curves.push(brl_curve_xf(f.inl[s.curve], cx.mats[sm]))
-            s.curve = ci
-        }
+        let si2 = brpi_placed_surf(f, mut cx, si - 1, sm)?
         let loops: Vec<Vec<BrlUse>> = []
         for k in 0..f.shapes[pos].nsub {
+            cx.left.visit()?
             let wb = f.subs[f.shapes[pos].sub + k]
             if f.shapes[wb.shape].kind != BRPI_WI || wb.o == 'i' || wb.o == 'e' { continue }
             let wm = brpi_mat(f, mut cx, mat, wb.loc)?
             let uses: Vec<BrlUse> = []
             for j in 0..f.shapes[wb.shape].nsub {
+                cx.left.visit()?
                 let eb = f.subs[f.shapes[wb.shape].sub + j]
                 if f.shapes[eb.shape].kind != BRPI_ED || eb.o == 'i' || eb.o == 'e' { continue }
                 let em = brpi_mat(f, mut cx, wm, eb.loc)?
@@ -696,8 +720,6 @@ priv fn brpi_face(f: BrpiFile, mut cx: BrpiCtx, pos: u64, mat: u64) -> u64 fails
             }
             if uses.len() > 0 { loops.push(move uses) }
         }
-        let si2 = cx.m.surfs.len()
-        cx.m.surfs.push(move s)
         out = cx.m.faces.len()
         cx.m.faces.push(BrlFace { surf: si2, sense: 1u8, loops: move loops })
     }
@@ -708,6 +730,7 @@ priv fn brpi_face(f: BrpiFile, mut cx: BrpiCtx, pos: u64, mat: u64) -> u64 fails
 priv fn brpi_shell_faces(f: BrpiFile, mut cx: BrpiCtx, pos: u64, mat: u64) -> Vec<u64> fails { IoError } {
     let out: Vec<u64> = []
     for k in 0..f.shapes[pos].nsub {
+        cx.left.visit()?
         let sb = f.subs[f.shapes[pos].sub + k]
         if f.shapes[sb.shape].kind != BRPI_FA { continue }
         let fm = brpi_mat(f, mut cx, mat, sb.loc)?
@@ -721,10 +744,12 @@ priv fn brpi_shell_faces(f: BrpiFile, mut cx: BrpiCtx, pos: u64, mat: u64) -> Ve
 priv fn brpi_walk(f: BrpiFile, mut cx: BrpiCtx, pos: u64, mat: u64, depth: u64) fails { IoError } {
     if depth > 64 { fail brpi_bad("the shapes are nested too deep") }
     if cx.m.bodies.len() > BRL_MAX_ENTITIES { fail brpi_bad("the file has too many bodies") }
+    cx.left.visit()?
     let kind = f.shapes[pos].kind
     if kind == BRPI_SO {
         let body = BrlBody { shells: [] }
         for k in 0..f.shapes[pos].nsub {
+            cx.left.visit()?
             let sb = f.subs[f.shapes[pos].sub + k]
             if f.shapes[sb.shape].kind != BRPI_SH { continue }
             let sm = brpi_mat(f, mut cx, mat, sb.loc)?
@@ -744,6 +769,7 @@ priv fn brpi_walk(f: BrpiFile, mut cx: BrpiCtx, pos: u64, mat: u64, depth: u64) 
         if fi != NONE { cx.loose.push(fi) }
     } else if kind == BRPI_CO {
         for k in 0..f.shapes[pos].nsub {
+            cx.left.visit()?
             let sb = f.subs[f.shapes[pos].sub + k]
             let sm = brpi_mat(f, mut cx, mat, sb.loc)?
             brpi_walk(f, mut cx, sb.shape, sm, depth + 1)?
@@ -752,11 +778,14 @@ priv fn brpi_walk(f: BrpiFile, mut cx: BrpiCtx, pos: u64, mat: u64, depth: u64) 
 }
 
 /// A BREP file as a model. Lengths are taken as millimetres.
-pub fn brpi_decode(text: [u8]) -> BrlModel fails { IoError } {
+pub fn brpi_decode(text: [u8]) -> BrlModel fails { IoError } { brpi_decode_in(text, brl_budget())? }
+
+/// The same with limits of its own.
+pub fn brpi_decode_in(text: [u8], left: BrlBudget) -> BrlModel fails { IoError } {
     let r = brpi_parse(text)?
     let cx = BrpiCtx {
         m: brl_model_new(), mats: [], mkey: Map.new(), vmap: Map.new(), emap: Map.new(),
-        fmap: Map.new(), cmap: Map.new(), loose: [],
+        fmap: Map.new(), smap: Map.new(), cmap: Map.new(), loose: [], left: left.clone(),
     }
     cx.mats.push(M4.identity())
     if r.f.shapes.len() >= 1000000000 || r.f.locs.len() >= 16000000 { fail brpi_bad("the file is too large") }
