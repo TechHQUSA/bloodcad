@@ -58,7 +58,7 @@ pub fn geo_work_run(mut w: GeoWork, move req: GeoReq, beat: (u64) -> bool from {
     if last > 0 {
         for i in 0..w.doc.recent_used[last - 1].len() { used.push(w.doc.recent_used[last - 1][i]) }
     }
-    let out = GeoAns { n: r.n, ms: 0.0, ran, far: [], planes: [], steps: [] }
+    let out = GeoAns { n: r.n, ms: 0.0, ran, far: [], planes: [], curves: [], steps: [] }
     for i in 0..w.doc.d.features.len() {
         if i < w.doc.errors.len() && w.doc.errors[i] != "" { out.far.push(GeoFar { id: w.doc.d.features[i].id, err: w.doc.errors[i].clone() }) }
     }
@@ -69,6 +69,15 @@ pub fn geo_work_run(mut w: GeoWork, move req: GeoReq, beat: (u64) -> bool from {
         if w.frames.contains(pk[i]) { continue }
         w.frames.insert(pk[i], true)
         if w.doc.frame_cache.lookup(pk[i]) is .Some(fr) { out.planes.push(GeoPlane { key: pk[i], frame: fr }) }
+    }
+    // The curves of this replay that the window does not hold.
+    let mine: Map<u64, bool> = Map.new()
+    for i in 0..r.curves.len() { mine.insert(r.curves[i], true) }
+    for i in 0..w.doc.curves.len() {
+        let key = w.doc.curves[i].key
+        if mine.contains(key) { continue }
+        mine.insert(key, true)
+        out.curves.push(GeoCurve { key, curve: w.doc.curves[i].curve.clone() })
     }
     let held: Map<u64, bool> = Map.new()
     for i in 0..r.full.len() { held.insert(r.full[i], true) }
@@ -311,6 +320,10 @@ pub fn geo_same(a: Doc, b: Doc) -> str {
         if a.notes[i] != b.notes[i] { return "step $i has another note" }
     }
     if a.planes.len() != b.planes.len() { return "another count of planes" }
+    if a.curves.len() != b.curves.len() { return "another count of curves" }
+    for i in 0..a.curves.len() {
+        if a.curves[i].id != b.curves[i].id || doc_curve_hash(a.curves[i].curve) != doc_curve_hash(b.curves[i].curve) { return "curve $i is another curve" }
+    }
     ""
 }
 
@@ -376,6 +389,56 @@ test "geo worker: an error, a plane and the bodies before a step come back too" 
     assert geo_same(far, doc) == ""
     let before = geo_bodies_before(mut far, 3) ?? []
     assert before.len() == 1 && before[0].solid.is_closed() && before[0].solid.volume() < doc.bodies[0].solid.volume()
+}
+
+test "geo worker: curves, their bridge and a sweep come back bit for bit" {
+    let doc = Doc.new()
+    // Too many points for the window: the process makes this one.
+    let long = feat_new(FK_CURVE)
+    let ps: Vec<V3> = []
+    for i in 0..150u64 {
+        let a = i.to_f64() * 0.05
+        ps.push(v3(80.0 * a.sin(), 80.0 - 80.0 * a.cos(), i.to_f64()))
+    }
+    long.pts3 = .Some(move ps)
+    long.x[1] = "1"
+    let a = doc.push(move long)
+    let short = feat_new(FK_CURVE)
+    short.pts3 = .Some([v3(200.0, 0.0, 0.0), v3(240.0, 0.0, 10.0), v3(260.0, 40.0, 0.0)])
+    let b = doc.push(move short)
+    let join = feat_new(FK_CURVE)
+    join.x[1] = "2"
+    join.ends = .Some([FeatEnd { step: a, last: true }, FeatEnd { step: b, last: false }])
+    let _ = doc.push(move join)
+    let s = feat_new(FK_SWEEP)
+    s.frame = Frame { o: zero3(), x: V3.axis(1), y: V3.axis(2), z: V3.axis(0) }
+    let _ = s.sketch.add(sk_circle(v2(0.0, 0.0), 2.0))
+    s.path = .Some(a)
+    let _ = doc.push(move s)
+    let bad = feat_new(FK_SWEEP)
+    bad.path = .Some(99)
+    let _ = doc.push(move bad)
+    assert doc.errors[3] == "" && doc.errors[4] != "" && doc.curves.len() == 3 && doc.bodies.len() == 1
+    let far = geo_away_copy(doc)
+    assert far.geo.waiting && far.curves.len() == 0 && far.curve_cache.len() == 0
+    let w = geo_work_new()
+    assert geo_trip(mut w, mut far, 0)? > 0
+    assert !far.geo.waiting && geo_same(far, doc) == ""
+    // What the window holds is not sent again.
+    assert geo_trip(mut w, mut far, 0)? < 400
+    // The window lost its curves: they go again.
+    far.curve_cache = Map.new()
+    assert geo_trip(mut w, mut far, 0)? > 3000
+    assert geo_same(far, doc) == ""
+    // A look at the bodies before a step leaves the curves as they are.
+    let before = geo_bodies_before(mut far, 1) ?? []
+    assert before.len() == 0 && geo_same(far, doc) == ""
+    // A change of the short curve: the window makes it itself, and the bridge follows.
+    doc.d.features[1].pts3 = .Some([v3(200.0, 0.0, 5.0), v3(240.0, 0.0, 10.0), v3(260.0, 40.0, 0.0)])
+    doc.regen()
+    far.d = doc.d.clone()
+    far.regen()
+    assert !far.geo.waiting && geo_same(far, doc) == ""
 }
 
 test "geo worker: a stop between two steps keeps the finished steps" {

@@ -54,6 +54,8 @@ pub const FK_ALIGN: u64 = 74
 /// A plane and an axis: they make no body. Other steps name one in `plane` and follow its frame.
 pub const FK_PLANE: u64 = 80
 pub const FK_AXIS: u64 = 81
+/// A curve in space: reference geometry, as a plane. It makes no body.
+pub const FK_CURVE: u64 = 82
 
 /// What a step that makes a shape does with it.
 pub const FOP_NEW: u64 = 0
@@ -118,6 +120,19 @@ pub struct ERef { pub body: u64, pub fa: u64, pub la: u64, pub fb: u64, pub lb: 
 @derive(std.Json)
 pub struct FeatPart { pub frame: Frame, pub sketch: Sketch }
 
+/// How a Curve step makes its curve: the value of its slot "Points".
+pub const DOC_CURVE_CONTROL: u64 = 0
+pub const DOC_CURVE_THROUGH: u64 = 1
+pub const DOC_CURVE_BRIDGE: u64 = 2
+/// The most points and knots of a Curve step, and the most straight pieces of a sweep path from one.
+pub const DOC_MAX_CURVE_POINTS: u64 = 1000
+pub const DOC_MAX_CURVE_KNOTS: u64 = 1100
+pub const DOC_MAX_PATH: u64 = 2000
+
+/// An end of the curve of a Curve step: its start, or its end when `last` is true.
+@derive(Copy, std.Json)
+pub struct FeatEnd { pub step: u64, pub last: bool }
+
 /// One step. One struct serves every kind; `feat_slots` and `feat_flags` say what `x` and `flag` mean.
 @derive(std.Json)
 pub struct Feature {
@@ -150,6 +165,15 @@ pub struct Feature {
     /// Import of a STEP, IGES or BREP file: the tolerance (mm) its stored mesh was made with, when it
     /// is not the default. The replay uses the stored mesh, so a new value here does not change it.
     pub tol: Option<f64>
+    /// Curve: its points, measured in `frame`. (The replay gives a Sweep with a `path` the points of
+    /// that path here; a saved Sweep does not use them.)
+    pub pts3: Option<Vec<V3>>
+    /// Curve with control points: its knot list (see `skn_build`), when it is not the uniform one.
+    pub knots: Option<Vec<f64>>
+    /// Curve that is a bridge: the two ends of earlier Curve steps that it joins.
+    pub ends: Option<Vec<FeatEnd>>
+    /// Sweep: the id of the Curve step it follows. Then the path in `parts` is not used.
+    pub path: Option<u64>
 }
 
 /// One size field of a step kind. For a choice (`unit == DOC_SLOT_CHOICE`) `opts` holds the names;
@@ -266,6 +290,16 @@ pub fn feat_slots(kind: u64) -> Vec<DocSlotDef> {
         return [doc_any("Gap", "0"), doc_choice("X", 0, doc_align_names()), doc_choice("Y", 0, doc_align_names()), doc_choice("Z", 0, doc_align_names())]
     }
     if kind == FK_IMPORT { return [doc_slot("Scale", "1", DOC_SLOT_NUM, 0.001, 1000.0)] }
+    if kind == FK_CURVE {
+        let joins: Vec<str> = ["Position", "Tangent", "Curvature"]
+        return [
+            doc_slot("Degree", "3", DOC_SLOT_COUNT, SKN_MIN_DEGREE.to_f64(), SKN_MAX_DEGREE.to_f64()),
+            doc_choice("Points", 0, ["Control points", "Through points", "Bridge"]),
+            doc_choice("Start joins", 2, joins),
+            doc_choice("End joins", 2, joins),
+            doc_slot("Tension", "1", DOC_SLOT_NUM, 0.2, 3.0),
+        ]
+    }
     if kind == FK_PLANE { return [doc_any("Offset", "0"), doc_slot("Angle", "0", DOC_SLOT_DEG, 0.0 - 360.0, 360.0)] }
     []
 }
@@ -274,6 +308,7 @@ pub fn feat_slots(kind: u64) -> Vec<DocSlotDef> {
 pub fn feat_flags(kind: u64) -> Vec<DocFlagDef> {
     if kind == FK_EXTRUDE { return [doc_flag("Both ways", false), doc_flag("Flip direction", false), doc_flag("Through everything", false)] }
     if kind == FK_SWEEP { return [doc_flag("Closed path", false)] }
+    if kind == FK_CURVE { return [doc_flag("Closed", false)] }
     if kind == FK_REVOLVE { return [doc_flag("Around the red axis", false)] }
     if kind == FK_HOLE { return [doc_flag("Teardrop shape (prints sideways)", false)] }
     if kind == FK_COMBINE { return [doc_flag("Keep the second body", false)] }
@@ -315,6 +350,7 @@ pub fn feat_title(kind: u64) -> str {
     if kind == FK_IMPORT { return "Imported mesh" }
     if kind == FK_PLANE { return "Plane" }
     if kind == FK_AXIS { return "Axis" }
+    if kind == FK_CURVE { return "Curve" }
     if kind == FK_LOFT { return "Loft" }
     if kind == FK_SWEEP { return "Sweep" }
     if kind == FK_UNFOLD { return "Unfold" }
@@ -369,6 +405,10 @@ pub fn feat_new(kind: u64) -> Feature {
         plane: .None,
         bodies: .None,
         tol: .None,
+        pts3: .None,
+        knots: .None,
+        ends: .None,
+        path: .None,
     }
     let sl = feat_slots(kind)
     for i in 0..sl.len() { f.x.push(sl[i].def.clone()) }
@@ -432,6 +472,9 @@ pub struct DocAsset { pub key: str, pub solid: Solid, pub stamp: u64, pub baked:
 @derive(Copy)
 pub struct DocFrame { pub id: u64, pub axis: bool, pub frame: Frame }
 
+/// The curve of a Curve step after the last replay, in world coordinates. `key` is its place in `curve_cache`.
+pub struct DocCurve { pub id: u64, pub key: u64, pub curve: BrlCurve }
+
 /// The bodies one step set and removed in the last replay.
 pub struct DocWrite { pub set: Vec<u64>, pub del: Vec<u64> }
 
@@ -464,6 +507,8 @@ pub struct Doc {
     pub step_ms: Vec<f64>
     /// The planes and axes of the last replay.
     pub planes: Vec<DocFrame>
+    /// The curves of the Curve steps of the last replay.
+    pub curves: Vec<DocCurve>
     /// One entry per step: what it set and removed in the last replay.
     pub writes: Vec<DocWrite>
     /// The id that `add` gave last.
@@ -480,6 +525,8 @@ pub struct Doc {
     pub recent: Vec<Vec<u64>>
     pub recent_used: Vec<Vec<u64>>
     pub frame_cache: Map<u64, Frame>
+    /// The curves by the key of their step.
+    pub curve_cache: Map<u64, BrlCurve>
     /// Replays that run in the geometry process (see `src/app/geo_doc.blood`).
     pub geo: GeoDoc
 }
@@ -504,6 +551,7 @@ pub fn Doc.new() -> Doc {
         regen_ran: 0,
         step_ms: [],
         planes: [],
+        curves: [],
         writes: [],
         last_id: 0,
         push_error: "",
@@ -513,6 +561,7 @@ pub fn Doc.new() -> Doc {
         recent: [],
         recent_used: [],
         frame_cache: Map.new(),
+        curve_cache: Map.new(),
         geo: geo_doc_none(),
     }
 }
@@ -1056,6 +1105,9 @@ pub fn doc_in_reach(f: Feature) -> bool {
             if !doc_frame_near(ps[i].frame) || !doc_sketch_near(ps[i].sketch) { return false }
         }
     }
+    if f.pts3 is .Some(ps) {
+        for i in 0..ps.len() { if !doc_near3(ps[i]) { return false } }
+    }
     true
 }
 
@@ -1066,6 +1118,14 @@ priv fn doc_sketch_limit_of(sk: Sketch, mut total: u64) -> str {
     }
     for i in 0..sk.shapes.len() {
         if sk.shapes[i].id > DOC_MAX_ID || sk.shapes[i].pts.len() > SK_MAX_POINTS { return "The sketch of this step is damaged" }
+        // A curve with weights and knots, and the two ends of a bridge.
+        let w: u64 = 0
+        let ks: u64 = 0
+        let es: u64 = 0
+        if sk.shapes[i].w is .Some(xs) { w = xs.len() }
+        if sk.shapes[i].knots is .Some(xs) { ks = xs.len() }
+        if sk.shapes[i].ends is .Some(xs) { es = xs.len() }
+        if w > SK_MAX_POINTS || ks > DOC_MAX_CURVE_KNOTS || es > 2 { return "The sketch of this step is damaged" }
         total = total + sk.shapes[i].pts.len()
     }
     ""
@@ -1142,6 +1202,12 @@ pub fn doc_check_data(mut d: DocData) fails { DocError } {
         }
         if d.features[i].plane is .Some(pid) {
             if pid > DOC_MAX_ID { fail DocError { msg: bad.clone() } }
+        }
+        if d.features[i].path is .Some(pid) {
+            if pid > DOC_MAX_ID { fail DocError { msg: bad.clone() } }
+        }
+        if d.features[i].ends is .Some(es) {
+            for k in 0..es.len() { if es[k].step > DOC_MAX_ID { fail DocError { msg: bad.clone() } } }
         }
         if d.features[i].bodies is .Some(bs) {
             for k in 0..bs.len() {
@@ -1513,6 +1579,9 @@ priv struct DocWalk {
     tagmap: Map<u64, u64>
     frames: Vec<DocFrame>
     fhash: Vec<u64>
+    /// The curves of the Curve steps so far, and the hash of each.
+    curves: Vec<DocCurve>
+    chash: Vec<u64>
     used: Vec<u64>
     want: Vec<u64>
     keep: Map<u64, bool>
@@ -1538,6 +1607,8 @@ priv fn doc_walk_new() -> DocWalk {
         tagmap: Map.new(),
         frames: [],
         fhash: [],
+        curves: [],
+        chash: [],
         used: [],
         want: [],
         keep: Map.new(),
@@ -1647,6 +1718,33 @@ priv fn doc_walk_drop(mut doc: Doc, mut w: DocWalk, id: u64) {
         let _ = w.tagmap.remove(id)
         return
     }
+}
+
+/// The place in the walk of the curve that Curve step `id` made, or `NONE`.
+priv fn doc_walk_curve(w: DocWalk, id: u64) -> u64 {
+    for q in 0..w.curves.len() { if w.curves[q].id == id { return q } }
+    NONE
+}
+
+/// What a Sweep along a 3D curve and a bridge between two of them read: the places of these curves in
+/// the walk. Every other step reads none.
+priv fn doc_walk_leads(f: Feature, v: [f64], w: DocWalk) -> Vec<u64> fails { DocError } {
+    let out: Vec<u64> = []
+    if f.kind == FK_SWEEP && f.path is .Some(id) {
+        let q = doc_walk_curve(w, id)
+        if q == NONE { fail DocError { msg: "The 3D curve this sweep follows is gone, switched off or has an error" } }
+        out.push(q)
+    }
+    if f.kind == FK_CURVE && v.len() > 1 && v[1].to_u64() == DOC_CURVE_BRIDGE {
+        if f.ends is .Some(es) {
+            for k in 0..es.len() {
+                let q = doc_walk_curve(w, es[k].step)
+                if q == NONE { fail DocError { msg: "A curve this bridge joins is gone, switched off or has an error" } }
+                out.push(q)
+            }
+        }
+    }
+    out
 }
 
 priv fn doc_has(list: [u64], id: u64) -> bool {
@@ -1761,6 +1859,18 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
                 continue
             }
         }
+        let lerr = ""
+        let leads = doc_walk_leads(doc.d.features[i], vals, w) catch {
+            DocError { msg } => {
+                lerr = msg.clone()
+                []
+            }
+        }
+        if lerr != "" {
+            doc.errors[i] = move lerr
+            continue
+        }
+        for q in leads { fh = doc_mix(doc_mix(fh, 104729), w.chash[q]) }
         if doc_ref_block(doc.d.features[i], refs) {
             doc.errors[i] = "This is a reference body. A step cannot change it."
             continue
@@ -1805,6 +1915,46 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
             doc.frame_cache.insert(key, fr)
             w.frames.push(DocFrame { id: fid, axis: kind == FK_AXIS, frame: fr })
             w.fhash.push(doc_frame_hash(fr))
+            continue
+        }
+        if kind == FK_CURVE {
+            if doc.curve_cache.lookup(key) is .Some(c) {
+                w.chash.push(doc_curve_hash(c))
+                w.curves.push(DocCurve { id: fid, key, curve: c.clone() })
+                continue
+            }
+            if doc.geo.last_word {
+                doc.errors[i] = geo_far_error(doc.geo, fid)
+                continue
+            }
+            // A smooth curve through many points takes a moment: the geometry process makes it.
+            if doc.geo.away && doc_curve_heavy(doc.d.features[i]) {
+                w.stop = true
+                return w
+            }
+            if (std.perf.now_ns() - t0) / 1000000 >= doc.replay_ms {
+                doc.errors[i] = "This project takes too long to build. Make a step simpler or switch it off."
+                continue
+            }
+            let cerr = ""
+            let from = std.perf.now_ns()
+            let ends: Vec<BrlCurve> = []
+            for q in leads { ends.push(w.curves[q].curve.clone()) }
+            let place = if has_base { doc_frame_in(base, doc_square_frame(doc.d.features[i].frame)) } else { doc_square_frame(doc.d.features[i].frame) }
+            let c = doc_curve_make(doc.d.features[i], vals, place, ends) catch {
+                DocError { msg } => {
+                    cerr = msg.clone()
+                    brl_polyline([])
+                }
+            }
+            doc.step_ms[i] += (std.perf.now_ns() - from).to_f64() / 1000000.0
+            if cerr != "" {
+                doc.errors[i] = move cerr
+                continue
+            }
+            w.chash.push(doc_curve_hash(c))
+            doc.curve_cache.insert(key, c.clone())
+            w.curves.push(DocCurve { id: fid, key, curve: move c })
             continue
         }
         w.used.push(key)
@@ -1853,8 +2003,10 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
             }
             let st = DocStep.new()
             let from = std.perf.now_ns()
-            if has_base {
-                let g = Feature { frame: doc_frame_in(base, doc_square_frame(doc.d.features[i].frame)), ..doc.d.features[i].clone() }
+            if has_base || leads.len() > 0 {
+                let g = doc.d.features[i].clone()
+                if has_base { g.frame = doc_frame_in(base, doc_square_frame(g.frame)) }
+                if leads.len() > 0 { g.pts3 = .Some(skn_points(w.curves[leads[0]].curve, CHORD_TOL, DOC_MAX_PATH)) }
                 doc_exec(g, vals, w.bodies, doc.assets, doc.env, mut st) catch { DocError { msg } => { st.err = msg.clone() } }
             } else {
                 doc_exec(doc.d.features[i], vals, w.bodies, doc.assets, doc.env, mut st) catch { DocError { msg } => { st.err = msg.clone() } }
@@ -1974,6 +2126,9 @@ priv fn doc_need_closure(doc: Doc, w: DocWalk, mut need: Map<u64, bool>) {
     }
 }
 
+/// The most curves the cache holds. A curve is up to 50 kB.
+priv const DOC_CURVES_MAX: u64 = 1024
+
 /// Bounds the cache. Entries that the last three replays did not use go away when there are too
 /// many. When the cache holds too many triangles, only the results that the last three replays
 /// ended with or started from keep their mesh.
@@ -2008,6 +2163,11 @@ priv fn doc_cache_trim(mut doc: Doc) {
         }
     }
     if doc.frame_cache.len() > 4096 { doc.frame_cache = Map.new() }
+    if doc.curve_cache.len() > DOC_CURVES_MAX {
+        // The curves of now stay: the next replay needs them again.
+        doc.curve_cache = Map.new()
+        for i in 0..doc.curves.len() { doc.curve_cache.insert(doc.curves[i].key, doc.curves[i].curve.clone()) }
+    }
 }
 
 /// Replays the steps and rebuilds `bodies`. A step runs only when its own data, a body it reads,
@@ -2107,6 +2267,7 @@ pub fn doc_replay(mut doc: Doc, beat: (u64) -> bool from { beat }) -> bool {
     doc.bodies = move bodies
     doc.srcs = std.mem.replace(mut w.tags, [])
     doc.planes = std.mem.replace(mut w.frames, [])
+    doc.curves = std.mem.replace(mut w.curves, [])
     doc_cache_trim(mut doc)
     doc.regen_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
     true

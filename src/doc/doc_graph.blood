@@ -1,4 +1,5 @@
-/// What a step reads (the base of the partial replay), and the frames of Plane and Axis steps.
+/// What a step reads (the base of the partial replay), the frames of Plane and Axis steps, and the
+/// curves of Curve steps.
 namespace bw
 
 /// True for a step kind whose reads are known. A kind that is not known reads every body.
@@ -12,7 +13,7 @@ pub fn doc_kind_known(kind: u64) -> bool {
     if kind >= FK_MOVE_FACE && kind <= FK_MOVE_HOLE { return true }
     // Fill is not here: without a list of bodies it reads every body.
     if kind == FK_SEPARATE || kind == FK_SEW || kind == FK_PATCH || kind == FK_ALIGN { return true }
-    kind == FK_IMPORT || kind == FK_PLANE || kind == FK_AXIS
+    kind == FK_IMPORT || kind == FK_PLANE || kind == FK_AXIS || kind == FK_CURVE
 }
 
 /// True when a step of this kind reads every body.
@@ -47,11 +48,21 @@ pub fn doc_names_limit(f: Feature) -> str {
     if f.bodies is .Some(bs) {
         if bs.len() > DOC_MAX_STEP_BODIES { return "This step names more than $DOC_MAX_STEP_BODIES bodies" }
     }
+    if f.pts3 is .Some(ps) {
+        if ps.len() > DOC_MAX_CURVE_POINTS { return "This curve has more than $DOC_MAX_CURVE_POINTS points" }
+    }
+    if f.knots is .Some(ks) {
+        if ks.len() > DOC_MAX_CURVE_KNOTS { return "This curve has more than $DOC_MAX_CURVE_KNOTS knots" }
+    }
+    if f.ends is .Some(es) {
+        if es.len() > 2 { return "A bridge joins 2 ends, not ${es.len()}" }
+    }
     ""
 }
 
 /// The ids a step reads: `body`, `tool`, the bodies of `faces` and `edges`, `bodies`, and the
-/// Plane or Axis step in `plane`. No id is listed twice.
+/// Plane or Axis step in `plane`, the Curve step a Sweep follows and the Curve steps a bridge joins.
+/// No id is listed twice.
 pub fn doc_graph_reads(f: Feature) -> Vec<u64> {
     let out = DocIds { out: [], seen: Map.new() }
     doc_graph_add(mut out, f.body)
@@ -62,6 +73,10 @@ pub fn doc_graph_reads(f: Feature) -> Vec<u64> {
         for i in 0..bs.len() { doc_graph_add(mut out, bs[i]) }
     }
     if f.plane is .Some(pid) { doc_graph_add(mut out, pid) }
+    if f.kind == FK_SWEEP && f.path is .Some(pid) { doc_graph_add(mut out, pid) }
+    if f.kind == FK_CURVE && f.ends is .Some(es) {
+        for i in 0..es.len() { doc_graph_add(mut out, es[i].step) }
+    }
     std.mem.replace(mut out.out, [])
 }
 
@@ -69,7 +84,7 @@ pub fn doc_graph_reads(f: Feature) -> Vec<u64> {
 /// starts a new body does not change the body it names.
 pub fn doc_ref_block(f: Feature, refs: [u64]) -> bool {
     if refs.len() == 0 || f.body == 0 { return false }
-    if f.kind == FK_COPY || f.kind == FK_DELETE || f.kind == FK_UNFOLD || f.kind == FK_PLANE || f.kind == FK_AXIS { return false }
+    if f.kind == FK_COPY || f.kind == FK_DELETE || f.kind == FK_UNFOLD || f.kind == FK_PLANE || f.kind == FK_AXIS || f.kind == FK_CURVE { return false }
     if feat_makes_shape(f.kind) && f.op == FOP_NEW { return false }
     // Sew and Patch make a new body from a reference body and leave it as it is.
     if f.kind == FK_SEW || f.kind == FK_PATCH { return false }
@@ -187,5 +202,66 @@ pub fn Doc.frames(doc: Doc) -> Vec<DocFrame> {
 /// The frame of the Plane or Axis step `id` in the last replay.
 pub fn Doc.frame_of(doc: Doc, id: u64) -> Option<Frame> {
     for i in 0..doc.planes.len() { if doc.planes[i].id == id { return .Some(doc.planes[i].frame) } }
+    .None
+}
+
+// ---- curves ----
+
+/// A hash of the numbers of a curve. Never 0.
+pub fn doc_curve_hash(c: BrlCurve) -> u64 {
+    let h = doc_mix(doc_mix(11, c.kind.to_u64()), c.degree)
+    h = doc_mix(h, if c.closed { 1u64 } else { 2u64 })
+    for p in [c.o, c.x, c.y] { h = doc_curve_mix(h, p) }
+    h = doc_mix(h, c.knots.len())
+    for k in c.knots { h = doc_mix(h, std.f64.to_bits(k)) }
+    h = doc_mix(h, c.cps.len())
+    for p in c.cps { h = doc_curve_mix(h, p) }
+    h = doc_mix(h, c.w.len())
+    for x in c.w { h = doc_mix(h, std.f64.to_bits(x)) }
+    if h == 0 { 1u64 } else { h }
+}
+
+priv fn doc_curve_mix(h: u64, p: V3) -> u64 { doc_mix(doc_mix(doc_mix(h, std.f64.to_bits(p.x)), std.f64.to_bits(p.y)), std.f64.to_bits(p.z)) }
+
+/// The most points of a curve that the window makes itself, when a geometry process is there.
+priv const DOC_CURVE_LIGHT: u64 = 100
+
+/// True for a Curve step that is too slow for the window.
+pub fn doc_curve_heavy(f: Feature) -> bool {
+    if f.pts3 is .Some(ps) { return ps.len() > DOC_CURVE_LIGHT }
+    false
+}
+
+/// The curve of a Curve step, in world coordinates. `v` holds the values of its slots, `place` is its
+/// frame in the world, and `ends` are the curves of the steps in `f.ends`, in that order.
+///
+/// The slot "Points" says how: near its control points `pts3` (with `knots` when it has them), through
+/// the points `pts3`, or as a bridge between two ends of other curves (the points are not used).
+pub fn doc_curve_make(f: Feature, v: [f64], place: Frame, ends: [BrlCurve]) -> BrlCurve fails { DocError } {
+    if !doc_in_reach(f) { fail DocError { msg: "This step holds a position that is not a number or is too far away" } }
+    if v.len() < 5 { fail DocError { msg: "This curve has no sizes" } }
+    let way = v[1].to_u64()
+    if way == DOC_CURVE_BRIDGE {
+        let named: Vec<FeatEnd> = []
+        if f.ends is .Some(es) { for e in es { named.push(e) } }
+        if named.len() != 2 || ends.len() != 2 { fail DocError { msg: "A bridge needs the ends of two curves" } }
+        if ends[0].closed || ends[1].closed { fail DocError { msg: "A bridge cannot join a closed curve: it has no end" } }
+        let a = nb_end(ends[0], named[0].last)
+        let b = nb_end(ends[1], named[1].last)
+        return skn_bridge(a, named[0].last, b, named[1].last, v[2].to_u8(), v[3].to_u8(), v[4]) catch { NbError { msg } => fail DocError { msg } }
+    }
+    let pts: Vec<V3> = []
+    if f.pts3 is .Some(ps) { for p in ps { pts.push(place.at(p.x, p.y, p.z)) } }
+    if pts.len() < 2 { fail DocError { msg: "This curve needs 2 points or more" } }
+    if way == DOC_CURVE_THROUGH {
+        let left = NB_MAX_WORK
+        return nb_through(pts, v[0].to_u64(), f.flag_on(0), mut left) catch { NbError { msg } => fail DocError { msg } }
+    }
+    skn_build(pts, v[0].to_u64(), f.flag_on(0), .None, f.knots) catch { NbError { msg } => fail DocError { msg } }
+}
+
+/// The curve of the Curve step `id` in the last replay.
+pub fn Doc.curve_of(doc: Doc, id: u64) -> Option<BrlCurve> {
+    for i in 0..doc.curves.len() { if doc.curves[i].id == id { return .Some(doc.curves[i].curve.clone()) } }
     .None
 }

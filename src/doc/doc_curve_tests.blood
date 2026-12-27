@@ -1,0 +1,334 @@
+/// Tests of the Curve step and of the sweep along it.
+namespace bw
+
+/// A project with a spline outline, an open spline and a constraint, as text written before the Curve
+/// step came.
+priv const DCVT_OLD: str = "{\"format\":2,\"features\":[{\"id\":1,\"kind\":10,\"name\":\"Extrude 1\",\"off\":false,\"op\":0,\"body\":0,\"tool\":0,\"frame\":{\"o\":{\"x\":0.0,\"y\":0.0,\"z\":0.0},\"x\":{\"x\":1.0,\"y\":0.0,\"z\":0.0},\"y\":{\"x\":0.0,\"y\":1.0,\"z\":0.0},\"z\":{\"x\":0.0,\"y\":0.0,\"z\":1.0}},\"sketch\":{\"shapes\":[{\"id\":1,\"kind\":6,\"a\":{\"x\":0.0,\"y\":0.0},\"b\":{\"x\":0.0,\"y\":0.0},\"r\":0.0,\"n\":0,\"rot\":0.0,\"pts\":[{\"x\":0.0,\"y\":0.0},{\"x\":30.0,\"y\":4.0},{\"x\":26.5,\"y\":22.0},{\"x\":3.0,\"y\":18.25}],\"bulge\":null,\"open\":null,\"text\":null},{\"id\":2,\"kind\":6,\"a\":{\"x\":0.0,\"y\":0.0},\"b\":{\"x\":0.0,\"y\":0.0},\"r\":0.0,\"n\":0,\"rot\":0.0,\"pts\":[{\"x\":0.0,\"y\":50.0},{\"x\":10.0,\"y\":60.0},{\"x\":20.0,\"y\":50.0}],\"bulge\":null,\"open\":true,\"text\":null}],\"next_id\":4,\"cons\":[{\"id\":3,\"kind\":7,\"a\":{\"shape\":2,\"kind\":1,\"index\":0},\"b\":{\"shape\":2,\"kind\":1,\"index\":2},\"value\":\"20\"}]},\"x\":[\"10\",\"0\"],\"flag\":[false,false,false],\"faces\":[],\"edges\":[],\"text\":\"\",\"parts\":null,\"plane\":null,\"bodies\":null,\"tol\":null}],\"params\":[],\"props\":[],\"next_id\":2,\"cursor\":1,\"printer\":\"Generic 220\",\"material\":\"PLA\",\"refs\":null}"
+
+priv fn dcvt_near(a: f64, b: f64, tol: f64) -> bool { absf(a - b) <= tol }
+
+priv fn dcvt_curve(pts: [V3], way: u64) -> Feature {
+    let f = feat_new(FK_CURVE)
+    let ps: Vec<V3> = []
+    for p in pts { ps.push(p) }
+    f.pts3 = .Some(move ps)
+    f.x[1] = "$way"
+    f
+}
+
+priv fn dcvt_bridge(a: u64, la: bool, b: u64, lb: bool) -> Feature {
+    let f = feat_new(FK_CURVE)
+    f.x[1] = "2"
+    f.ends = .Some([FeatEnd { step: a, last: la }, FeatEnd { step: b, last: lb }])
+    f
+}
+
+priv fn dcvt_err(doc: Doc, id: u64) -> str {
+    if doc.index_of(id) is .Some(i) { return doc.errors[i].clone() }
+    "no step"
+}
+
+priv fn dcvt_get(doc: Doc, id: u64) -> BrlCurve { doc.curve_of(id) ?? brl_polyline([]) }
+
+/// A square of 4 around the origin that faces along x, with a path.
+priv fn dcvt_sweep(path: u64) -> Feature {
+    let f = feat_new(FK_SWEEP)
+    f.frame = Frame { o: zero3(), x: V3.axis(1), y: V3.axis(2), z: V3.axis(0) }
+    let _ = f.sketch.add(sk_rect(v2(0.0 - 2.0, 0.0 - 2.0), v2(2.0, 2.0)))
+    f.path = .Some(path)
+    f
+}
+
+test "dcv: a project written before the curves opens and gives the same body" {
+    let d: DocData = std.json.decode(DCVT_OLD)?
+    assert d.features[0].pts3 is .None && d.features[0].knots is .None && d.features[0].ends is .None && d.features[0].path is .None
+    let doc = Doc.new()
+    doc.d = move d
+    doc.regen()
+    assert doc.errors[0] == "" && doc.bodies.len() == 1
+    // These numbers come from the program before the change.
+    assert doc.bodies[0].solid.ntri() == 352
+    assert doc_solid_stamp(doc.bodies[0].solid) == 836551276279632329
+    assert std.f64.to_bits(doc.bodies[0].solid.volume()) == 4664108036173847343
+}
+
+test "dcv: the new fields of a step go round" {
+    let f = dcvt_curve([v3(1.0, 2.0, 3.0), v3(4.0, 5.5, 6.0)], 1)
+    f.knots = .Some([0.0, 0.5, 1.0])
+    f.ends = .Some([FeatEnd { step: 7, last: true }, FeatEnd { step: 9, last: false }])
+    f.path = .Some(12)
+    let text = std.json.encode(f)
+    let back: Feature = std.json.decode(text)?
+    assert std.json.encode(back) == text && doc_feat_hash(back) == doc_feat_hash(f)
+    assert text.contains("\"path\":12") && text.contains("\"last\":true")
+}
+
+test "dcv: a curve step makes a curve, no body, and comes from the cache" {
+    let pts: Vec<V3> = [v3(0.0, 0.0, 0.0), v3(20.0, 0.0, 10.0), v3(30.0, 20.0, 20.0), v3(10.0, 40.0, 30.0), v3(0.0, 60.0, 0.0)]
+    let doc = Doc.new()
+    let a = doc.push(dcvt_curve(pts, DOC_CURVE_CONTROL))
+    let b = doc.push(dcvt_curve(pts, DOC_CURVE_THROUGH))
+    assert dcvt_err(doc, a) == "" && dcvt_err(doc, b) == ""
+    assert doc.d.features[0].name == "Curve 1" && doc.bodies.len() == 0 && doc.planes.len() == 0
+    assert doc.curves.len() == 2 && doc.curves[0].id == a && doc.curves[1].id == b
+    let ca = dcvt_get(doc, a)
+    let cb = dcvt_get(doc, b)
+    assert ca.cps.len() == 5 && ca.degree == 3
+    assert nb_end(ca, true).p.dist(pts[4]) < 0.000000001
+    // The second one passes through every point, the first one only near the inner points.
+    for p in pts {
+        let left = NB_MAX_WORK
+        let t = nb_nearest_curve(cb, p, mut left) ?? 0.0
+        assert brl_curve_at(cb, t).dist(p) < 0.000001
+    }
+    let left = NB_MAX_WORK
+    let t = nb_nearest_curve(ca, pts[2], mut left) ?? 0.0
+    assert brl_curve_at(ca, t).dist(pts[2]) > 1.0
+    // The second replay takes both from the cache: a mark put there comes back.
+    assert doc.curve_cache.len() == 2
+    let keys = doc.curve_cache.keys()
+    for i in 0..keys.len() { doc.curve_cache.insert(keys[i], brl_polyline([v3(7.0, 7.0, 7.0), v3(8.0, 8.0, 8.0)])) }
+    doc.regen()
+    assert doc.curve_cache.len() == 2 && dcvt_get(doc, a).cps[0].x == 7.0 && dcvt_get(doc, b).cps[0].x == 7.0
+    // A change of an input makes a new curve.
+    let ps = pts.clone()
+    ps[1] = v3(20.0, 0.0, 99.0)
+    doc.d.features[0].pts3 = .Some(move ps)
+    doc.regen()
+    assert doc.curve_cache.len() == 3 && dcvt_get(doc, a).cps[1].z == 99.0 && dcvt_get(doc, b).cps[0].x == 7.0
+    doc.d.features[0].x[0] = "2"
+    doc.regen()
+    assert dcvt_get(doc, a).degree == 2
+    doc.d.features[0].flag[0] = true
+    doc.regen()
+    assert dcvt_get(doc, a).closed
+}
+
+test "dcv: a curve follows its plane, its knots and a named value" {
+    let doc = Doc.new()
+    let pl = feat_new(FK_PLANE)
+    pl.x[0] = "h"
+    doc.d.params.push(DocParam { name: "h", expr: "5" })
+    let p = doc.push(move pl)
+    let f = dcvt_curve([v3(0.0, 0.0, 0.0), v3(10.0, 0.0, 0.0), v3(10.0, 10.0, 1.0), v3(0.0, 9.0, 0.0)], DOC_CURVE_CONTROL)
+    f.plane = .Some(p)
+    f.frame = Frame { o: v3(100.0, 0.0, 0.0), ..f.frame }
+    f.knots = .Some([0.0, 0.0, 0.0, 0.0, 2.0, 2.0, 2.0, 2.0])
+    let c = doc.push(move f)
+    assert dcvt_err(doc, c) == ""
+    let one = dcvt_get(doc, c)
+    assert brl_curve_hi(one) == 2.0 && one.cps[2].dist(v3(110.0, 10.0, 6.0)) < 0.000000001
+    doc.d.params[0].expr = "50"
+    doc.regen()
+    assert dcvt_get(doc, c).cps[2].dist(v3(110.0, 10.0, 51.0)) < 0.000000001
+    doc.d.features[0].off = true
+    doc.regen()
+    assert dcvt_err(doc, c) == "The plane or axis this step uses is gone or switched off" && doc.curves.len() == 0
+}
+
+test "dcv: a 3D bridge joins two curve steps and follows them" {
+    let doc = Doc.new()
+    let a = doc.push(dcvt_curve([v3(0.0, 0.0, 0.0), v3(10.0, 0.0, 5.0), v3(20.0, 5.0, 0.0), v3(30.0, 0.0, 0.0)], DOC_CURVE_CONTROL))
+    let b = doc.push(dcvt_curve([v3(60.0, 0.0, 30.0), v3(70.0, 10.0, 30.0), v3(80.0, 0.0, 40.0)], DOC_CURVE_THROUGH))
+    let c = doc.push(dcvt_bridge(a, true, b, false))
+    assert dcvt_err(doc, c) == "" && doc.curves.len() == 3 && doc.bodies.len() == 0
+    let ea = nb_end(dcvt_get(doc, a), true)
+    let eb = nb_end(dcvt_get(doc, b), false)
+    let g = dcvt_get(doc, c)
+    let s = nb_end(g, false)
+    let e = nb_end(g, true)
+    assert s.p.dist(ea.p) < 0.000000001 && e.p.dist(eb.p) < 0.000000001
+    assert s.tan.dist(ea.tan) < 0.000000001 && e.tan.dist(eb.tan) < 0.000000001
+    assert s.curv.dist(ea.curv) < ea.curv.len() * 0.01 && e.curv.dist(eb.curv) < eb.curv.len() * 0.01
+    // The other way round: from the start of b back to the end of a.
+    let r = doc.push(dcvt_bridge(b, false, a, true))
+    assert nb_end(dcvt_get(doc, r), false).tan.dist(eb.tan.neg()) < 0.000000001
+    // The bridge follows a moved curve, and the unchanged replay takes it from the cache.
+    let n = doc.curve_cache.len()
+    doc.regen()
+    assert doc.curve_cache.len() == n
+    doc.d.features[0].frame = Frame { o: v3(0.0, 0.0, 12.0), ..Frame.world() }
+    doc.regen()
+    assert nb_end(dcvt_get(doc, c), false).p.dist(v3(30.0, 0.0, 12.0)) < 0.000000001
+    // Position and tangent only.
+    doc.d.features[2].x[2] = "0"
+    doc.d.features[2].x[3] = "1"
+    doc.regen()
+    assert nb_end(dcvt_get(doc, c), false).tan.dist(ea.tan) > 0.01 && nb_end(dcvt_get(doc, c), true).tan.dist(eb.tan) < 0.000000001
+}
+
+test "dcv: a curve step that cannot work says why and nothing traps" {
+    let doc = Doc.new()
+    let ok = doc.push(dcvt_curve([v3(0.0, 0.0, 0.0), v3(10.0, 0.0, 5.0), v3(20.0, 5.0, 0.0)], DOC_CURVE_CONTROL))
+    let ring = dcvt_curve([v3(0.0, 0.0, 0.0), v3(10.0, 0.0, 5.0), v3(20.0, 5.0, 0.0)], DOC_CURVE_CONTROL)
+    ring.flag[0] = true
+    let closed = doc.push(move ring)
+    let nan = 0.0f64 / 0.0f64
+    let bad: Vec<Feature> = []
+    bad.push(feat_new(FK_CURVE))
+    bad.push(dcvt_curve([v3(0.0, 0.0, 0.0)], DOC_CURVE_CONTROL))
+    bad.push(dcvt_curve([v3(1.0, 1.0, 1.0), v3(1.0, 1.0, 1.0)], DOC_CURVE_THROUGH))
+    bad.push(dcvt_curve([v3(nan, 1.0, 1.0), v3(1.0, 1.0, 1.0)], DOC_CURVE_CONTROL))
+    bad.push(dcvt_curve([v3(1.0e300, 1.0, 1.0), v3(1.0, 1.0, 1.0)], DOC_CURVE_THROUGH))
+    bad.push(dcvt_bridge(ok, true, 77, false))
+    bad.push(dcvt_bridge(ok, true, closed, false))
+    bad.push(dcvt_bridge(ok, true, ok, true))
+    // The id of the bridge itself, and a later step.
+    bad.push(dcvt_bridge(11, true, ok, true))
+    bad.push(dcvt_bridge(ok, true, 4000, true))
+    let none = dcvt_bridge(ok, true, ok, false)
+    none.ends = .None
+    bad.push(move none)
+    let many = dcvt_bridge(ok, true, ok, false)
+    many.ends = .Some([FeatEnd { step: ok, last: true }, FeatEnd { step: ok, last: false }, FeatEnd { step: ok, last: false }])
+    bad.push(move many)
+    let knots = dcvt_curve([v3(0.0, 0.0, 0.0), v3(10.0, 0.0, 5.0), v3(20.0, 5.0, 0.0)], DOC_CURVE_CONTROL)
+    knots.knots = .Some([3.0, nan])
+    bad.push(move knots)
+    let wide: Vec<V3> = []
+    for i in 0..(DOC_MAX_CURVE_POINTS + 1) { wide.push(v3(i.to_f64(), 0.0, 0.0)) }
+    bad.push(dcvt_curve(wide, DOC_CURVE_CONTROL))
+    let sized = dcvt_curve([v3(0.0, 0.0, 0.0), v3(10.0, 0.0, 5.0)], DOC_CURVE_CONTROL)
+    sized.x = ["9"]
+    bad.push(move sized)
+    let first = bad.len()
+    for i in 0..first {
+        let id = doc.push(bad[i].clone())
+        assert dcvt_err(doc, id) != ""
+        assert doc.curve_of(id) is .None
+    }
+    assert doc.curves.len() == 2 && doc.bodies.len() == 0
+}
+
+test "dcv: a sweep follows a 3D curve" {
+    let pts: Vec<V3> = [v3(0.0, 0.0, 0.0), v3(40.0, 0.0, 0.0), v3(60.0, 40.0, 20.0), v3(100.0, 40.0, 60.0)]
+    let doc = Doc.new()
+    let c = doc.push(dcvt_curve(pts, DOC_CURVE_CONTROL))
+    let s = doc.push(dcvt_sweep(c))
+    assert dcvt_err(doc, s) == "" && doc.bodies.len() == 1
+    let b = doc.bodies[0].solid.clone()
+    assert b.problem() == ""
+    // The volume is the area of the profile times the length of the curve.
+    let long: f64 = 0.0
+    let at = skn_points(dcvt_get(doc, c), 0.0001, 20000)
+    for i in 1..at.len() { long += at[i].dist(at[i - 1]) }
+    assert dcvt_near(b.volume(), 16.0 * long, 16.0 * long * 0.002)
+    // The end cap is at the end of the curve.
+    let caps = b.faces_tagged(s, 1)
+    assert caps.len() == 1 && absf(pts[3].sub(b.faces[caps[0]].o).dot(b.faces[caps[0]].n)) < 0.001
+    // It follows a change of the curve; the unchanged replay runs no step.
+    doc.regen()
+    assert doc.regen_ran == 0
+    doc.d.features[0].pts3 = .Some([v3(0.0, 0.0, 0.0), v3(40.0, 0.0, 0.0)])
+    doc.regen()
+    assert doc.regen_ran == 1 && dcvt_near(doc.bodies[0].solid.volume(), 640.0, 0.0001)
+    // The path sketch does not count while the step has a curve.
+    let sk = Sketch.new()
+    let _ = sk.add(sk_open_path([v2(0.0, 0.0), v2(30.0, 0.0)]))
+    doc.d.features[1].parts = .Some([FeatPart { frame: Frame.world(), sketch: move sk }])
+    doc.regen()
+    assert dcvt_near(doc.bodies[0].solid.volume(), 640.0, 0.0001)
+    doc.d.features[1].path = .None
+    doc.regen()
+    assert dcvt_near(doc.bodies[0].solid.volume(), 480.0, 0.0001)
+}
+
+test "dcv: a sweep along a closed 3D curve is a closed ring" {
+    let doc = Doc.new()
+    let f = dcvt_curve([v3(0.0, 0.0 - 40.0, 0.0), v3(40.0, 0.0 - 40.0, 10.0), v3(40.0, 40.0, 0.0), v3(0.0 - 40.0, 40.0, 10.0), v3(0.0 - 40.0, 0.0 - 40.0, 0.0)], DOC_CURVE_CONTROL)
+    f.flag[0] = true
+    let c = doc.push(move f)
+    let g = dcvt_sweep(c)
+    let start = brl_curve_at(dcvt_get(doc, c), brl_curve_lo(dcvt_get(doc, c)))
+    g.frame = Frame { o: start, ..g.frame }
+    let e = nb_end(dcvt_get(doc, c), false)
+    g.frame = Frame.from_normal(start, e.tan)
+    let s = doc.push(move g)
+    assert dcvt_err(doc, s) == ""
+    assert doc.bodies[0].solid.problem() == ""
+    // No caps: only the four sides.
+    assert doc.bodies[0].solid.faces_tagged(s, 0).len() == 0 && doc.bodies[0].solid.faces_tagged(s, 1).len() == 0
+    // An open curve with Closed path on says so.
+    doc.d.features[0].flag[0] = false
+    doc.d.features[1].flag[0] = true
+    doc.regen()
+    assert dcvt_err(doc, s) == "The 3D curve is open: switch off Closed path or close the curve"
+}
+
+test "dcv: a sweep without its curve has a plain error, and undo brings the curve back" {
+    let why = "The 3D curve this sweep follows is gone, switched off or has an error"
+    let doc = Doc.new()
+    let c = doc.push(dcvt_curve([v3(0.0, 0.0, 0.0), v3(40.0, 0.0, 0.0)], DOC_CURVE_CONTROL))
+    let s = doc.push(dcvt_sweep(c))
+    assert dcvt_err(doc, s) == ""
+    doc.checkpoint()
+    doc.d.features[0].off = true
+    doc.regen()
+    assert dcvt_err(doc, s) == why && doc.bodies.len() == 0 && doc.curves.len() == 0
+    assert doc.undo()
+    assert dcvt_err(doc, s) == "" && doc.bodies.len() == 1 && doc.curves.len() == 1
+    doc.checkpoint()
+    let _ = doc.d.features.remove(0) ?? feat_new(FK_BOX)
+    doc.d.cursor = 1
+    doc.regen()
+    assert dcvt_err(doc, s) == why && doc.bodies.len() == 0
+    assert doc.undo() && dcvt_err(doc, s) == "" && doc.curves.len() == 1
+    assert doc.redo() && dcvt_err(doc, s) == why && doc.curves.len() == 0
+    assert doc.undo() && doc.undo()
+    // Both pushes: without the sweep, without the curve, and back.
+    assert doc.d.features.len() == 1 && doc.curves.len() == 1
+    assert doc.undo() && doc.d.features.len() == 0 && doc.curves.len() == 0
+    assert doc.redo() && doc.curves.len() == 1 && doc.curves[0].id == c && dcvt_get(doc, c).cps[1].x == 40.0
+    // A curve that comes after the sweep does not count, and neither does a step that is no curve.
+    doc.d.features.push(dcvt_sweep(99))
+    doc.d.features.push(dcvt_sweep(c))
+    doc.d.features[1].id = 50
+    doc.d.features[2].id = 51
+    doc.d.features[2].path = .Some(50)
+    doc.d.cursor = 3
+    doc.regen()
+    assert doc.errors[1] == why && doc.errors[2] == why
+}
+
+test "dcv: a sweep on a body that was moved: the body gets a Move step first" {
+    let doc = Doc.new()
+    let box = doc.push(feat_new(FK_BOX))
+    let at = Frame { o: v3(0.0, 0.0, 50.0), ..Frame.world() }
+    assert doc.try_place(box, at) == ""
+    let c = doc.push(dcvt_curve([v3(0.0, 0.0, 65.0), v3(60.0, 0.0, 65.0)], DOC_CURVE_CONTROL))
+    let f = dcvt_sweep(c)
+    f.op = FOP_ADD
+    f.body = box
+    // In the space of the body: 15 above its floor.
+    f.frame = Frame { o: v3(0.0, 0.0, 15.0), ..f.frame }
+    let s = doc.push(move f)
+    assert dcvt_err(doc, s) == "" && doc.bodies.len() == 1
+    let b = doc.bodies[0].bbox()
+    assert !doc.bodies[0].is_placed()
+    assert dcvt_near(b.lo.z, 50.0, 0.001) && dcvt_near(b.hi.z, 70.0, 0.001) && dcvt_near(b.hi.x, 60.0, 0.001)
+}
+
+test "dcv: a file with too many curve numbers is refused" {
+    for k in 0..4u64 {
+        let d = Doc.new().d.clone()
+        let f = feat_new(FK_CURVE)
+        f.id = 1
+        if k == 0 { f.pts3 = .Some(Vec.filled<V3>(DOC_MAX_CURVE_POINTS + 1, zero3())) }
+        if k == 1 { f.knots = .Some(Vec.filled<f64>(DOC_MAX_CURVE_KNOTS + 1, 0.0)) }
+        if k == 2 { f.path = .Some(18446744073709551615) }
+        if k == 3 { f.ends = .Some([FeatEnd { step: 18446744073709551615, last: true }]) }
+        d.features.push(move f)
+        let bad = false
+        doc_check_data(mut d) catch { DocError { .. } => { bad = true } }
+        assert bad
+    }
+}
+
+test "dcv: a full curve cache keeps the curves of now" {
+    let doc = Doc.new()
+    let c = doc.push(dcvt_curve([v3(0.0, 0.0, 0.0), v3(40.0, 0.0, 0.0)], DOC_CURVE_CONTROL))
+    for i in 0..1100u64 { doc.curve_cache.insert(i + 1, brl_polyline([v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0)])) }
+    doc.regen()
+    assert doc.curve_cache.len() == 1 && doc.curve_cache.contains(doc.curves[0].key)
+    assert doc.curves[0].id == c && dcvt_get(doc, c).cps[1].x == 40.0
+}

@@ -187,14 +187,15 @@ pub fn geo_mesh(data: [u8]) -> Solid fails { GeoBad } {
 
 /// A replay to run. `base` is a step index plus one when the bodies before that step are wanted too.
 /// `full` are the results the window holds, `light` those it holds without their meshes, `frames` counts
-/// the plane and axis results it holds.
-pub struct GeoReq { pub n: u64, pub base: u64, pub frames: u64, pub full: Vec<u64>, pub light: Vec<u64>, pub doc: DocData }
+/// the plane and axis results it holds, and `curves` are the keys of the curves it holds.
+pub struct GeoReq { pub n: u64, pub base: u64, pub frames: u64, pub curves: Vec<u64>, pub full: Vec<u64>, pub light: Vec<u64>, pub doc: DocData }
 
 pub fn geo_req_encode(r: GeoReq) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     b.push_u64_le(r.n)
     b.push_u64_le(r.base)
     b.push_u64_le(r.frames)
+    geo_put_list(mut b, r.curves)
     geo_put_list(mut b, r.full)
     geo_put_list(mut b, r.light)
     geo_put_text(mut b, std.json.encode(r.doc))
@@ -206,16 +207,17 @@ pub fn geo_req_decode(data: [u8]) -> GeoReq fails { GeoBad } {
     let n = geo_u64(data, mut at)?
     let base = geo_small(data, mut at, GEO_MOST_STEPS)?
     let frames = geo_small(data, mut at, GEO_MOST_STEPS)?
+    let curves = geo_list(data, mut at)?
     let full = geo_list(data, mut at)?
     let light = geo_list(data, mut at)?
     let text = geo_text(data, mut at)?
     let doc: DocData = std.json.decode(text) catch { std.json.Bad { .. } => fail GeoBad { msg: "the document is damaged" } }
-    GeoReq { n, base, frames, full, light, doc }
+    GeoReq { n, base, frames, curves, full, light, doc }
 }
 
 /// What a request keeps of the cache of the window's document.
 pub fn geo_req_of(doc: Doc, n: u64, base: u64) -> GeoReq {
-    let r = GeoReq { n, base, frames: doc.frame_cache.len(), full: [], light: [], doc: doc.d.clone() }
+    let r = GeoReq { n, base, frames: doc.frame_cache.len(), curves: doc.curve_cache.keys(), full: [], light: [], doc: doc.d.clone() }
     let keys = doc.cache.keys()
     for i in 0..keys.len() {
         if doc.cache.get_view(keys[i]) is .Some(st) {
@@ -248,7 +250,73 @@ pub fn geo_asset_decode(data: [u8]) -> DocAsset fails { GeoBad } {
 
 pub struct GeoStep { pub key: u64, pub st: DocStep }
 pub struct GeoPlane { pub key: u64, pub frame: Frame }
-pub struct GeoAns { pub n: u64, pub ms: f64, pub ran: u64, pub far: Vec<GeoFar>, pub planes: Vec<GeoPlane>, pub steps: Vec<GeoStep> }
+pub struct GeoCurve { pub key: u64, pub curve: BrlCurve }
+pub struct GeoAns { pub n: u64, pub ms: f64, pub ran: u64, pub far: Vec<GeoFar>, pub planes: Vec<GeoPlane>, pub curves: Vec<GeoCurve>, pub steps: Vec<GeoStep> }
+
+priv fn geo_put_v3(mut b: std.bytes.Bytes, p: V3) {
+    b.push_u64_le(std.f64.to_bits(p.x))
+    b.push_u64_le(std.f64.to_bits(p.y))
+    b.push_u64_le(std.f64.to_bits(p.z))
+}
+
+priv fn geo_put_floats(mut b: std.bytes.Bytes, v: [f64]) {
+    b.push_u64_le(v.len())
+    for x in v { b.push_u64_le(std.f64.to_bits(x)) }
+}
+
+/// A list of at most `most` numbers.
+priv fn geo_floats(data: [u8], mut at: u64, most: u64) -> Vec<f64> fails { GeoBad } {
+    let n = geo_count(data, mut at, 8)?
+    if n > most { fail GeoBad { msg: "a curve is too large" } }
+    let out: Vec<f64> = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        out.push(std.f64.from_bits(std.bytes.load_u64_le(data, at)))
+        at += 8
+    }
+    out
+}
+
+priv fn geo_put_curve(mut b: std.bytes.Bytes, c: BrlCurve) {
+    b.push_u64_le(c.kind.to_u64())
+    b.push_u64_le(c.degree)
+    b.push_u64_le(if c.closed { 1u64 } else { 0u64 })
+    for p in [c.o, c.x, c.y] { geo_put_v3(mut b, p) }
+    geo_put_floats(mut b, c.knots)
+    b.push_u64_le(c.cps.len())
+    for p in c.cps { geo_put_v3(mut b, p) }
+    geo_put_floats(mut b, c.w)
+}
+
+/// The bytes of a curve without points, with its key.
+priv const GEO_CURVE_LEAST: u64 = 128
+
+/// Reads a curve. After this check no function on it can go out of range.
+priv fn geo_curve(data: [u8], mut at: u64) -> BrlCurve fails { GeoBad } {
+    let bad = "a curve is damaged"
+    let kind = geo_small(data, mut at, 255)?.to_u8()
+    let degree = geo_small(data, mut at, BRL_MAX_DEGREE)?
+    let closed = geo_small(data, mut at, 1)? == 1
+    if at + 72 > data.len() { fail GeoBad { msg: bad.clone() } }
+    let o = geo_v3(data, at)
+    let x = geo_v3(data, at + 24)
+    let y = geo_v3(data, at + 48)
+    at += 72
+    let knots = geo_floats(data, mut at, BRL_MAX_POLES + BRL_MAX_DEGREE + 1)?
+    let n = geo_count(data, mut at, 24)?
+    if n > BRL_MAX_POLES { fail GeoBad { msg: "a curve is too large" } }
+    let cps: Vec<V3> = Vec.with_capacity<V3>(n)
+    for i in 0..n {
+        cps.push(geo_v3(data, at))
+        at += 24
+    }
+    let w = geo_floats(data, mut at, BRL_MAX_POLES)?
+    // A curve step makes only these two kinds.
+    if kind != BRL_BSPLINE && kind != BRL_POLYLINE { fail GeoBad { msg: bad.clone() } }
+    if kind == BRL_POLYLINE && (n < 2 || knots.len() != 0 || w.len() != 0) { fail GeoBad { msg: bad.clone() } }
+    let c = BrlCurve { kind, o, x, y, degree, knots: move knots, cps: move cps, w: move w, closed }
+    if !brl_curve_ok(c) { fail GeoBad { msg: bad.clone() } }
+    c
+}
 
 pub fn geo_ans_encode(a: GeoAns) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
@@ -264,11 +332,12 @@ pub fn geo_ans_encode(a: GeoAns) -> Vec<u8> {
     for i in 0..a.planes.len() {
         let f = a.planes[i].frame
         b.push_u64_le(a.planes[i].key)
-        for p in [f.o, f.x, f.y, f.z] {
-            b.push_u64_le(std.f64.to_bits(p.x))
-            b.push_u64_le(std.f64.to_bits(p.y))
-            b.push_u64_le(std.f64.to_bits(p.z))
-        }
+        for p in [f.o, f.x, f.y, f.z] { geo_put_v3(mut b, p) }
+    }
+    b.push_u64_le(a.curves.len())
+    for i in 0..a.curves.len() {
+        b.push_u64_le(a.curves[i].key)
+        geo_put_curve(mut b, a.curves[i].curve)
     }
     b.push_u64_le(a.steps.len())
     for i in 0..a.steps.len() {
@@ -294,7 +363,7 @@ pub fn geo_ans_encode(a: GeoAns) -> Vec<u8> {
 
 pub fn geo_ans_decode(data: [u8]) -> GeoAns fails { GeoBad } {
     let at: u64 = 0
-    let out = GeoAns { n: geo_u64(data, mut at)?, ms: geo_ms(data, mut at)?, ran: 0, far: [], planes: [], steps: [] }
+    let out = GeoAns { n: geo_u64(data, mut at)?, ms: geo_ms(data, mut at)?, ran: 0, far: [], planes: [], curves: [], steps: [] }
     out.ran = geo_small(data, mut at, GEO_MOST_STEPS)?
     let nfar = geo_count(data, mut at, 16)?
     for i in 0..nfar {
@@ -306,6 +375,11 @@ pub fn geo_ans_decode(data: [u8]) -> GeoAns fails { GeoBad } {
         let key = geo_u64(data, mut at)?
         out.planes.push(GeoPlane { key, frame: Frame { o: geo_v3(data, at), x: geo_v3(data, at + 24), y: geo_v3(data, at + 48), z: geo_v3(data, at + 72) } })
         at += 96
+    }
+    let nc = geo_count(data, mut at, GEO_CURVE_LEAST)?
+    for i in 0..nc {
+        let key = geo_u64(data, mut at)?
+        out.curves.push(GeoCurve { key, curve: geo_curve(data, mut at)? })
     }
     let ns = geo_count(data, mut at, 48)?
     for i in 0..ns {
@@ -347,6 +421,7 @@ pub fn geo_take(mut doc: Doc, move a: GeoAns) {
         doc.cache.insert(key, move st)
     }
     for i in 0..got.planes.len() { doc.frame_cache.insert(got.planes[i].key, got.planes[i].frame) }
+    for i in 0..got.curves.len() { doc.curve_cache.insert(got.curves[i].key, got.curves[i].curve.clone()) }
     doc.geo.far = std.mem.replace(mut got.far, [])
     doc.regen_ran = got.ran
 }
@@ -388,13 +463,18 @@ test "geo wire: damaged bytes are refused, never a fault" {
     st.set.push(DocSet { id: 4, solid: move box })
     st.tris.push(12)
     st.note = "a note"
-    let a = GeoAns { n: 1, ms: 2.5, ran: 1, far: [], planes: [], steps: [] }
+    let a = GeoAns { n: 1, ms: 2.5, ran: 1, far: [], planes: [], curves: [], steps: [] }
     a.far.push(GeoFar { id: 9, err: "why" })
     a.planes.push(GeoPlane { key: 5, frame: Frame.world() })
+    let bent = skn_build([v3(0.0, 0.0, 0.0), v3(1.0, 2.0, 3.0), v3(4.0, 0.0, 1.0)], 2, false, .Some([1.0, 2.0, 0.5]), .None) catch { NbError { msg } => fail GeoBad { msg } }
+    a.curves.push(GeoCurve { key: 6, curve: bent.clone() })
+    a.curves.push(GeoCurve { key: 7, curve: brl_polyline([v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0)]) })
     a.steps.push(GeoStep { key: 77, st: move st })
     let good = geo_ans_encode(a)
     let back = geo_ans_decode(good)?
     assert back.steps[0].st.set[0].solid.ntri() == 12 && back.steps[0].st.note == "a note" && back.far[0].err == "why"
+    assert back.curves.len() == 2 && back.curves[0].key == 6 && back.curves[1].key == 7
+    assert doc_curve_hash(back.curves[0].curve) == doc_curve_hash(bent) && back.curves[1].curve.cps.len() == 2
     let refused: u64 = 0
     for i in 0..good.len() {
         let cut = good[0..i]
@@ -404,11 +484,68 @@ test "geo wire: damaged bytes are refused, never a fault" {
         } }
     }
     assert refused == good.len()
-    // One byte changed: refused or read, both without a fault.
+    // One byte changed: refused or read, both without a fault. A curve that was read can be used.
+    let values: Vec<u8> = [255u8, 0u8, 1u8, 127u8]
+    let read: u64 = 0
     for i in 0..good.len() {
-        let b = good.clone()
-        b[i] = 255u8
-        let _ = geo_ans_decode(b) catch { GeoBad { .. } => { continue } }
+        for v in values {
+            let b = good.clone()
+            b[i] = v
+            let got = geo_ans_decode(b) catch { GeoBad { .. } => { continue } }
+            for k in 0..got.curves.len() {
+                read += 1
+                let _ = skn_points(got.curves[k].curve, 0.02, 100)
+                let _ = nb_end(got.curves[k].curve, true)
+                let _ = brl_curve_at(got.curves[k].curve, 0.5)
+            }
+        }
+    }
+    assert read > 100
+}
+
+test "geo wire: a curve with wrong data is refused" {
+    let ok = brl_bspline(2, [0.0, 0.0, 0.0, 1.0, 1.0, 1.0], [v3(0.0, 0.0, 0.0), v3(1.0, 2.0, 3.0), v3(4.0, 0.0, 1.0)], []) catch { IoError { msg } => fail GeoBad { msg } }
+    let nan = std.f64.sqrt(0.0 - 1.0)
+    for case in 0..11u64 {
+        let c = ok.clone()
+        if case == 1 { c.kind = 9u8 }
+        if case == 2 { c.degree = BRL_MAX_DEGREE + 1 }
+        if case == 3 { c.degree = 1 }
+        if case == 4 { c.knots = [0.0, 0.0, 0.0, 1.0, 0.5, 1.0] }
+        if case == 5 { c.cps[1] = v3(nan, 0.0, 0.0) }
+        if case == 6 { c.w = [1.0, 0.0, 1.0] }
+        if case == 7 { c.w = [1.0] }
+        if case == 8 { c.kind = BRL_POLYLINE }
+        if case == 9 { c.cps = [] }
+        if case == 10 { c.knots[5] = nan }
+        let a = GeoAns { n: 1, ms: 1.0, ran: 1, far: [], planes: [], curves: [], steps: [] }
+        a.curves.push(GeoCurve { key: 1, curve: move c })
+        let refused = false
+        let _ = geo_ans_decode(geo_ans_encode(a)) catch { GeoBad { .. } => {
+            refused = true
+            GeoAns { n: 0, ms: 0.0, ran: 0, far: [], planes: [], curves: [], steps: [] }
+        } }
+        assert refused == (case > 0)
+    }
+}
+
+test "geo wire: the mark of the steps changes with a curve step" {
+    let doc = Doc.new()
+    let f = feat_new(FK_CURVE)
+    f.pts3 = .Some([v3(0.0, 0.0, 0.0), v3(10.0, 0.0, 0.0)])
+    let _ = doc.push(move f)
+    let seen: Vec<u64> = [geo_sig(doc.d)]
+    for k in 0..6u64 {
+        let d = doc.d.clone()
+        if k == 0 { d.features[0].pts3 = .Some([v3(0.0, 0.0, 0.0), v3(10.0, 0.0, 0.5)]) }
+        if k == 1 { d.features[0].x[0] = "2" }
+        if k == 2 { d.features[0].flag[0] = true }
+        if k == 3 { d.features[0].knots = .Some([0.0, 0.0, 1.0, 1.0]) }
+        if k == 4 { d.features[0].ends = .Some([FeatEnd { step: 1, last: true }]) }
+        if k == 5 { d.features[0].path = .Some(1) }
+        let h = geo_sig(d)
+        for x in seen { assert x != h }
+        seen.push(h)
     }
 }
 
@@ -435,12 +572,12 @@ test "geo wire: a count that is too large is refused before the window adds it u
         let st = DocStep.new()
         st.set.push(DocSet { id: 4, solid: box.clone() })
         st.tris.push(if case == 1 { 18446744073709551615u64 } else if case == 2 { DOC_MAX_TRIS + 1 } else { 12u64 })
-        let a = GeoAns { n: 1, ms: if case == 3 { nan } else { 2.5 }, ran: if case == 4 { 18446744073709551615u64 } else { 1u64 }, far: [], planes: [], steps: [] }
+        let a = GeoAns { n: 1, ms: if case == 3 { nan } else { 2.5 }, ran: if case == 4 { 18446744073709551615u64 } else { 1u64 }, far: [], planes: [], curves: [], steps: [] }
         a.steps.push(GeoStep { key: 77, st: move st })
         let refused = false
         let _ = geo_ans_decode(geo_ans_encode(a)) catch { GeoBad { .. } => {
             refused = true
-            GeoAns { n: 0, ms: 0.0, ran: 0, far: [], planes: [], steps: [] }
+            GeoAns { n: 0, ms: 0.0, ran: 0, far: [], planes: [], curves: [], steps: [] }
         } }
         assert refused == (case > 0)
     }
