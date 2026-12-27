@@ -1,7 +1,7 @@
 # Small wins: numbers in a drag, a sketch that turns the view, camera moves
 
 *   **Author:** BloodCAD owner, with Claude
-*   **Status:** Proposed
+*   **Status:** Signed off by the owner on 2026-12-27, with the recommended answer to each open question (the five groups of the program; seven tools on the rail; build the two remedies if the speed gate fails, then compare on an old Mac; site colours after stage 2 with the mono face for numbers and keys only; the view returns after a sketch). The build starts after the fault fixes land.
 *   **Date:** 2026-12-27
 
 --------------------------------------------------------------------------------

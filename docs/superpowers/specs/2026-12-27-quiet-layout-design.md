@@ -1,7 +1,7 @@
 # The Quiet layout: one rail, one view, one line
 
 *   **Author:** BloodCAD owner, with Claude
-*   **Status:** Proposed (second version, after two rounds of review)
+*   **Status:** Signed off by the owner on 2026-12-27, with the recommended answer to each open question (the five groups of the program; seven tools on the rail; build the two remedies if the speed gate fails, then compare on an old Mac; site colours after stage 2 with the mono face for numbers and keys only; the view returns after a sketch). The build starts after the fault fixes land.
 *   **Date:** 2026-12-27
 
 --------------------------------------------------------------------------------
