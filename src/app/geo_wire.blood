@@ -20,6 +20,8 @@ pub const GEO_INLINE: u64 = 49152
 priv const GEO_HEAD: u64 = 16
 /// No message is larger. A larger length means that the bytes are damaged.
 priv const GEO_MOST: u64 = 4294967296
+/// More steps than any project runs in one replay.
+priv const GEO_MOST_STEPS: u64 = 1000000000
 
 pub struct GeoFrame { pub kind: u32, pub from: u64, pub to: u64 }
 pub struct GeoBad { pub msg: str }
@@ -61,7 +63,19 @@ priv fn geo_count(data: [u8], mut at: u64, each: u64) -> u64 fails { GeoBad } {
     n
 }
 
-priv fn geo_f64(data: [u8], mut at: u64) -> f64 fails { GeoBad } { std.f64.from_bits(geo_u64(data, mut at)?) }
+/// A count that is no length of anything in the message: only its size can be checked.
+priv fn geo_small(data: [u8], mut at: u64, most: u64) -> u64 fails { GeoBad } {
+    let n = geo_u64(data, mut at)?
+    if n > most { fail GeoBad { msg: "a number is too large" } }
+    n
+}
+
+/// A time in milliseconds.
+priv fn geo_ms(data: [u8], mut at: u64) -> f64 fails { GeoBad } {
+    let x = std.f64.from_bits(geo_u64(data, mut at)?)
+    if !(x >= 0.0 && x < 1000000000000.0) { fail GeoBad { msg: "a time is damaged" } }
+    x
+}
 
 priv fn geo_text(data: [u8], mut at: u64) -> str fails { GeoBad } {
     let n = geo_count(data, mut at, 1)?
@@ -106,6 +120,7 @@ pub fn geo_mesh(data: [u8]) -> Solid fails { GeoBad } {
     if data.len() < 28 || data[0] != 'B' || data[1] != 'W' || data[2] != 'M' || data[3] != '1' { fail GeoBad { msg: bad.clone() } }
     let np = std.bytes.load_u64_le(data, 4)
     let nt = std.bytes.load_u64_le(data, 12)
+    if nt > DOC_MAX_TRIS { fail GeoBad { msg: "a mesh has too many triangles" } }
     let nf = std.bytes.load_u64_le(data, 20)
     if np > data.len() || nt > data.len() || nf > data.len() { fail GeoBad { msg: bad.clone() } }
     if data.len() != 28 + np * 24 + nt * 16 + nf * 73 { fail GeoBad { msg: bad.clone() } }
@@ -166,8 +181,8 @@ pub fn geo_req_encode(r: GeoReq) -> Vec<u8> {
 pub fn geo_req_decode(data: [u8]) -> GeoReq fails { GeoBad } {
     let at: u64 = 0
     let n = geo_u64(data, mut at)?
-    let base = geo_u64(data, mut at)?
-    let frames = geo_u64(data, mut at)?
+    let base = geo_small(data, mut at, GEO_MOST_STEPS)?
+    let frames = geo_small(data, mut at, GEO_MOST_STEPS)?
     let full = geo_list(data, mut at)?
     let light = geo_list(data, mut at)?
     let text = geo_text(data, mut at)?
@@ -256,8 +271,8 @@ pub fn geo_ans_encode(a: GeoAns) -> Vec<u8> {
 
 pub fn geo_ans_decode(data: [u8]) -> GeoAns fails { GeoBad } {
     let at: u64 = 0
-    let out = GeoAns { n: geo_u64(data, mut at)?, ms: geo_f64(data, mut at)?, ran: 0, far: [], planes: [], steps: [] }
-    out.ran = geo_u64(data, mut at)?
+    let out = GeoAns { n: geo_u64(data, mut at)?, ms: geo_ms(data, mut at)?, ran: 0, far: [], planes: [], steps: [] }
+    out.ran = geo_small(data, mut at, GEO_MOST_STEPS)?
     let nfar = geo_count(data, mut at, 16)?
     for i in 0..nfar {
         let id = geo_u64(data, mut at)?
@@ -277,6 +292,8 @@ pub fn geo_ans_decode(data: [u8]) -> GeoAns fails { GeoBad } {
         st.note = geo_text(data, mut at)?
         st.del = geo_list(data, mut at)?
         st.tris = geo_list(data, mut at)?
+        // The window adds these up: a step never makes more.
+        for k in 0..st.tris.len() { if st.tris[k] > DOC_MAX_TRIS { fail GeoBad { msg: "a count of triangles is too large" } } }
         let nset = geo_count(data, mut at, 16)?
         for k in 0..nset {
             let id = geo_u64(data, mut at)?
@@ -386,4 +403,22 @@ test "geo wire: a message comes out whole or not yet" {
         .None
     } }
     assert bad
+}
+
+test "geo wire: a count that is too large is refused before the window adds it up" {
+    let box = prim_box(v3(0.0, 0.0, 0.0), v3(1.0, 2.0, 3.0))
+    let nan = std.f64.sqrt(0.0 - 1.0)
+    for case in 0..5u64 {
+        let st = DocStep.new()
+        st.set.push(DocSet { id: 4, solid: box.clone() })
+        st.tris.push(if case == 1 { 18446744073709551615u64 } else if case == 2 { DOC_MAX_TRIS + 1 } else { 12u64 })
+        let a = GeoAns { n: 1, ms: if case == 3 { nan } else { 2.5 }, ran: if case == 4 { 18446744073709551615u64 } else { 1u64 }, far: [], planes: [], steps: [] }
+        a.steps.push(GeoStep { key: 77, st: move st })
+        let refused = false
+        let _ = geo_ans_decode(geo_ans_encode(a)) catch { GeoBad { .. } => {
+            refused = true
+            GeoAns { n: 0, ms: 0.0, ran: 0, far: [], planes: [], steps: [] }
+        } }
+        assert refused == (case > 0)
+    }
 }
