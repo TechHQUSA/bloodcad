@@ -1,0 +1,225 @@
+/// Tests of the grain meter. Most films here are made by hand, so their true grain is known.
+namespace bw
+
+@overflow(wrap)
+priv fn rtn_t_rand(mut s: u64) -> f64 {
+    s = s * 6364136223846793005 + 1442695040888963407
+    ((s >> 33) & 0xFFFFFF).to_f64() / 16777216.0
+}
+
+/// Adds one pass to a film: the light `base`, and inside the box (x0, y0, x1, y1) a random part of
+/// it on top, from - `amp` to + `amp`.
+priv fn rtn_t_pass(mut film: RtFilm, base: V3, amp: f64, area: (u64, u64, u64, u64), mut seed: u64) {
+    for y in 0..film.h {
+        for x in 0..film.w {
+            let inside = x >= area.0 && x < area.2 && y >= area.1 && y < area.3
+            let k = if inside { 1.0 + amp * (rtn_t_rand(mut seed) * 2.0 - 1.0) } else { 1.0 }
+            let i = (y * film.w + x) * 3
+            let old = if film.passes == 0 { 0.0f32 } else { 1.0f32 }
+            film.sum[i] = film.sum[i] * old + (base.x * k).to_f32()
+            film.sum[i + 1] = film.sum[i + 1] * old + (base.y * k).to_f32()
+            film.sum[i + 2] = film.sum[i + 2] * old + (base.z * k).to_f32()
+        }
+        film.n[y] = film.passes.to_u32() + 1
+    }
+    film.passes += 1
+}
+
+/// The grain of a film of `w` x `h` after `passes` such passes.
+priv fn rtn_t_grain(w: u64, h: u64, passes: u64, base: V3, amp: f64, area: (u64, u64, u64, u64)) -> f64 needs { std.tasks.Tasks } {
+    let film = rt_film(w, h)
+    let m = rtn_meter(film)
+    let seed: u64 = 7
+    for i in 0..passes {
+        rtn_t_pass(mut film, base, amp, area, mut seed)
+        rtn_feed(mut m, film)
+    }
+    m.grain
+}
+
+/// One byte of a picture, or the mean of many, as linear light.
+priv fn rtn_t_lin(byte: f64) -> f64 {
+    let v = byte / 255.0
+    if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+test "noise: a film of one colour is clean at pass 8, not before" {
+    provide { std.tasks.PoolTasks } {
+        let film = rt_film(100, 70)
+        let m = rtn_meter(film)
+        let seed: u64 = 1
+        assert !rtn_clean(m, film, 100.0)
+        for i in 1..9u64 {
+            rtn_t_pass(mut film, v3(0.6, 0.02, 0.01), 0.0, (0, 0, 0, 0), mut seed)
+            rtn_feed(mut m, film)
+            assert m.seen == i - i % 2 && rtn_clean(m, film, 0.01) == (i == 8)
+        }
+    }
+}
+
+test "noise: the meter finds the true grain, with halves of the same and of another size" {
+    provide { std.tasks.PoolTasks } {
+        let curve = rt_curve()
+        for base in [v3(0.3, 0.3, 0.3), v3(0.004, 0.004, 0.004), v3(1.5, 0.05, 0.03)] {
+            for n in [8u64, 10, 16, 18, 64, 66] {
+                // One pass has a relative spread of 0.8 / sqrt(3), n passes of 1 / sqrt(n) of that.
+                let e = 0.8 / (3.0 * n.to_f64()).sqrt()
+                let want = (rt_shown(curve, base.scale(1.0 + e)) - rt_shown(curve, base.scale(1.0 - e))) * 0.5
+                let got = rtn_t_grain(48, 48, n, base, 0.8, (0, 0, 48, 48))
+                assert got > want * 0.85 && got < want * 1.15
+            }
+        }
+    }
+}
+
+test "noise: a film that is half noise is not clean, and more passes make it better" {
+    provide { std.tasks.PoolTasks } {
+        let half: (u64, u64, u64, u64) = (0, 0, 64, 64)
+        let film = rt_film(128, 64)
+        let m = rtn_meter(film)
+        let seed: u64 = 3
+        let last: f64 = 1000.0
+        for i in 1..129u64 {
+            rtn_t_pass(mut film, v3(0.2, 0.2, 0.2), 0.8, half, mut seed)
+            rtn_feed(mut m, film)
+            if i == 8 || i == 32 || i == 128 {
+                // Four times the passes: half the grain, about 3.6, 1.8 and 0.9 percent here.
+                assert m.grain < last * 0.6 && rtn_clean(m, film, 1.3) == (i == 128)
+                last = m.grain
+            }
+        }
+        // The quiet half alone is clean: the noise is what the meter finds.
+        assert rtn_t_grain(128, 64, 8, v3(0.2, 0.2, 0.2), 0.8, (0, 0, 0, 0)) < 0.01
+    }
+}
+
+test "noise: one or two bad tiles do not count, three together do" {
+    provide { std.tasks.PoolTasks } {
+        let base = v3(0.2, 0.2, 0.2)
+        // 8 x 6 tiles; the last column and the last row are cut.
+        for wide in [16u64, 32] { assert rtn_t_grain(120, 90, 8, base, 0.8, (32, 32, 32 + wide, 48)) < 0.01 }
+        assert rtn_t_grain(120, 90, 8, base, 0.8, (32, 32, 80, 48)) > 3.0
+        assert rtn_t_grain(120, 90, 8, base, 0.8, (96, 64, 120, 90)) > 3.0
+        // Three bad tiles far from each other are three sparks.
+        let film = rt_film(160, 160)
+        let m = rtn_meter(film)
+        let seed: u64 = 5
+        for i in 0..8u64 {
+            rtn_t_pass(mut film, base, 0.0, (0, 0, 0, 0), mut seed)
+            for at in [0u64, 64, 128] {
+                for y in at..at + 16 { for x in at..at + 16 { film.sum[(y * 160 + x) * 3 + 1] = film.sum[(y * 160 + x) * 3 + 1] + rtn_t_rand(mut seed).to_f32() } }
+            }
+            rtn_feed(mut m, film)
+        }
+        assert m.grain < 0.01
+    }
+}
+
+test "noise: the memory is what the header of the file says" {
+    let film = rt_film(1280, 800)
+    let m = rtn_meter(film)
+    let bytes: u64 = 0
+    for i in 0..m.bands.len() { bytes += m.bands[i].half.len() * 4 }
+    assert film.sum.len() * 4 == 12288000 && bytes == 2048000
+}
+
+test "noise: a very small film has its grain too" {
+    provide { std.tasks.PoolTasks } {
+        for size in [(1u64, 1u64), (3, 2), (17, 5), (20, 40), (33, 1)] {
+            assert rtn_t_grain(size.0, size.1, 8, v3(0.2, 0.2, 0.2), 0.8, (0, 0, size.0, size.1)) > 0.05
+        }
+        let none = rt_film(0, 0)
+        let m = rtn_meter(none)
+        rtn_feed(mut m, none)
+        assert !rtn_clean(m, none, 100.0)
+    }
+}
+
+test "noise: the first pass of a film starts the meter again, a lost pass stops it" {
+    provide { std.tasks.PoolTasks } {
+        let all: (u64, u64, u64, u64) = (0, 0, 64, 48)
+        let film = rt_film(64, 48)
+        let m = rtn_meter(film)
+        let seed: u64 = 9
+        for i in 0..11u64 {
+            rtn_t_pass(mut film, v3(5.0, 4.0, 3.0), 0.9, all, mut seed)
+            rtn_feed(mut m, film)
+        }
+        // The same film again with another light: nothing of the old passes is left in the meter.
+        film.passes = 0
+        seed = 7
+        for i in 0..8u64 {
+            rtn_t_pass(mut film, v3(0.1, 0.1, 0.1), 0.5, all, mut seed)
+            rtn_feed(mut m, film)
+        }
+        assert m.seen == 8 && m.grain == rtn_t_grain(64, 48, 8, v3(0.1, 0.1, 0.1), 0.5, all)
+        assert rtn_clean(m, film, 100.0)
+        // The meter does not see passes 9 and 10: it knows nothing more until a film starts again.
+        for i in 0..2u64 { rtn_t_pass(mut film, v3(0.1, 0.1, 0.1), 0.0, all, mut seed) }
+        assert !rtn_clean(m, film, 100.0)
+        for i in 0..2u64 {
+            rtn_t_pass(mut film, v3(0.1, 0.1, 0.1), 0.0, all, mut seed)
+            rtn_feed(mut m, film)
+        }
+        assert film.passes == 12 && m.grain < 0.0 && !rtn_clean(m, film, 100.0)
+        // A film with a pass in work is not read, and a film of another size is not its film.
+        film.passes = 0
+        for i in 0..2u64 { rtn_t_pass(mut film, v3(0.1, 0.1, 0.1), 0.0, all, mut seed) }
+        film.next_row = 5
+        rtn_feed(mut m, film)
+        assert m.seen == 8
+        let other = rt_film(48, 64)
+        for i in 0..2u64 { rtn_t_pass(mut other, v3(0.1, 0.1, 0.1), 0.0, all, mut seed) }
+        rtn_feed(mut m, other)
+        assert m.seen == 8 && m.grain < 0.0
+    }
+}
+
+test "noise: on a traced picture the grain falls with the passes, the same on any number of threads" {
+    // A ball on the floor in the first studio.
+    let ball = prim_sphere(v3(0.0, 0.0, 10.0), 10.0)
+    let sc = rt_scene_new(rt_look_default())
+    let _ = sc.add(RenderMesh.build(ball), M4.identity(), rt_finish("Gloss", 0xD0402A))?
+    sc.build()
+    let cam = Camera.default()
+    cam.frame(ball.bbox())
+    let seen: Vec<f64> = []
+    provide { std.tasks.PoolTasks } {
+        let film = rt_film(72, 54)
+        let m = rtn_meter(film)
+        for i in 1..65u64 {
+            rt_pass(sc, cam, mut film)
+            rtn_feed(mut m, film)
+            if i == 8 || i == 16 || i == 32 || i == 64 { seen.push(m.grain) }
+        }
+    }
+    // Twice the passes: 0.71 of the grain, when the light is even.
+    for k in 1..seen.len() { assert seen[k] > 0.0 && seen[k] < seen[k - 1] * 0.9 }
+    assert seen[3] < seen[0] * 0.5
+    provide { std.tasks.Tasks.Deterministic } {
+        let film = rt_film(72, 54)
+        let m = rtn_meter(film)
+        for i in 0..8u64 {
+            rt_pass(sc, cam, mut film)
+            rtn_feed(mut m, film)
+        }
+        assert m.grain == seen[0]
+    }
+}
+
+test "noise: the lightness of a colour is the one of the picture" {
+    let curve = rt_curve()
+    for c in [v3(0.18, 0.18, 0.18), v3(0.002, 0.002, 0.002), v3(3.0, 3.0, 3.0), v3(0.5, 0.02, 0.01), v3(0.01, 0.02, 0.6)] {
+        let film = rt_film(16, 16)
+        let seed: u64 = 1
+        rtn_t_pass(mut film, c, 0.0, (0, 0, 0, 0), mut seed)
+        let px: Vec<u8> = []
+        rt_resolve(film, mut px)
+        // The mean of the bytes, back to linear light, gives the luminance on the screen.
+        let mean = zero3()
+        for i in 0..256u64 { mean = mean.add(v3(px[i * 4].to_f64(), px[i * 4 + 1].to_f64(), px[i * 4 + 2].to_f64()).scale(1.0 / 256.0)) }
+        let l = rt_lum(v3(rtn_t_lin(mean.x), rtn_t_lin(mean.y), rtn_t_lin(mean.z)))
+        let want = if l <= 0.0031308 { l * 12.92 } else { 1.055 * std.f64.pow(l, 1.0 / 2.4) - 0.055 }
+        assert absf(rt_shown(curve, c) - want * 100.0) < 0.3
+    }
+}
