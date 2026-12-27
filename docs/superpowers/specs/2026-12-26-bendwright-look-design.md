@@ -1,3 +1,5 @@
+The program is now named BloodCAD.
+
 # Bendwright look: Blood theme, HUD interface, better view, Photo mode
 
 Date: 2026-12-26. Status: reviewed (design and readiness reviewers, 19 findings, all answered in this text). Parent design: `2026-12-26-bendwright-blood-design.md`.

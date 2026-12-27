@@ -1,4 +1,4 @@
-# Blood `ui` cookbook for Bendwright (Blood v0.0.23, macOS)
+# Blood `ui` cookbook for BloodCAD (Blood v0.0.23, macOS)
 
 These notes come from a small probe window (`src/spike/probe.blood`, namespace `bw.probe`). The probe is
 no longer in the tree, because `src/app/shell.blood` now does all of this for real. To read it, run
@@ -11,7 +11,7 @@ Labels: **[ran]** = observed here. **[source]** = read in the `ui` source, not r
 Same as `probe_live`, with `probe_` names shortened and test output removed.
 
 ```blood
-let sh = ui.Window.open(1200.0, 800.0, "Bendwright", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+let sh = ui.Window.open(1200.0, 800.0, "BloodCAD", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
 if !sh.is_open() { return 2u8 }
 let w = ui.Scene.open<Msg>(512, 1200.0, 800.0)
 let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
@@ -322,7 +322,7 @@ let _ = sh.set_cursor(if w.hovered() == probe_vp_id() { .Pointer } else { .Defau
 ```blood
 pub fn probe_dialogs() -> u8 needs { ui.desktop.Host, std.sys.Stdio } {
     try {
-        let opened = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open project"), allowed_extensions: ["bwproj"] })?
+        let opened = ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Open project"), allowed_extensions: ["bloodcad", "bwproj"] })?
         if opened is .Some(paths) { std.sys.Stdio.eprintln("open ${paths[0]}") }
         let saved = ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Export"), default_name: .Some("part.stl"), allowed_extensions: ["stl", "3mf"] })?
         if saved is .Some(path) { std.sys.Stdio.eprintln("save $path") }
@@ -343,7 +343,7 @@ pub fn probe_dialogs() -> u8 needs { ui.desktop.Host, std.sys.Stdio } {
 
 ```blood
 provide { ui.desktop.Host.Memory } {
-    ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/tmp/a.bwproj"]))
+    ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/tmp/a.bloodcad"]))
     ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/tmp/b.stl"))
     let opened = ui.desktop.Host.open_files(ui.desktop.OpenFileOptions { .. })?
 }

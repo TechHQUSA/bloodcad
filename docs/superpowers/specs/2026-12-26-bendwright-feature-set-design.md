@@ -1,3 +1,5 @@
+The program is now named BloodCAD.
+
 # Bendwright: the full feature set
 
 Status: frozen for review.

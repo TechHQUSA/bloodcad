@@ -1,4 +1,4 @@
-# Bendwright
+# BloodCAD
 
 A CAD program for makers and 3D printing, written from scratch in [Blood](https://github.com/anomalyco/blood).
 
@@ -16,9 +16,9 @@ Needs Blood 0.0.23 (`~/.blood/bin/blood`). Built and tested on macOS 15+ (Apple 
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood build bw.main -o out/bendwright --release
-out/bendwright                 # open the app
-out/bendwright help            # the command line
+blood build bw.main -o out/bloodcad --release
+out/bloodcad                 # open the app
+out/bloodcad help            # the command line
 ```
 
 ## The app
@@ -66,25 +66,25 @@ rebuilds. A size can be a number or a formula with named values, for example `wa
   split, grow/shrink for fit clearance.
 - **Maker:** Gridfinity bin (lip, magnets, compartments) and baseplate, bolts and nuts M2 to M12 with printable threads.
 - **Print:** print check (closed mesh, bed fit, overhang area, thin walls, volume, mass, layers), lay flat, drop to bed.
-- **Files:** project `.bwproj`; import STL and 3MF; export STL, 3MF and OBJ; screenshot.
+- **Files:** project `.bloodcad` (projects with the old ending `.bwproj` open too, and keep their name when saved); import STL and 3MF; export STL, 3MF and OBJ; screenshot.
 
 ## Command line
 
 ```sh
-bendwright gridfinity --x 3 --y 2 --u 4 --magnets -o bin.3mf
-bendwright bolt M8 --length 30 -o bolt.stl
-bendwright check bin.3mf --printer "Generic 220" --material PETG
-bendwright render bin.3mf -o bin.png --view iso
-bendwright info part.bwproj
-bendwright set part.bwproj wall=2.4 -o thicker.bwproj
+bloodcad gridfinity --x 3 --y 2 --u 4 --magnets -o bin.3mf
+bloodcad bolt M8 --length 30 -o bolt.stl
+bloodcad check bin.3mf --printer "Generic 220" --material PETG
+bloodcad render bin.3mf -o bin.png --view iso
+bloodcad info part.bloodcad
+bloodcad set part.bloodcad wall=2.4 -o thicker.bloodcad
 ```
 
-`bendwright help` lists every command.
+`bloodcad help` lists every command.
 
 ## Examples
 
 `examples/` holds four small projects made with the command line: a Gridfinity bin, a baseplate, an M6 bolt
-and an M6 nut. Open one with **Open** in the app, or look at it with `out/bendwright info examples/m6-bolt.bwproj`.
+and an M6 nut. Open one with **Open** in the app, or look at it with `out/bloodcad info examples/m6-bolt.bloodcad`.
 
 ## Develop
 
@@ -98,8 +98,8 @@ blood lint
 A picture of the app without a person at the keyboard (the script drives the real tools):
 
 ```sh
-out/bendwright --shot out/app.png --demo                       # the example project
-out/bendwright --shot out/box.png --run "10,113,c:390:321,26"  # box, OK, click the top, Hole
+out/bloodcad --shot out/app.png --demo                       # the example project
+out/bloodcad --shot out/box.png --run "10,113,c:390:321,26"  # box, OK, click the top, Hole
 ```
 
 `--run` takes command ids (see `CMD_*` in `src/app/session.blood`) and pointer steps: `c:x:y` click,
@@ -130,7 +130,8 @@ Read `AGENTS.md` before you write Blood. The design is in
 - A fault inside the program closes it. Unsaved work goes to the recovery file about 10 seconds after each change.
 - macOS gives the app no right or middle mouse button, so navigation uses left drag, Shift and scroll.
 - Drag arrows exist for Extrude and Push/Pull. Other tools take numbers in the panel (Move, Turn and Scale also follow the mouse).
-- Closing the window does not ask to save. It writes `~/.bendwright/recover.bwproj`, and the next start opens it.
+- Closing the window does not ask to save. It keeps unsaved work in `~/.bloodcad`, and the next start offers it.
+- The program was named Bendwright before. The first start copies the settings and the recent projects from `~/.bloodcad` and offers the unsaved work there. It only reads that folder.
 - The print check is a first version: size, volume, mass, layers, thinnest wall, overhang, bed contact. It is not a slicer.
 - Size limits, so that a damaged or hostile file cannot fill the memory. Each one fails with a reason:
   - One step makes at most 5,000,000 triangles, and no point may be farther than 1 km from the origin.

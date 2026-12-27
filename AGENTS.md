@@ -1,6 +1,6 @@
-# Working on Bendwright
+# Working on BloodCAD
 
-Bendwright is a maker CAD program written in Blood (v0.0.23). Read
+BloodCAD (named Bendwright before) is a maker CAD program written in Blood (v0.0.23). Read
 `docs/superpowers/specs/2026-12-26-bendwright-blood-design.md` for the design.
 
 ## Before you write Blood
@@ -24,8 +24,8 @@ export PATH="$HOME/.blood/bin:$PATH"
 blood test            # the inner loop: checks and runs tests
 blood test -k words   # only tests whose name contains "words"
 blood check           # at the end
-blood build bw.main -o out/bendwright --release
-out/bendwright --shot out/app.png --demo     # a picture of the app without a person
+blood build bw.main -o out/bloodcad --release
+out/bloodcad --shot out/app.png --demo     # a picture of the app without a person
 ```
 
 ## House rules
@@ -37,6 +37,8 @@ out/bendwright --shot out/app.png --demo     # a picture of the app without a pe
    example `stl_encode`, `priv fn stl_read_u32`. Methods on your own types (`Camera.orbit`) are fine.
    Some families have their own prefix: `FK_*`, `FOP_*` and `feat_*` (steps, in `doc.blood`), `CMD_*`
    (commands, in `session.blood`), `loop_*` and `pedge_*` (profiles, in `prim.blood`).
+   The code keeps `bw` and the package name `bendwright` from the old name of the program.
+   A project file is `.bloodcad` or the old `.bwproj`: ask `doc_is_project(path)`, never one ending.
 3. **`pub` on everything other files use**, including struct fields.
 4. Units are millimetres. World is Z-up. Geometry uses `f64`.
 5. Tests go beside the code as `test "what it checks" { ... }` blocks.
@@ -127,6 +129,7 @@ out/bendwright --shot out/app.png --demo     # a picture of the app without a pe
 | `src/maker/gridfinity.blood`, `thread.blood`, `fasteners.blood` | `gf_bin`, `gf_baseplate`, `GfBin`; `th_bolt/nut/tap/rod`; `fs_table`, `fs_find`, `FsSize` |
 | `src/render/font.blood` | `Canvas.text2`, `Canvas.label2`, `font_width` |
 | `src/app/session.blood`, `ses_*.blood` | `Session`: tools as live steps, selection, sketch mode, picking, viewport drawing (see `docs/app-spec.md`) |
+| `src/app/shell_old.blood` | the first start after the rename: takes the settings from `~/.bendwright` and offers its unsaved work; only reads that folder |
 | `src/app/shell.blood` | the window: panels, hotkeys, dialogs, main loop, `--shot` screenshots (`app_run`) |
 | `src/cli/cli.blood` | `cli_run(args)`, `cli_exec(args, mut out)`: the command line |
 | `src/maker/printcheck.blood` | `pc_check`, `PrinterProfile`, `MaterialProfile`, `pc_auto_orient`, `pc_raycast`, `pc_overhang_map_at` (bridges up to `PC_BRIDGE` and ledges up to `PC_LEDGE` need no support), `pc_min_wall` |

@@ -1,6 +1,6 @@
 # FreeCAD side of the 2D file check. Run by tools/check/i1_2d.sh:
 #   BW_I1_DIR=out/i1 freecadcmd tools/check/i1_freecad.py
-# 1. Reads ours.dxf (written by Bendwright) and reports the area of its closed outlines.
+# 1. Reads ours.dxf (written by BloodCAD) and reports the area of its closed outlines.
 # 2. Writes freecad.dxf with shapes of FreeCAD's own (lines, a circle, an ellipse, a spline).
 # The numbers go to freecad.txt.
 import os
@@ -42,7 +42,7 @@ def net_area(wires):
     return total
 
 
-# 1. The DXF that Bendwright wrote.
+# 1. The DXF that BloodCAD wrote.
 doc = FreeCAD.newDocument("ours")
 importDXF.insert(os.path.join(OUT, "ours.dxf"), "ours")
 doc.recompute()

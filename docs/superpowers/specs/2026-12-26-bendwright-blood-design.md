@@ -1,3 +1,5 @@
+The program is now named BloodCAD.
+
 # Bendwright in Blood: design and build plan
 
 Date: 2026-12-26. Status: approved by the owner as a one-shot build (no sign-off gate, no Hermes bots).

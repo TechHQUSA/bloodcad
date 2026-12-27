@@ -1,5 +1,5 @@
 #!/bin/sh
-# Checks the 2D files of Bendwright (SVG, DXF) against Inkscape and FreeCAD.
+# Checks the 2D files of BloodCAD (SVG, DXF) against Inkscape and FreeCAD.
 # Run by hand from the repository root:  sh tools/check/i1_2d.sh
 # Everything goes to out/i1/. The last lines print the areas that each program found.
 set -eu
@@ -20,7 +20,7 @@ ink_dxf() {
     fi
 }
 
-echo "1. Bendwright writes ours.svg and ours.dxf"
+echo "1. BloodCAD writes ours.svg and ours.dxf"
 BW_I1_DIR="$OUT" blood test -k "by hand: write the 2D check files"
 
 echo "2. Inkscape opens ours.svg and writes it again"
@@ -48,7 +48,7 @@ ink_dxf "$OUT/inkscape_shapes.svg" "$OUT/inkscape_shapes.dxf"
 echo "4. FreeCAD reads ours.dxf and writes a DXF of its own"
 BW_I1_DIR="$OUT" "$FC" tools/check/i1_freecad.py
 
-echo "5. Bendwright reads the files of the other programs"
+echo "5. BloodCAD reads the files of the other programs"
 BW_I1_DIR="$OUT" blood test -k "by hand: read the 2D check files"
 
 echo "--- areas in mm2 ---"

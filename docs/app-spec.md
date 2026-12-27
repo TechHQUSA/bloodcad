@@ -1,4 +1,4 @@
-# Bendwright app spec (session + shell)
+# BloodCAD app spec (session + shell)
 
 The app has two layers. They talk only through the API in `src/app/session.blood`.
 
@@ -19,7 +19,7 @@ Goals, in order: **approachable** (a beginner makes a printable part in a minute
 
 ```
 +--------------------------------------------------------------------------------------------+
-| Bendwright  [New][Open][Save][Export v] | [Undo][Redo] | [Fit][Front][Right][Top][Iso][Ortho] | [Print check] [Commands] |
+| BLOODCAD  [New][Open][Save][Export v] | [Undo][Redo] | [Fit][Front][Right][Top][Iso][Ortho] | [Print check] [Commands] |
 +-----------+----------------------------------------------------------+---------------------+
 | ADD       |                                                          | BODIES              |
 | Sketch    |                                                          |  (eye)(color) name  |
@@ -127,6 +127,6 @@ support area, thinnest wall, plus each `PcIssue`. Printer and material are choic
 - Command palette: all `ses_commands()` filtered by a case-insensitive substring; Enter runs the first match.
 - Toast when `toast_seq` changes (2.5 s).
 - `request != 0`: run the file dialog / IO in the main loop (not in `on`), then call the matching session function and clear it. New/Open with unsaved changes: ask Save / Discard / Cancel.
-- Recovery: when the document is dirty and has changed, at most every 10 s, write `~/.bendwright/recover.bwproj`; delete it on save, new and clean quit; on start, if it exists, open it and toast "Recovered unsaved work".
+- Recovery: when the document is dirty and has changed, at most every 10 s, write `~/.bloodcad/recover.bwproj`; delete it on save, new and clean quit; on start, if it exists, open it and toast "Recovered unsaved work".
 - Rendering: after each event, `if ses.render(false)` upload with `replace_image` and invalidate. When nothing happened for 200 ms and `scale > 1`, `render(true)` once.
-- `bendwright --shot out.png [--demo] [--run "cmd,cmd,..."] [--size 1280x800]`: offscreen window, optional demo document, run command ids, write the PNG. This is how the app is checked without a person.
+- `bloodcad --shot out.png [--demo] [--run "cmd,cmd,..."] [--size 1280x800]`: offscreen window, optional demo document, run command ids, write the PNG. This is how the app is checked without a person.
