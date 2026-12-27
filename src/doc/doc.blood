@@ -477,6 +477,8 @@ pub struct Doc {
     pub recent: Vec<Vec<u64>>
     pub recent_used: Vec<Vec<u64>>
     pub frame_cache: Map<u64, Frame>
+    /// Replays that run in the geometry process (see `src/app/geo_doc.blood`).
+    pub geo: GeoDoc
 }
 
 pub fn Doc.new() -> Doc {
@@ -507,6 +509,7 @@ pub fn Doc.new() -> Doc {
         recent: [],
         recent_used: [],
         frame_cache: Map.new(),
+        geo: geo_doc_none(),
     }
 }
 
@@ -530,10 +533,12 @@ pub fn Doc.checkpoint(mut doc: Doc) {
     }
     doc.redo_stack.clear()
     doc.dirty = true
+    doc.geo.moves += 1
 }
 
 /// Throws away the newest checkpoint (the change was cancelled before it did anything).
 pub fn Doc.drop_checkpoint(mut doc: Doc) {
+    doc.geo.moves -= 1
     let _ = doc.undo_stack.pop() ?? doc.d.clone()
 }
 
@@ -546,6 +551,7 @@ pub fn Doc.undo(mut doc: Doc) -> bool {
     let cur = std.mem.replace(mut doc.d, move prev)
     doc.redo_stack.push(move cur)
     doc.dirty = true
+    doc.geo.moves -= 1
     doc.regen()
     true
 }
@@ -556,6 +562,7 @@ pub fn Doc.redo(mut doc: Doc) -> bool {
     let cur = std.mem.replace(mut doc.d, move next)
     doc.undo_stack.push(move cur)
     doc.dirty = true
+    doc.geo.moves += 1
     doc.regen()
     true
 }
@@ -1493,6 +1500,8 @@ priv struct DocWalk {
     live: u64
     /// The key of a result whose mesh the replay needs and the cache dropped. 0 = none.
     missing: u64
+    /// The walk came to a step that this process must not run, or was told to stop.
+    stop: bool
 }
 
 priv fn doc_walk_new() -> DocWalk {
@@ -1514,6 +1523,7 @@ priv fn doc_walk_new() -> DocWalk {
         step_inputs: [],
         live: 0,
         missing: 0,
+        stop: false,
     }
 }
 
@@ -1663,7 +1673,8 @@ priv fn doc_eval_params(d: DocData, mut err: str) -> Env {
 
 /// One pass over the steps. Stops early with `missing` set when it needs a mesh the cache dropped.
 /// `need` names dropped results to make again; with `strict` every dropped result is made again.
-priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64) -> DocWalk {
+/// `beat` gets the id of each step before it runs. When it returns false the walk stops there.
+priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat: (u64) -> bool from { beat }) -> DocWalk {
     let w = doc_walk_new()
     for r in 0..doc.recent.len() {
         for k in 0..doc.recent[r].len() { w.keep.insert(doc.recent[r][k], true) }
@@ -1746,6 +1757,10 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64) -> D
                 w.fhash.push(doc_frame_hash(fr))
                 continue
             }
+            if doc.geo.last_word {
+                doc.errors[i] = geo_far_error(doc.geo, fid)
+                continue
+            }
             for r in 0..rb.len() {
                 if !doc_walk_fetch(doc, mut w, rb[r]) {
                     w.missing = w.keys[rb[r]]
@@ -1777,6 +1792,18 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64) -> D
         let again = false
         if known && (strict || need.contains(key)) { again = doc_step_light(doc, key) }
         if !known || again {
+            if doc.geo.last_word {
+                doc.errors[i] = geo_far_error(doc.geo, fid)
+                continue
+            }
+            if doc.geo.away {
+                let tris: u64 = 0
+                for r in 0..rb.len() { tris += w.tris[rb[r]] }
+                if again || !geo_runs_here(doc.d.features[i], tris) {
+                    w.stop = true
+                    return w
+                }
+            }
             if (std.perf.now_ns() - t0) / 1000000 >= doc.replay_ms {
                 doc.errors[i] = "This project takes too long to build. Make a step simpler or switch it off."
                 continue
@@ -1795,6 +1822,10 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64) -> D
                         w.keep.insert(w.keys[rb[r]], true)
                     }
                 }
+            }
+            if !beat(fid) {
+                w.stop = true
+                return w
             }
             let st = DocStep.new()
             if has_base {
@@ -1955,6 +1986,28 @@ priv fn doc_cache_trim(mut doc: Doc) {
 /// Replays the steps and rebuilds `bodies`. A step runs only when its own data, a body it reads,
 /// the plane it follows or the mesh it imports changed; all other results come from the cache.
 pub fn Doc.regen(mut doc: Doc) {
+    if doc.geo.away { geo_regen(mut doc) } else { let _ = doc_replay(mut doc) { _ => true } }
+}
+
+/// True when every body of the walk can get its mesh, from the last replay or from the cache.
+priv fn doc_walk_whole(doc: Doc, w: DocWalk, old: [Body], old_tags: [u64]) -> bool {
+    for b in 0..w.bodies.len() {
+        if w.have[b] { continue }
+        let found = false
+        for o in 0..old.len() {
+            if o < old_tags.len() && old[o].id == w.bodies[b].id && old_tags[o] == w.tags[b] && !old[o].solid.is_empty() { found = true }
+        }
+        if !found && doc.cache.get_view(w.keys[b]) is .Some(st) {
+            if w.slots[b] < st.set.len() && !st.set[w.slots[b]].solid.is_empty() { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// The replay itself. False when it stopped early: the bodies are then as they were, and the errors,
+/// notes and writes are not complete.
+pub fn doc_replay(mut doc: Doc, beat: (u64) -> bool from { beat }) -> bool {
     let t0 = std.perf.now_ns()
     doc.rev += 1
     doc.regen_ran = 0
@@ -1964,9 +2017,16 @@ pub fn Doc.regen(mut doc: Doc) {
     let need: Map<u64, bool> = Map.new()
     let old = std.mem.replace(mut doc.bodies, [])
     let old_tags = std.mem.replace(mut doc.srcs, [])
-    let w = doc_walk(mut doc, need, false, t0)
+    let w = doc_walk(mut doc, need, false, t0, beat)
     let tries: u64 = 0
     while true {
+        // The geometry process has the last word: a mesh that it left out is really empty.
+        let short = doc.geo.away && !doc.geo.last_word && (w.missing != 0 || (!w.stop && !doc_walk_whole(doc, w, old, old_tags)))
+        if w.stop || short {
+            doc.bodies = move old
+            doc.srcs = move old_tags
+            return false
+        }
         if w.missing == 0 {
             // The bodies at the end get their mesh: from the last replay when the tag is the same, else from the cache.
             for b in 0..w.bodies.len() {
@@ -1984,14 +2044,14 @@ pub fn Doc.regen(mut doc: Doc) {
             }
             if w.missing == 0 { break }
         }
-        if tries >= 4 { break }
+        if tries >= 4 || doc.geo.away { break }
         tries += 1
         // A mesh that the cache dropped is made again from the nearest result it still holds.
         if tries <= 2 {
             doc_need_closure(doc, w, mut need)
-            w = doc_walk(mut doc, need, false, t0)
+            w = doc_walk(mut doc, need, false, t0, beat)
         } else {
-            w = doc_walk(mut doc, need, true, t0)
+            w = doc_walk(mut doc, need, true, t0, beat)
         }
     }
     let bodies = std.mem.replace(mut w.bodies, [])
@@ -2021,7 +2081,11 @@ pub fn Doc.regen(mut doc: Doc) {
     doc.planes = std.mem.replace(mut w.frames, [])
     doc_cache_trim(mut doc)
     doc.regen_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+    true
 }
+
+/// True when result `k` of the cached step `key` is a body of the last replay.
+pub fn doc_result_shows(doc: Doc, key: u64, k: u64) -> bool { doc_has(doc.srcs, doc_tag(key, k)) }
 
 /// Number of steps that failed in the last replay.
 pub fn Doc.error_count(doc: Doc) -> u64 {
@@ -2105,6 +2169,13 @@ pub fn doc_thumb(data: [u8]) -> Vec<u8> {
 }
 
 pub fn doc_load_bytes(data: [u8]) -> Doc fails { DocError } {
+    let doc = doc_read_bytes(data)?
+    doc.regen()
+    doc
+}
+
+/// The document of a project file without a replay: it has no bodies yet.
+pub fn doc_read_bytes(data: [u8]) -> Doc fails { DocError } {
     let a = zip.Archive.from_bytes(data) catch { _ => fail DocError { msg: "This is not a Bendwright project file" } }
     let opts = zip.Options.default()
     let raw = a.bytes("doc.json", opts) catch { _ => fail DocError { msg: "This is not a Bendwright project file" } }
@@ -2140,7 +2211,6 @@ pub fn doc_load_bytes(data: [u8]) -> Doc fails { DocError } {
             doc.assets.push(doc_asset_new(key, move s, false))
         }
     }
-    doc.regen()
     doc
 }
 

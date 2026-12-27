@@ -1,0 +1,217 @@
+/// The document side of the geometry process.
+///
+/// In a window the steps do not run in the window's own process: a second process (`geo_worker.blood`)
+/// runs them and sends the step results, and the window puts these in the replay cache of its document.
+/// `Doc.regen` stays the only code that builds bodies. While `geo.away` is on it does not run a step that
+/// is not in the cache: it keeps the last good bodies and sets `geo.waiting`. The main loop
+/// (`geo_link.blood`) then asks the other process.
+namespace bw
+
+/// Why a step has no result: the text from the geometry process.
+pub struct GeoFar { pub id: u64, pub err: str }
+
+pub struct GeoDoc {
+    /// Steps run in the geometry process. False: `regen` runs all steps itself, as the command line does.
+    pub away: bool
+    /// The bodies on screen are older than the steps.
+    pub waiting: bool
+    /// Goes up at every replay, so an answer can be matched with the state it was made for.
+    pub ask: u64
+    /// The answer for this state is in the cache. What is still missing now has no result.
+    pub last_word: bool
+    pub far: Vec<GeoFar>
+    /// The document of the last complete replay, to go back to.
+    pub have_good: bool
+    pub good: DocData
+    /// Undo points made less undo points taken back, now and at the last complete replay.
+    pub moves: i64
+    pub good_moves: i64
+    /// The step ids that `errors`, `notes` and `writes` stand for.
+    pub ids: Vec<u64>
+}
+
+priv fn geo_no_data() -> DocData {
+    DocData { format: DOC_FORMAT, features: [], params: [], props: [], next_id: 1, cursor: 0, printer: "", material: "", refs: .None }
+}
+
+pub fn geo_doc_none() -> GeoDoc {
+    GeoDoc { away: false, waiting: false, ask: 0, last_word: false, far: [], have_good: false, good: geo_no_data(), moves: 0, good_moves: 0, ids: [] }
+}
+
+/// What a step without a result says.
+pub fn geo_far_error(g: GeoDoc, id: u64) -> str {
+    for i in 0..g.far.len() { if g.far[i].id == id { return g.far[i].err.clone() } }
+    "The geometry engine gave no result for this step"
+}
+
+/// The most triangles that a Move or a Copy handles in the window's own process.
+priv const GEO_HERE_TRIS: u64 = 1000000
+
+/// Steps that the window runs itself, without the other process. They copy, move or remove a mesh or
+/// make one simple solid. No step that cuts, joins or rounds is here: a fault in one of those must not
+/// close the window.
+pub fn geo_runs_here(f: Feature, tris: u64) -> bool {
+    if f.kind <= FK_TORUS || f.kind == FK_IMPORT { return f.op == FOP_NEW }
+    if f.kind == FK_MOVE || f.kind == FK_COPY { return tris <= GEO_HERE_TRIS }
+    f.kind == FK_DELETE
+}
+
+priv fn geo_ids(d: DocData) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(d.features.len())
+    for i in 0..d.features.len() { out.push(d.features[i].id) }
+    out
+}
+
+/// The state now is complete: Cancel goes back to it.
+pub fn geo_mark_good(mut doc: Doc) {
+    doc.geo.waiting = false
+    doc.geo.have_good = true
+    doc.geo.good = doc.d.clone()
+    doc.geo.good_moves = doc.geo.moves
+    doc.geo.ids = geo_ids(doc.d)
+}
+
+/// `Doc.regen` of a window. When the replay must wait, each step keeps what the list said about it.
+pub fn geo_regen(mut doc: Doc) {
+    let errors = std.mem.replace(mut doc.errors, [])
+    let notes = std.mem.replace(mut doc.notes, [])
+    let writes = std.mem.replace(mut doc.writes, [])
+    let ms = doc.regen_ms
+    doc.geo.ask += 1
+    let done = doc_replay(mut doc) { _ => true }
+    if done {
+        geo_mark_good(mut doc)
+        return
+    }
+    doc.regen_ms = ms
+    doc.geo.waiting = true
+    let old: Map<u64, u64> = Map.new()
+    for i in 0..doc.geo.ids.len() { old.insert(doc.geo.ids[i], i) }
+    doc.errors.clear()
+    doc.notes.clear()
+    doc.writes.clear()
+    for i in 0..doc.d.features.len() {
+        let at = old.lookup(doc.d.features[i].id) ?? NONE
+        doc.errors.push(if at < errors.len() { errors[at].clone() } else { "" })
+        doc.notes.push(if at < notes.len() { notes[at].clone() } else { "" })
+        doc.writes.push(if at < writes.len() { writes[at].clone() } else { DocWrite { set: [], del: [] } })
+    }
+    doc.geo.ids = geo_ids(doc.d)
+}
+
+/// The bodies that exist just before step `i`, from the cache. `.None` when a step must run first.
+/// The document and its bodies stay as they are.
+pub fn geo_bodies_before(mut doc: Doc, i: u64) -> Option<Vec<Body>> {
+    let bodies = std.mem.replace(mut doc.bodies, [])
+    let srcs = std.mem.replace(mut doc.srcs, [])
+    let planes = std.mem.replace(mut doc.planes, [])
+    let errors = std.mem.replace(mut doc.errors, [])
+    let notes = std.mem.replace(mut doc.notes, [])
+    let writes = std.mem.replace(mut doc.writes, [])
+    let cursor = doc.d.cursor
+    let ms = doc.regen_ms
+    let rev = doc.rev
+    doc.d.cursor = if i < cursor { i } else { cursor }
+    let done = doc_replay(mut doc) { _ => true }
+    let got = std.mem.replace(mut doc.bodies, move bodies)
+    doc.srcs = move srcs
+    doc.planes = move planes
+    doc.errors = move errors
+    doc.notes = move notes
+    doc.writes = move writes
+    doc.d.cursor = cursor
+    doc.regen_ms = ms
+    doc.rev = rev
+    if done { .Some(move got) } else { .None }
+}
+
+/// Shows an older state `d` whose results are all in the cache, while the state now still waits.
+/// The newest finished picture of a drag shows this way.
+pub fn geo_show_older(mut doc: Doc, d: DocData) {
+    let errors = std.mem.replace(mut doc.errors, [])
+    let notes = std.mem.replace(mut doc.notes, [])
+    let writes = std.mem.replace(mut doc.writes, [])
+    let now = std.mem.replace(mut doc.d, d.clone())
+    let word = doc.geo.last_word
+    doc.geo.last_word = true
+    let _ = doc_replay(mut doc) { _ => true }
+    doc.geo.last_word = word
+    doc.d = move now
+    doc.errors = move errors
+    doc.notes = move notes
+    doc.writes = move writes
+}
+
+/// Goes back to the last complete state, with the undo list as it was then. False when there is none.
+pub fn geo_go_back(mut doc: Doc) -> bool {
+    if !doc.geo.have_good { return false }
+    while doc.geo.moves > doc.geo.good_moves && doc.undo_stack.len() > 0 {
+        let _ = doc.undo_stack.pop() ?? geo_no_data()
+        doc.geo.moves -= 1
+    }
+    // An undo that is taken back: its states move from the redo list to the undo list again.
+    while doc.geo.moves < doc.geo.good_moves && doc.redo_stack.len() > 0 {
+        let next = doc.redo_stack.pop() ?? geo_no_data()
+        let cur = std.mem.replace(mut doc.d, move next)
+        doc.undo_stack.push(move cur)
+        doc.geo.moves += 1
+    }
+    doc.geo.moves = doc.geo.good_moves
+    doc.d = doc.geo.good.clone()
+    doc.regen()
+    true
+}
+
+priv fn geo_test_box_cut() -> Doc {
+    let doc = Doc.new()
+    let _ = doc.push(feat_new(FK_BOX))
+    let c = feat_new(FK_CYLINDER)
+    c.op = FOP_CUT
+    c.body = 1
+    c.x[0] = "5"
+    c.x[1] = "40"
+    let _ = doc.push(move c)
+    doc
+}
+
+test "geo doc: a step that cuts waits, a simple step does not" {
+    let doc = geo_test_box_cut()
+    doc.geo.away = true
+    doc.regen()
+    assert !doc.geo.waiting
+    let vol = doc.bodies[0].solid.volume()
+    doc.checkpoint()
+    doc.d.features[1].x[0] = "6"
+    doc.regen()
+    assert doc.geo.waiting && doc.regen_ran == 0
+    // The last good body stays, and no step shows an error.
+    assert doc.bodies.len() == 1 && doc.bodies[0].solid.volume() == vol
+    assert doc.errors.len() == 2 && doc.errors[1] == ""
+    assert geo_bodies_before(mut doc, 1) is .Some(_)
+    assert geo_bodies_before(mut doc, 2) is .None
+    assert doc.d.cursor == 2 && doc.bodies[0].solid.volume() == vol
+    assert geo_go_back(mut doc)
+    assert !doc.geo.waiting && doc.d.features[1].x[0] == "5" && doc.bodies[0].solid.volume() == vol
+    // A new box is made at once.
+    assert doc.push(feat_new(FK_BOX)) != 0
+    assert !doc.geo.waiting && doc.bodies.len() == 2
+}
+
+test "geo doc: going back also restores the undo and redo lists" {
+    let doc = geo_test_box_cut()
+    doc.checkpoint()
+    doc.d.features[1].x[0] = "6"
+    doc.regen()
+    doc.geo.away = true
+    doc.regen()
+    let undos = doc.undo_stack.len()
+    // An undo to a state whose result left the cache waits. Going back puts the undo point back.
+    doc.cache = Map.new()
+    doc.cache_tris = 0
+    let kept = doc.bodies.len()
+    assert doc.undo()
+    assert doc.geo.waiting && doc.bodies.len() == kept
+    assert geo_go_back(mut doc)
+    assert doc.undo_stack.len() == undos && doc.redo_stack.len() == 0
+    assert doc.d.features[1].x[0] == "6"
+}
