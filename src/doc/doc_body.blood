@@ -32,6 +32,35 @@ pub fn doc_safe_name(name: str) -> str {
     out
 }
 
+/// The longest key of a stored mesh: a safe name, `-` and 16 hex digits fit in it.
+priv const DOC_KEY_MAX: u64 = 64
+
+/// The key of a stored mesh in the form this program uses: only letters, digits, `_` and `-`. A key
+/// becomes a file name in the project file, and a key from a file can hold anything ("../../x"). A
+/// good key stays as it is. Another one gets a safe name with a hash, so two keys never become one.
+pub fn doc_asset_key(key: str) -> str {
+    let good = key.len() > 0 && key.len() <= DOC_KEY_MAX
+    for i in 0..key.len() {
+        if !good { break }
+        let c = key.byte(i)
+        good = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+    }
+    if good { return key.clone() }
+    "${doc_safe_name(key)}-${doc_hex(doc_hash(1469598103934665603, key))}"
+}
+
+/// Gives the Import steps the safe form of their mesh keys. Returns the keys in use.
+pub fn doc_use_safe_keys(mut d: DocData) -> Map<str, bool> {
+    let used: Map<str, bool> = Map.new()
+    for i in 0..d.features.len() {
+        if d.features[i].kind != FK_IMPORT || d.features[i].text == "" { continue }
+        let key = doc_asset_key(d.features[i].text)
+        d.features[i].text = key.clone()
+        used.insert(key, true)
+    }
+    used
+}
+
 /// A hash of the points, triangles and face table of a mesh.
 pub fn doc_solid_stamp(s: Solid) -> u64 {
     let h: u64 = 1469598103934665603
@@ -91,15 +120,38 @@ pub fn Body.bbox(b: Body) -> Aabb {
     out
 }
 
+/// The largest X, Y or Z by which the placement moves the point `p`.
+priv fn doc_place_reach(fr: Frame, p: V3) -> f64 {
+    let t = fr.at(p.x, p.y, p.z).sub(p)
+    maxf(absf(t.x), maxf(absf(t.y), absf(t.z)))
+}
+
 /// Sets where a body is shown, printed and exported. No step is replayed: the body's mesh stays
 /// where the history made it, and steps still read it there. Call `checkpoint` first for undo.
-pub fn Doc.place(mut doc: Doc, id: u64, frame: Frame) {
-    if !doc_frame_near(frame) { return }
+/// A placement that `try_place` refuses changes nothing.
+pub fn Doc.place(mut doc: Doc, id: u64, frame: Frame) { let _ = doc.try_place(id, frame) }
+
+/// The same. Returns "", or why the placement was refused: a later step can turn a placement into
+/// a Move step, and that moves a body by at most 100,000 mm in each direction.
+pub fn Doc.try_place(mut doc: Doc, id: u64, frame: Frame) -> str {
+    let far = "A body cannot be placed more than 100,000 mm away"
+    if !doc_frame_near(frame) { return far }
     let fr = doc_square_frame(frame)
+    let reach = doc_place_reach(fr, zero3())
+    if doc.body_index(id) is .Some(b) {
+        if doc.bodies[b].solid.pos.len() > 0 {
+            // Any point of the body tells whether the limit is near. Only then the exact middle is
+            // worth its cost: a drag places a body at every frame.
+            reach = doc_place_reach(fr, doc.bodies[b].solid.pos[0])
+            if reach > DOC_BIG * 0.5 { reach = doc_place_reach(fr, doc.bodies[b].solid.bbox().center()) }
+        }
+    }
+    if reach > DOC_BIG { return far }
     let i = doc_prop_index(mut doc, id)
     doc.d.props[i].place = if doc_frame_same(fr, Frame.world()) { .None } else { .Some(fr) }
     if doc.body_index(id) is .Some(b) { doc.bodies[b].place = fr }
     doc.place_rev += 1
+    ""
 }
 
 /// Puts a body in a group. "" takes it out.
@@ -167,10 +219,28 @@ pub fn doc_move_exprs(place: Frame, pivot: V3) -> Vec<str> {
     [doc_body_num(t.x), doc_body_num(t.y), doc_body_num(t.z), doc_body_num(a * k), doc_body_num(b * k), doc_body_num(c * k), "1"]
 }
 
-/// A step that reads two bodies needs them in one space. When the bodies that `f` reads have
-/// different placements, each placement becomes a Move step before `f` and the placement is
-/// cleared. The face and edge points of `f` on those bodies move with them. Returns the number
-/// of Move steps. No checkpoint and no replay: the caller replays once, with the new step.
+/// True when the step reads a body and makes something new that has no placement of its own.
+priv fn doc_makes_apart(f: Feature) -> bool {
+    if feat_makes_shape(f.kind) || f.kind == FK_MAGNET_BODY { return f.op == FOP_NEW && f.faces.len() > 0 }
+    if f.kind == FK_SPLIT { return f.flag_on(1) }
+    f.kind == FK_COPY || f.kind == FK_SEPARATE || f.kind == FK_PLANE || f.kind == FK_AXIS
+}
+
+/// The body in whose space the frame of the step is measured: the body of the face it sits on, else
+/// the body it changes. 0 when the frame is in no body's space: a new shape, or a frame in a plane.
+priv fn doc_frame_owner(f: Feature) -> u64 {
+    if f.plane.is_some() { return 0 }
+    if f.faces.len() > 0 { return f.faces[0].body }
+    if feat_makes_shape(f.kind) && f.op == FOP_NEW { return 0 }
+    f.body
+}
+
+/// A step that reads two bodies needs them in one space, and so does a step that makes a new body
+/// or a plane from a placed one. When the bodies that `f` reads have different placements, each
+/// placement becomes a Move step before `f` and the placement is cleared. What `f` holds in the
+/// space of such a body moves with it: its face and edge points, its frame and its other sketches.
+/// Returns the number of Move steps. No checkpoint and no replay: the caller replays once, with the
+/// new step.
 pub fn Doc.settle(mut doc: Doc, mut f: Feature) -> u64 {
     let ids: Vec<u64> = []
     if feat_reads_all(f.kind) {
@@ -181,16 +251,22 @@ pub fn Doc.settle(mut doc: Doc, mut f: Feature) -> u64 {
             if doc.body_index(rs[i]) is .Some(_) { ids.push(rs[i]) }
         }
     }
-    if ids.len() < 2 { return 0 }
+    let apart = doc_makes_apart(f)
+    for i in 0..ids.len() {
+        // No step can move a reference body. A copy of one is made where its steps made it.
+        if doc.is_reference(ids[i]) { apart = false }
+    }
+    if ids.len() < 2 && !apart { return 0 }
     let differ = false
     let first = Frame.world()
     for i in 0..ids.len() {
         if doc.body_index(ids[i]) is .Some(b) {
-            if i == 0 { first = doc.bodies[b].place } else if !doc_frame_same(first, doc.bodies[b].place) { differ = true }
+            if i == 0 && !apart { first = doc.bodies[b].place } else if !doc_frame_same(first, doc.bodies[b].place) { differ = true }
         }
     }
     if !differ { return 0 }
     let made: u64 = 0
+    let owner = doc_frame_owner(f)
     for i in 0..ids.len() {
         let id = ids[i]
         let b = doc.body_index(id) ?? NONE
@@ -205,6 +281,14 @@ pub fn Doc.settle(mut doc: Doc, mut f: Feature) -> u64 {
         let pi = doc_prop_index(mut doc, id)
         doc.d.props[pi].place = .None
         doc.bodies[b].place = Frame.world()
+        if owner == id {
+            f.frame = doc_frame_in(place, f.frame)
+            if f.parts is .Some(ps) {
+                let next: Vec<FeatPart> = []
+                for k in 0..ps.len() { next.push(FeatPart { frame: doc_frame_in(place, ps[k].frame), sketch: ps[k].sketch.clone() }) }
+                f.parts = .Some(move next)
+            }
+        }
         for k in 0..f.faces.len() {
             if f.faces[k].body != id { continue }
             let r = f.faces[k]
@@ -222,6 +306,16 @@ pub fn Doc.settle(mut doc: Doc, mut f: Feature) -> u64 {
     made
 }
 
+/// "" when the `made` Move steps that `settle` put before step `id` have no error, or the first reason.
+pub fn doc_settle_problem(doc: Doc, id: u64, made: u64) -> str {
+    let at = doc.index_of(id) ?? NONE
+    if made == 0 || at == NONE || at < made { return "" }
+    for i in (at - made)..at {
+        if i < doc.errors.len() && doc.errors[i] != "" { return "${doc.d.features[i].name}: ${doc.errors[i]}" }
+    }
+    ""
+}
+
 /// "" when step `id` has no error and every body it set is closed (a reference body may be open).
 priv fn doc_accept_problem(doc: Doc, id: u64) -> str {
     let i = doc.index_of(id) ?? NONE
@@ -236,7 +330,8 @@ priv fn doc_accept_problem(doc: Doc, id: u64) -> str {
     ""
 }
 
-priv fn doc_body_restore(mut doc: Doc, move redo: Vec<DocData>, was_dirty: bool) {
+/// Takes the newest checkpoint back, with the redo steps that were there before it, and replays.
+pub fn doc_body_restore(mut doc: Doc, move redo: Vec<DocData>, was_dirty: bool) {
     if doc.undo_stack.len() > 0 {
         let prev = doc.undo_stack.pop() ?? doc.d.clone()
         doc.d = move prev
@@ -255,11 +350,12 @@ pub fn Doc.try_push_as(mut doc: Doc, move f: Feature, reference: bool) -> str {
     let redo = std.mem.replace(mut doc.redo_stack, [])
     doc.checkpoint()
     let g = move f
-    let _ = doc.settle(mut g)
+    let made = doc.settle(mut g)
     let id = doc.add(move g)
     if reference { doc.set_body_reference(id, true) }
     doc.regen()
-    let why = doc_accept_problem(doc, id)
+    let why = doc_settle_problem(doc, id, made)
+    if why == "" { why = doc_accept_problem(doc, id) }
     if why != "" { doc_body_restore(mut doc, move redo, was_dirty) }
     why
 }

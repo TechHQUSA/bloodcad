@@ -91,9 +91,13 @@ priv fn poly_in_cone(pts: [V2], ring: [u64], j: u64, h: V2) -> bool {
     }
 }
 
+/// Takes `n` from the work that is left. Stops at 0.
+priv fn poly_spend(mut left: u64, n: u64) { left = if left > n { left - n } else { 0 } }
+
 /// True when segment p-q is blocked by any edge or vertex of the loop.
-priv fn poly_blocked(pts: [V2], lp: [u64], p: V2, q: V2) -> bool {
+priv fn poly_blocked(pts: [V2], lp: [u64], p: V2, q: V2, mut left: u64) -> bool {
     let n = lp.len()
+    poly_spend(mut left, n)
     for i in 0..n {
         let a = pts[lp[i]]
         let b = pts[lp[(i + 1) % n]]
@@ -104,7 +108,7 @@ priv fn poly_blocked(pts: [V2], lp: [u64], p: V2, q: V2) -> bool {
 }
 
 /// Joins `hole` into `ring` with a two-way bridge. Returns false when no visible vertex exists.
-priv fn poly_bridge(pts: [V2], mut ring: Vec<u64>, hole: [u64], others: [Vec<u64>], skip: [bool]) -> bool {
+priv fn poly_bridge(pts: [V2], mut ring: Vec<u64>, hole: [u64], others: [Vec<u64>], skip: [bool], mut left: u64) -> bool {
     let hn = hole.len()
     let hp: u64 = 0
     for i in 0..hn { if pts[hole[i]].x > pts[hole[hp]].x { hp = i } }
@@ -128,14 +132,15 @@ priv fn poly_bridge(pts: [V2], mut ring: Vec<u64>, hole: [u64], others: [Vec<u64
     keys.sort_u64()
     let best = NONE
     for ki in 0..keys.len() {
+        if left == 0 { return false }
         let j = keys[ki] & 16777215
         let v = pts[ring[j]]
-        if poly_blocked(pts, ring, h, v) { continue }
-        if poly_blocked(pts, hole, h, v) { continue }
+        if poly_blocked(pts, ring, h, v, mut left) { continue }
+        if poly_blocked(pts, hole, h, v, mut left) { continue }
         let hit = false
         for k in 0..others.len() {
             if skip[k] { continue }
-            if poly_blocked(pts, others[k], h, v) {
+            if poly_blocked(pts, others[k], h, v, mut left) {
                 hit = true
                 break
             }
@@ -155,7 +160,7 @@ priv fn poly_bridge(pts: [V2], mut ring: Vec<u64>, hole: [u64], others: [Vec<u64
 }
 
 /// True when any ring vertex other than the corners lies in or on triangle a-b-c.
-priv fn poly_ear_blocked(pts: [V2], ring: [u64], ia: u64, ib: u64, ic: u64) -> bool {
+priv fn poly_ear_blocked(pts: [V2], ring: [u64], ia: u64, ib: u64, ic: u64, mut left: u64) -> bool {
     let a = pts[ring[ia]]
     let b = pts[ring[ib]]
     let c = pts[ring[ic]]
@@ -164,25 +169,33 @@ priv fn poly_ear_blocked(pts: [V2], ring: [u64], ia: u64, ib: u64, ic: u64) -> b
     let hix = maxf(a.x, maxf(b.x, c.x)) + POLY_SAME
     let loy = minf(a.y, minf(b.y, c.y)) - POLY_SAME
     let hiy = maxf(a.y, maxf(b.y, c.y)) + POLY_SAME
+    let seen = ring.len()
+    let hit = false
     for k in 0..ring.len() {
         if k == ia || k == ib || k == ic { continue }
         let p = pts[ring[k]]
         if p.x < lox || p.x > hix || p.y < loy || p.y > hiy { continue }
         if poly_same(p, a) || poly_same(p, b) || poly_same(p, c) { continue }
-        if poly_orient(a, b, p) >= e && poly_orient(b, c, p) >= e && poly_orient(c, a, p) >= e { return true }
+        if poly_orient(a, b, p) >= e && poly_orient(b, c, p) >= e && poly_orient(c, a, p) >= e {
+            hit = true
+            seen = k + 1
+            break
+        }
     }
-    false
+    poly_spend(mut left, seen)
+    hit
 }
 
 /// Ear-clips one counter-clockwise ring (which may contain bridge duplicates) into `out`.
 /// Every ring edge ends up in exactly one triangle, so the result stays closed along the boundary
 /// even when the shape is degenerate (then some triangles have zero area).
-priv fn poly_clip_ring(pts: [V2], mut ring: Vec<u64>, mut out: Vec<u64>) {
+priv fn poly_clip_ring(pts: [V2], mut ring: Vec<u64>, mut out: Vec<u64>, mut left: u64) {
     let budget = ring.len() * ring.len() + 64
     let start: u64 = 0
-    while ring.len() > 3 && budget > 0 {
+    while ring.len() > 3 && budget > 0 && left > 0 {
         budget -= 1
         let n = ring.len()
+        poly_spend(mut left, n)
         // Repeated indices and zero-width spikes are what a used-up bridge leaves behind.
         let fixed = false
         for i in 0..n {
@@ -213,7 +226,7 @@ priv fn poly_clip_ring(pts: [V2], mut ring: Vec<u64>, mut out: Vec<u64>) {
             let ic = (i + 1) % n
             let cr = poly_orient(pts[ring[ia]], pts[ring[i]], pts[ring[ic]])
             if cr <= 0.0000000001 { continue }
-            if poly_ear_blocked(pts, ring, ia, i, ic) { continue }
+            if poly_ear_blocked(pts, ring, ia, i, ic, mut left) { continue }
             found = i
             break
         }
@@ -252,6 +265,13 @@ priv fn poly_clip_ring(pts: [V2], mut ring: Vec<u64>, mut out: Vec<u64>) {
 /// Returns three indices per triangle, counter-clockwise. No new points are made, and a boundary
 /// vertex never ends up inside a triangle edge.
 pub fn poly_triangulate(pts: [V2], loops: [Vec<u64>]) -> Vec<u64> {
+    let left: u64 = 18446744073709551615
+    poly_triangulate_in(pts, loops, mut left) ?? []
+}
+
+/// The same with a work budget: `left` goes down by one for each point that is looked at. `.None`
+/// when it reaches 0. The work on loops that cross themselves grows with the third power of their points.
+pub fn poly_triangulate_in(pts: [V2], loops: [Vec<u64>], mut left: u64) -> Option<Vec<u64>> {
     let out: Vec<u64> = []
     let nl = loops.len()
     let areas: Vec<f64> = []
@@ -276,6 +296,8 @@ pub fn poly_triangulate(pts: [V2], loops: [Vec<u64>]) -> Vec<u64> {
         for o in 0..nl {
             if areas[o] <= POLY_TINY { continue }
             if owner[h] != NONE && areas[o] >= best_a { continue }
+            poly_spend(mut left, loops[o].len() * 2)
+            if left == 0 { return .None }
             let lp: Vec<V2> = []
             for ix in loops[o] { lp.push(pts[ix]) }
             if poly_contains(lp, p) {
@@ -288,19 +310,21 @@ pub fn poly_triangulate(pts: [V2], loops: [Vec<u64>]) -> Vec<u64> {
         if areas[o] <= POLY_TINY { continue }
         let ring: Vec<u64> = loops[o].clone()
         let done: Vec<bool> = Vec.filled<bool>(nl, true)
-        let left: u64 = 0
+        let todo: u64 = 0
         for h in 0..nl {
             if owner[h] == o {
                 done[h] = false
-                left += 1
+                todo += 1
             }
         }
-        while left > 0 {
+        while todo > 0 {
             // Take the remaining hole that reaches farthest right.
             let pick = NONE
             let pick_x = 0.0
+            if left == 0 { return .None }
             for h in 0..nl {
                 if done[h] { continue }
+                poly_spend(mut left, loops[h].len())
                 let mx = pts[loops[h][0]].x
                 for ix in loops[h] { if pts[ix].x > mx { mx = pts[ix].x } }
                 if pick == NONE || mx > pick_x {
@@ -309,12 +333,13 @@ pub fn poly_triangulate(pts: [V2], loops: [Vec<u64>]) -> Vec<u64> {
                 }
             }
             done[pick] = true
-            left -= 1
-            let _ = poly_bridge(pts, mut ring, loops[pick], loops, done)
+            todo -= 1
+            let _ = poly_bridge(pts, mut ring, loops[pick], loops, done, mut left)
         }
-        poly_clip_ring(pts, mut ring, mut out)
+        poly_clip_ring(pts, mut ring, mut out, mut left)
+        if left == 0 { return .None }
     }
-    out
+    .Some(out)
 }
 
 /// Triangulates a single simple polygon given directly as points (either winding).
@@ -367,6 +392,20 @@ test "triangulate keeps collinear boundary vertices as corners" {
     for k in 0..(t.len() / 3) {
         assert poly_orient(l[t[k * 3]], l[t[k * 3 + 1]], l[t[k * 3 + 2]]) > 0.000001
     }
+}
+
+test "triangulate stops when its work budget is used up" {
+    let l = arc_points(v2(0.0, 0.0), 5.0, 0.0, TAU, 64)
+    let ring: Vec<u64> = []
+    for i in 0..64u64 { ring.push(i) }
+    let loops: Vec<Vec<u64>> = []
+    loops.push(move ring)
+    let small: u64 = 500
+    assert poly_triangulate_in(l, loops, mut small) is .None
+    assert small == 0
+    let big: u64 = 1000000
+    assert (poly_triangulate_in(l, loops, mut big) ?? []).len() == 62 * 3
+    assert big < 1000000
 }
 
 test "triangulate square with two holes" {

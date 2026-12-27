@@ -81,9 +81,12 @@ pub const DOC_MAX_BODY_ID: u64 = 140737488355328
 pub const DOC_LIVE_TRIS: u64 = 20000000
 priv const DOC_UNDO_MAX: u64 = 100
 priv const DOC_CACHE_MAX: u64 = 400
+/// The longest time one replay may run steps, in milliseconds. After it the steps that are not in the
+/// cache get an error, which is not kept: the next replay goes on from there.
+pub const DOC_REPLAY_MS: u64 = 60000
 /// The cache drops results that the last replay did not use when it holds more triangles than this.
 pub const DOC_CACHE_TRIS: u64 = 3000000
-priv const DOC_BIG: f64 = 100000.0
+pub const DOC_BIG: f64 = 100000.0
 /// The most triangles one step may make (the same as the largest mesh a file may hold).
 pub const DOC_MAX_TRIS: u64 = 5000000
 pub const DOC_MAX_STEPS: u64 = 5000
@@ -92,6 +95,12 @@ priv const DOC_MAX_PARAMS: u64 = 500
 priv const DOC_MAX_SKETCH_POINTS: u64 = 20000
 pub const DOC_MAX_ID: u64 = 4294967296
 pub const DOC_MAX_PARTS: u64 = 64
+/// The most faces, and the most edges, that one step may name.
+pub const DOC_MAX_PICKS: u64 = 4096
+/// The most bodies in the list `bodies` of one step.
+pub const DOC_MAX_STEP_BODIES: u64 = 1024
+/// The most bodies, faces and edges that all steps of a project may name together.
+pub const DOC_MAX_NAMES: u64 = 500000
 /// The most bytes of the picture in a project file.
 pub const DOC_MAX_THUMB: u64 = 4000000
 
@@ -444,10 +453,14 @@ pub struct Doc {
     pub writes: Vec<DocWrite>
     /// The id that `add` gave last.
     pub last_id: u64
+    /// Why the last `push` took everything back, or "".
+    pub push_error: str
     /// Goes up when a body gets a new placement.
     pub place_rev: u64
     /// The most triangles all bodies may hold together (`DOC_LIVE_TRIS`).
     pub tri_budget: u64
+    /// The longest time one replay may run steps (`DOC_REPLAY_MS`).
+    pub replay_ms: u64
     /// The cache keys that the last two replays must keep with their mesh, and all keys they used.
     pub recent: Vec<Vec<u64>>
     pub recent_used: Vec<Vec<u64>>
@@ -474,8 +487,10 @@ pub fn Doc.new() -> Doc {
         planes: [],
         writes: [],
         last_id: 0,
+        push_error: "",
         place_rev: 0,
         tri_budget: DOC_LIVE_TRIS,
+        replay_ms: DOC_REPLAY_MS,
         recent: [],
         recent_used: [],
         frame_cache: Map.new(),
@@ -569,13 +584,24 @@ pub fn Doc.add(mut doc: Doc, move f: Feature) -> u64 {
     id
 }
 
-/// Checkpoint, add, replay. Returns the new step's id.
+/// Checkpoint, add, replay. Returns the new step's id. A step with an error stays, with its reason.
+/// When a placement could not become a Move step, the document is as it was before, the result is 0
+/// and `push_error` says why.
 pub fn Doc.push(mut doc: Doc, move f: Feature) -> u64 {
+    let was_dirty = doc.dirty
+    let was_last = doc.last_id
+    let redo = std.mem.replace(mut doc.redo_stack, [])
     doc.checkpoint()
     let g = move f
-    let _ = doc.settle(mut g)
+    let made = doc.settle(mut g)
     let id = doc.add(move g)
     doc.regen()
+    doc.push_error = doc_settle_problem(doc, id, made)
+    if doc.push_error != "" {
+        doc_body_restore(mut doc, move redo, was_dirty)
+        doc.last_id = was_last
+        return 0
+    }
     id
 }
 
@@ -727,6 +753,41 @@ pub fn doc_body_at(bodies: [Body], id: u64) -> u64 fails { DocError } {
     fail DocError { msg: "The body this step changes is gone" }
 }
 
+priv fn doc_csg_in(a: Solid, b: Solid, op: u8, mut left: u64) -> Solid fails { DocError } {
+    csg_boolean_in(a, b, op, mut left) catch { CsgError { msg } => fail DocError { msg } }
+}
+
+/// True when both profiles have the same points in the same order.
+priv fn doc_same_profile(a: Profile, b: Profile) -> bool {
+    if a.loops.len() != b.loops.len() { return false }
+    for l in 0..a.loops.len() {
+        if a.loops[l].pts.len() != b.loops[l].pts.len() { return false }
+        for k in 0..a.loops[l].pts.len() {
+            let p = a.loops[l].pts[k]
+            let q = b.loops[l].pts[k]
+            if p.x != q.x || p.y != q.y { return false }
+        }
+    }
+    true
+}
+
+/// The closed shapes of a sketch. A shape that lies exactly on an earlier one adds nothing and is left out.
+pub fn doc_profiles(sk: Sketch) -> Vec<Profile> {
+    let all = sk_profiles(sk)
+    let out: Vec<Profile> = []
+    for i in 0..all.len() {
+        let twin = false
+        for k in 0..out.len() {
+            if doc_same_profile(all[i], out[k]) {
+                twin = true
+                break
+            }
+        }
+        if !twin { out.push(all[i].clone()) }
+    }
+    out
+}
+
 pub fn doc_csg(a: Solid, b: Solid, op: u8) -> Solid fails { DocError } {
     csg_boolean(a, b, op) catch { CsgError { msg } => fail DocError { msg } }
 }
@@ -779,7 +840,7 @@ pub fn doc_apply_shape(f: Feature, bodies: [Body], move shape: Solid, mut step: 
 }
 
 priv fn doc_extrude(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocError } {
-    let profs = sk_profiles(f.sketch)
+    let profs = doc_profiles(f.sketch)
     if profs.len() == 0 { fail DocError { msg: "The sketch has no closed shape to extrude" } }
     let fr = doc_frame(f, bodies)
     let d = v[0]
@@ -801,6 +862,7 @@ priv fn doc_extrude(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocEr
         z1 = 0.0
     }
     let out = Solid.new()
+    let left = CSG_WORK_STEP
     // Parts whose boxes are apart cannot touch: they join without a boolean (hundreds of holes or pegs).
     let boxes: Vec<Aabb> = []
     for i in 0..profs.len() {
@@ -811,7 +873,7 @@ priv fn doc_extrude(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocEr
                 // Both ways: one drafted half to each side of the sketch plane.
                 let up = shp_extrude_draft(profs[i], fr, 0.0, z1, draft) catch { ShpError { msg } => fail DocError { msg } }
                 let down = shp_extrude_draft(profs[i], fr, 0.0, z0, draft) catch { ShpError { msg } => fail DocError { msg } }
-                part = doc_csg(up, down, CSG_UNION)?
+                part = doc_csg_in(up, down, CSG_UNION, mut left)?
             } else {
                 let za = if z1 == 0.0 { z1 } else { z0 }
                 let zb = if z1 == 0.0 { z0 } else { z1 }
@@ -832,14 +894,14 @@ priv fn doc_extrude(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocEr
         } else if apart {
             out.append(part)
         } else {
-            out = doc_csg(out, part, CSG_UNION)?
+            out = doc_csg_in(out, part, CSG_UNION, mut left)?
         }
     }
     out
 }
 
 priv fn doc_revolve(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocError } {
-    let profs = sk_profiles(f.sketch)
+    let profs = doc_profiles(f.sketch)
     if profs.len() == 0 { fail DocError { msg: "The sketch has no closed shape to revolve" } }
     let fr = doc_frame(f, bodies)
     let about_x = f.flag_on(0)
@@ -848,6 +910,7 @@ priv fn doc_revolve(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocEr
     let out = Solid.new()
     let boxes: Vec<Aabb> = []
     let budget: u64 = 0
+    let left = CSG_WORK_STEP
     for i in 0..profs.len() {
         let p = Profile.new()
         let far = 0.0
@@ -899,7 +962,7 @@ priv fn doc_revolve(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocEr
         } else if apart {
             out.append(part)
         } else {
-            out = doc_csg(out, part, CSG_UNION)?
+            out = doc_csg_in(out, part, CSG_UNION, mut left)?
         }
     }
     if !out.is_empty() && out.volume() < 0.0 { out.flip() }
@@ -990,6 +1053,19 @@ priv fn doc_step_limit(st: DocStep) -> str {
     ""
 }
 
+/// "" when the steps name a number of bodies, faces and edges that the program can work with, or why not.
+priv fn doc_names_problem(d: DocData) -> str {
+    let total: u64 = 0
+    for i in 0..d.features.len() {
+        let why = doc_names_limit(d.features[i])
+        if why != "" { return "Step ${i + 1}: $why" }
+        total += d.features[i].faces.len() + d.features[i].edges.len()
+        if d.features[i].bodies is .Some(bs) { total += bs.len() }
+    }
+    if total > DOC_MAX_NAMES { return "The steps of this project name more than $DOC_MAX_NAMES bodies, faces and edges" }
+    ""
+}
+
 /// Refuses a project that holds more steps, values or ids than the program can work with.
 /// Raises `next_id` above every step id, so that a new step cannot get the id of an old one.
 pub fn doc_check_data(mut d: DocData) fails { DocError } {
@@ -997,9 +1073,11 @@ pub fn doc_check_data(mut d: DocData) fails { DocError } {
     if d.features.len() > DOC_MAX_STEPS || d.params.len() > DOC_MAX_PARAMS || d.props.len() > DOC_MAX_STEPS || d.next_id > DOC_MAX_ID {
         fail DocError { msg: bad.clone() }
     }
+    let why = doc_names_problem(d)
+    if why != "" { fail DocError { msg: why } }
     let top: u64 = 0
     for i in 0..d.features.len() {
-        let ok = d.features[i].id <= DOC_MAX_ID && d.features[i].sketch.next_id <= DOC_MAX_ID && d.features[i].x.len() <= 64 && d.features[i].flag.len() <= 64 && d.features[i].faces.len() <= 4096 && d.features[i].edges.len() <= 4096 && d.features[i].sketch.shapes.len() <= 4096
+        let ok = d.features[i].id <= DOC_MAX_ID && d.features[i].sketch.next_id <= DOC_MAX_ID && d.features[i].x.len() <= 64 && d.features[i].flag.len() <= 64 && d.features[i].sketch.shapes.len() <= 4096
         if !ok { fail DocError { msg: bad.clone() } }
         if d.features[i].body >= DOC_MAX_BODY_ID || d.features[i].tool >= DOC_MAX_BODY_ID { fail DocError { msg: bad.clone() } }
         for k in 0..d.features[i].sketch.shapes.len() {
@@ -1021,7 +1099,6 @@ pub fn doc_check_data(mut d: DocData) fails { DocError } {
             if pid > DOC_MAX_ID { fail DocError { msg: bad.clone() } }
         }
         if d.features[i].bodies is .Some(bs) {
-            if bs.len() > 4096 { fail DocError { msg: bad.clone() } }
             for k in 0..bs.len() {
                 if bs[k] >= DOC_MAX_BODY_ID { fail DocError { msg: bad.clone() } }
             }
@@ -1100,7 +1177,7 @@ priv fn doc_exec(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], mut s
         }
         let opt = GfOpt { clearance: v[7], depth: v[8], pockets: [] }
         // Each closed shape of the sketch is a pocket. The sketch is in the bin's top plane, its origin in the middle.
-        let profs = sk_profiles(f.sketch)
+        let profs = doc_profiles(f.sketch)
         for i in 0..profs.len() {
             if profs[i].loops.len() == 0 { continue }
             opt.pockets.push(GfPocket { outline: profs[i].loops[0].pts.clone(), depth: v[9], finger: if f.flag_on(3) { v[10] } else { 0.0 } })
@@ -1292,16 +1369,7 @@ priv fn doc_walk_new() -> DocWalk {
 /// frame it follows and of the mesh it imports. Equal keys mean equal results.
 priv fn doc_step_key(f: Feature, v: [f64], w: DocWalk, reads: [u64], all: bool, assets: [DocAsset], fh: u64) -> u64 {
     // The name and the raw expressions do not change the result; the values do.
-    let g = f.clone()
-    g.name = ""
-    g.x.clear()
-    let text = std.json.encode(g)
-    for i in 0..v.len() {
-        text.push(" ")
-        std.text.push_f64_trimmed(mut text, v[i], 9)
-    }
-    let h = doc_hash(doc_hash(1469598103934665603, text), "|")
-    h = doc_mix(h, fh)
+    let h = doc_mix(doc_values_hash(doc_feat_hash(f), v), fh)
     if all {
         for b in 0..w.bodies.len() {
             h = doc_mix(h, w.bodies[b].id)
@@ -1443,7 +1511,7 @@ priv fn doc_eval_params(d: DocData, mut err: str) -> Env {
 
 /// One pass over the steps. Stops early with `missing` set when it needs a mesh the cache dropped.
 /// `need` names dropped results to make again; with `strict` every dropped result is made again.
-priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool) -> DocWalk {
+priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64) -> DocWalk {
     let w = doc_walk_new()
     for r in 0..doc.recent.len() {
         for k in 0..doc.recent[r].len() { w.keep.insert(doc.recent[r][k], true) }
@@ -1468,6 +1536,11 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool) -> DocWalk {
             doc.errors[i] = move err
             continue
         }
+        let many = doc_names_limit(doc.d.features[i])
+        if many != "" {
+            doc.errors[i] = many
+            continue
+        }
         let kind = doc.d.features[i].kind
         let fid = doc.d.features[i].id
         let reads = feat_reads(doc.d.features[i])
@@ -1477,9 +1550,12 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool) -> DocWalk {
         if all {
             for b in 0..w.bodies.len() { rb.push(b) }
         } else {
+            let live: Map<u64, bool> = Map.new()
             for r in 0..reads.len() {
-                if !w.tagmap.contains(reads[r]) { continue }
-                for b in 0..w.bodies.len() { if w.bodies[b].id == reads[r] { rb.push(b) } }
+                if w.tagmap.contains(reads[r]) { live.insert(reads[r], true) }
+            }
+            if live.len() > 0 {
+                for b in 0..w.bodies.len() { if live.contains(w.bodies[b].id) { rb.push(b) } }
             }
         }
         let has_base = false
@@ -1546,6 +1622,10 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool) -> DocWalk {
         let again = false
         if known && (strict || need.contains(key)) { again = doc_step_light(doc, key) }
         if !known || again {
+            if (std.perf.now_ns() - t0) / 1000000 >= doc.replay_ms {
+                doc.errors[i] = "This project takes too long to build. Make a step simpler or switch it off."
+                continue
+            }
             for r in 0..rb.len() {
                 if !doc_walk_fetch(doc, mut w, rb[r]) {
                     w.missing = w.keys[rb[r]]
@@ -1723,7 +1803,7 @@ pub fn Doc.regen(mut doc: Doc) {
     let need: Map<u64, bool> = Map.new()
     let old = std.mem.replace(mut doc.bodies, [])
     let old_tags = std.mem.replace(mut doc.srcs, [])
-    let w = doc_walk(mut doc, need, false)
+    let w = doc_walk(mut doc, need, false, t0)
     let tries: u64 = 0
     while true {
         if w.missing == 0 {
@@ -1748,9 +1828,9 @@ pub fn Doc.regen(mut doc: Doc) {
         // A mesh that the cache dropped is made again from the nearest result it still holds.
         if tries <= 2 {
             doc_need_closure(doc, w, mut need)
-            w = doc_walk(mut doc, need, false)
+            w = doc_walk(mut doc, need, false, t0)
         } else {
-            w = doc_walk(mut doc, need, true)
+            w = doc_walk(mut doc, need, true, t0)
         }
     }
     let bodies = std.mem.replace(mut w.bodies, [])
@@ -1800,8 +1880,8 @@ pub fn Doc.bbox(doc: Doc) -> Aabb {
     b
 }
 
-priv fn doc_asset_used(doc: Doc, key: str) -> bool {
-    for k in 0..doc.d.features.len() { if doc.d.features[k].text == key { return true } }
+pub fn doc_asset_used(doc: Doc, key: str) -> bool {
+    for k in 0..doc.d.features.len() { if doc.d.features[k].kind == FK_IMPORT && doc.d.features[k].text == key { return true } }
     false
 }
 
@@ -1811,6 +1891,8 @@ pub fn doc_save_bytes_thumb(doc: Doc, thumb: [u8]) -> Vec<u8> fails { DocError }
     // A file that the program would refuse to open is not written.
     if doc.d.features.len() > DOC_MAX_STEPS { fail DocError { msg: "The project has more than 5000 steps. Remove steps or bake a body, then save." } }
     if doc.d.params.len() > DOC_MAX_PARAMS { fail DocError { msg: "The project has more than 500 named values" } }
+    let many = doc_names_problem(doc.d)
+    if many != "" { fail DocError { msg: many } }
     let a = zip.Archive.new()
     let man = "{\"app\":\"Bendwright\",\"format\":$DOC_FORMAT}"
     a.put("manifest.json", std.bytes.of_str(man), .Deflated) catch { _ => fail DocError { msg: "Could not write the project file" } }
@@ -1822,13 +1904,13 @@ pub fn doc_save_bytes_thumb(doc: Doc, thumb: [u8]) -> Vec<u8> fails { DocError }
     for i in 0..doc.assets.len() {
         if !doc_asset_used(doc, doc.assets[i].key) { continue }
         if doc.assets[i].baked {
-            let path = "assets/${doc.assets[i].key}.bwm"
+            let path = "assets/${doc_asset_key(doc.assets[i].key)}.bwm"
             a.put(path, doc_bwm_encode(doc.assets[i].solid), .Deflated) catch { _ => fail DocError { msg: "Could not write the project file" } }
             continue
         }
         let parts: Vec<Solid> = []
         parts.push(doc.assets[i].solid.clone())
-        let path = "assets/${doc.assets[i].key}.stl"
+        let path = "assets/${doc_asset_key(doc.assets[i].key)}.stl"
         a.put(path, stl_encode(parts), .Deflated) catch { _ => fail DocError { msg: "Could not write the project file" } }
     }
     a.to_bytes()
@@ -1871,6 +1953,7 @@ pub fn doc_load_bytes(data: [u8]) -> Doc fails { DocError } {
     doc_check_data(mut d)?
     // What is saved from here on has the format of this program.
     d.format = DOC_FORMAT
+    let used = doc_use_safe_keys(mut d)
     let doc = Doc.new()
     doc.d = move d
     let es = a.entries()
@@ -1881,7 +1964,12 @@ pub fn doc_load_bytes(data: [u8]) -> Doc fails { DocError } {
         let bwm = path.ends_with(".bwm")
         if !stl && !bwm { continue }
         if path.len() < 12 { continue }
-        let key = path[7..(path.len() - 4)].clone()
+        // Only a mesh that a step names is unpacked: the others would only use memory.
+        let key = doc_asset_key(path[7..(path.len() - 4)].clone())
+        if !used.contains(key) { continue }
+        let held = false
+        for k in 0..doc.assets.len() { if doc.assets[k].key == key { held = true } }
+        if held { continue }
         let bytes = a.bytes_at(i, opts) catch { _ => fail DocError { msg: "The project file is damaged" } }
         if bwm {
             let s = doc_bwm_decode(bytes)?

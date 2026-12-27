@@ -1,0 +1,293 @@
+/// Tests for the limits and the replay cost of project files.
+namespace bw
+
+/// A document of `n` steps, each with a free outline of `pts` points that crosses nothing.
+priv fn doc_w4_heavy(n: u64, pts: u64) -> Doc {
+    let doc = Doc.new()
+    for i in 0..n {
+        let f = feat_new(FK_EXTRUDE)
+        let ring: Vec<V2> = []
+        for k in 0..pts {
+            let a = TAU * k.to_f64() / pts.to_f64()
+            ring.push(v2(20.0 * a.cos() + i.to_f64() * 50.0, 20.0 * a.sin()))
+        }
+        let _ = f.sketch.add(sk_path(ring))
+        let _ = doc.add(move f)
+    }
+    doc.regen()
+    doc
+}
+
+test "w4: a replay with no change on 400 steps of 900 points runs no step and is fast" {
+    let doc = doc_w4_heavy(400, 900)
+    doc.regen()
+    assert doc.regen_ran == 0
+    doc.regen()
+    // Measured: 118 ms with a JSON text per step, 12 ms with a hash of the fields. The limit is loose for a busy machine.
+    assert doc.regen_ran == 0 && doc.regen_ms < 100.0
+}
+
+/// An outline of `n` points that crosses itself many times.
+priv fn doc_w4_tangle(n: u64, shift: f64) -> Vec<V2> {
+    let out: Vec<V2> = []
+    let h: u64 = 12345
+    for i in 0..n {
+        h = doc_mix(h, i + 1)
+        let x = (h & 65535).to_f64() / 655.36
+        let y = ((h >> 20) & 65535).to_f64() / 655.36
+        out.push(v2(x + shift, y))
+    }
+    out
+}
+
+test "w4: two equal outlines in one sketch make the shape of one" {
+    let doc = Doc.new()
+    let f = feat_new(FK_EXTRUDE)
+    let _ = f.sketch.add(sk_path(doc_w4_tangle(1000, 0.0)))
+    let one = f.clone()
+    let _ = f.sketch.add(sk_path(doc_w4_tangle(1000, 0.0)))
+    assert doc_profiles(f.sketch).len() == 1
+    let _ = doc.push(move one)
+    let _ = doc.push(move f)
+    assert doc.errors[0] == doc.errors[1]
+    assert doc.bodies.len() == 2
+    assert doc.bodies[0].solid.ntri() == doc.bodies[1].solid.ntri()
+    // A shape that only starts like another one is not a double.
+    let g = feat_new(FK_EXTRUDE)
+    let _ = g.sketch.add(sk_rect(v2(0.0, 0.0), v2(10.0, 10.0)))
+    let _ = g.sketch.add(sk_rect(v2(0.0, 0.0), v2(10.0, 12.0)))
+    assert doc_profiles(g.sketch).len() == 2
+    let id = doc.push(move g)
+    assert doc.errors[2] == ""
+    let b = doc.body_index(id) ?? 0
+    assert absf(doc.bodies[b].solid.volume() - 1200.0) < 0.000001
+}
+
+test "w4: a replay stops after its time and the next one goes on" {
+    let doc = Doc.new()
+    let _ = doc.push(feat_new(FK_BOX))
+    doc.replay_ms = 0
+    let _ = doc.push(feat_new(FK_CYLINDER))
+    assert doc.errors[0] == ""
+    assert doc.errors[1].contains("too long")
+    assert doc.bodies.len() == 1
+    doc.replay_ms = DOC_REPLAY_MS
+    doc.regen()
+    assert doc.error_count() == 0
+    assert doc.bodies.len() == 2
+}
+
+priv fn doc_w4_load_error(d: DocData) -> str {
+    let a = zip.Archive.new()
+    a.put("doc.json", std.bytes.of_str(std.json.encode(d)), .Deflated) catch { _ => return "zip" }
+    let _ = doc_load_bytes(a.to_bytes()) catch { DocError { msg } => return msg.clone() }
+    ""
+}
+
+test "w4: a step reads each body once, and a step or a project that names too many is refused" {
+    let f = feat_new(FK_SEW)
+    f.body = 7
+    f.tool = 8
+    let ids: Vec<u64> = []
+    for i in 0..3000u64 { ids.push(1000 + i % 1000) }
+    f.bodies = .Some(ids.clone())
+    f.faces.push(FRef { body: 1999, feat: 1, local: 1, p: zero3(), n: zero3() })
+    f.plane = .Some(7)
+    let rs = feat_reads(f)
+    assert rs.len() == 1002
+    assert rs[0] == 7 && rs[1] == 8 && rs[2] == 1999 && rs[3] == 1000 && rs[1001] == 1998
+    // Too many for one step: the step fails, and the project is neither saved nor opened.
+    let doc = Doc.new()
+    let _ = doc.push(f.clone())
+    assert doc.errors[0].contains("more than 1024 bodies")
+    assert doc_w4_load_error(doc.d).contains("Step 1: This step names more than 1024 bodies")
+    let why = ""
+    let none: Vec<u8> = []
+    let _ = doc_save_bytes(doc) catch { DocError { msg } => {
+        why = msg.clone()
+        none
+    } }
+    assert why.contains("more than 1024 bodies")
+    // Each step is small enough, all steps together are not.
+    ids.truncate(1000)
+    doc.d.features[0].bodies = .Some(ids.clone())
+    assert doc_w4_load_error(doc.d) == ""
+    for i in 0..500u64 {
+        let g = feat_new(FK_SEW)
+        g.id = i + 2
+        g.bodies = .Some(ids.clone())
+        doc.d.features.push(move g)
+    }
+    assert doc_w4_load_error(doc.d).contains("name more than 500000")
+}
+
+/// A project file with a box and one Import step per name in `names`, and with these mesh entries.
+priv fn doc_w4_zip(names: [str], entries: [str], mesh: [u8]) -> Vec<u8> {
+    let doc = Doc.new()
+    let _ = doc.add(feat_new(FK_BOX))
+    for i in 0..names.len() {
+        let f = feat_new(FK_IMPORT)
+        f.text = names[i].clone()
+        let _ = doc.add(move f)
+    }
+    let a = zip.Archive.new()
+    let none: Vec<u8> = []
+    a.put("doc.json", std.bytes.of_str(std.json.encode(doc.d)), .Deflated) catch { _ => return none }
+    for i in 0..entries.len() { a.put(entries[i], mesh, .Deflated) catch { _ => return none } }
+    a.to_bytes()
+}
+
+test "w4: only the meshes that a step names are unpacked" {
+    let parts: Vec<Solid> = [prim_box(v3(0.0, 0.0, 0.0), v3(1.0, 2.0, 3.0))]
+    let good = stl_encode(parts)
+    let doc = doc_load_bytes(doc_w4_zip(["in-use"], ["assets/in-use.stl", "assets/not-in-use.stl"], good))?
+    assert doc.assets.len() == 1
+    assert doc.assets[0].key == "in-use"
+    assert doc.error_count() == 0
+    // A damaged mesh that no step names is not looked at.
+    let junk: Vec<u8> = [1u8, 2, 3]
+    let doc2 = doc_load_bytes(doc_w4_zip([], ["assets/junk.stl", "assets/junk.bwm"], junk))?
+    assert doc2.assets.len() == 0 && doc2.bodies.len() == 1
+}
+
+test "w4: a mesh name that leaves the project folder never gets into a saved file" {
+    let parts: Vec<Solid> = [prim_box(v3(0.0, 0.0, 0.0), v3(1.0, 2.0, 3.0))]
+    let mesh = stl_encode(parts)
+    let names: Vec<str> = ["../../evil", "1-my part", "1-my_part", "/abs/x"]
+    let entries: Vec<str> = []
+    for i in 0..names.len() { entries.push("assets/${names[i]}.stl") }
+    let doc = doc_load_bytes(doc_w4_zip(names, entries, mesh))?
+    // The old names still open, each with its own mesh, and a good name stays as it is.
+    assert doc.error_count() == 0
+    assert doc.assets.len() == 4 && doc.bodies.len() == 5
+    assert doc.d.features[3].text == "1-my_part"
+    let saved = zip.Archive.from_bytes(doc_save_bytes(doc)?)?
+    let es = saved.entries()
+    assert es.len() == 6
+    for i in 0..es.len() {
+        assert !es[i].path.contains("..") && !es[i].path.contains(" ")
+        assert es[i].path.split("/").len() <= 2
+    }
+    let again = doc_load_bytes(doc_save_bytes(doc)?)?
+    assert again.error_count() == 0 && again.assets.len() == 4
+    assert again.d.features[1].text == doc.d.features[1].text
+    let long = ""
+    for i in 0..30u64 { long.push("abcdefghij") }
+    assert doc_asset_key(long).len() <= 64
+    assert doc_asset_key(doc_asset_key(long)) == doc_asset_key(long)
+}
+
+/// Two boxes 60 mm apart; the second one is shown at `place`.
+priv fn doc_w4_pair(place: Frame) -> Doc {
+    let doc = Doc.new()
+    let _ = doc.push(feat_new(FK_BOX))
+    let b = feat_new(FK_BOX)
+    b.frame.o = v3(60.0, 0.0, 0.0)
+    let id = doc.push(move b)
+    doc.checkpoint()
+    doc.place(id, place)
+    doc
+}
+
+/// A small box on the middle of the top of the second box, as a click on the shown body stores it.
+priv fn doc_w4_on_top(doc: Doc, op: u64) -> Feature {
+    let f = feat_new(FK_BOX)
+    f.op = op
+    if op != FOP_NEW { f.body = 1 }
+    f.x = ["6", "6", "6"]
+    f.frame.o = v3(60.0, 0.0, 20.0)
+    f.faces.push(FRef { body: 2, feat: 2, local: 5, p: v3(60.0, 0.0, 20.0), n: V3.axis(2) })
+    f
+}
+
+test "w4: a shape on a face of a placed body lands where that face is shown" {
+    for turned in [false, true] {
+        let place = Frame { o: v3(0.0, 100.0, 0.0), ..Frame.world() }
+        if turned { place = Frame { o: v3(10.0, 100.0, 5.0), x: V3.axis(1), y: V3.axis(2), z: V3.axis(0) } }
+        let want = place.at(60.0, 0.0, 23.0)
+        for op in [FOP_ADD, FOP_NEW] {
+            let doc = doc_w4_pair(place)
+            let shown = doc.bodies[1].bbox()
+            let id = doc.push(doc_w4_on_top(doc, op))
+            assert id != 0 && doc.error_count() == 0
+            assert !doc.bodies[1].is_placed()
+            let now = doc.bodies[1].solid.bbox()
+            assert now.lo.dist(shown.lo) < 0.00001 && now.hi.dist(shown.hi) < 0.00001
+            let b = if op == FOP_NEW { doc.body_index(id) ?? 0 } else { 0 }
+            assert doc.bodies[b].solid.contains_point(want)
+            // One undo takes the step, the Move step and the new state of the placement back.
+            assert doc.undo()
+            assert doc.bodies.len() == 2 && doc.bodies[1].is_placed()
+        }
+    }
+}
+
+test "w4: settle moves the frame and the other sketches of a step, but not a frame that is in no body's space" {
+    let place = Frame { o: v3(0.0, 100.0, 0.0), ..Frame.world() }
+    let make = feat_new(FK_LOFT)
+    make.op = FOP_ADD
+    make.body = 1
+    make.faces.push(FRef { body: 2, feat: 2, local: 5, p: v3(60.0, 0.0, 20.0), n: V3.axis(2) })
+    make.frame.o = v3(60.0, 0.0, 20.0)
+    make.parts = .Some([FeatPart { frame: Frame { o: v3(60.0, 0.0, 30.0), ..Frame.world() }, sketch: Sketch.new() }])
+    let doc = doc_w4_pair(place)
+    let f = make.clone()
+    assert doc.settle(mut f) == 1
+    assert f.frame.o.dist(v3(60.0, 100.0, 20.0)) < 0.000001
+    if f.parts is .Some(ps) { assert ps[0].frame.o.dist(v3(60.0, 100.0, 30.0)) < 0.000001 } else { assert false }
+    // The frame belongs to the first body, which has no placement.
+    let doc2 = doc_w4_pair(place)
+    let g = make.clone()
+    g.tool = 2
+    g.faces.clear()
+    assert doc2.settle(mut g) == 1
+    assert g.frame.o.dist(make.frame.o) < 0.000001
+    // The frame is measured in a plane.
+    let doc3 = doc_w4_pair(place)
+    let h = make.clone()
+    h.plane = .Some(77)
+    assert doc3.settle(mut h) == 1
+    assert h.frame.o.dist(make.frame.o) < 0.000001
+}
+
+test "w4: a copy of a placed body lands on the body that is shown" {
+    let doc = doc_w4_pair(Frame { o: v3(0.0, 100.0, 0.0), ..Frame.world() })
+    let shown = doc.bodies[1].bbox()
+    let c = feat_new(FK_COPY)
+    c.body = 2
+    let id = doc.push(move c)
+    let b = doc.body_index(id) ?? 0
+    assert doc.bodies[b].bbox().lo.dist(shown.lo) < 0.000001
+    // A reference body cannot get a Move step: its copy still works.
+    let ref = doc_w4_pair(Frame { o: v3(0.0, 100.0, 0.0), ..Frame.world() })
+    ref.set_body_reference(2, true)
+    let c2 = feat_new(FK_COPY)
+    c2.body = 2
+    assert ref.push(move c2) != 0 && ref.error_count() == 0
+}
+
+test "w4: a placement that is too far away is refused, and a push that cannot settle takes itself back" {
+    let doc = doc_w4_pair(Frame.world())
+    let far = Frame { o: v3(0.0, 200000.0, 0.0), ..Frame.world() }
+    assert doc.try_place(2, far).contains("100,000")
+    assert !doc.bodies[1].is_placed()
+    assert doc.try_place(2, Frame { o: v3(0.0, 99999.0, 0.0), ..Frame.world() }) == ""
+    // A project file can still hold such a placement.
+    if doc.d.props.len() > 0 { doc.d.props[0].place = .Some(far) }
+    doc.regen()
+    assert doc.bodies[1].is_placed()
+    let steps = doc.d.features.len()
+    let undos = doc.undo_stack.len()
+    let next = doc.d.next_id
+    assert doc.push(doc_w4_on_top(doc, FOP_ADD)) == 0
+    assert doc.push_error.contains("too large")
+    assert doc.d.features.len() == steps && doc.undo_stack.len() == undos && doc.d.next_id == next
+    assert doc.bodies[1].is_placed() && doc.error_count() == 0
+    assert doc.try_push(doc_w4_on_top(doc, FOP_ADD)).contains("too large")
+    assert doc.d.features.len() == steps && doc.error_count() == 0
+    // A step with its own error stays and shows it.
+    let bad = feat_new(FK_BOX)
+    bad.x[0] = "nope"
+    assert doc.push(move bad) != 0
+    assert doc.push_error == "" && doc.error_count() == 1
+}

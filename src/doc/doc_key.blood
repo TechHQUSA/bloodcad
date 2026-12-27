@@ -1,0 +1,211 @@
+/// The hash of a step's own data: the part of the cache key that comes from the step.
+///
+/// It is made new from every field at every replay, so it needs no "changed" mark and stays right
+/// when other code writes a field of a step directly. The numbers are hashed as they are, without
+/// a copy of the step and without text, which costs about 5 ns per number.
+namespace bw
+
+priv fn dkey_u(h: u64, x: u64) -> u64 { std.hash.mix64(h ^ x) }
+priv fn dkey_f(h: u64, x: f64) -> u64 { std.hash.mix64(h ^ std.f64.to_bits(x)) }
+priv fn dkey_b(h: u64, x: bool) -> u64 { dkey_u(h, if x { 1u64 } else { 2u64 }) }
+priv fn dkey_v2(h: u64, p: V2) -> u64 { dkey_f(dkey_f(h, p.x), p.y) }
+priv fn dkey_v3(h: u64, p: V3) -> u64 { dkey_f(dkey_f(dkey_f(h, p.x), p.y), p.z) }
+priv fn dkey_frame(h: u64, f: Frame) -> u64 { dkey_v3(dkey_v3(dkey_v3(dkey_v3(h, f.o), f.x), f.y), f.z) }
+
+/// The length goes in first, so that two texts next to each other cannot trade letters.
+priv fn dkey_s(h: u64, s: str) -> u64 { doc_hash(dkey_u(h, s.len()), s) }
+
+priv fn dkey_ref(h0: u64, r: SkRef) -> u64 { dkey_u(dkey_u(dkey_u(h0, r.shape), r.kind.to_u64()), r.index) }
+
+priv fn dkey_shape(h0: u64, s: SkShape) -> u64 {
+    let h = dkey_u(dkey_u(h0, s.id), s.kind.to_u64())
+    h = dkey_v2(dkey_v2(h, s.a), s.b)
+    h = dkey_f(dkey_u(dkey_f(h, s.r), s.n), s.rot)
+    h = dkey_u(h, s.pts.len())
+    for i in 0..s.pts.len() { h = dkey_v2(h, s.pts[i]) }
+    if s.bulge is .Some(bs) {
+        h = dkey_u(h, bs.len() + 1)
+        for i in 0..bs.len() { h = dkey_f(h, bs[i]) }
+    } else {
+        h = dkey_u(h, 0)
+    }
+    if s.open is .Some(o) { h = dkey_b(h, o) } else { h = dkey_u(h, 0) }
+    if s.text is .Some(t) { h = dkey_s(dkey_u(h, 1), t) } else { h = dkey_u(h, 0) }
+    h
+}
+
+priv fn dkey_sketch(h0: u64, s: Sketch) -> u64 {
+    let h = dkey_u(dkey_u(h0, s.next_id), s.shapes.len())
+    for i in 0..s.shapes.len() { h = dkey_shape(h, s.shapes[i]) }
+    if s.cons is .Some(cs) {
+        h = dkey_u(h, cs.len() + 1)
+        for i in 0..cs.len() {
+            h = dkey_u(dkey_u(h, cs[i].id), cs[i].kind.to_u64())
+            h = dkey_ref(dkey_ref(h, cs[i].a), cs[i].b)
+            h = dkey_s(h, cs[i].value)
+        }
+    } else {
+        h = dkey_u(h, 0)
+    }
+    h
+}
+
+/// The hash of every field of a step except its name and its size expressions: these do not change
+/// the result, the values of the expressions do (the caller adds them). A new field of `Feature` or
+/// `Sketch` must be added here; the test below fails when one is missing.
+pub fn doc_feat_hash(f: Feature) -> u64 {
+    let h = dkey_u(dkey_u(1469598103934665603, f.id), f.kind)
+    h = dkey_u(dkey_b(h, f.off), f.op)
+    h = dkey_u(dkey_u(h, f.body), f.tool)
+    h = dkey_sketch(dkey_frame(h, f.frame), f.sketch)
+    h = dkey_u(h, f.flag.len())
+    for i in 0..f.flag.len() { h = dkey_b(h, f.flag[i]) }
+    h = dkey_u(h, f.faces.len())
+    for i in 0..f.faces.len() {
+        let r = f.faces[i]
+        h = dkey_u(dkey_u(dkey_u(h, r.body), r.feat), r.local)
+        h = dkey_v3(dkey_v3(h, r.p), r.n)
+    }
+    h = dkey_u(h, f.edges.len())
+    for i in 0..f.edges.len() {
+        let r = f.edges[i]
+        h = dkey_u(dkey_u(dkey_u(dkey_u(dkey_u(h, r.body), r.fa), r.la), r.fb), r.lb)
+        h = dkey_v3(h, r.p)
+    }
+    h = dkey_s(h, f.text)
+    if f.parts is .Some(ps) {
+        h = dkey_u(h, ps.len() + 1)
+        for i in 0..ps.len() { h = dkey_sketch(dkey_frame(h, ps[i].frame), ps[i].sketch) }
+    } else {
+        h = dkey_u(h, 0)
+    }
+    if f.plane is .Some(p) { h = dkey_u(dkey_u(h, 1), p) } else { h = dkey_u(h, 0) }
+    if f.bodies is .Some(bs) {
+        h = dkey_u(h, bs.len() + 1)
+        for i in 0..bs.len() { h = dkey_u(h, bs[i]) }
+    } else {
+        h = dkey_u(h, 0)
+    }
+    h
+}
+
+/// Adds the values of a step's sizes to a hash, bit for bit.
+pub fn doc_values_hash(h0: u64, v: [f64]) -> u64 {
+    let h = dkey_u(h0, v.len())
+    for i in 0..v.len() { h = dkey_f(h, v[i]) }
+    h
+}
+
+/// A step with a value in every field, also in every optional one.
+priv fn dkey_sample() -> Feature {
+    let f = feat_new(FK_EXTRUDE)
+    f.id = 3
+    f.op = 1
+    f.body = 4
+    f.tool = 5
+    f.text = "M5"
+    let sh = sk_path([v2(1.5, 2.5), v2(3.5, 4.5), v2(5.5, 6.5)])
+    sh.bulge = .Some([0.5, 0.25, 0.125])
+    sh.open = .Some(false)
+    sh.text = .Some("abc")
+    let _ = f.sketch.add(move sh)
+    f.sketch.cons = .Some([SkCon { id: 2, kind: 1u8, a: skr(1, 2u8, 3), b: skr(4, 5u8, 6), value: "7" }])
+    f.faces.push(FRef { body: 1, feat: 2, local: 3, p: v3(1.0, 2.0, 3.0), n: v3(4.0, 5.0, 6.0) })
+    f.edges.push(ERef { body: 1, fa: 2, la: 3, fb: 4, lb: 5, p: v3(1.0, 2.0, 3.0) })
+    f.parts = .Some([FeatPart { frame: f.frame, sketch: f.sketch.clone() }])
+    f.plane = .Some(9)
+    f.bodies = .Some([7, 8])
+    f
+}
+
+/// The text with the value that starts at byte `at` changed. "" when no value starts there.
+priv fn dkey_change(text: str, at: u64) -> str {
+    let c = text.byte(at)
+    let prev = text.byte(at - 1)
+    let starts = prev == ':' || prev == '[' || prev == ','
+    if !starts { return "" }
+    let out = text[0..at].clone()
+    if c >= '0' && c <= '9' {
+        let d = (c - '0').to_u64()
+        out.push("${if d == 9 { 8u64 } else { d + 1 }}")
+        out.push(text[(at + 1)..text.len()])
+        return out
+    }
+    if text[at..text.len()].starts_with("true") {
+        out.push("false")
+        out.push(text[(at + 4)..text.len()])
+        return out
+    }
+    if text[at..text.len()].starts_with("false") {
+        out.push("true")
+        out.push(text[(at + 5)..text.len()])
+        return out
+    }
+    if c == '"' {
+        let e = at + 1
+        while text.byte(e) != '"' { e += 1 }
+        if text.byte(e + 1) == ':' { return "" }
+        out.push("\"8")
+        out.push(text[(at + 1)..text.len()])
+        return out
+    }
+    ""
+}
+
+test "key: a change of any saved value of a step changes its hash" {
+    let f = dkey_sample()
+    f.name = ""
+    f.x.clear()
+    let text = std.json.encode(f)
+    // A new optional field is null here: give it a value in the sample and add it to the hash.
+    assert !text.contains("null")
+    let h = doc_feat_hash(f)
+    let back: Feature = std.json.decode(text)?
+    assert doc_feat_hash(back) == h
+    let seen: Map<u64, bool> = Map.new()
+    seen.insert(h, true)
+    let n: u64 = 0
+    for at in 1..text.len() {
+        let t = dkey_change(text, at)
+        if t == "" { continue }
+        let g: Feature = std.json.decode(t)?
+        // The name is not part of the hash.
+        if g.name != "" { continue }
+        let k = doc_feat_hash(g)
+        assert "$k at ${text[at..text.len()]}" != "$h at ${text[at..text.len()]}"
+        assert !seen.contains(k)
+        seen.insert(k, true)
+        n += 1
+    }
+    assert n > 80
+}
+
+test "key: a list or an option that comes or goes changes the hash" {
+    let f = dkey_sample()
+    let h = doc_feat_hash(f)
+    let a = f.clone()
+    a.plane = .None
+    let b = f.clone()
+    b.bodies = .Some([])
+    let c = f.clone()
+    c.bodies = .None
+    let d = f.clone()
+    d.parts = .None
+    let e = f.clone()
+    e.sketch.cons = .None
+    let g = f.clone()
+    g.flag.push(false)
+    let i = f.clone()
+    i.sketch.shapes[0].open = .None
+    let hs: Vec<u64> = [h, doc_feat_hash(a), doc_feat_hash(b), doc_feat_hash(c), doc_feat_hash(d), doc_feat_hash(e), doc_feat_hash(g), doc_feat_hash(i)]
+    for x in 0..hs.len() {
+        for y in 0..x { assert hs[x] != hs[y] }
+    }
+    let n = f.clone()
+    n.name = "Other"
+    n.x[0] = "12"
+    assert doc_feat_hash(n) == h
+    let one: Vec<f64> = [1.0]
+    let two: Vec<f64> = [1.0, 0.0]
+    assert doc_values_hash(h, one) != doc_values_hash(h, two)
+}

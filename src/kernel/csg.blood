@@ -30,6 +30,13 @@ priv const CSG_MAX_PTS: u64 = 24000000
 priv const CSG_MASK24: u64 = 16777215
 priv const CSG_MASK32: u64 = 4294967295
 
+/// The most work of one boolean. One unit is one point that is cut, compared or looked at.
+/// Shapes that a person makes stay far below it.
+pub const CSG_WORK: u64 = 800000000
+/// The most work of all booleans of one step that makes many of them.
+pub const CSG_WORK_STEP: u64 = 2000000000
+priv const CSG_TANGLED: str = "These shapes are too tangled to combine"
+
 priv const CSG_COPL: u64 = 0
 priv const CSG_FRONT: u64 = 1
 priv const CSG_BACK: u64 = 2
@@ -47,9 +54,11 @@ priv struct CsgPolys {
     pub dist: Vec<f64>
     pub tf: Vec<V3>
     pub tb: Vec<V3>
+    /// The work that is left. The cutting stops when it is 0.
+    pub left: u64
 }
 
-priv fn CsgPolys.new() -> CsgPolys { CsgPolys { pts: [], start: [], count: [], src: [], copl: [], dist: [], tf: [], tb: [] } }
+priv fn CsgPolys.new(left: u64) -> CsgPolys { CsgPolys { left, pts: [], start: [], count: [], src: [], copl: [], dist: [], tf: [], tb: [] } }
 
 priv fn CsgPolys.add3(mut ps: CsgPolys, a: V3, b: V3, c: V3, src: u64) -> u64 {
     let id = ps.start.len()
@@ -123,12 +132,16 @@ priv fn csg_load(s: Solid, fo: u64, nf: u64, mut srcs: CsgSrc, mut farea: Vec<f6
     }
 }
 
+/// Takes `n` from the work that is left. Stops at 0.
+priv fn csg_spend(mut left: u64, n: u64) { left = if left > n { left - n } else { 0 } }
+
 /// Cuts polygon `p` by the plane. Returns (kind, front part, back part). Only `CSG_SPAN` makes new polygons.
 priv fn csg_split(mut ps: CsgPolys, p: u64, n: V3, w: f64) -> (u64, u64, u64) {
     let s = ps.start[p]
     let c = ps.count[p]
     let nf: u64 = 0
     let nb: u64 = 0
+    csg_spend(mut ps.left, c + 2)
     ps.dist.clear()
     for i in 0..c {
         let d = n.dot(ps.pts[s + i]) - w
@@ -272,6 +285,7 @@ priv fn csg_build(mut ps: CsgPolys, srcs: CsgSrc, move list: Vec<u64>) -> CsgTre
                 bl.push(r.2)
             }
         }
+        if ps.left == 0 { fail CsgError { msg: CSG_TANGLED } }
         if ps.pts.len() > CSG_MAX_PTS { fail CsgError { msg: "These shapes are too complex to combine" } }
         if fl.len() > 0 {
             let c = t.node()
@@ -292,7 +306,7 @@ priv fn csg_build(mut ps: CsgPolys, srcs: CsgSrc, move list: Vec<u64>) -> CsgTre
 /// Cuts the polygons by the tree and keeps the pieces that end inside (`keep_in`) or outside.
 /// A piece lying in a node's plane is judged by the space just in front of it (`along`) or just
 /// behind it.
-priv fn csg_classify(t: CsgTree, mut ps: CsgPolys, mut srcs: CsgSrc, list: [u64], along: bool, keep_in: bool, mut kept: Vec<u64>) {
+priv fn csg_classify(t: CsgTree, mut ps: CsgPolys, mut srcs: CsgSrc, list: [u64], along: bool, keep_in: bool, mut kept: Vec<u64>) fails { CsgError } {
     let sp: Vec<u64> = []
     let sn: Vec<u64> = []
     for i in 0..list.len() {
@@ -302,6 +316,8 @@ priv fn csg_classify(t: CsgTree, mut ps: CsgPolys, mut srcs: CsgSrc, list: [u64]
     while sp.len() > 0 {
         let p = sp.pop() ?? 0
         let node = sn.pop() ?? 0
+        if ps.left == 0 { fail CsgError { msg: CSG_TANGLED } }
+        if ps.pts.len() > CSG_MAX_PTS { fail CsgError { msg: "These shapes are too complex to combine" } }
         let r = csg_split(mut ps, p, t.n[node], t.w[node])
         let kind = r.0
         let id = ps.src[p]
@@ -459,7 +475,7 @@ priv fn csg_axis(pos: [V3], cands: [u64], axis: u64) -> CsgAxis {
 
 /// Makes pieces share vertices along shared edges: where a vertex of one piece lies on an edge
 /// of another, the edge gets that vertex too.
-priv fn csg_conform(pos: [V3], move lp: CsgLoops) -> CsgLoops {
+priv fn csg_conform(pos: [V3], move lp: CsgLoops, mut left: u64) -> CsgLoops fails { CsgError } {
     let nv = pos.len()
     let cnt: Map<u64, u64> = Map.new()
     for l in 0..lp.start.len() {
@@ -527,6 +543,8 @@ priv fn csg_conform(pos: [V3], move lp: CsgLoops) -> CsgLoops {
             }
             hit.clear()
             hit_t.clear()
+            csg_spend(mut left, b1 - b0 + 8)
+            if left == 0 { fail CsgError { msg: CSG_TANGLED } }
             for j in b0..b1 {
                 let v = ax[best].id[j]
                 if v == a || v == b { continue }
@@ -569,7 +587,7 @@ priv fn csg_normal(srcs: CsgSrc, id: u64, na: u64, flip_b: bool) -> V3 {
 
 /// Merges the pieces `keys[g0..g1]` of one region into boundary loops. False when the boundary
 /// does not close (the caller then keeps the pieces as they are).
-priv fn csg_merge_region(pos: [V3], srcs: CsgSrc, na: u64, flip_b: bool, lp: CsgLoops, keys: [u64], g0: u64, g1: u64, mut out: CsgLoops, group: u64) -> bool {
+priv fn csg_merge_region(pos: [V3], srcs: CsgSrc, na: u64, flip_b: bool, lp: CsgLoops, keys: [u64], g0: u64, g1: u64, mut out: CsgLoops, group: u64, mut left: u64) -> bool fails { CsgError } {
     let enc: Vec<u64> = []
     for g in g0..g1 {
         let pi = keys[g] & CSG_MASK24
@@ -608,6 +626,7 @@ priv fn csg_merge_region(pos: [V3], srcs: CsgSrc, na: u64, flip_b: bool, lp: Csg
         while steps <= ne {
             steps += 1
             used[cur] = true
+            if left == 0 { fail CsgError { msg: CSG_TANGLED } }
             let pa = enc[cur] >> 32
             let v = enc[cur] & CSG_MASK32
             out.idx.push(pa)
@@ -621,6 +640,7 @@ priv fn csg_merge_region(pos: [V3], srcs: CsgSrc, na: u64, flip_b: bool, lp: Csg
                 }
                 j += 1
             }
+            csg_spend(mut left, (j - j0) * 2 + 4)
             if many {
                 // The rgn touches itself here: turn as far clockwise as possible to stay on one side.
                 let best_a = 100.0
@@ -653,7 +673,7 @@ priv fn csg_merge_region(pos: [V3], srcs: CsgSrc, na: u64, flip_b: bool, lp: Csg
 }
 
 /// Groups pieces by region and replaces the pieces of each cut region by its boundary loops.
-priv fn csg_regions(pos: [V3], srcs: CsgSrc, na: u64, flip_b: bool, move lp: CsgLoops) -> CsgLoops {
+priv fn csg_regions(pos: [V3], srcs: CsgSrc, na: u64, flip_b: bool, move lp: CsgLoops, mut left: u64) -> CsgLoops fails { CsgError } {
     let np = lp.start.len()
     let keys: Vec<u64> = Vec.with_capacity<u64>(np)
     for i in 0..np { keys.push((srcs.rgn[lp.src[i]] << 24) | i) }
@@ -671,7 +691,7 @@ priv fn csg_regions(pos: [V3], srcs: CsgSrc, na: u64, flip_b: bool, move lp: Csg
         }
         let merged = false
         if touched {
-            merged = csg_merge_region(pos, srcs, na, flip_b, lp, keys, g0, g1, mut out, group)
+            merged = csg_merge_region(pos, srcs, na, flip_b, lp, keys, g0, g1, mut out, group, mut left)?
             if merged { group += 1 }
         }
         if !merged {
@@ -727,7 +747,7 @@ priv fn csg_drop_collinear(pos: [V3], move lp: CsgLoops) -> CsgLoops {
     out
 }
 
-priv fn csg_triangulate(pos: [V3], srcs: CsgSrc, na: u64, flip_b: bool, lp: CsgLoops, mut out: Solid) {
+priv fn csg_triangulate(pos: [V3], srcs: CsgSrc, na: u64, flip_b: bool, lp: CsgLoops, mut out: Solid, mut left: u64) fails { CsgError } {
     let nl = lp.start.len()
     let local: Vec<u64> = Vec.filled<u64>(pos.len(), NONE)
     let l0: u64 = 0
@@ -759,7 +779,8 @@ priv fn csg_triangulate(pos: [V3], srcs: CsgSrc, na: u64, flip_b: bool, lp: CsgL
             }
             loops.push(move li)
         }
-        let tris = poly_triangulate(p2, loops)
+        let tris: Vec<u64> = []
+        if poly_triangulate_in(p2, loops, mut left) is .Some(t) { tris = t.clone() } else { fail CsgError { msg: CSG_TANGLED } }
         if tris.len() == 0 && l1 == l0 + 1 {
             // A sliver with no area: a fan keeps the surface closed.
             for i in 1..(lp.count[l0] - 1) { out.add_tri(lp.idx[s0], lp.idx[s0 + i], lp.idx[s0 + i + 1], face) }
@@ -772,11 +793,27 @@ priv fn csg_triangulate(pos: [V3], srcs: CsgSrc, na: u64, flip_b: bool, lp: CsgL
 }
 
 /// Combines two closed solids. `a` and `b` are not changed. The result can be empty.
+/// Fails when the work passes `CSG_WORK`.
 pub fn csg_boolean(a: Solid, b: Solid, op: u8) -> Solid fails { CsgError } {
+    let left = CSG_WORK
+    csg_boolean_in(a, b, op, mut left)?
+}
+
+/// The same with a work budget that several booleans can share: `left` goes down by the work done.
+/// One boolean never uses more than `CSG_WORK` of it. After a failure `left` is not exact.
+pub fn csg_boolean_in(a: Solid, b: Solid, op: u8, mut left: u64) -> Solid fails { CsgError } {
+    let own = if left < CSG_WORK { left } else { CSG_WORK }
+    let rest = left - own
+    let out = csg_boolean_own(a, b, op, mut own)?
+    left = rest + own
+    out
+}
+
+priv fn csg_boolean_own(a: Solid, b: Solid, op: u8, mut left: u64) -> Solid fails { CsgError } {
     if (!a.is_empty() && a.volume() <= 0.0) || (!b.is_empty() && b.volume() <= 0.0) {
         fail CsgError { msg: "One of the shapes is inside out" }
     }
-    let out = csg_run(a, b, op)?
+    let out = csg_run_in(a, b, op, mut left)?
     if out.ntri() == 0 { return Solid.new() }
     let why = out.closed_problem()
     if why == "no volume" { return Solid.new() }
@@ -794,6 +831,11 @@ pub fn csg_boolean(a: Solid, b: Solid, op: u8) -> Solid fails { CsgError } {
 
 /// The boolean without the final check.
 pub fn csg_run(a: Solid, b: Solid, op: u8) -> Solid fails { CsgError } {
+    let left = CSG_WORK
+    csg_run_in(a, b, op, mut left)?
+}
+
+priv fn csg_run_in(a: Solid, b: Solid, op: u8, mut left: u64) -> Solid fails { CsgError } {
     if a.is_empty() {
         if op == CSG_UNION { return b.clone() }
         return Solid.new()
@@ -823,7 +865,7 @@ pub fn csg_run(a: Solid, b: Solid, op: u8) -> Solid fails { CsgError } {
     let farea: Vec<f64> = Vec.filled<f64>(nf, 0.0)
     csg_load(a, 0, nf, mut srcs, mut farea)
     csg_load(b, nfa, nf, mut srcs, mut farea)
-    let ps = CsgPolys.new()
+    let ps = CsgPolys.new(left)
     let near_a: Vec<u64> = []
     let far_a: Vec<u64> = []
     let whole_a: Vec<u64> = []
@@ -848,7 +890,7 @@ pub fn csg_run(a: Solid, b: Solid, op: u8) -> Solid fails { CsgError } {
             for i in 0..near_a.len() { srcs.dropped[ps.src[near_a[i]]] = true }
         }
     } else {
-        csg_classify(tb, mut ps, mut srcs, near_a, op == CSG_UNION, keep_a_in, mut ka)
+        csg_classify(tb, mut ps, mut srcs, near_a, op == CSG_UNION, keep_a_in, mut ka)?
     }
     let kb: Vec<u64> = []
     if ta.n.len() == 0 {
@@ -860,12 +902,12 @@ pub fn csg_run(a: Solid, b: Solid, op: u8) -> Solid fails { CsgError } {
     } else {
         // Pieces of b that lie in a plane of a must pass from both sides, or they are doubles of a's own faces.
         let first: Vec<u64> = []
-        csg_classify(ta, mut ps, mut srcs, near_b, true, keep_b_in, mut first)
+        csg_classify(ta, mut ps, mut srcs, near_b, true, keep_b_in, mut first)?
         let again: Vec<u64> = []
         for i in 0..first.len() {
             if ps.copl[first[i]] { again.push(first[i]) } else { kb.push(first[i]) }
         }
-        csg_classify(ta, mut ps, mut srcs, again, false, keep_b_in, mut kb)
+        csg_classify(ta, mut ps, mut srcs, again, false, keep_b_in, mut kb)?
     }
     // Everything outside the box is outside the other solid.
     for i in 0..far_a.len() {
@@ -875,6 +917,7 @@ pub fn csg_run(a: Solid, b: Solid, op: u8) -> Solid fails { CsgError } {
         if keep_b_in { srcs.dropped[ps.src[far_b[i]]] = true } else { kb.push(far_b[i]) }
     }
 
+    left = ps.left
     let flip_b = op == CSG_SUBTRACT
     let w = Welder.new(CSG_WELD)
     let lp = CsgLoops.new()
@@ -893,8 +936,8 @@ pub fn csg_run(a: Solid, b: Solid, op: u8) -> Solid fails { CsgError } {
     if lp.start.len() >= CSG_MASK24 || w.pts.len() >= CSG_MASK32 { fail CsgError { msg: "These shapes are too complex to combine" } }
 
     let pos: Vec<V3> = std.mem.take(mut w.pts)
-    let lp2 = csg_conform(pos, move lp)
-    let lp3 = csg_regions(pos, srcs, na, flip_b, move lp2)
+    let lp2 = csg_conform(pos, move lp, mut left)?
+    let lp3 = csg_regions(pos, srcs, na, flip_b, move lp2, mut left)?
     let lp4 = csg_drop_collinear(pos, move lp3)
     let out = Solid.new()
     for i in 0..a.faces.len() { out.faces.push(a.faces[i]) }
@@ -902,7 +945,7 @@ pub fn csg_run(a: Solid, b: Solid, op: u8) -> Solid fails { CsgError } {
         let f = b.faces[i]
         if flip_b && f.kind == PLANE { out.faces.push(Face { n: f.n.neg(), ..f }) } else { out.faces.push(f) }
     }
-    csg_triangulate(pos, srcs, na, flip_b, lp4, mut out)
+    csg_triangulate(pos, srcs, na, flip_b, lp4, mut out, mut left)?
     out.pos = move pos
     if out.ntri() == 0 { return Solid.new() }
     out.compact()
@@ -916,7 +959,8 @@ pub fn csg_intersect(a: Solid, b: Solid) -> Solid fails { CsgError } { csg_boole
 /// Union of many solids.
 pub fn csg_union_all(parts: [Solid]) -> Solid fails { CsgError } {
     let out = Solid.new()
-    for i in 0..parts.len() { out = csg_boolean(out, parts[i], CSG_UNION)? }
+    let left = CSG_WORK_STEP
+    for i in 0..parts.len() { out = csg_boolean_in(out, parts[i], CSG_UNION, mut left)? }
     out
 }
 
@@ -951,6 +995,42 @@ priv fn csg_test_shape(mut seed: u64, snap: bool) -> Solid {
         return c
     }
     prim_sphere(v3(cx, cy, cz), sx * 0.6)
+}
+
+/// A prism on an outline of `n` points that crosses itself many times.
+priv fn csg_test_tangle(n: u64, shift: f64) -> Solid {
+    let seed: u64 = 77
+    let pts: Vec<V2> = []
+    for i in 0..n {
+        let x = csg_test_next(mut seed) * 100.0 + shift
+        pts.push(v2(x, csg_test_next(mut seed) * 100.0))
+    }
+    prim_extrude(Profile.of(loop_points(pts, 0)), Frame.world(), 0.0, 5.0)
+}
+
+priv fn csg_test_why(a: Solid, b: Solid, mut left: u64) -> str {
+    let why = ""
+    let _ = csg_boolean_in(a, b, CSG_UNION, mut left) catch { CsgError { msg } => {
+        why = msg.clone()
+        Solid.new()
+    } }
+    why
+}
+
+test "a boolean stops with a reason when its work budget is used up" {
+    let a = csg_test_tangle(60, 0.0)
+    let b = csg_test_tangle(60, 0.4)
+    // Each budget ends the work in another part of the boolean.
+    for budget in [1000u64, 100000, 1000000, 3000000] {
+        let left = budget
+        assert csg_test_why(a, b, mut left) == CSG_TANGLED
+    }
+    // Two plain boxes use little, and the budget goes down by what they used.
+    let left = CSG_WORK
+    let p = prim_box(v3(0.0, 0.0, 0.0), v3(10.0, 10.0, 10.0))
+    let q = prim_box(v3(5.0, 5.0, 5.0), v3(15.0, 15.0, 15.0))
+    assert csg_test_why(p, q, mut left) == ""
+    assert left < CSG_WORK && left > CSG_WORK - 100000
 }
 
 test "union of two overlapping boxes" {
