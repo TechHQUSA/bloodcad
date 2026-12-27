@@ -1,0 +1,216 @@
+/// Sweep, the guide of a Loft, and the test that offers Unfold.
+///
+/// Sweep starts from the selection: a flat face is the profile, so the path sketch opens at once. An
+/// open Extrude gives its sketch. With nothing selected the profile is drawn first.
+namespace bw
+
+/// What an open sketch is for, besides Extrude, Revolve, a Loft section and pockets.
+pub const SES_STAGE_NONE: u8 = 0u8
+pub const SES_STAGE_PROFILE: u8 = 1u8
+pub const SES_STAGE_PATH: u8 = 2u8
+pub const SES_STAGE_GUIDE: u8 = 3u8
+
+/// True for the tools that take one point per click.
+pub fn ses_is_point_tool(t: u64) -> bool { t == CMD_SK_LINE || t == CMD_SK_GUIDE || t == CMD_SK_SPLINE }
+
+/// True while the sketch wants an open path.
+pub fn ses_wants_open(s: Session) -> bool { s.sk.stage == SES_STAGE_PATH || s.sk.stage == SES_STAGE_GUIDE }
+
+/// The middle of a sketch, in its own plane.
+priv fn ses_part_middle(sk: Sketch) -> V2 {
+    let (lo, hi) = sk_bbox(sk)
+    v2((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5)
+}
+
+/// The plane that stands on `f` at `o`: side 0 holds its x, side 1 its y, side 2 is `f` itself.
+priv fn ses_standing(f: Frame, o: V3, side: u64) -> Frame {
+    if side == 2 { return Frame { o, ..f } }
+    let x = if side == 1 { f.y } else { f.x }
+    Frame { o, x, y: f.z, z: x.cross(f.z) }
+}
+
+/// The standing side that the camera sees best.
+priv fn ses_best_side(s: Session, f: Frame) -> u64 {
+    let (_, d) = s.cam.ray(s.vw * 0.5, s.vh * 0.5, s.vw, s.vh)
+    if absf(d.dot(f.x)) > absf(d.dot(f.y)) + 0.05 { 1u64 } else { 0u64 }
+}
+
+// ---------------- sweep ----------------
+
+pub fn ses_sweep_start(mut s: Session) {
+    if s.live.on && ses_step_index(s) is .Some(i) {
+        let kind = s.doc.d.features[i].kind
+        if kind == FK_EXTRUDE || kind == FK_REVOLVE {
+            // The sketch of the open step becomes the profile.
+            let f = s.doc.d.features[i].clone()
+            let part = FeatPart { frame: doc_frame_in(ses_step_place(s, i), ses_live_frame(s, f)), sketch: f.sketch.clone() }
+            let body = if f.op == FOP_NEW { 0u64 } else { f.body }
+            if s.live.is_new { ses_cancel(mut s) } else { ses_accept(mut s) }
+            ses_sweep_path(mut s, move part, body)
+            return
+        }
+    }
+    ses_accept(mut s)
+    if ses_selected_flat(s) is .Some(r) {
+        if ses_face_section(s.doc.bodies[r.0], r.1) is .Some(p) {
+            ses_sweep_path(mut s, p.clone(), s.doc.bodies[r.0].id)
+            return
+        }
+    }
+    let plane = ses_selected_frame(s, false)
+    s.sk = ses_sketch_none()
+    if plane is .Some(id) { ses_sketch_on_plane(mut s, id) } else { ses_sketch_on_bed(mut s) }
+    s.sk.plane = 0
+    s.sk.stage = SES_STAGE_PROFILE
+}
+
+/// Opens the path sketch for a profile. The path starts at the middle of the profile.
+pub fn ses_sweep_path(mut s: Session, move part: FeatPart, body: u64) {
+    let p = move part
+    ses_sketch_on_bed(mut s)
+    s.sk.stage = SES_STAGE_PATH
+    s.sk.loft_body = body
+    let side = ses_best_side(s, p.frame)
+    s.sk.loft = [move p]
+    ses_path_side(mut s, side)
+    ses_sketch_set_tool(mut s, CMD_SK_GUIDE)
+    s.sk.pts = [v2(0.0, 0.0)]
+    s.sk.marks = [v2(0.0, 0.0)]
+}
+
+/// Puts the path sketch in another plane. What is drawn stays as it is in that plane.
+pub fn ses_path_side(mut s: Session, side: u64) {
+    if s.sk.stage != SES_STAGE_PATH || s.sk.loft.len() == 0 { return }
+    let f = s.sk.loft[0].frame
+    let o = f.at2(ses_part_middle(s.sk.loft[0].sketch))
+    s.sk.side = side
+    s.sk.frame = ses_standing(f, o, side)
+    s.sk.home = s.sk.frame
+    s.view_dirty = true
+}
+
+/// The path is drawn: adds the Sweep step.
+pub fn ses_sweep_make(mut s: Session) {
+    let prof = s.sk.loft[0].clone()
+    let path = FeatPart { frame: s.sk.frame, sketch: s.sk.sk.clone() }
+    let body = s.sk.loft_body
+    ses_sketch_leave(mut s)
+    let f = feat_new(FK_SWEEP)
+    f.sketch = prof.sketch.clone()
+    f.frame = prof.frame
+    if ses_find_body(s.doc.bodies, body) is .Some(b) {
+        // On a face of a body: it becomes a part of that body, so both sketches go into its space.
+        let at = s.doc.bodies[b].place
+        f.body = body
+        f.op = FOP_ADD
+        f.frame = ses_frame_into(at, f.frame)
+        path.frame = ses_frame_into(at, path.frame)
+    }
+    f.parts = .Some([move path])
+    ses_begin(mut s, CMD_SWEEP)
+    let _ = ses_add_step(mut s, move f)
+    s.sel.clear()
+}
+
+// ---------------- the guide of a loft ----------------
+
+priv fn ses_is_guide(p: FeatPart) -> bool { sk_open_paths(p.sketch).len() > 0 && sk_profiles(p.sketch).len() == 0 }
+
+/// The place of the guide in the parts of a Loft step, from 1; 0 when it has none.
+pub fn ses_guide_of(f: Feature) -> u64 {
+    if f.parts is .Some(ps) {
+        for i in 0..ps.len() { if ses_is_guide(ps[i]) { return i + 1 } }
+    }
+    0
+}
+
+/// Where the outlines of the sections cross the sketch plane.
+priv fn ses_section_marks(s: Session) -> Vec<V2> {
+    let out: Vec<V2> = []
+    for i in 0..s.sk.loft.len() {
+        let profs = sk_profiles(s.sk.loft[i].sketch)
+        if profs.len() == 0 { continue }
+        let n = profs[0].loops[0].pts.len()
+        for k in 0..n {
+            let a = s.sk.frame.local(s.sk.loft[i].frame.at2(profs[0].loops[0].pts[k]))
+            let b = s.sk.frame.local(s.sk.loft[i].frame.at2(profs[0].loops[0].pts[(k + 1) % n]))
+            if (a.z > 0.0) == (b.z > 0.0) || a.z == b.z { continue }
+            let t = a.z / (a.z - b.z)
+            out.push(v2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t))
+        }
+    }
+    out
+}
+
+/// Opens the guide sketch of the open Loft step, or its guide when it has one.
+pub fn ses_guide_start(mut s: Session) {
+    let at = ses_step_index(s)
+    let .Some(i) = at else {
+        s.say("Open a Loft step first")
+        return
+    }
+    if s.doc.d.features[i].kind != FK_LOFT {
+        s.say("Open a Loft step first")
+        return
+    }
+    let id = s.live.step
+    let f = s.doc.d.features[i].clone()
+    let place = ses_step_place(s, i)
+    let sections: Vec<FeatPart> = [FeatPart { frame: doc_frame_in(place, f.frame), sketch: f.sketch.clone() }]
+    if f.parts is .Some(ps) {
+        for k in 0..ps.len() {
+            if !ses_is_guide(ps[k]) { sections.push(FeatPart { frame: doc_frame_in(place, ps[k].frame), sketch: ps[k].sketch.clone() }) }
+        }
+    }
+    let had = ses_guide_of(f)
+    if had > 0 {
+        ses_sketch_edit(mut s, id, had)
+    } else {
+        ses_accept(mut s)
+        ses_sketch_on_bed(mut s)
+        let fr = sections[0].frame
+        s.sk.frame = ses_standing(fr, fr.at2(ses_part_middle(sections[0].sketch)), ses_best_side(s, fr))
+        s.sk.home = s.sk.frame
+        s.sk.edit_step = id
+        s.sk.edit_part = 1000000
+        ses_sketch_set_tool(mut s, CMD_SK_SPLINE)
+    }
+    s.sk.stage = SES_STAGE_GUIDE
+    s.sk.loft = move sections
+    s.sk.marks = ses_section_marks(s)
+    if had == 0 {
+        // Start on the first section, at the side that points along x.
+        let best: f64 = 0.0 - 1.0e300
+        for k in 0..s.sk.marks.len() {
+            if absf(s.sk.marks[k].y) < 0.001 && s.sk.marks[k].x > best {
+                best = s.sk.marks[k].x
+                s.sk.pts = [s.sk.marks[k]]
+            }
+        }
+    }
+}
+
+// ---------------- unfold ----------------
+
+/// True when a flat face belongs to a bent sheet: about one thickness everywhere, and not a flat plate. A
+/// cheap test, because the selection bar asks at every change.
+pub fn ses_is_sheet(s: Solid, face: u64) -> bool {
+    if s.ntri() > 20000 || face >= s.faces.len() || s.faces[face].kind != PLANE { return false }
+    let n = s.faces[face].n
+    let t: f64 = 1.0e300
+    for i in 0..s.faces.len() {
+        if s.faces[i].kind != PLANE || s.faces[i].n.dot(n) > 0.0 - 0.9999 { continue }
+        let d = s.faces[face].o.sub(s.faces[i].o).dot(n)
+        if d > 0.01 { t = minf(t, d) }
+    }
+    if t > 12.0 { return false }
+    let area: f64 = 0.0
+    for i in 0..s.ntri() {
+        let a = s.pos[s.tri[i * 3]]
+        area += s.pos[s.tri[i * 3 + 1]].sub(a).cross(s.pos[s.tri[i * 3 + 2]].sub(a)).len() * 0.5
+    }
+    if area <= 0.0 { return false }
+    let mean = s.volume() / (area * 0.5)
+    let size = s.bbox().size()
+    mean > t * 0.75 && mean < t * 1.1 && minf(size.x, minf(size.y, size.z)) > t * 1.5
+}

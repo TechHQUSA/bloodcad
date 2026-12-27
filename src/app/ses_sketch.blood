@@ -42,6 +42,14 @@ pub struct SesSketchState {
     pub up: f64
     /// The sketch holds the pockets of a Gridfinity bin.
     pub pockets: bool
+    /// SES_STAGE_*: the profile or the path of a Sweep, or the guide of a Loft. For a path, `loft` holds the
+    /// profile and `side` says in which plane it is; for a guide, `loft` holds the sections.
+    pub stage: u8
+    pub side: u64
+    /// Which sketch of `edit_step`: 0 its own, k its part k - 1. A number past the end adds a part.
+    pub edit_part: u64
+    /// Extra points to snap to.
+    pub marks: Vec<V2>
 }
 
 pub fn ses_sketch_none() -> SesSketchState {
@@ -50,10 +58,11 @@ pub fn ses_sketch_none() -> SesSketchState {
         body: 0, edit_step: 0, tool: CMD_SK_RECT, pts: [], fresh: false, cur: v2(0.0, 0.0), have_cur: false, snap: SK_SNAP_NONE,
         undo: [], redo: [], pick: 0, sides: 6, slot_w: 8.0, revolve: false, grab: v2(0.0, 0.0), moved_once: false,
         lofting: false, loft: [], loft_step: 0, loft_body: 0, up_from: Frame.world(), up: 0.0, pockets: false,
+        stage: SES_STAGE_NONE, side: 0, edit_part: 0, marks: [],
     }
 }
 
-priv fn ses_is_draw_tool(t: u64) -> bool { t >= CMD_SK_RECT && t <= CMD_SK_LINE }
+priv fn ses_is_draw_tool(t: u64) -> bool { (t >= CMD_SK_RECT && t <= CMD_SK_LINE) || ses_is_point_tool(t) }
 
 /// True while a shape is half drawn (typed digits are then its size).
 pub fn ses_sketch_drawing(s: Session) -> bool { s.sketching && ses_is_draw_tool(s.sk.tool) && s.sk.pts.len() > 0 }
@@ -152,8 +161,8 @@ pub fn ses_sketch_pick_plane(mut s: Session, x: f64, y: f64) {
     if rs_ray_plane(ro, rd, zero3(), V3.axis(2)) is .Some(_) { ses_sketch_on_bed(mut s) }
 }
 
-/// Reopens the sketch of an Extrude or Revolve step.
-pub fn ses_sketch_edit(mut s: Session, id: u64) {
+/// Reopens a sketch of a step: part 0 is its own, part k the sketch `parts[k - 1]`.
+pub fn ses_sketch_edit(mut s: Session, id: u64, part: u64) {
     ses_accept(mut s)
     if s.doc.index_of(id) is .Some(i) {
         let f = s.doc.d.features[i].clone()
@@ -165,6 +174,14 @@ pub fn ses_sketch_edit(mut s: Session, id: u64) {
         if ses_find_body(s.doc.bodies, owner) is .Some(bi) { at = s.doc.bodies[bi].place }
         s.sk.frame = doc_frame_in(at, ses_live_frame(s, f))
         s.sk.edit_step = id
+        if part > 0 && f.parts is .Some(ps) {
+            if part <= ps.len() {
+                s.sk.sk = ps[part - 1].sketch.clone()
+                s.sk.frame = doc_frame_in(at, ps[part - 1].frame)
+                s.sk.edit_part = part
+                if f.kind == FK_SWEEP { s.sk.stage = SES_STAGE_PATH }
+            }
+        }
         s.sk.tool = CMD_SK_PICK
         s.sk.revolve = f.kind == FK_REVOLVE
         ses_sketch_enter(mut s)
@@ -184,8 +201,13 @@ pub fn ses_sketch_leave(mut s: Session) {
 pub fn ses_sketch_finish(mut s: Session, revolve: bool) {
     if !s.sketching { return }
     // A path with three or more points closes itself.
-    if s.sk.tool == CMD_SK_LINE && s.sk.pts.len() >= 3 { ses_close_path(mut s) }
+    if s.sk.tool == CMD_SK_LINE && s.sk.pts.len() >= 3 && !ses_wants_open(s) { ses_close_path(mut s) }
+    if ses_is_point_tool(s.sk.tool) && s.sk.pts.len() >= 2 { ses_end_path(mut s) }
     let pockets = s.sk.pockets
+    if ses_wants_open(s) {
+        ses_open_finish(mut s)
+        return
+    }
     // A bin without pockets is fine: that takes them out again.
     if sk_profiles(s.sk.sk).len() == 0 && !pockets {
         s.say("Draw a closed shape first")
@@ -193,6 +215,11 @@ pub fn ses_sketch_finish(mut s: Session, revolve: bool) {
     }
     if s.sk.lofting {
         ses_loft_finish(mut s)
+        return
+    }
+    if s.sk.stage == SES_STAGE_PROFILE {
+        let part = FeatPart { frame: s.sk.frame, sketch: s.sk.sk.clone() }
+        ses_sweep_path(mut s, move part, s.sk.body)
         return
     }
     let sk = s.sk.sk.clone()
@@ -240,6 +267,53 @@ pub fn ses_sketch_finish(mut s: Session, revolve: bool) {
     let _ = ses_add_step(mut s, move f)
 }
 
+/// Finish for a path or a guide.
+priv fn ses_open_finish(mut s: Session) {
+    let guide = s.sk.stage == SES_STAGE_GUIDE
+    let edit = s.sk.edit_step
+    let part = s.sk.edit_part
+    let some = sk_open_paths(s.sk.sk).len() > 0 || (!guide && sk_profiles(s.sk.sk).len() > 0)
+    // An empty guide takes the guide away.
+    let drop = guide && edit != 0 && s.sk.sk.is_empty()
+    if !some && !drop {
+        s.say(if guide { "Draw the guide first: a line or a curve from the first section to the last" } else { "Draw the path first" })
+        return
+    }
+    if edit == 0 {
+        ses_sweep_make(mut s)
+        return
+    }
+    let shown = s.sk.frame
+    let sk = s.sk.sk.clone()
+    ses_sketch_leave(mut s)
+    if s.doc.index_of(edit) is .Some(i) {
+        let dirty = s.doc.dirty
+        let keep = s.doc.redo_stack.clone()
+        let at = ses_step_place(s, i)
+        let next: Vec<FeatPart> = []
+        let done = false
+        let one = FeatPart { frame: ses_frame_into(at, shown), sketch: move sk }
+        if s.doc.d.features[i].parts is .Some(ps) {
+            for k in 0..ps.len() {
+                if k + 1 != part {
+                    next.push(ps[k].clone())
+                } else {
+                    done = true
+                    if !drop { next.push(one.clone()) }
+                }
+            }
+        }
+        if !done && !drop { next.push(move one) }
+        s.doc.checkpoint()
+        s.doc.d.features[i].parts = .Some(move next)
+        s.doc.regen()
+        ses_open_step(mut s, edit)
+        s.live.redo_keep = move keep
+        s.live.checkpointed = true
+        s.live.was_dirty = dirty
+    }
+}
+
 /// Switches the open step between Extrude and Revolve.
 pub fn ses_switch_kind(mut s: Session, kind: u64) {
     if ses_step_index(s) is .Some(i) {
@@ -263,8 +337,9 @@ pub fn ses_switch_kind(mut s: Session, kind: u64) {
 }
 
 pub fn ses_sketch_set_tool(mut s: Session, tool: u64) {
+    // A line turns into a curve through the same points, and back.
+    if !(ses_is_point_tool(s.sk.tool) && ses_is_point_tool(tool)) { s.sk.pts.clear() }
     s.sk.tool = tool
-    s.sk.pts.clear()
     s.typed = ""
     if tool != CMD_SK_PICK { s.sk.pick = 0 }
     if s.sketching { s.tool = tool }
@@ -337,9 +412,20 @@ priv fn ses_close_path(mut s: Session) {
     ses_add_shape(mut s, sk_path(s.sk.pts))
 }
 
+/// Ends the clicked points as an open line or curve.
+priv fn ses_end_path(mut s: Session) {
+    if s.sk.pts.len() < 2 { return }
+    ses_add_shape(mut s, if s.sk.tool == CMD_SK_SPLINE { sk_spline(s.sk.pts, false) } else { sk_open_path(s.sk.pts) })
+}
+
+/// A click on the first point closes the shape.
+priv fn ses_close_points(mut s: Session) {
+    if s.sk.tool == CMD_SK_SPLINE { ses_add_shape(mut s, sk_spline(s.sk.pts, true)) } else { ses_close_path(mut s) }
+}
+
 /// The shape that the clicked points, the pointer and the typed numbers make now.
 pub fn ses_preview_shape(s: Session) -> Option<SkShape> {
-    if !ses_sketch_drawing(s) || s.sk.tool == CMD_SK_LINE { return .None }
+    if !ses_sketch_drawing(s) || ses_is_point_tool(s.sk.tool) { return .None }
     let p0 = s.sk.pts[0]
     let p1 = if s.sk.have_cur { s.sk.cur } else { p0 }
     let kind = ses_kind_of_draw(s.sk.tool)
@@ -371,7 +457,7 @@ pub fn ses_preview_shape(s: Session) -> Option<SkShape> {
 
 /// Enter in a sketch: places a typed shape or closes a path; with nothing half drawn, finishes.
 pub fn ses_sketch_enter_key(mut s: Session) {
-    if s.sk.tool == CMD_SK_LINE && s.sk.pts.len() > 0 {
+    if ses_is_point_tool(s.sk.tool) && s.sk.pts.len() > 0 {
         if s.typed != "" {
             let vals = ses_typed_values(s.typed)
             if vals.len() > 0 && vals[0] is .Some(len) {
@@ -384,7 +470,14 @@ pub fn ses_sketch_enter_key(mut s: Session) {
             s.view_dirty = true
             return
         }
-        ses_close_path(mut s)
+        if ses_wants_open(s) {
+            // One path is enough: Enter ends it and goes on.
+            if s.sk.pts.len() >= 2 { ses_sketch_finish(mut s, false) } else { s.say("Click the next point first") }
+        } else if s.sk.tool == CMD_SK_LINE {
+            ses_close_path(mut s)
+        } else {
+            ses_end_path(mut s)
+        }
         return
     }
     if ses_sketch_drawing(s) {
@@ -414,6 +507,12 @@ priv fn ses_cursor_to(mut s: Session, x: f64, y: f64) {
             let r = sk_snap(s.sk.sk, p, ses_grid_step(s), ses_tolerance(s), 0)
             q = r.0
             snap = r.1
+            for i in 0..s.sk.marks.len() {
+                if p.dist(s.sk.marks[i]) <= ses_tolerance(s) {
+                    q = s.sk.marks[i]
+                    snap = SK_SNAP_POINT
+                }
+            }
         }
         if !s.sk.have_cur || q.dist(s.sk.cur) > 0.000001 {
             s.sk.cur = q
@@ -447,7 +546,7 @@ pub fn ses_sketch_down(mut s: Session, x: f64, y: f64) {
     ses_cursor_to(mut s, x, y)
     s.ptr.mode = 5
     s.sk.fresh = false
-    if s.sk.tool != CMD_SK_LINE && s.sk.pts.len() == 0 && s.sk.have_cur {
+    if !ses_is_point_tool(s.sk.tool) && s.sk.pts.len() == 0 && s.sk.have_cur {
         s.sk.pts.push(s.sk.cur)
         s.sk.fresh = true
     }
@@ -481,9 +580,12 @@ pub fn ses_sketch_up(mut s: Session, x: f64, y: f64) {
     if s.ptr.mode != 5 { return }
     ses_cursor_to(mut s, x, y)
     if !s.sk.have_cur { return }
-    if s.sk.tool == CMD_SK_LINE {
-        if s.sk.pts.len() >= 3 && s.sk.cur.dist(s.sk.pts[0]) <= ses_tolerance(s) {
-            ses_close_path(mut s)
+    if ses_is_point_tool(s.sk.tool) {
+        if s.sk.tool != CMD_SK_LINE && s.ptr.clicks >= 2 && s.sk.pts.len() >= 2 {
+            // A double click ends an open line or curve.
+            ses_end_path(mut s)
+        } else if s.sk.pts.len() >= 3 && s.sk.cur.dist(s.sk.pts[0]) <= ses_tolerance(s) {
+            ses_close_points(mut s)
         } else if s.sk.pts.len() == 0 || s.sk.cur.dist(s.sk.pts[s.sk.pts.len() - 1]) > 0.001 {
             s.sk.pts.push(s.sk.cur)
             s.typed = ""
@@ -504,6 +606,9 @@ pub fn ses_sketch_title(s: Session) -> str {
     }
     if s.sk.pockets { return "Pockets" }
     if s.sk.lofting { return "Loft section ${s.sk.loft.len() + 1}" }
+    if s.sk.stage == SES_STAGE_PROFILE { return "Sweep: profile" }
+    if s.sk.stage == SES_STAGE_PATH { return "Sweep: path" }
+    if s.sk.stage == SES_STAGE_GUIDE { return "Loft guide" }
     "Sketch"
 }
 
@@ -511,6 +616,12 @@ pub fn ses_sketch_hint(s: Session) -> str {
     let t = s.sk.tool
     if t == CMD_SK_PICK { return "Click a shape to change it, drag to move it" }
     let first = s.sk.pts.len() == 0
+    if s.sk.stage == SES_STAGE_PATH && ses_is_point_tool(t) { return if first { "Click to start the path" } else { "Click the next points of the path, then press Enter" } }
+    if s.sk.stage == SES_STAGE_GUIDE { return "Click points from the first section to the last, then press Enter. The side of the loft follows the line" }
+    if t == CMD_SK_GUIDE || t == CMD_SK_SPLINE {
+        return if first { "Click to place the first point" } else { "Click more points. Enter or a double click ends it, the first point closes it" }
+    }
+    if s.sk.stage == SES_STAGE_PROFILE && s.sk.sk.is_empty() { return "Draw the closed shape that moves along the path, then press Finish sketch" }
     if t == CMD_SK_LINE {
         return if first { "Click to place the first point" } else { "Click more points. Click the first one, or press Enter, to close" }
     }

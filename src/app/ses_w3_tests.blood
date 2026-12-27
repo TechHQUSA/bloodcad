@@ -167,3 +167,166 @@ test "w3: a placement out of reach is refused with a message" {
     s.command(CMD_ACCEPT)
     assert s.doc.bodies.len() == 2 && s.doc.error_count() == 0
 }
+
+/// Selects the flat face of body 0 that looks most along `n`.
+fn ses_w3_face(mut s: Session, n: V3) {
+    let best: f64 = 0.0 - 2.0
+    let at: u64 = 0
+    for f in 0..s.doc.bodies[0].solid.faces.len() {
+        if s.doc.bodies[0].solid.faces[f].kind != PLANE { continue }
+        let d = s.doc.bodies[0].solid.faces[f].n.dot(n)
+        if d > best + 0.0001 {
+            best = d
+            at = f
+        }
+    }
+    s.sel = [ses_sel_face(s.doc.bodies[0], at, ses_face_center(s.doc.bodies[0].solid, at))]
+}
+
+/// Clicks a point of the open sketch.
+fn ses_w3_sk(mut s: Session, p: V2) { ses_w3_click(mut s, s.sk.frame.at2(p)) }
+
+test "w3: Sweep from a selected face opens the path at once, and Enter makes the step" {
+    let s = ses_w3_box()
+    ses_w3_face(mut s, V3.axis(2))
+    let top = s.doc.bodies[0].bbox().hi.z
+    let before = s.doc.bodies[0].solid.volume()
+    s.command(CMD_SWEEP)
+    assert s.sketching && s.sk.stage == SES_STAGE_PATH && s.sk.pts.len() == 1
+    assert ses_w3_near(s.sk.frame.o.z, top, 0.0001)
+    ses_w3_sk(mut s, v2(0.0, 40.0))
+    s.command(CMD_ACCEPT)
+    assert !s.sketching && s.live.on && s.panel().title == "Sweep"
+    assert ses_w3_good(s)
+    // The profile is the whole face, so the box is now 40 mm higher.
+    assert s.doc.bodies.len() == 1
+    assert ses_w3_near(s.doc.bodies[0].bbox().hi.z, top + 40.0, 0.001)
+    assert s.doc.bodies[0].solid.volume() > before * 2.0
+    // The path can be edited, and the step keeps its place.
+    s.command(CMD_EDIT_PATH)
+    assert s.sketching && s.sk.stage == SES_STAGE_PATH && s.sk.sk.shapes.len() == 1
+    s.sk.sk.shapes[0].pts[1] = v2(0.0, 25.0)
+    s.command(CMD_SK_FINISH)
+    assert ses_w3_good(s) && ses_w3_near(s.doc.bodies[0].bbox().hi.z, top + 25.0, 0.001)
+    s.command(CMD_CANCEL)
+    assert ses_w3_near(s.doc.bodies[0].bbox().hi.z, top + 40.0, 0.001)
+    s.command(CMD_UNDO)
+    assert ses_w3_near(s.doc.bodies[0].bbox().hi.z, top, 0.001)
+}
+
+test "w3: Sweep without a selection: profile, then a curve as the path" {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    s.command(CMD_SWEEP)
+    assert s.sketching && s.sk.stage == SES_STAGE_PROFILE
+    s.command(CMD_SK_FINISH)
+    assert s.sketching && s.toast == "Draw a closed shape first"
+    let _ = s.sk.sk.add(sk_circle(v2(0.0, 0.0), 4.0))
+    s.command(CMD_SK_FINISH)
+    assert s.sk.stage == SES_STAGE_PATH
+    assert s.panel().choices.len() == 1
+    s.choose(0, 1)
+    s.choose(0, 0)
+    s.command(CMD_SK_FINISH)
+    assert s.sketching && s.toast == "Draw the path first"
+    s.command(CMD_SK_SPLINE)
+    // The start point on the profile is still there.
+    assert s.sk.pts.len() == 1
+    ses_w3_sk(mut s, v2(5.0, 30.0))
+    ses_w3_sk(mut s, v2(30.0, 50.0))
+    s.command(CMD_ACCEPT)
+    assert ses_w3_good(s) && s.doc.bodies.len() == 1
+    let z = s.doc.bodies[0].bbox().size().z
+    assert z > 45.0 && z < 60.0
+    // Reopened, the panel offers both sketches.
+    let id = s.doc.d.features[0].id
+    s.command(CMD_ACCEPT)
+    s.click_step(id)
+    let p = s.panel()
+    let n: u64 = 0
+    for i in 0..p.buttons.len() { if p.buttons[i].cmd == CMD_EDIT_PATH || p.buttons[i].cmd == CMD_EDIT_SKETCH { n += 1 } }
+    assert n == 2
+}
+
+test "w3: an open Extrude turns into a Sweep of the same sketch" {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    s.command(CMD_SKETCH)
+    s.pointer_move(450.0, 330.0)
+    s.pointer_down(450.0, 330.0, SesMods.none(), 1)
+    s.pointer_up(450.0, 330.0)
+    let _ = s.sk.sk.add(sk_rect(v2(0.0 - 5.0, 0.0 - 5.0), v2(5.0, 5.0)))
+    s.command(CMD_SK_FINISH)
+    assert s.live.on && s.doc.d.features[0].kind == FK_EXTRUDE
+    s.command(CMD_SWEEP)
+    assert s.doc.d.features.len() == 0 && s.sk.stage == SES_STAGE_PATH
+    ses_w3_sk(mut s, v2(0.0, 30.0))
+    s.command(CMD_ACCEPT)
+    assert s.doc.d.features.len() == 1 && s.doc.d.features[0].kind == FK_SWEEP && ses_w3_good(s)
+    assert ses_w3_near(s.doc.bodies[0].solid.volume(), 3000.0, 0.01)
+}
+
+test "w3: a guide bends the side of a loft, and an empty guide takes it away" {
+    let doc = Doc.new()
+    let l = feat_new(FK_LOFT)
+    let _ = l.sketch.add(sk_rect(v2(0.0 - 10.0, 0.0 - 10.0), v2(10.0, 10.0)))
+    l.parts = .Some([FeatPart { frame: Frame { o: v3(0.0, 0.0, 30.0), ..Frame.world() }, sketch: l.sketch.clone() }])
+    let id = doc.push(move l)
+    let s = ses_w3_open(move doc)
+    let plain = s.doc.bodies[0].solid.volume()
+    s.click_step(id)
+    s.command(CMD_LOFT_GUIDE)
+    assert s.sketching && s.sk.stage == SES_STAGE_GUIDE && s.sk.pts.len() == 1
+    assert ses_w3_near(s.sk.pts[0].x, 10.0, 0.0001) && ses_w3_near(s.sk.pts[0].y, 0.0, 0.0001)
+    ses_w3_sk(mut s, v2(16.0, 15.0))
+    // Near the edge of the last section: it snaps to it.
+    ses_w3_sk(mut s, v2(10.1, 30.1))
+    assert ses_w3_near(s.sk.pts[2].y, 30.0, 0.0001)
+    s.command(CMD_ACCEPT)
+    assert ses_w3_good(s) && s.live.on
+    assert s.doc.bodies[0].solid.volume() > plain * 1.1
+    // Another section still opens above the last section.
+    s.command(CMD_LOFT_ADD)
+    assert s.sketching && ses_w3_near(s.sk.frame.o.z, 50.0, 0.0001)
+    s.command(CMD_CANCEL)
+    s.click_step(id)
+    s.command(CMD_LOFT_GUIDE)
+    assert s.sk.sk.shapes.len() == 1
+    let _ = s.sk.sk.remove(s.sk.sk.shapes[0].id)
+    s.command(CMD_SK_FINISH)
+    assert ses_w3_good(s) && ses_w3_near(s.doc.bodies[0].solid.volume(), plain, 0.001)
+}
+
+/// An L of 2 mm sheet, 40 wide.
+priv fn ses_w3_bracket() -> Session {
+    let doc = Doc.new()
+    let e = feat_new(FK_EXTRUDE)
+    e.x[0] = "40"
+    let _ = e.sketch.add(sk_path([v2(0.0, 0.0), v2(50.0, 0.0), v2(50.0, 2.0), v2(2.0, 2.0), v2(2.0, 30.0), v2(0.0, 30.0)]))
+    let _ = doc.push(move e)
+    ses_w3_open(move doc)
+}
+
+test "w3: Unfold is offered on a bent sheet, and only there" {
+    let s = ses_w3_bracket()
+    ses_w3_face(mut s, V3.axis(1))
+    assert ses_w3_offers(s, CMD_UNFOLD)
+    s.command(CMD_UNFOLD)
+    assert s.live.on && ses_w3_good(s) && s.doc.bodies.len() == 2
+    assert s.panel().fields.len() == 1 && s.panel().choices.len() == 1
+    let flat = s.doc.bodies[1].solid.bbox().size()
+    assert ses_w3_near(minf(flat.x, minf(flat.y, flat.z)), 2.0, 0.001)
+    let was = s.doc.bodies[1].solid.volume()
+    s.set_field(0, "0.2")
+    assert s.doc.error_count() == 0
+    assert ses_w3_near(s.doc.bodies[1].solid.volume(), was, was * 0.05)
+    s.command(CMD_ACCEPT)
+    // A plain box does not offer it in the bar.
+    let b = ses_w3_box()
+    ses_w3_face(mut b, V3.axis(2))
+    assert !ses_w3_offers(b, CMD_UNFOLD)
+    // Nothing selected: the tool waits for a face.
+    let w = ses_w3_bracket()
+    w.command(CMD_UNFOLD)
+    assert w.live.on && w.live.step == 0
+}
