@@ -13,6 +13,10 @@ pub const SK_PATH: u8 = 5u8
 pub const SK_SPLINE: u8 = 6u8
 /// Text: `a` is the left end of the baseline, `r` the height of a capital, `rot` the angle.
 pub const SK_TEXT: u8 = 7u8
+/// A smooth curve near its control points `pts`, of degree `n` (2 to 5); closed unless `open` is true.
+pub const SK_CURVE: u8 = 8u8
+/// A smooth piece between the ends of two open shapes. It has no points of its own.
+pub const SK_BRIDGE: u8 = 9u8
 
 /// What a `SkRef` names in its shape.
 pub const SKR_POINT: u8 = 1u8
@@ -57,12 +61,19 @@ priv const SK_MIN: f64 = 0.000001
 /// `bulge[k]` is the arc from point k of a path to the next point (DXF meaning: the tangent of a
 /// quarter of the turned angle, positive = counter-clockwise, 0 = straight). An `open` path or
 /// spline is not closed: it makes no profile (a sweep path, a guide or an axis).
+/// A curve uses `pts` as control points, `n` as its degree, and optional weights `w` (one for each
+/// point) and `knots` (see `skn_build`). A bridge uses `ends` (two places, `SKR_POINT`: index 0 is the
+/// start of the named shape, the number of its last point is the end), `n` as `ga + 3 * gb` (how it
+/// joins at each end: 0 position, 1 tangent, 2 curvature) and `r` as its tension (0.2 to 3).
 @derive(std.Json)
 pub struct SkShape {
     pub id: u64, pub kind: u8, pub a: V2, pub b: V2, pub r: f64, pub n: u64, pub rot: f64, pub pts: Vec<V2>
     pub bulge: Option<Vec<f64>>
     pub open: Option<bool>
     pub text: Option<str>
+    pub w: Option<Vec<f64>>
+    pub knots: Option<Vec<f64>>
+    pub ends: Option<Vec<SkRef>>
 }
 
 /// A place in a shape. `shape` is the place of the shape in `Sketch.shapes` plus 1 (0 = none).
@@ -104,25 +115,56 @@ pub fn Sketch.index_of(s: Sketch, id: u64) -> Option<u64> {
     .None
 }
 
-/// Removes the shape, the constraints that name it, and renumbers the other constraints.
-pub fn Sketch.remove(mut s: Sketch, id: u64) -> bool {
-    if s.index_of(id) is .Some(i) {
-        let _ = s.shapes.remove(i) ?? sk_blank(SK_PATH)
-        let old = sk_cons(s)
-        if old.len() > 0 {
-            let kept: Vec<SkCon> = []
-            for k in 0..old.len() {
-                if old[k].a.shape == i + 1 || old[k].b.shape == i + 1 { continue }
-                let c = old[k].clone()
-                if c.a.shape > i + 1 { c.a = SkRef { shape: c.a.shape - 1, ..c.a } }
-                if c.b.shape > i + 1 { c.b = SkRef { shape: c.b.shape - 1, ..c.b } }
-                kept.push(move c)
+/// Removes the shape at place `i` and the constraints that name it, and renumbers every other reference
+/// to a shape. Returns the ids of the bridges that lost an end.
+priv fn sk_remove_at(mut s: Sketch, i: u64) -> Vec<u64> {
+    let lost: Vec<u64> = []
+    let _ = s.shapes.remove(i) ?? sk_blank(SK_PATH)
+    for k in 0..s.shapes.len() {
+        let old: Vec<SkRef> = []
+        if s.shapes[k].ends is .Some(es) { for e in es { old.push(e) } }
+        if old.len() == 0 { continue }
+        let hit = false
+        for e in mut old {
+            if e.shape == i + 1 {
+                e = skr_none()
+                hit = true
+            } else if e.shape > i + 1 {
+                e = SkRef { shape: e.shape - 1, ..e }
             }
-            s.cons = .Some(move kept)
         }
-        return true
+        s.shapes[k].ends = .Some(move old)
+        if hit && s.shapes[k].kind == SK_BRIDGE { lost.push(s.shapes[k].id) }
     }
-    false
+    let old = sk_cons(s)
+    if old.len() > 0 {
+        let kept: Vec<SkCon> = []
+        for k in 0..old.len() {
+            if old[k].a.shape == i + 1 || old[k].b.shape == i + 1 { continue }
+            let c = old[k].clone()
+            if c.a.shape > i + 1 { c.a = SkRef { shape: c.a.shape - 1, ..c.a } }
+            if c.b.shape > i + 1 { c.b = SkRef { shape: c.b.shape - 1, ..c.b } }
+            kept.push(move c)
+        }
+        s.cons = .Some(move kept)
+    }
+    lost
+}
+
+/// Removes the shape, the bridges that end on it and the constraints that name a removed shape, and
+/// renumbers the other references.
+pub fn Sketch.remove(mut s: Sketch, id: u64) -> bool {
+    if s.index_of(id) is .None { return false }
+    let todo: Vec<u64> = [id]
+    let at: u64 = 0
+    while at < todo.len() {
+        if s.index_of(todo[at]) is .Some(i) {
+            let lost = sk_remove_at(mut s, i)
+            for b in lost { todo.push(b) }
+        }
+        at += 1
+    }
+    true
 }
 
 /// A copy of the constraints (empty when there are none).
@@ -162,7 +204,7 @@ pub fn Sketch.remove_con(mut s: Sketch, id: u64) -> bool {
 // ---- constructors and geometry ----
 
 pub fn sk_blank(kind: u8) -> SkShape {
-    SkShape { id: 0, kind, a: v2(0.0, 0.0), b: v2(0.0, 0.0), r: 0.0, n: 0, rot: 0.0, pts: [], bulge: .None, open: .None, text: .None }
+    SkShape { id: 0, kind, a: v2(0.0, 0.0), b: v2(0.0, 0.0), r: 0.0, n: 0, rot: 0.0, pts: [], bulge: .None, open: .None, text: .None, w: .None, knots: .None, ends: .None }
 }
 
 pub fn sk_rect(a: V2, b: V2) -> SkShape { SkShape { a, b, ..sk_blank(SK_RECT) } }
@@ -188,6 +230,38 @@ pub fn sk_spline(pts: [V2], closed: bool) -> SkShape {
     if !closed { sh.open = .Some(true) }
     sh
 }
+/// A smooth curve with these control points and this degree (2 to 5), closed or open.
+pub fn sk_curve(pts: [V2], degree: u64, closed: bool) -> SkShape {
+    let sh = sk_blank(SK_CURVE)
+    for p in pts { sh.pts.push(p) }
+    sh.n = degree
+    if !closed { sh.open = .Some(true) }
+    sh
+}
+/// A bridge between two ends (`SKR_POINT` references, see `sk_end_ref`). `ga` and `gb` say how it joins
+/// at each end: 0 position, 1 tangent, 2 curvature. A tension of 1 is normal.
+pub fn sk_bridge(a: SkRef, b: SkRef, ga: u8, gb: u8, tension: f64) -> SkShape {
+    let sh = sk_blank(SK_BRIDGE)
+    sh.n = (if ga > 2u8 { 2u64 } else { ga.to_u64() }) + 3 * (if gb > 2u8 { 2u64 } else { gb.to_u64() })
+    sh.r = tension
+    sh.open = .Some(true)
+    sh.ends = .Some([a, b])
+    sh
+}
+/// The reference to the start or the end of shape `i`, or nothing when a bridge cannot join it.
+pub fn sk_end_ref(s: Sketch, i: u64, last: bool) -> Option<SkRef> {
+    if i >= s.shapes.len() { return .None }
+    let kind = s.shapes[i].kind
+    if kind != SK_PATH && kind != SK_SPLINE && kind != SK_CURVE { return .None }
+    if !sk_is_open(s.shapes[i]) || !sk_valid(s.shapes[i]) { return .None }
+    .Some(skr(i + 1, SKR_POINT, if last { s.shapes[i].pts.len() - 1 } else { 0u64 }))
+}
+/// The points of the bridge at place `i` of the sketch: it follows the two shapes it joins. Empty when
+/// the shape is no bridge or one of its ends does not work.
+pub fn sk_bridge_points(s: Sketch, i: u64) -> Vec<V2> {
+    if i >= s.shapes.len() || s.shapes[i].kind != SK_BRIDGE { return [] }
+    skn_flat(s, i)
+}
 /// Text with capitals `height` high; `at` is the left end of the baseline.
 pub fn sk_text(at: V2, height: f64, rot: f64, text: str) -> SkShape {
     let sh = sk_blank(SK_TEXT)
@@ -198,7 +272,11 @@ pub fn sk_text(at: V2, height: f64, rot: f64, text: str) -> SkShape {
     sh
 }
 
-pub fn sk_is_open(sh: SkShape) -> bool { (sh.kind == SK_PATH || sh.kind == SK_SPLINE) && (sh.open ?? false) }
+/// True for a shape with two ends. A bridge always has them.
+pub fn sk_is_open(sh: SkShape) -> bool {
+    if sh.kind == SK_BRIDGE { return true }
+    (sh.kind == SK_PATH || sh.kind == SK_SPLINE || sh.kind == SK_CURVE) && (sh.open ?? false)
+}
 /// The text of a text shape ("" for other shapes).
 pub fn sk_text_of(sh: SkShape) -> str {
     if sh.text is .Some(t) { return t.clone() }
@@ -235,7 +313,8 @@ pub fn sk_rr_radius(sh: SkShape) -> f64 {
     maxf(0.0, minf(sh.r, minf(hi.x - lo.x, hi.y - lo.y) * 0.5))
 }
 
-/// True when the shape has usable size.
+/// True when the shape has usable size. For a bridge: when it names two ends. Whether these ends are
+/// there needs the whole sketch (`sk_bridge_points`).
 pub fn sk_valid(sh: SkShape) -> bool {
     if !(sk_finite(sh.a.x) && sk_finite(sh.a.y) && sk_finite(sh.b.x) && sk_finite(sh.b.y) && sk_finite(sh.r) && sk_finite(sh.rot)) { return false }
     if sh.kind == SK_RECT || sh.kind == SK_RRECT {
@@ -244,9 +323,23 @@ pub fn sk_valid(sh: SkShape) -> bool {
     }
     if sh.kind == SK_CIRCLE || sh.kind == SK_SLOT { return sh.r > SK_MIN }
     if sh.kind == SK_POLYGON { return sh.r > SK_MIN && sh.n >= 3 && sh.n <= 64 }
-    if sh.kind == SK_PATH || sh.kind == SK_SPLINE {
+    if sh.kind == SK_BRIDGE {
+        if sh.n > 8 { return false }
+        if sh.ends is .Some(es) {
+            if es.len() != 2 { return false }
+            for e in es { if e.shape == 0 || e.kind != SKR_POINT { return false } }
+            return true
+        }
+        return false
+    }
+    if sh.kind == SK_PATH || sh.kind == SK_SPLINE || sh.kind == SK_CURVE {
         let n = sh.pts.len()
         if n > SK_MAX_POINTS { return false }
+        if sh.kind == SK_CURVE {
+            let flat = skn_shape_flat(sh)
+            if sk_is_open(sh) { return flat.len() >= 2 && sk_polyline_len(flat) > SK_MIN }
+            return flat.len() >= 3 && absf(poly_area(flat)) > 0.000000001
+        }
         if sk_is_open(sh) { return n >= 2 && sk_polyline_len(sh.pts) > SK_MIN }
         if sh.kind == SK_SPLINE {
             if n < 3 { return false }
@@ -290,6 +383,11 @@ pub fn sk_loop(sh: SkShape) -> Loop2 {
         return loop_points(sh.pts, id0)
     }
     if sh.kind == SK_SPLINE { return skc_spline_loop(sh, id0) }
+    if sh.kind == SK_CURVE {
+        // Every straight piece has its own edge id, as for a spline.
+        let pts = skn_shape_flat(sh)
+        return loop_points(pts, id0)
+    }
     Loop2.new()
 }
 
@@ -344,18 +442,27 @@ pub fn sk_loops(sh: SkShape) -> Vec<Loop2> {
     out
 }
 
-/// The flattened open paths and open splines (sweep paths, guides, axes), in sketch order.
+/// The flattened open paths, splines, curves and bridges (sweep paths, guides, axes), in sketch order.
 pub fn sk_open_paths(s: Sketch) -> Vec<Vec<V2>> {
     let out: Vec<Vec<V2>> = []
     for i in 0..s.shapes.len() {
         if !sk_is_open(s.shapes[i]) || !sk_valid(s.shapes[i]) { continue }
-        out.push(sk_open_points(s.shapes[i]))
+        let pts = sk_open_at(s, i)
+        if pts.len() >= 2 { out.push(move pts) }
     }
     out
 }
 
-/// The flattened points of one open path or spline.
+/// The flattened points of the open shape at place `i`, also of a bridge.
+priv fn sk_open_at(s: Sketch, i: u64) -> Vec<V2> {
+    if s.shapes[i].kind == SK_BRIDGE { sk_bridge_points(s, i) } else { sk_open_points(s.shapes[i]) }
+}
+
+/// The flattened points of one open path, spline or curve. Empty for a bridge: its points need the whole
+/// sketch (`sk_bridge_points`).
 pub fn sk_open_points(sh: SkShape) -> Vec<V2> {
+    if sh.kind == SK_BRIDGE { return [] }
+    if sh.kind == SK_CURVE { return skn_shape_flat(sh) }
     if sh.kind == SK_SPLINE { return skc_spline_points(sh.pts, false) }
     let l = skc_path_flat(sh, 0)
     l.pts.clone()
@@ -455,6 +562,10 @@ pub fn sk_shape_bbox(sh: SkShape) -> (V2, V2) {
         return sk_pts_bbox(l.pts)
     }
     if sh.kind == SK_TEXT { return sk_pts_bbox(sk_text_box(sh)) }
+    if sh.kind == SK_CURVE && sh.pts.len() <= SK_MAX_POINTS {
+        let flat = skn_shape_flat(sh)
+        if flat.len() > 0 { return sk_pts_bbox(flat) }
+    }
     if sh.kind == SK_SPLINE && sh.pts.len() <= SK_MAX_POINTS { return sk_pts_bbox(skc_spline_points(sh.pts, !sk_is_open(sh))) }
     if sh.kind == SK_PATH && sk_has_bulge(sh) && sh.pts.len() <= SK_MAX_POINTS {
         let l = skc_path_flat(sh, 0)
@@ -467,6 +578,11 @@ pub fn sk_shape_bbox(sh: SkShape) -> (V2, V2) {
 pub fn sk_bbox(s: Sketch) -> (V2, V2) {
     let pts: Vec<V2> = []
     for i in 0..s.shapes.len() {
+        if s.shapes[i].kind == SK_BRIDGE {
+            let bs = sk_bridge_points(s, i)
+            for p in bs { pts.push(p) }
+            continue
+        }
         let (lo, hi) = sk_shape_bbox(s.shapes[i])
         pts.push(lo)
         pts.push(hi)
@@ -503,7 +619,7 @@ pub fn sk_pick(s: Sketch, p: V2, tol: f64) -> Option<u64> {
         let id = s.shapes[i].id
         let open = sk_is_open(s.shapes[i])
         let l = if open {
-            Loop2 { pts: sk_open_points(s.shapes[i]), edges: [] }
+            Loop2 { pts: sk_open_at(s, i), edges: [] }
         } else if s.shapes[i].kind == SK_TEXT {
             Loop2 { pts: sk_text_box(s.shapes[i]), edges: [] }
         } else {
@@ -563,14 +679,26 @@ pub fn sk_snap(s: Sketch, p: V2, grid: f64, tol: f64, skip: u64) -> (V2, u8) {
             points.push(s.shapes[i].a)
             continue
         }
-        if kind == SK_SPLINE || (kind == SK_PATH && (sk_is_open(s.shapes[i]) || sk_has_bulge(s.shapes[i]))) {
+        if kind == SK_BRIDGE {
+            // Its ends are points of other shapes: they do not hold a shape that is on the move.
+            let held = false
+            if s.shapes[i].ends is .Some(es) {
+                for e in es { if skip != 0 && e.shape > 0 && e.shape <= s.shapes.len() && s.shapes[e.shape - 1].id == skip { held = true } }
+            }
+            let bs = sk_bridge_points(s, i)
+            if held || bs.len() < 2 { continue }
+            points.push(bs[0])
+            points.push(bs[bs.len() - 1])
+            continue
+        }
+        if kind == SK_SPLINE || kind == SK_CURVE || (kind == SK_PATH && (sk_is_open(s.shapes[i]) || sk_has_bulge(s.shapes[i]))) {
             // The drawn points, the middles of straight sides and the centres of arcs.
             let np = s.shapes[i].pts.len()
             let open = sk_is_open(s.shapes[i])
             if !open { centres.push(sk_center(s.shapes[i])) }
             for k in 0..np {
                 points.push(s.shapes[i].pts[k])
-                if kind == SK_SPLINE || (open && k + 1 == np) { continue }
+                if kind == SK_SPLINE || kind == SK_CURVE || (open && k + 1 == np) { continue }
                 let q = s.shapes[i].pts[(k + 1) % np]
                 if skc_bulge_arc(s.shapes[i].pts[k], q, skc_bulge(s.shapes[i], k)) is .Some(arc) {
                     centres.push(arc.c)
@@ -616,8 +744,10 @@ pub fn sk_snap(s: Sketch, p: V2, grid: f64, tol: f64, skip: u64) -> (V2, u8) {
 
 // ---- transforms ----
 
-/// Moves a shape by `d`.
+/// Moves a shape by `d`. A bridge has no place of its own: this and the other transforms leave it as it is,
+/// and it follows its two shapes.
 pub fn sk_move(mut sh: SkShape, d: V2) {
+    if sh.kind == SK_BRIDGE { return }
     sh.a = sh.a.add(d)
     sh.b = sh.b.add(d)
     for p in mut sh.pts { p = p.add(d) }
@@ -643,6 +773,7 @@ priv fn sk_turn(p: V2, c: V2, co: f64, si: f64) -> V2 {
 /// Rotates about `c` by `ang` radians. A rect or rounded rect turned by other than a multiple of
 /// 90 degrees becomes a path.
 pub fn sk_rotate(mut sh: SkShape, c: V2, ang: f64) {
+    if sh.kind == SK_BRIDGE { return }
     let co = ang.cos()
     let si = ang.sin()
     let turns = ang / (PI / 2.0)
@@ -662,7 +793,7 @@ pub fn sk_rotate(mut sh: SkShape, c: V2, ang: f64) {
 
 /// Scales uniformly about `c` by `k`; does nothing when `k` is not positive.
 pub fn sk_scale(mut sh: SkShape, c: V2, k: f64) {
-    if !(k > 0.0) { return }
+    if !(k > 0.0) || sh.kind == SK_BRIDGE { return }
     sh.a = c.add(sh.a.sub(c).scale(k))
     sh.b = c.add(sh.b.sub(c).scale(k))
     for p in mut sh.pts { p = c.add(p.sub(c).scale(k)) }
@@ -679,7 +810,7 @@ priv fn sk_reflect(p: V2, c: V2, u: V2) -> V2 {
 /// way. A text moves and turns with the mirror, but its letters stay readable.
 pub fn sk_mirror(mut sh: SkShape, c: V2, dir: V2) {
     let u = dir.norm()
-    if u.len() < 0.5 { return }
+    if u.len() < 0.5 || sh.kind == SK_BRIDGE { return }
     let square = absf(u.x) < 0.000000001 || absf(u.y) < 0.000000001 || absf(absf(u.x) - absf(u.y)) < 0.000000001
     if !square && (sh.kind == SK_RECT || sh.kind == SK_RRECT) { sk_to_path(mut sh) }
     sh.a = sk_reflect(sh.a, c, u)
@@ -716,9 +847,14 @@ pub struct SkDim { pub label: str, pub value: f64 }
 
 priv fn sk_dim(label: str, value: f64) -> SkDim { SkDim { label: label.clone(), value } }
 
-/// The side panel's numbers in order; always ends with the centre "X" and "Y".
+/// The side panel's numbers in order; ends with the centre "X" and "Y". A bridge has one number, its
+/// "Tension", which has no unit.
 pub fn sk_dims(sh: SkShape) -> Vec<SkDim> {
     let out: Vec<SkDim> = []
+    if sh.kind == SK_BRIDGE {
+        out.push(sk_dim("Tension", clampf(sh.r, 0.2, 3.0)))
+        return out
+    }
     let (lo, hi) = sk_lo_hi(sh)
     if sh.kind == SK_RECT || sh.kind == SK_RRECT {
         out.push(sk_dim("Width", hi.x - lo.x))
@@ -750,6 +886,11 @@ pub fn sk_set_dim(mut sh: SkShape, k: u64, value: f64) -> bool {
     if !(value - value == 0.0) { return false }
     let count = sk_dims(sh).len()
     if k >= count { return false }
+    if sh.kind == SK_BRIDGE {
+        if value < 0.2 || value > 3.0 { return false }
+        sh.r = value
+        return true
+    }
     let c = sk_center(sh)
     if k + 2 == count {
         sk_move(mut sh, v2(value - c.x, 0.0))
@@ -832,6 +973,8 @@ pub fn sk_describe(sh: SkShape) -> str {
     }
     if sh.kind == SK_SLOT { return "Slot ${sk_num(sh.a.dist(sh.b))} x ${sk_num(sh.r * 2.0)}" }
     if sh.kind == SK_TEXT { return "Text \"${sk_text_of(sh)}\"" }
+    if sh.kind == SK_CURVE { return if sk_is_open(sh) { "Open curve ${sh.pts.len()} points" } else { "Curve ${sh.pts.len()} points" } }
+    if sh.kind == SK_BRIDGE { return "Bridge" }
     if sh.kind == SK_SPLINE { return if sk_is_open(sh) { "Open spline ${sh.pts.len()} points" } else { "Spline ${sh.pts.len()} points" } }
     if sk_is_open(sh) { return "Open path ${sh.pts.len()} points" }
     "Path ${sh.pts.len()} points"
@@ -845,7 +988,7 @@ pub fn sk_segments(s: Sketch) -> (Vec<V2>, Vec<u64>) {
     for i in 0..s.shapes.len() {
         if !sk_valid(s.shapes[i]) { continue }
         if sk_is_open(s.shapes[i]) {
-            let o = sk_open_points(s.shapes[i])
+            let o = sk_open_at(s, i)
             for k in 1..o.len() {
                 pts.push(o[k - 1])
                 pts.push(o[k])

@@ -1,0 +1,316 @@
+/// Tests of the sketch curves: splines as exact curves, control point curves and bridges.
+namespace bw
+
+priv fn sknt_near(a: f64, b: f64, tol: f64) -> bool { absf(a - b) <= tol }
+
+/// A sketch with a spline outline, an open spline and a constraint, as text written before the curves
+/// and the bridges came.
+priv const SKNT_OLD: str = "{\"shapes\":[{\"id\":1,\"kind\":6,\"a\":{\"x\":0.0,\"y\":0.0},\"b\":{\"x\":0.0,\"y\":0.0},\"r\":0.0,\"n\":0,\"rot\":0.0,\"pts\":[{\"x\":0.0,\"y\":0.0},{\"x\":30.0,\"y\":4.0},{\"x\":26.5,\"y\":22.0},{\"x\":3.0,\"y\":18.25}],\"bulge\":null,\"open\":null,\"text\":null},{\"id\":2,\"kind\":6,\"a\":{\"x\":0.0,\"y\":0.0},\"b\":{\"x\":0.0,\"y\":0.0},\"r\":0.0,\"n\":0,\"rot\":0.0,\"pts\":[{\"x\":0.0,\"y\":50.0},{\"x\":10.0,\"y\":60.0},{\"x\":20.0,\"y\":50.0}],\"bulge\":null,\"open\":true,\"text\":null}],\"next_id\":4,\"cons\":[{\"id\":3,\"kind\":7,\"a\":{\"shape\":2,\"kind\":1,\"index\":0},\"b\":{\"shape\":2,\"kind\":1,\"index\":2},\"value\":\"20\"}]}"
+
+/// A line that ends at (10, 0), an arc from (30, 10) that turns, and a bridge between them.
+priv fn sknt_bridged(ga: u8, gb: u8) -> Sketch {
+    let s = Sketch.new()
+    let _ = s.add(sk_open_path([v2(0.0, 0.0), v2(10.0, 0.0)]))
+    let arc = sk_open_path([v2(30.0, 10.0), v2(40.0, 20.0)])
+    arc.bulge = .Some([0.4, 0.0])
+    let _ = s.add(move arc)
+    let _ = s.add(sk_bridge(skr(1, SKR_POINT, 1), skr(2, SKR_POINT, 0), ga, gb, 1.0))
+    s
+}
+
+test "skn: a sketch written before the curves still opens, and new fields go round" {
+    let s: Sketch = std.json.decode(SKNT_OLD)?
+    assert s.shapes.len() == 2 && s.shapes[0].w is .None && s.shapes[0].knots is .None && s.shapes[1].ends is .None
+    assert sk_profiles(s).len() == 1 && sk_open_paths(s).len() == 1 && sk_cons(s).len() == 1
+    let n = sknt_bridged(2u8, 1u8)
+    let c = sk_curve([v2(0.0, 0.0), v2(9.0, 0.0), v2(9.0, 9.0), v2(0.0, 9.0)], 3, true)
+    c.w = .Some([1.0, 2.0, 1.0, 0.5])
+    c.knots = .Some(skn_knots(4, 3, true))
+    let _ = n.add(move c)
+    let text = std.json.encode(n)
+    let back: Sketch = std.json.decode(text)?
+    assert std.json.encode(back) == text
+    assert back.shapes[3].kind == SK_CURVE && back.shapes[2].kind == SK_BRIDGE && back.shapes[2].n == 5
+    assert sk_bridge_points(back, 2).len() > 4 && sk_profiles(back).len() == 1
+}
+
+test "skn: every drawn point of a spline is on its exact curve" {
+    let pts: Vec<V2> = [v2(0.0, 0.0), v2(30.0, 4.0), v2(26.5, 22.0), v2(3.0, 18.25), v2(0.0 - 40.0, 90.0), v2(0.0 - 41.0, 91.0)]
+    for way in 0..2u64 {
+        let s = Sketch.new()
+        let _ = s.add(sk_spline(pts, way == 1))
+        let c = skn_curve(s, 0)?
+        let flat = skn_flat(s, 0)
+        assert flat.len() > 40
+        // Span i starts at knot i, and its points are at even steps of the parameter.
+        let breaks: Vec<f64> = []
+        for k in c.knots { if breaks.len() == 0 || k > breaks[breaks.len() - 1] { breaks.push(k) } }
+        assert breaks.len() == pts.len() + way
+        let starts: Vec<u64> = []
+        for i in 0..flat.len() { for p in pts { if p.dist(flat[i]) == 0.0 { starts.push(i) } } }
+        starts.push(if way == 1 { flat.len() } else { flat.len() - 1 })
+        let worst: f64 = 0.0
+        let seen: u64 = 0
+        for i in 0..(breaks.len() - 1) {
+            let m = starts[i + 1] - starts[i]
+            for j in 0..m {
+                let t = breaks[i] + (breaks[i + 1] - breaks[i]) * j.to_f64() / m.to_f64()
+                let q = flat[starts[i] + j]
+                worst = maxf(worst, brl_curve_at(c, t).dist(v3(q.x, q.y, 0.0)))
+                seen += 1
+            }
+        }
+        assert seen + 1 - way == flat.len()
+        assert worst < 0.000000001
+    }
+}
+
+test "skn: a curve with control points starts and ends at them and stays within the chord tolerance" {
+    let pts: Vec<V2> = [v2(0.0, 0.0), v2(10.0, 30.0), v2(40.0, 30.0), v2(50.0, 0.0), v2(80.0, 0.0 - 20.0)]
+    for d in 2..6u64 {
+        let s = Sketch.new()
+        let _ = s.add(sk_curve(pts, d, false))
+        assert sk_valid(s.shapes[0]) && sk_is_open(s.shapes[0]) && sk_loops(s.shapes[0]).len() == 0
+        let c = skn_curve(s, 0)?
+        let f = skn_flat(s, 0)
+        assert f[0].dist(pts[0]) < 0.000000001 && f[f.len() - 1].dist(pts[4]) < 0.000000001
+        for i in 0..=500u64 {
+            let q = brl_curve_at(c, brl_curve_lo(c) + (brl_curve_hi(c) - brl_curve_lo(c)) * i.to_f64() / 500.0)
+            let near: f64 = 1.0e300
+            for k in 1..f.len() {
+                let e = f[k].sub(f[k - 1])
+                let t = clampf(v2(q.x, q.y).sub(f[k - 1]).dot(e) / e.dot(e), 0.0, 1.0)
+                near = minf(near, v2(q.x, q.y).dist(f[k - 1].add(e.scale(t))))
+            }
+            assert near < CHORD_TOL * 1.2
+        }
+    }
+    // Few points give a lower degree: two points are a line.
+    let two = sk_curve([v2(0.0, 0.0), v2(10.0, 0.0)], 5, false)
+    assert sk_valid(two) && sk_open_points(two).len() == 2
+}
+
+test "skn: a closed curve is a profile that extrudes to a closed solid" {
+    let pts: Vec<V2> = [v2(0.0, 0.0), v2(40.0, 0.0), v2(40.0, 30.0), v2(20.0, 45.0), v2(0.0, 30.0)]
+    for d in 2..6u64 {
+        let s = Sketch.new()
+        let sh = sk_curve(pts, d, true)
+        if d == 4 { sh.w = .Some([1.0, 4.0, 1.0, 0.5, 2.0]) }
+        let _ = s.add(move sh)
+        let c = skn_curve(s, 0)?
+        assert c.closed
+        // Smooth over the seam: the same direction and curvature on both sides.
+        let a = nb_end(c, false)
+        let b = nb_end(c, true)
+        assert a.tan.dist(b.tan) < 0.000001 && (d == 2 || a.curv.dist(b.curv) < 0.000001)
+        let ps = sk_profiles(s)
+        assert ps.len() == 1 && ps[0].loops.len() == 1
+        let f = feat_new(FK_EXTRUDE)
+        f.sketch = s.clone()
+        let doc = Doc.new()
+        let id = doc.push(move f)
+        assert doc.errors[0] == "" && doc.bodies.len() == 1
+        assert doc.bodies[0].solid.problem() == ""
+        assert sknt_near(doc.bodies[0].solid.volume(), ps[0].area() * 10.0, 0.001)
+        assert id == doc.bodies[0].id
+    }
+}
+
+test "skn: a bridge between a line and an arc has their curvature at its ends" {
+    let s = sknt_bridged(2u8, 2u8)
+    let c = skn_curve(s, 2)?
+    let a = skn_end(s, skr(1, SKR_POINT, 1))?
+    let b = skn_end(s, skr(2, SKR_POINT, 0))?
+    let ca = nb_end(c, false)
+    let cb = nb_end(c, true)
+    assert ca.p.dist(v3(10.0, 0.0, 0.0)) < 0.000000001 && cb.p.dist(v3(30.0, 10.0, 0.0)) < 0.000000001
+    assert ca.tan.dist(a.tan) < 0.000000001 && cb.tan.dist(b.tan) < 0.000000001
+    let k = b.curv.len()
+    assert k > 0.01 && a.curv.len() == 0.0
+    assert cb.curv.dist(b.curv) < k * 0.01 && ca.curv.len() < k * 0.01
+    // The arc of the path itself has this curvature.
+    let .Some(arc) = skc_bulge_arc(v2(30.0, 10.0), v2(40.0, 20.0), 0.4) else { fail NbError { msg: "no arc" } }
+    assert sknt_near(k, 1.0 / arc.r, 0.000000001)
+}
+
+test "skn: a bridge leaves the first shape and goes into the second one, at every pair of ends" {
+    for w in 0..4u64 {
+        let la = w % 2 == 1
+        let lb = w / 2 == 1
+        let s = Sketch.new()
+        let _ = s.add(sk_spline([v2(0.0, 0.0), v2(10.0, 5.0), v2(20.0, 0.0)], false))
+        let _ = s.add(sk_curve([v2(50.0, 40.0), v2(60.0, 60.0), v2(80.0, 40.0), v2(90.0, 50.0)], 3, false))
+        let _ = s.add(sk_bridge(sk_end_ref(s, 0, la) ?? skr_none(), sk_end_ref(s, 1, lb) ?? skr_none(), 2u8, 2u8, 1.0))
+        let c = skn_curve(s, 2)?
+        let a = nb_end(skn_curve(s, 0)?, la)
+        let b = nb_end(skn_curve(s, 1)?, lb)
+        let sa = if la { 1.0 } else { 0.0 - 1.0 }
+        let sb = if lb { 0.0 - 1.0 } else { 1.0 }
+        assert nb_end(c, false).tan.dist(a.tan.scale(sa)) < 0.000000001
+        assert nb_end(c, true).tan.dist(b.tan.scale(sb)) < 0.000000001
+        assert nb_end(c, false).curv.dist(a.curv) < 0.000001 && nb_end(c, true).curv.dist(b.curv) < 0.000001
+    }
+}
+
+test "skn: a bridge follows a shape that moves" {
+    let s = sknt_bridged(1u8, 1u8)
+    let old = sk_bridge_points(s, 2)
+    sk_move(mut s.shapes[1], v2(0.0, 25.0))
+    let new = sk_bridge_points(s, 2)
+    assert old[old.len() - 1].dist(v2(30.0, 10.0)) < 0.000000001
+    assert new[new.len() - 1].dist(v2(30.0, 35.0)) < 0.000000001 && new[0].dist(v2(10.0, 0.0)) < 0.000000001
+    // A point more in the path: the bridge stays on its end.
+    s.shapes[0].pts.push(v2(12.0, 5.0))
+    let more = sk_bridge_points(s, 2)
+    assert more[0].dist(v2(12.0, 5.0)) < 0.000000001
+}
+
+test "skn: removing a shape removes its bridge and keeps the ends of the others" {
+    // Shapes 1..5 and a bridge from 2 to 4; a second bridge from 1 to 5.
+    for gone in 0..7u64 {
+        let s = Sketch.new()
+        let ids: Vec<u64> = []
+        for i in 0..5u64 {
+            let x = i.to_f64() * 20.0
+            ids.push(s.add(sk_open_path([v2(x, 0.0), v2(x + 5.0, 0.0)])))
+        }
+        ids.push(s.add(sk_bridge(skr(2, SKR_POINT, 1), skr(4, SKR_POINT, 0), 1u8, 1u8, 1.0)))
+        ids.push(s.add(sk_bridge(skr(1, SKR_POINT, 1), skr(5, SKR_POINT, 0), 1u8, 1u8, 1.0)))
+        let last = s.add(sk_open_path([v2(200.0, 0.0), v2(210.0, 0.0)]))
+        let _ = s.add_con(SKC_HORIZONTAL, skr(8, SKR_SIDE, 0), skr_none(), "")
+        let _ = s.add_con(SKC_FIX, skr(6, SKR_POINT, 0), skr_none(), "")
+        assert s.remove(ids[gone])
+        let first = !(gone == 1 || gone == 3 || gone == 5)
+        let second = !(gone == 0 || gone == 4 || gone == 6)
+        assert s.index_of(ids[5]) is .Some(_) == first
+        assert s.index_of(ids[6]) is .Some(_) == second
+        if s.index_of(ids[5]) is .Some(i) {
+            let p = sk_bridge_points(s, i)
+            assert p[0].dist(v2(25.0, 0.0)) < 0.000000001 && p[p.len() - 1].dist(v2(60.0, 0.0)) < 0.000000001
+        }
+        if s.index_of(ids[6]) is .Some(i) {
+            let p = sk_bridge_points(s, i)
+            assert p[0].dist(v2(5.0, 0.0)) < 0.000000001 && p[p.len() - 1].dist(v2(80.0, 0.0)) < 0.000000001
+        }
+        // The constraint of the last shape still names it; the one on the first bridge goes with it.
+        let cs = sk_cons(s)
+        assert cs.len() == (if first { 2u64 } else { 1u64 })
+        assert s.shapes[cs[0].a.shape - 1].id == last
+    }
+}
+
+test "skn: a bridge with a wrong end gives nothing and does not stop the sketch" {
+    let bad: Vec<SkRef> = [skr(0, SKR_POINT, 0), skr(3, SKR_POINT, 0), skr(4, SKR_POINT, 0), skr(5, SKR_POINT, 0), skr(99, SKR_POINT, 7), skr(18446744073709551615, SKR_POINT, 0), skr(2, SKR_SIDE, 0), skr(1, SKR_POINT, 1)]
+    for r in bad {
+        let s = sknt_bridged(2u8, 2u8)
+        // Shape 3 is the bridge itself, 4 another bridge on it, 5 a closed shape; the last is one end twice.
+        let _ = s.add(sk_bridge(skr(3, SKR_POINT, 0), skr(3, SKR_POINT, 1), 1u8, 1u8, 1.0))
+        let _ = s.add(sk_circle(v2(0.0, 0.0), 5.0))
+        s.shapes[2].ends = .Some([skr(1, SKR_POINT, 1), r])
+        assert sk_bridge_points(s, 2).len() == 0 && sk_bridge_points(s, 3).len() == 0
+        assert sk_open_paths(s).len() == 2 && sk_profiles(s).len() == 1
+        let (pts, ids) = sk_segments(s)
+        assert pts.len() == ids.len() * 2
+        for id in ids { assert id != 3 && id != 4 }
+        let _ = sk_pick(s, v2(20.0, 5.0), 1.0)
+        let _ = sk_snap(s, v2(20.0, 5.0), 1.0, 1.0, 0)
+        let _ = sk_bbox(s)
+    }
+    let s = sknt_bridged(2u8, 2u8)
+    s.shapes[2].ends = .Some([])
+    assert !sk_valid(s.shapes[2]) && sk_bridge_points(s, 2).len() == 0
+    s.shapes[2].ends = .None
+    assert !sk_valid(s.shapes[2]) && sk_bridge_points(s, 2).len() == 0
+    assert sk_bridge_points(s, 0).len() == 0 && sk_bridge_points(s, 77).len() == 0
+}
+
+test "skn: a curve with wrong numbers is not valid" {
+    let ok = sk_curve([v2(0.0, 0.0), v2(9.0, 0.0), v2(9.0, 9.0), v2(0.0, 9.0)], 3, true)
+    assert sk_valid(ok)
+    let nan = 0.0f64 / 0.0f64
+    for k in 0..10u64 {
+        let c = ok.clone()
+        if k == 0 { c.n = 1 }
+        if k == 1 { c.n = 18446744073709551615 }
+        if k == 2 { c.w = .Some([1.0]) }
+        if k == 3 { c.w = .Some([1.0, 0.0 - 1.0, 1.0, 1.0]) }
+        if k == 4 { c.w = .Some([1.0, nan, 1.0, 1.0]) }
+        if k == 5 { c.knots = .Some([0.0, 1.0]) }
+        if k == 6 { c.knots = .Some([5.0, 4.0, 3.0, 2.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]) }
+        if k == 7 { c.pts[1] = v2(nan, 0.0) }
+        if k == 8 { c.pts = [v2(0.0, 0.0), v2(1.0, 0.0)] }
+        if k == 9 { c.pts = [v2(1.0, 1.0), v2(1.0, 1.0), v2(1.0, 1.0)] }
+        assert !sk_valid(c)
+        let l = sk_loop(c)
+        assert l.pts.len() < 3 || absf(l.area()) < 0.000001
+        let s = Sketch.new()
+        let _ = s.add(move c)
+        assert sk_profiles(s).len() == 0
+        let (pts, _) = sk_segments(s)
+        assert pts.len() == 0
+        let _ = sk_dims(s.shapes[0])
+        let _ = sk_snap(s, v2(3.0, 3.0), 1.0, 1.0, 0)
+    }
+    // The largest curve stays inside the piece limit, with sharp weights too.
+    let many: Vec<V2> = []
+    let ws: Vec<f64> = []
+    for i in 0..SK_MAX_POINTS {
+        let a = i.to_f64() * TAU / 1000.0
+        let r = if i % 2 == 0 { 1000.0 } else { 700.0 }
+        many.push(v2(r * a.cos(), r * a.sin()))
+        ws.push(if i % 3 == 0 { 1000000.0 } else { 0.001 })
+    }
+    let big = sk_curve(many, 5, true)
+    big.w = .Some(move ws)
+    let l = sk_loop(big)
+    assert l.pts.len() >= 3 && l.pts.len() <= SKC_MAX_FLAT
+}
+
+test "skn: the editor helpers know the curve and the bridge" {
+    let s = sknt_bridged(1u8, 1u8)
+    let c = s.add(sk_curve([v2(100.0, 0.0), v2(140.0, 0.0), v2(140.0, 40.0), v2(100.0, 40.0)], 3, true))
+    let br = s.shapes[2].id
+    let mid = sk_bridge_points(s, 2)
+    let m = mid[mid.len() / 2]
+    let hit = sk_pick(s, m, 0.5) ?? 0
+    assert hit == br
+    let inside = sk_pick(s, v2(120.0, 20.0), 0.5) ?? 0
+    assert inside == c
+    // The curve snaps to its control points; a bridge does not hold the shape that moves.
+    let (p, how) = sk_snap(s, v2(139.8, 0.1), 0.0, 1.0, 0)
+    assert how == SK_SNAP_POINT && p.dist(v2(140.0, 0.0)) == 0.0
+    let (_, free) = sk_snap(s, v2(30.1, 10.1), 0.0, 1.0, s.shapes[1].id)
+    assert free == SK_SNAP_NONE
+    let d = sk_dims(s.shapes[2])
+    assert d.len() == 1 && d[0].label == "Tension" && d[0].value == 1.0
+    assert sk_set_dim(mut s.shapes[2], 0, 2.0) && !sk_set_dim(mut s.shapes[2], 0, 9.0) && s.shapes[2].r == 2.0
+    // Scaling a bridge does not change its tension.
+    sk_scale(mut s.shapes[2], v2(0.0, 0.0), 3.0)
+    assert s.shapes[2].r == 2.0
+    let e = sk_dims(s.shapes[3])
+    assert e.len() == 2 && sknt_near(e[0].value, 120.0, 0.001) && sknt_near(e[1].value, 20.0, 0.001)
+    assert sk_set_dim(mut s.shapes[3], 0, 20.0) && sknt_near(s.shapes[3].pts[0].x, 0.0, 0.001)
+    assert sk_describe(s.shapes[2]) == "Bridge" && sk_describe(s.shapes[3]) == "Curve 4 points"
+    let (_, hi) = sk_bbox(sknt_bridged(1u8, 1u8))
+    assert hi.x >= 40.0
+    assert skc_offset(s.shapes[2], 1.0).len() == 0 && skc_offset(s.shapes[3], 2.0).len() == 1
+}
+
+test "skn: the solver moves the control points of a curve, and the bridge follows" {
+    let s = Sketch.new()
+    let _ = s.add(sk_open_path([v2(0.0, 0.0), v2(10.0, 0.0)]))
+    let _ = s.add(sk_curve([v2(30.0, 10.0), v2(40.0, 12.0), v2(50.0, 30.0)], 2, false))
+    let _ = s.add(sk_bridge(skr(1, SKR_POINT, 1), skr(2, SKR_POINT, 0), 1u8, 1u8, 1.0))
+    assert sks_slots(s.shapes[1]) == 6 && sks_slots(s.shapes[2]) == 0 && sks_points(s.shapes[2]) == 0
+    let _ = s.add_con(SKC_FIX, skr(1, SKR_POINT, 1), skr_none(), "")
+    let _ = s.add_con(SKC_HORIZONTAL, skr(1, SKR_POINT, 1), skr(2, SKR_POINT, 0), "")
+    let r = sks_solve(mut s, Env.new(), skr_none())
+    assert r.ok
+    assert absf(s.shapes[1].pts[0].y) < 0.00001
+    let p = sk_bridge_points(s, 2)
+    assert p[p.len() - 1].dist(s.shapes[1].pts[0]) < 0.000000001
+    // A constraint on a bridge cannot hold: it is named, and nothing traps.
+    let id = s.add_con(SKC_HORIZONTAL, skr(3, SKR_SIDE, 0), skr_none(), "")
+    let bad = sks_solve(mut s, Env.new(), skr_none())
+    assert !bad.ok && bad.failed.len() == 1 && bad.failed[0] == id
+}

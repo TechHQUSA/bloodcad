@@ -1,0 +1,255 @@
+/// The curves of a sketch as exact curves, and the straight pieces the mesh path uses for them.
+///
+/// A spline, a curve with control points (`SK_CURVE`) and a bridge (`SK_BRIDGE`) give a `BrlCurve` in
+/// the sketch plane (z = 0). The builders `skn_build` and `skn_bridge` also serve the 3D curve step.
+namespace bw
+
+/// The degrees that a curve with control points can have.
+pub const SKN_MIN_DEGREE: u64 = 2
+pub const SKN_MAX_DEGREE: u64 = 5
+
+priv const SKN_SAME: f64 = 0.000001
+
+priv fn skn_flat3(p: V2) -> V3 { v3(p.x, p.y, 0.0) }
+
+priv fn skn_fail(msg: str) -> NbError { NbError { msg: msg.clone() } }
+
+/// The knots of a curve with `n` control points: clamped and uniform for an open curve, uniform and
+/// periodic for a closed one (its first `degree` control points are used again at the end).
+pub fn skn_knots(n: u64, degree: u64, closed: bool) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if closed {
+        for i in 0..(n + 2 * degree + 1) { out.push(i.to_f64() - degree.to_f64()) }
+        return out
+    }
+    let spans = if n > degree { n - degree } else { 1u64 }
+    for i in 0..(n + degree + 1) {
+        let k = if i < degree { 0u64 } else if i - degree > spans { spans } else { i - degree }
+        out.push(k.to_f64())
+    }
+    out
+}
+
+/// The curve with these control points. Without `knots` an open curve with few points gets a lower
+/// degree. `knots` is the whole knot list of the curve: `n + degree + 1` numbers, or for a closed curve
+/// `n + 2 * degree + 1` when its first control points are used again at the end.
+pub fn skn_build(cps: [V3], degree: u64, closed: bool, w: Option<Vec<f64>>, knots: Option<Vec<f64>>) -> BrlCurve fails { NbError } {
+    let n = cps.len()
+    if n < 2 || (closed && n < 3) { fail skn_fail("A curve needs 2 points or more, and a closed curve 3 or more") }
+    if n > BRL_MAX_POLES - 2 * SKN_MAX_DEGREE - 2 { fail skn_fail("The curve has too many points") }
+    if degree < SKN_MIN_DEGREE || degree > SKN_MAX_DEGREE { fail skn_fail("The degree of a curve must be 2 to 5") }
+    let ws: Vec<f64> = []
+    if w is .Some(given) {
+        if given.len() != 0 && given.len() != n { fail skn_fail("The curve needs one weight for each point") }
+        for x in given { ws.push(x) }
+    }
+    let deg = degree
+    let ks: Vec<f64> = []
+    let wrap = closed
+    if knots is .Some(given) {
+        if given.len() == n + deg + 1 && n > deg {
+            wrap = false
+        } else if !(closed && given.len() == n + 2 * deg + 1) {
+            fail skn_fail("The curve has the wrong number of knots")
+        }
+        for x in given { ks.push(x) }
+    } else {
+        if !closed && n <= deg { deg = n - 1 }
+        ks = skn_knots(n, deg, closed)
+    }
+    let ps: Vec<V3> = []
+    for p in cps { ps.push(p) }
+    if wrap {
+        for i in 0..deg {
+            ps.push(cps[i % n])
+            if ws.len() > 0 { ws.push(ws[i % n]) }
+        }
+    }
+    let c = brl_bspline(deg, move ks, move ps, move ws) catch { IoError { msg } => fail NbError { msg: "The curve does not work: $msg" } }
+    if closed && !c.closed { fail skn_fail("The ends of the closed curve do not meet") }
+    c
+}
+
+/// The bridge from one end of a curve to one end of another. `a` and `b` are ends as `nb_end` gives
+/// them, `a_last` and `b_last` say which end of its curve each one is. The bridge leaves the first
+/// curve and goes into the second one.
+pub fn skn_bridge(a: NbEnd, a_last: bool, b: NbEnd, b_last: bool, ga: u8, gb: u8, tension: f64) -> BrlCurve fails { NbError } {
+    // A curvature vector is the same in both directions of travel.
+    let ta = if a_last { a.tan } else { a.tan.neg() }
+    let tb = if b_last { b.tan.neg() } else { b.tan }
+    nb_bridge(a.p, ta, a.curv, b.p, tb, b.curv, ga, gb, tension)?
+}
+
+/// The exact curve of a spline or a curve with control points.
+pub fn skn_shape_curve(sh: SkShape) -> BrlCurve fails { NbError } {
+    if sh.kind != SK_SPLINE && sh.kind != SK_CURVE { fail skn_fail("This shape is not a curve") }
+    if sh.pts.len() > SK_MAX_POINTS { fail skn_fail("The curve has too many points") }
+    let ps: Vec<V3> = []
+    for p in sh.pts { ps.push(skn_flat3(p)) }
+    let closed = !(sh.open ?? false)
+    if sh.kind == SK_SPLINE {
+        let left = NB_MAX_WORK
+        return nb_catmull(ps, closed, mut left)?
+    }
+    skn_build(ps, sh.n, closed, sh.w, sh.knots)?
+}
+
+/// The end of a side of a path: point `p`, going to `q` with this bulge. `last` asks for the end at `q`.
+priv fn skn_side_end(p: V2, q: V2, bulge: f64, last: bool) -> NbEnd {
+    let at = if last { q } else { p }
+    if skc_bulge_arc(p, q, bulge) is .Some(arc) {
+        let r = at.sub(arc.c)
+        let t = if arc.sweep > 0.0 { r.perp() } else { r.perp().scale(0.0 - 1.0) }
+        return NbEnd { p: skn_flat3(at), tan: skn_flat3(t.norm()), curv: skn_flat3(r.scale(0.0 - 1.0 / (arc.r * arc.r))) }
+    }
+    NbEnd { p: skn_flat3(at), tan: skn_flat3(q.sub(p).norm()), curv: zero3() }
+}
+
+/// The end of a shape that `r` names: its place, its direction (the direction the shape is drawn in)
+/// and its curvature vector. Index 0 is the start; every other index is the end, so a path that gets
+/// one more point keeps its bridge. Works for a spline, a curve and a path that are open.
+pub fn skn_end(s: Sketch, r: SkRef) -> NbEnd fails { NbError } {
+    if r.shape == 0 || r.shape > s.shapes.len() || r.kind != SKR_POINT { fail skn_fail("The shape at an end of the bridge is gone") }
+    let i = r.shape - 1
+    let kind = s.shapes[i].kind
+    // Never a bridge: an end of a bridge cannot be the end of another bridge.
+    if kind != SK_PATH && kind != SK_SPLINE && kind != SK_CURVE { fail skn_fail("A bridge joins open paths, splines and curves") }
+    if !sk_is_open(s.shapes[i]) || !sk_valid(s.shapes[i]) { fail skn_fail("A bridge joins open paths, splines and curves") }
+    let last = r.index != 0
+    if kind != SK_PATH { return nb_end(skn_shape_curve(s.shapes[i])?, last) }
+    let n = s.shapes[i].pts.len()
+    for k in 1..n {
+        let at = if last { n - 1 - k } else { k - 1 }
+        let p = s.shapes[i].pts[at]
+        let q = s.shapes[i].pts[at + 1]
+        if p.dist(q) > SKN_SAME { return skn_side_end(p, q, skc_bulge(s.shapes[i], at), last) }
+    }
+    fail skn_fail("The path has no length")
+}
+
+/// The two ends of a bridge, when it has them.
+priv fn skn_ends(sh: SkShape) -> Option<(SkRef, SkRef)> {
+    if sh.ends is .Some(es) {
+        if es.len() == 2 { return .Some((es[0], es[1])) }
+    }
+    .None
+}
+
+/// The exact curve of shape `i` of the sketch: a spline, a curve or a bridge.
+pub fn skn_curve(s: Sketch, i: u64) -> BrlCurve fails { NbError } {
+    if i >= s.shapes.len() { fail skn_fail("The curve is gone") }
+    if s.shapes[i].kind != SK_BRIDGE { return skn_shape_curve(s.shapes[i])? }
+    if !sk_valid(s.shapes[i]) { fail skn_fail("The bridge does not have two ends") }
+    let .Some((a, b)) = skn_ends(s.shapes[i]) else { fail skn_fail("The bridge does not have two ends") }
+    let n = s.shapes[i].n
+    skn_bridge(skn_end(s, a)?, a.index != 0, skn_end(s, b)?, b.index != 0, (n % 3).to_u8(), (n / 3).to_u8(), s.shapes[i].r)?
+}
+
+/// The places on the curve between `a` and `b` that are tested against the straight piece.
+priv fn skn_far(c: BrlCurve, a: f64, b: f64, pa: V3, pb: V3, tol: f64) -> bool {
+    let d = pb.sub(pa)
+    let l2 = d.len2()
+    let m = c.degree + 2
+    for k in 1..m {
+        let p = brl_curve_at(c, a + (b - a) * k.to_f64() / m.to_f64())
+        let t = if l2 > 0.0 { clampf(p.sub(pa).dot(d) / l2, 0.0, 1.0) } else { 0.0 }
+        if p.dist(pa.madd(d, t)) > tol { return true }
+    }
+    false
+}
+
+/// The curve in straight pieces no farther than `tol` from it, or nothing when that needs more than
+/// `max` pieces.
+priv fn skn_walk(c: BrlCurve, breaks: [f64], tol: f64, max: u64) -> Option<Vec<V3>> {
+    let a = breaks[0]
+    let pa = brl_curve_at(c, a)
+    let out: Vec<V3> = [pa]
+    for i in 1..breaks.len() {
+        // The right ends of the pieces that wait, the nearest one last.
+        let wait: Vec<f64> = [breaks[i]]
+        while wait.len() > 0 {
+            let b = wait[wait.len() - 1]
+            let pb = brl_curve_at(c, b)
+            if wait.len() < 14 && skn_far(c, a, b, pa, pb, tol) {
+                wait.push((a + b) * 0.5)
+                continue
+            }
+            let _ = wait.pop() ?? 0.0
+            out.push(pb)
+            if out.len() > max + 1 { return .None }
+            a = b
+            pa = pb
+        }
+    }
+    .Some(move out)
+}
+
+/// The curve as points: straight pieces at most `tol` from it, and at most `max` pieces (then the
+/// distance grows). The first and the last point are the ends of the curve.
+pub fn skn_points(c: BrlCurve, tol: f64, max: u64) -> Vec<V3> {
+    if c.kind == BRL_POLYLINE { return c.cps.clone() }
+    let lo = brl_curve_lo(c)
+    let hi = brl_curve_hi(c)
+    let breaks: Vec<f64> = [lo]
+    if c.kind == BRL_BSPLINE {
+        for k in c.knots { if k > breaks[breaks.len() - 1] && k < hi { breaks.push(k) } }
+    }
+    breaks.push(hi)
+    let most = if max < 2 { 2u64 } else { max }
+    if breaks.len() - 1 > most {
+        let few: Vec<f64> = []
+        let last = breaks.len() - 1
+        for i in 0..=most { few.push(breaks[i * last / most]) }
+        breaks = move few
+    }
+    let t = maxf(tol, 0.0000001)
+    for _ in 0..60u64 {
+        if skn_walk(c, breaks, t, most) is .Some(out) { return out.clone() }
+        t = t * 2.0
+    }
+    let out: Vec<V3> = []
+    for b in breaks { out.push(brl_curve_at(c, b)) }
+    out
+}
+
+/// Points in the sketch plane, without neighbours at the same place. A closed curve does not repeat its
+/// first point.
+priv fn skn_plane_points(c: BrlCurve, closed: bool) -> Vec<V2> {
+    let ps = skn_points(c, CHORD_TOL, SKC_MAX_FLAT)
+    let out: Vec<V2> = []
+    for i in 0..ps.len() {
+        let p = v2(ps[i].x, ps[i].y)
+        if out.len() > 0 && p.dist(out[out.len() - 1]) <= SKN_SAME {
+            // The end of an open curve stays exact.
+            if !closed && i + 1 == ps.len() && out.len() > 1 { out[out.len() - 1] = p }
+            continue
+        }
+        out.push(p)
+    }
+    while closed && out.len() > 1 && out[0].dist(out[out.len() - 1]) <= SKN_SAME { let _ = out.pop() ?? v2(0.0, 0.0) }
+    out
+}
+
+/// The points that the mesh path uses for a spline or a curve; empty when the shape does not work. A
+/// closed one does not repeat its first point.
+pub fn skn_shape_flat(sh: SkShape) -> Vec<V2> {
+    let closed = !(sh.open ?? false)
+    if sh.kind == SK_SPLINE { return skc_spline_points(sh.pts, closed) }
+    let c = skn_shape_curve(sh) catch { NbError { .. } => return [] }
+    skn_plane_points(c, closed)
+}
+
+/// The points that the mesh path uses for shape `i`; empty when the shape does not work.
+pub fn skn_flat(s: Sketch, i: u64) -> Vec<V2> {
+    if i >= s.shapes.len() { return [] }
+    let kind = s.shapes[i].kind
+    if kind == SK_BRIDGE {
+        let c = skn_curve(s, i) catch { NbError { .. } => return [] }
+        return skn_plane_points(c, false)
+    }
+    if kind == SK_SPLINE || kind == SK_CURVE { return skn_shape_flat(s.shapes[i]) }
+    if !sk_valid(s.shapes[i]) { return [] }
+    if sk_is_open(s.shapes[i]) { return sk_open_points(s.shapes[i]) }
+    let l = sk_loop(s.shapes[i])
+    l.pts.clone()
+}
