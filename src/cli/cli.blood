@@ -47,7 +47,7 @@ pub fn cli_help() -> str {
                                       (with the bend lines) or as a flat body (.stl, ...);
                                       --face is a number of 'info --faces' or top, bottom,
                                       left, right, front or back (default: the largest
-                                      flat face); -k is the K factor of the bends (0 to
+                                      flat face that unfolds); -k is the K factor of the bends (0 to
                                       1); --paper makes a paper net of any body
       bendwright render FILE -o OUT.png [--size 1280x800]
                  [--view iso|front|back|left|right|top|bottom]
@@ -589,14 +589,13 @@ priv fn cli_cmd_import(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fai
     0u8
 }
 
-/// The face that `--face` names: a number from 1, a side (the largest flat face that looks that
-/// way), or "" for the largest flat face.
+/// The face that `--face` names: a number from 1, or a side (the largest flat face that looks that way).
 priv fn cli_pick_face(s: Solid, text: str) -> u64 fails { CliError } {
     let way = zero3()
     let sides = ["top", "bottom", "left", "right", "front", "back"]
     let side = NONE
     for i in 0..sides.len() { if cli_same(text, sides[i]) { side = i } }
-    if text != "" && side == NONE {
+    if side == NONE {
         let n = std.num.parse_u64(text) catch { _ => fail cli_usage("--face must be a number of 'info --faces', or top, bottom, left, right, front or back, not '$text'") }
         if n < 1 || n > s.faces.len() { fail cli_failed("The body has no face $n (it has ${s.faces.len()}; see 'info --faces')") }
         return n - 1
@@ -611,12 +610,44 @@ priv fn cli_pick_face(s: Solid, text: str) -> u64 fails { CliError } {
     let best = NONE
     for i in 0..s.faces.len() {
         if s.faces[i].kind != PLANE || area[i] <= 0.0 { continue }
-        if side != NONE && s.faces[i].n.dot(way) < 0.9 { continue }
+        if s.faces[i].n.dot(way) < 0.9 { continue }
         // The first of equal faces wins, also when they differ by rounding only.
         if best == NONE || area[i] > area[best] + 0.000001 { best = i }
     }
-    if best == NONE { fail cli_failed(if side == NONE { "The body has no flat face" } else { "The body has no flat face at the $text" }) }
+    if best == NONE { fail cli_failed("The body has no flat face at the $text") }
     best
+}
+
+/// How many faces `unfold` tries when no face is named.
+priv const CLI_UNFOLD_TRIES: u64 = 6
+
+/// The flat faces, the largest first.
+priv fn cli_flat_faces(s: Solid) -> Vec<u64> {
+    let area = cli_face_areas(s)
+    let out: Vec<u64> = []
+    for _ in 0..CLI_UNFOLD_TRIES {
+        let best = NONE
+        for i in 0..s.faces.len() {
+            if s.faces[i].kind != PLANE || area[i] <= 0.0 { continue }
+            // The first of equal faces wins, also when they differ by rounding only.
+            if best == NONE || area[i] > area[best] + 0.000001 { best = i }
+        }
+        if best == NONE { break }
+        out.push(best)
+        area[best] = 0.0
+    }
+    out
+}
+
+/// The pattern, or none and the reason in `why`.
+priv fn cli_try_unfold(s: Solid, face: u64, k: f64, mut why: str) -> Option<UfPattern> {
+    let p = uf_unfold(s, face, k) catch {
+        UfError { msg } => {
+            why = msg.clone()
+            return .None
+        }
+    }
+    .Some(move p)
 }
 
 /// `unfold`: the flat pattern of one body as a drawing or as a flat body.
@@ -637,13 +668,36 @@ priv fn cli_cmd_unfold(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fai
     } else if parts.len() > 1 {
         fail cli_failed("The model has ${parts.len()} bodies. Choose one with --body 1 to ${parts.len()} (see 'info').")
     }
-    let face = cli_pick_face(parts[at].solid, a.value("--face") ?? "")?
-    let pats: Vec<UfPattern> = []
-    if paper {
-        pats = uf_net_try(parts[at].solid, face) catch { UfError { msg } => fail cli_failed(msg) }
+    let faces: Vec<u64> = []
+    if a.value("--face") is .Some(text) {
+        faces.push(cli_pick_face(parts[at].solid, text)?)
     } else {
-        pats.push(uf_unfold(parts[at].solid, face, k) catch { UfError { msg } => fail cli_failed(msg) })
+        faces = cli_flat_faces(parts[at].solid)
+        if faces.len() == 0 { fail cli_failed("The body has no flat face") }
     }
+    // Without --face the other large flat faces are tried when the largest one does not unfold.
+    let pats: Vec<UfPattern> = []
+    let first = ""
+    let used: u64 = 0
+    for i in 0..faces.len() {
+        if i >= CLI_UNFOLD_TRIES { break }
+        let why = ""
+        if paper {
+            pats = uf_net_try(parts[at].solid, faces[i]) catch {
+                UfError { msg } => {
+                    why = msg.clone()
+                    []
+                }
+            }
+        } else {
+            let one = cli_try_unfold(parts[at].solid, faces[i], k, mut why)
+            if one is .Some(pat) { pats.push(pat.clone()) }
+        }
+        used = faces[i] + 1
+        if why == "" { break }
+        if first == "" { first = why.clone() }
+    }
+    if pats.len() == 0 && first != "" { fail cli_failed(first) }
     if pats.len() == 0 { fail cli_failed("The body has no face to lay flat") }
     let loops: Vec<Vec<V2>> = []
     let bends: Vec<Vec<V2>> = []
@@ -673,7 +727,7 @@ priv fn cli_cmd_unfold(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fai
         cli_write_model(flat, to, mut out)?
     }
     let what = if paper { "${pats.len()} ${if pats.len() == 1 { "piece" } else { "pieces" }}, ${bends.len()} folds" } else { "${cli_num(pats[0].thickness)} mm sheet, ${bends.len()} ${if bends.len() == 1 { "bend" } else { "bends" }}, K factor ${cli_num4(k)}" }
-    cli_line(mut out, "Flat size: ${cli_num(hi.x - lo.x)} x ${cli_num(hi.y - lo.y)} mm, $what")
+    cli_line(mut out, "Flat size: ${cli_num(hi.x - lo.x)} x ${cli_num(hi.y - lo.y)} mm, $what, seen from face $used")
     0u8
 }
 
@@ -1618,8 +1672,27 @@ test "cli unfold" {
         assert cli_t(["bendwright", "unfold", "/two.bwproj", "--body", "1", "--face", "3", "-o", "/f.stl"]).0 == 0u8
         assert cli_t(["bendwright", "unfold", "/two.bwproj", "--body", "1", "--face", "99", "-o", "/f.stl"]).1.contains("no face 99")
         assert cli_t(["bendwright", "unfold", "/two.bwproj", "--body", "1", "--face", "0", "-o", "/f.stl"]).0 == 1u8
+        // A hole in the sheet: without --face the command finds a face that unfolds.
+        let holed = Doc.new()
+        let ex = feat_new(FK_EXTRUDE)
+        let _ = ex.sketch.add(sk_path([v2(0.0, 0.0), v2(40.0, 0.0), v2(40.0, 2.0), v2(2.0, 2.0), v2(2.0, 30.0), v2(0.0, 30.0)]))
+        ex.x[0] = "25"
+        let hid = holed.push(move ex)
+        let hole = feat_new(FK_HOLE)
+        hole.body = hid
+        hole.frame = Frame { o: v3(25.0, 0.0, 12.0), x: V3.axis(0), y: V3.axis(2), z: V3.axis(1).neg() }
+        let _ = holed.push(move hole)
+        assert holed.error_count() == 0
+        doc_save(holed, "/holed.bwproj")?
+        let hf = cli_t(["bendwright", "unfold", "/holed.bwproj", "-o", "/h.dxf"])
+        assert hf.0 == 0u8 && hf.1.contains("67.26 x 25 mm")
+        assert dxf_import(std.text.from_utf8(std.sys.Fs.read("/h.dxf")?)?)?.len() >= 2
         // A paper net of a cube: six squares.
         assert cli_t(["bendwright", "box", "10", "10", "10", "-o", "/cube.stl"]).0 == 0u8
+        // A block is not a sheet: no face unfolds, and the reason is the one for the largest face.
+        let block = cli_t(["bendwright", "unfold", "/cube.stl", "-o", "/no.svg"])
+        assert block.0 == 1u8 && block.1.len() > 10
+        assert !std.sys.Fs.exists("/no.svg")?
         let net = cli_t(["bendwright", "unfold", "/cube.stl", "--paper", "-o", "/net.svg"])
         assert net.0 == 0u8 && net.1.contains("1 piece, 5 folds")
         assert cli_t(["bendwright", "unfold", "/cube.stl", "--paper", "-k", "0.3", "-o", "/net.svg"]).0 == 2u8
