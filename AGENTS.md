@@ -26,6 +26,8 @@ blood test -k words   # only tests whose name contains "words"
 blood check           # at the end
 blood build bw.main -o out/bloodcad --release
 out/bloodcad --shot out/app.png --demo     # a picture of the app without a person
+out/bloodcad_next --exact-check out/xc     # speed and curves against the baselines; --old checks the 200 old projects
+# --record and --record-curves write the baselines again: do not run them without the owner
 ```
 
 ## House rules

@@ -75,7 +75,7 @@ writes only the baseline.
 ## Stage 1 (2026-12-27)
 
 Stage 1 gives the curve library, control-point curves, curves through points, bridges in 3D and in a sketch,
-and a sweep along a 3D curve. 803 of 803 tests pass.
+and a sweep along a 3D curve. 815 of 815 tests pass (after the review fixes of the curve tools).
 
 ### Goal 4: curves
 
@@ -135,3 +135,19 @@ the curve step, the message names the curve step.
 - The 3D curve tool starts on the bed plane when no plane or face is selected. In a view along that plane (Front, Side) a click
   that is not on a body places no point. Select a plane first. (Read from the code, not run.)
 - The curve tools were not tried by hand in the window for this page.
+
+### Where stage 1 differs from the design text
+
+An audit of entries 1 to 15 against the code found these differences. None was changed for this page.
+
+- Entry 3: `nb_cross` and `nb_nearest_surf` still call the old `brl_curve_param` and `brl_surf_uv` for an
+  ellipse and for the surface kinds they do not handle. `nb_from_arc`, `nb_bridge`, `nb_end` and the
+  evaluators take no work budget, because they do not search.
+- Entry 5: an end index that is not 0 is read as the last point. `sk_dims` gives a bridge only its Tension.
+- Entry 6: the spline test uses points written in the test, not a spline from an old project. None of the
+  200 old projects has a spline.
+- Entry 8: only curves with more than 100 points go to the geometry process.
+- Entry 9: the sweep path is chosen in the panel row "Path", not by a click in the view. Rebuild is limited
+  to 64 spans. A bridge has no Raise degree and no Rebuild.
+- The curves group of `--exact-check` already uses a 50 ms lower bound. The owner has not yet approved that
+  bound for whole replays (goal 9).
