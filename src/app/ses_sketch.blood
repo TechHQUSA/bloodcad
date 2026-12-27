@@ -28,6 +28,9 @@ pub struct SesSketchState {
     pub pick: u64
     pub sides: u64
     pub slot_w: f64
+    /// The code and the chord of the Airfoil tool.
+    pub naca: str
+    pub chord: f64
     /// Turn the finished sketch instead of extruding it.
     pub revolve: bool
     pub grab: V2
@@ -74,7 +77,7 @@ pub fn ses_sketch_none() -> SesSketchState {
     SesSketchState {
         sk: Sketch.new(), frame: Frame.world(), home: Frame.world(), plane: 0, has_face: false, face: FRef { body: 0, feat: 0, local: 0, p: zero3(), n: zero3() },
         body: 0, edit_step: 0, tool: CMD_SK_RECT, pts: [], fresh: false, cur: v2(0.0, 0.0), have_cur: false, snap: SK_SNAP_NONE,
-        undo: [], redo: [], pick: 0, sides: 6, slot_w: 8.0, revolve: false, grab: v2(0.0, 0.0), moved_once: false,
+        undo: [], redo: [], pick: 0, sides: 6, slot_w: 8.0, naca: "2412", chord: 100.0, revolve: false, grab: v2(0.0, 0.0), moved_once: false,
         lofting: false, loft: [], loft_step: 0, loft_body: 0, up_from: Frame.world(), up: 0.0, pockets: false,
         stage: SES_STAGE_NONE, side: 0, edit_part: 0, marks: [],
         sel: [], hov: skr_none(), con: 0, solve: SesSolve { free: 0, failed: [] }, op: 0, op_x: [], op_way: 0, held: ses_held_none(),
@@ -85,7 +88,7 @@ pub fn ses_sketch_none() -> SesSketchState {
 priv fn ses_is_draw_tool(t: u64) -> bool { (t >= CMD_SK_RECT && t <= CMD_SK_LINE) || ses_is_point_tool(t) }
 
 /// True for every tool that works in an open sketch.
-pub fn ses_is_sketch_tool(t: u64) -> bool { ses_is_draw_tool(t) || t == CMD_SK_PICK || t == CMD_SK_TEXT || t == CMD_SK_TRIM }
+pub fn ses_is_sketch_tool(t: u64) -> bool { ses_is_draw_tool(t) || t == CMD_SK_PICK || t == CMD_SK_TEXT || t == CMD_SK_TRIM || t == CMD_SK_AIRFOIL }
 
 /// True while a shape is half drawn (typed digits are then its size).
 pub fn ses_sketch_drawing(s: Session) -> bool { s.sketching && ses_is_draw_tool(s.sk.tool) && s.sk.pts.len() > 0 }
@@ -612,7 +615,7 @@ pub fn ses_sketch_hover(mut s: Session, x: f64, y: f64) {
             s.view_dirty = true
         }
     }
-    if s.sk.tool == CMD_SK_TEXT { ses_cursor_to(mut s, x, y) }
+    if s.sk.tool == CMD_SK_TEXT || s.sk.tool == CMD_SK_AIRFOIL { ses_cursor_to(mut s, x, y) }
     if s.sk.tool == CMD_SK_TRIM && ses_plane_point(s, x, y) is .Some(p) {
         s.sk.cur = p
         s.sk.have_cur = true
@@ -623,7 +626,7 @@ pub fn ses_sketch_hover(mut s: Session, x: f64, y: f64) {
 
 pub fn ses_sketch_down(mut s: Session, x: f64, y: f64) {
     // Shift+click adds to the selection when the button comes up. Text and Trim also wait for that.
-    if s.ptr.shift || s.sk.tool == CMD_SK_TEXT || s.sk.tool == CMD_SK_TRIM { return }
+    if s.ptr.shift || s.sk.tool == CMD_SK_TEXT || s.sk.tool == CMD_SK_TRIM || s.sk.tool == CMD_SK_AIRFOIL { return }
     if s.sk.tool == CMD_SK_PICK {
         if s.sk.op != 0 { return }
         let label = ses_con_at(s, x, y)
@@ -743,6 +746,9 @@ pub fn ses_sketch_up(mut s: Session, x: f64, y: f64) {
             } else if s.sk.tool == CMD_SK_TEXT && !s.ptr.shift {
                 ses_cursor_to(mut s, x, y)
                 ses_text_place(mut s, s.sk.cur)
+            } else if s.sk.tool == CMD_SK_AIRFOIL && !s.ptr.shift {
+                ses_cursor_to(mut s, x, y)
+                ses_foil_place(mut s, s.sk.cur)
             } else if s.sk.tool == CMD_SK_PICK && s.ptr.shift && s.sk.op == 0 {
                 let r = ses_part_at(s.sk.sk, p, ses_tolerance(s), true)
                 if r.shape != 0 { ses_sk_select(mut s, r, true) }
@@ -800,6 +806,7 @@ pub fn ses_sketch_hint(s: Session) -> str {
         return "Drag to move it. Shift+click another part to join the two"
     }
     if t == CMD_SK_TEXT { return "Click where the text starts" }
+    if t == CMD_SK_AIRFOIL { return "Click where the nose goes, or pick a line for it first" }
     if t == CMD_SK_TRIM { return "Click the piece of a line that must go" }
     let first = s.sk.pts.len() == 0
     if s.sk.stage == SES_STAGE_PATH && ses_is_point_tool(t) { return if first { "Click to start the path" } else { "Click the next points of the path, then press Enter" } }
@@ -850,6 +857,9 @@ pub fn ses_sketch_fields(s: Session) -> Vec<SesField> {
         out.push(SesField { label: "Sides", value: "${s.sk.sides}", suffix: "", error: "" })
     } else if s.sk.tool == CMD_SK_SLOT {
         out.push(SesField { label: "Slot width", value: expr_fmt(s.sk.slot_w), suffix: "mm", error: "" })
+    } else if s.sk.tool == CMD_SK_AIRFOIL {
+        out.push(SesField { label: "NACA code", value: s.sk.naca.clone(), suffix: "", error: "" })
+        out.push(SesField { label: "Chord", value: expr_fmt(s.sk.chord), suffix: "mm", error: "" })
     }
     out
 }
@@ -865,6 +875,7 @@ pub fn ses_sketch_set_field(mut s: Session, at_field: u64, text: str) {
             if k == 0 && ses_con_at_id(s.sk.sk, s.sk.con) is .Some(c) { if ses_con_has_value(c.kind) { ses_con_set(mut s, c.id, text) } }
             return
         }
+        if s.sk.op == 0 && s.sk.tool == CMD_SK_AIRFOIL && ses_foil_set(mut s, k, text) { return }
         // The words of a text are not a formula.
         if s.sk.op == 0 && s.sk.tool == CMD_SK_PICK && k == 0 && s.sk.sk.index_of(s.sk.pick) is .Some(at) {
             if s.sk.sk.shapes[at].kind == SK_TEXT {
@@ -922,6 +933,12 @@ pub fn ses_sketch_set_field(mut s: Session, at_field: u64, text: str) {
             return
         }
         s.sk.slot_w = x
+    } else if s.sk.tool == CMD_SK_AIRFOIL && i == 1 {
+        if x <= 0.0 || x > 100000.0 {
+            s.say("The chord must be more than 0 and at most 100 m")
+            return
+        }
+        s.sk.chord = x
     }
     s.view_dirty = true
 }
