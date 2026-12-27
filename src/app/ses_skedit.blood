@@ -174,20 +174,119 @@ pub fn ses_chain_points(c: SesChain) -> Vec<V2> {
 /// What a trim click takes away: the piece `gone` of shape `shape` (its place), and what stays.
 pub struct SesTrim { pub shape: u64, pub gone: SesChain, pub keep: Vec<SesChain> }
 
-pub fn ses_trim_at(sk: Sketch, p: V2, tol: f64) -> Option<SesTrim> {
-    let chains: Vec<Option<SesChain>> = []
-    let total: u64 = 0
+/// The outlines of the sketch as sides, kept until the sketch changes, and the crossings of the outline
+/// under the pointer, kept until another outline is under it.
+pub struct SesTrimMemo {
+    /// The sketch it was made of (0 = nothing yet).
+    pub key: u64
+    pub chains: Vec<Option<SesChain>>
+    /// A box around each outline, and around each side of it.
+    pub whole: Vec<SesBox2>
+    pub sides: Vec<Vec<SesBox2>>
+    pub total: u64
+    /// The outline whose crossings `cuts` holds, NONE = none.
+    pub of: u64
+    pub cuts: Vec<f64>
+    /// How often each part was made.
+    pub builds: u64
+    pub runs: u64
+}
+
+@derive(Copy)
+pub struct SesBox2 { pub lo: V2, pub hi: V2 }
+
+pub fn ses_trim_memo() -> SesTrimMemo { SesTrimMemo { key: 0, chains: [], whole: [], sides: [], total: 0, of: NONE, cuts: [], builds: 0, runs: 0 } }
+
+priv fn SesBox2.meets(a: SesBox2, b: SesBox2, gap: f64) -> bool {
+    a.lo.x <= b.hi.x + gap && b.lo.x <= a.hi.x + gap && a.lo.y <= b.hi.y + gap && b.lo.y <= a.hi.y + gap
+}
+
+priv fn ses_side_box(c: SesChain, k: u64) -> SesBox2 {
+    let a = c.pts[k]
+    let b = c.end(k)
+    // Around an arc: its whole circle.
+    if skc_bulge_arc(a, b, c.bul[k]) is .Some(arc) { return SesBox2 { lo: v2(arc.c.x - arc.r, arc.c.y - arc.r), hi: v2(arc.c.x + arc.r, arc.c.y + arc.r) } }
+    SesBox2 { lo: v2(minf(a.x, b.x), minf(a.y, b.y)), hi: v2(maxf(a.x, b.x), maxf(a.y, b.y)) }
+}
+
+/// A number that changes with every change of the drawn shapes. Never 0.
+pub fn ses_shapes_key(sk: Sketch) -> u64 {
+    let h: u64 = 1469598103934665603
+    for i in 0..sk.shapes.len() {
+        h = doc_mix(doc_mix(h, sk.shapes[i].id), sk.shapes[i].kind.to_u64())
+        for x in [sk.shapes[i].a.x, sk.shapes[i].a.y, sk.shapes[i].b.x, sk.shapes[i].b.y, sk.shapes[i].r, sk.shapes[i].rot] { h = doc_mix(h, std.f64.to_bits(x)) }
+        h = doc_mix(doc_mix(h, sk.shapes[i].n), sk.shapes[i].pts.len())
+        for k in 0..sk.shapes[i].pts.len() { h = doc_mix(doc_mix(h, std.f64.to_bits(sk.shapes[i].pts[k].x)), std.f64.to_bits(sk.shapes[i].pts[k].y)) }
+        if sk.shapes[i].bulge is .Some(bs) { for k in 0..bs.len() { h = doc_mix(h, std.f64.to_bits(bs[k])) } }
+        if sk.shapes[i].open is .Some(o) { h = doc_mix(h, if o { 3u64 } else { 2u64 }) }
+        if sk.shapes[i].text is .Some(tx) { h = doc_hash(h, tx) }
+    }
+    if h == 0 { 1u64 } else { h }
+}
+
+priv fn ses_trim_look(mut m: SesTrimMemo, sk: Sketch) {
+    let key = ses_shapes_key(sk)
+    if m.key == key { return }
+    let runs = m.runs
+    let builds = m.builds + 1
+    m = SesTrimMemo { key, runs, builds, ..ses_trim_memo() }
     for i in 0..sk.shapes.len() {
         let c = ses_chain_of(sk.shapes[i])
-        if c is .Some(x) { total += x.sides() }
-        chains.push(move c)
+        let boxes: Vec<SesBox2> = []
+        let all = SesBox2 { lo: v2(1.0e300, 1.0e300), hi: v2(0.0 - 1.0e300, 0.0 - 1.0e300) }
+        if c is .Some(x) {
+            for k in 0..x.sides() {
+                let b = ses_side_box(x, k)
+                boxes.push(b)
+                all = SesBox2 { lo: v2(minf(all.lo.x, b.lo.x), minf(all.lo.y, b.lo.y)), hi: v2(maxf(all.hi.x, b.hi.x), maxf(all.hi.y, b.hi.y)) }
+            }
+            m.total += x.sides()
+        }
+        m.chains.push(move c)
+        m.sides.push(move boxes)
+        m.whole.push(all)
     }
+}
+
+/// Where the other outlines, and its own sides, cross outline `best`.
+priv fn ses_trim_cuts(m: SesTrimMemo, best: u64) -> Vec<f64> {
+    let cuts: Vec<f64> = []
+    let one: Vec<f64> = []
+    if m.chains[best] is .Some(c) {
+        for i in 0..m.chains.len() {
+            if !m.whole[i].meets(m.whole[best], 0.0001) { continue }
+            if m.chains[i] is .Some(d) {
+                for a in 0..c.sides() {
+                    if !m.sides[best][a].meets(m.whole[i], 0.0001) { continue }
+                    for b in 0..d.sides() {
+                        if (i == best && a == b) || !m.sides[best][a].meets(m.sides[i][b], 0.0001) { continue }
+                        one.clear()
+                        ses_side_cuts(c, a, d, b, mut one)
+                        let near = i == best && (a + 1 == b || b + 1 == a || a + b + 1 == c.sides())
+                        for t in one {
+                            // Neighbours of one outline meet at their corner: that is not a crossing.
+                            if near && (t < 0.000001 || t > 0.999999) { continue }
+                            cuts.push(a.to_f64() + t)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cuts
+}
+
+pub fn ses_trim_at(mut m: SesTrimMemo, sk: Sketch, p: V2, tol: f64) -> Option<SesTrim> {
+    ses_trim_look(mut m, sk)
     let best = NONE
     let best_d = tol
     let at: f64 = 0.0
-    for i in 0..chains.len() {
-        if chains[i] is .Some(c) {
+    let here = SesBox2 { lo: p, hi: p }
+    for i in 0..m.chains.len() {
+        if !m.whole[i].meets(here, best_d) { continue }
+        if m.chains[i] is .Some(c) {
             for k in 0..c.sides() {
+                if !m.sides[i][k].meets(here, best_d) { continue }
                 let (d, t) = ses_side_near(c, k, p)
                 if d < best_d {
                     best_d = d
@@ -198,29 +297,16 @@ pub fn ses_trim_at(sk: Sketch, p: V2, tol: f64) -> Option<SesTrim> {
         }
     }
     if best == NONE { return .None }
-    let mine = chains[best].clone()
+    let mine = m.chains[best].clone()
     let .Some(c) = mine else { return .None }
     // Too many sides to compare: nothing to trim against.
-    if c.sides() * total > 4000000 { return .None }
-    let cuts: Vec<f64> = []
-    let one: Vec<f64> = []
-    for i in 0..chains.len() {
-        if chains[i] is .Some(d) {
-            for a in 0..c.sides() {
-                for b in 0..d.sides() {
-                    if i == best && a == b { continue }
-                    one.clear()
-                    ses_side_cuts(c, a, d, b, mut one)
-                    let near = i == best && (a + 1 == b || b + 1 == a || a + b + 1 == c.sides())
-                    for t in one {
-                        // Neighbours of one outline meet at their corner: that is not a crossing.
-                        if near && (t < 0.000001 || t > 0.999999) { continue }
-                        cuts.push(a.to_f64() + t)
-                    }
-                }
-            }
-        }
+    if c.sides() * m.total > 4000000 { return .None }
+    if m.of != best {
+        m.cuts = ses_trim_cuts(m, best)
+        m.of = best
+        m.runs += 1
     }
+    let cuts = m.cuts.clone()
     let n = c.sides().to_f64()
     let keep: Vec<SesChain> = []
     if c.open {
@@ -286,7 +372,7 @@ priv fn ses_chain_join(a: SesChain, b: SesChain) -> Option<SesChain> {
 /// Takes the piece at `p` away. Open pieces that meet end to end become one, and a ring of them becomes a
 /// closed shape again.
 pub fn ses_trim(mut s: Session, p: V2, tol: f64) {
-    let found = ses_trim_at(s.sk.sk, p, tol)
+    let found = ses_trim_at(mut s.sk.trim, s.sk.sk, p, tol)
     let .Some(t) = found else {
         s.say("Click the piece of a line that must go")
         return
@@ -524,4 +610,27 @@ pub fn Session.import_outline(mut s: Session, name: str, text: str) -> bool {
     s.say("Added ${shapes.len()} outlines from $name")
     s.view_dirty = true
     true
+}
+
+test "trim: moving the pointer makes the outlines once, and the crossings once for each outline" {
+    let sk = Sketch.new()
+    let _ = sk.add(sk_rect(v2(0.0, 0.0), v2(10.0, 10.0)))
+    let _ = sk.add(sk_circle(v2(10.0, 5.0), 3.0))
+    let m = ses_trim_memo()
+    for i in 0..20u64 {
+        let a = ses_trim_at(mut m, sk, v2(1.0 + i.to_f64() * 0.1, 0.1), 0.5)
+        assert a is .Some(t) && t.shape == 0
+    }
+    assert m.builds == 1 && m.runs == 1
+    let b = ses_trim_at(mut m, sk, v2(13.0, 5.0), 0.5)
+    assert b is .Some(t) && t.shape == 1 && t.keep.len() == 1 && m.runs == 2 && m.builds == 1
+    // A changed sketch is looked at again, also when only a bulge changed.
+    sk.shapes[1].r = 2.0
+    let c = ses_trim_at(mut m, sk, v2(12.0, 5.0), 0.5)
+    assert c is .Some(_) && m.builds == 2 && m.runs == 3
+    let p = Sketch.new()
+    let _ = p.add(sk_path([v2(0.0, 0.0), v2(4.0, 0.0), v2(4.0, 4.0)]))
+    let k = ses_shapes_key(p)
+    p.shapes[0].bulge = .Some([0.5, 0.0, 0.0])
+    assert ses_shapes_key(p) != k
 }
