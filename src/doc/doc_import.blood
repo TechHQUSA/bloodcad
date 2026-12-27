@@ -11,7 +11,8 @@ pub const DOC_IN_AUTO: u8 = 0u8
 pub const DOC_IN_SOLID: u8 = 1u8
 /// Every body comes in as a reference body.
 pub const DOC_IN_REF: u8 = 2u8
-/// The most bodies of one file that get a step each. The bodies of a larger file come in as one.
+/// The most bodies of one file that get a step each. The bodies of a larger file are
+/// joined: the closed ones to one body, the open ones to another.
 pub const DOC_IN_MAX: u64 = 200
 /// The file names that `doc_read_meshes` takes, for messages.
 pub const DOC_IN_EXTS: str = ".stl, .3mf, .step, .iges or .brep"
@@ -28,7 +29,8 @@ pub const DOC_HEAVY_HINT: str = "Import it with a larger tolerance (up to 2 mm).
 /// The meshes of a file. `names` has one name per solid. `exact` is true when the face table comes
 /// from the file (STEP, IGES, BREP). `notes` says what the reader left out, one sentence each.
 /// `cut` has the number of left out faces per solid (no entry means 0). `tol` is the tolerance of the
-/// meshes when it is not the default.
+/// meshes when it is not the default. `who` has, for a solid that `join_all` made from several parts that are
+/// not closed, the names of those parts for a message (no entry or "" means one part).
 pub struct DocMeshes {
     pub names: Vec<str>
     pub solids: Vec<Solid>
@@ -36,6 +38,7 @@ pub struct DocMeshes {
     pub notes: Vec<str>
     pub cut: Vec<u64>
     pub tol: Option<f64>
+    pub who: Vec<str> = []
 }
 
 /// What an import did. `err` is "" or why the document is as it was. `ids` are the new bodies.
@@ -248,38 +251,100 @@ priv fn doc_add_exact(mut doc: Doc, name: str, move solid: Solid) -> str {
     key
 }
 
+/// The first names of a list: "A", "A and B", "A, B, C and 7 more".
+priv fn doc_name_list(names: [str]) -> str {
+    let out = ""
+    let show = if names.len() > 4 { 3u64 } else { names.len() }
+    for i in 0..show {
+        if i > 0 { out.push(if i + 1 == show && show == names.len() { " and " } else { ", " }) }
+        out.push(names[i])
+    }
+    if show < names.len() { out.push(" and ${names.len() - show} more") }
+    out
+}
+
+/// Joins the solids of a file with many bodies: the closed ones become one solid and the others
+/// another one, so an open part does not turn the closed ones into a reference body. A note says so;
+/// `word` is what it calls the bodies.
+pub fn DocMeshes.join_all(mut m: DocMeshes, word: str) {
+    let shut = Solid.new()
+    let open = Solid.new()
+    let shut_name = ""
+    let open_names: Vec<str> = []
+    let left_out: u64 = 0
+    let count: u64 = 0
+    for i in 0..m.solids.len() {
+        if m.solids[i].is_empty() { continue }
+        let name = if i < m.names.len() { m.names[i].clone() } else { "Import" }
+        let gone = if i < m.cut.len() { m.cut[i] } else { 0 }
+        count += 1
+        if gone == 0 && m.solids[i].is_closed() {
+            if shut.is_empty() { shut_name = move name }
+            shut.append(m.solids[i])
+        } else {
+            open_names.push(move name)
+            open.append(m.solids[i])
+            left_out += gone
+        }
+    }
+    m.solids = []
+    m.names = []
+    m.cut = []
+    m.who = []
+    let both = !shut.is_empty() && !open.is_empty()
+    if !shut.is_empty() {
+        m.solids.push(move shut)
+        m.names.push(move shut_name)
+        m.cut.push(0)
+        m.who.push("")
+    }
+    if !open.is_empty() {
+        m.solids.push(move open)
+        m.names.push(open_names[0].clone())
+        m.cut.push(left_out)
+        m.who.push(if open_names.len() > 1 { doc_name_list(open_names) } else { "" })
+    }
+    m.notes.push("The file has $count $word: ${if both { "the closed ones are now one body and the open ones are another" } else { "they are now one body" }}")
+}
+
 /// Adds one Import step per body, where the file has it, and replays. `how` is `DOC_IN_*`. One undo
 /// takes all back. When a body cannot come in, nothing changes and `err` says why.
 pub fn Doc.import_meshes(mut doc: Doc, move m: DocMeshes, how: u8) -> DocImported {
     let mesh = move m
+    let full: u64 = 0
+    for i in 0..mesh.solids.len() { if !mesh.solids[i].is_empty() { full += 1 } }
+    if full > DOC_IN_MAX { mesh.join_all("bodies") }
     let out = DocImported { err: "", ids: [], notes: mesh.notes.clone() }
     let solids: Vec<Solid> = []
     let names: Vec<str> = []
     let cut: Vec<u64> = []
+    let who: Vec<str> = []
     for i in 0..mesh.solids.len() {
         if mesh.solids[i].is_empty() { continue }
         solids.push(std.mem.replace(mut mesh.solids[i], Solid.new()))
         names.push(if i < mesh.names.len() { mesh.names[i].clone() } else { "Import" })
         cut.push(if i < mesh.cut.len() { mesh.cut[i] } else { 0 })
+        who.push(if i < mesh.who.len() { mesh.who[i].clone() } else { "" })
     }
     if solids.len() == 0 {
         out.err = "That file has no shape in it"
         return out
-    }
-    if solids.len() > DOC_IN_MAX {
-        out.notes.push("The file has ${solids.len()} bodies: they are now one body")
-        let one = Solid.new()
-        for i in 0..solids.len() { one.append(solids[i]) }
-        solids = [move one]
-        let all: u64 = 0
-        for i in 0..cut.len() { all += cut[i] }
-        cut = [all]
     }
     let open: Vec<bool> = []
     for i in 0..solids.len() {
         // A body can be closed without a face (a hollow of one face): it is not the body of the file.
         let o = cut[i] > 0 || !solids[i].is_closed()
         let what = if cut[i] > 0 { "is not a solid, because ${cut[i]} ${if cut[i] == 1 { "face is" } else { "faces are" }} left out" } else { "is an open surface" }
+        if o && who[i] != "" {
+            // Several open parts of a large file, joined.
+            if how == DOC_IN_SOLID {
+                out.err = "${who[i]} are not closed. Import them as a reference body."
+                return out
+            }
+            out.notes.push("${who[i]} are not closed: together they are a reference body")
+            open.push(true)
+            continue
+        }
         if o && how == DOC_IN_SOLID {
             out.err = "${names[i]} $what. Import it as a reference body."
             return out
@@ -605,4 +670,45 @@ test "import: with 200 notes the left out faces are still counted" {
     m.bodies[0].shells[0].push(bad)
     let got = doc_mesh_model(m, "part", .None, BRL_MAX_WORK)?
     assert got.notes.len() == 200 && got.cut[0] == 1
+}
+
+/// `n` boxes in a row. The ones in `holed` miss their last face.
+priv fn doc_in_row(n: u64, holed: Vec<u64>) -> DocMeshes {
+    let m = DocMeshes { names: [], solids: [], exact: false, notes: [], cut: [], tol: .None }
+    for i in 0..n {
+        let x = i.to_f64() * 20.0
+        let full = prim_box(v3(x, 0.0, 0.0), v3(x + 10.0, 10.0, 10.0))
+        if holed.contains(i) {
+            full.tri.truncate(full.tri.len() - 6)
+            full.tface.truncate(full.tface.len() - 2)
+        }
+        m.solids.push(move full)
+        m.names.push("Part ${i + 1}")
+    }
+    m
+}
+
+test "import: one open part of a large file does not make the closed ones a reference body" {
+    let doc = Doc.new()
+    let r = doc.import_meshes(doc_in_row(201, [200u64]), DOC_IN_AUTO)
+    assert r.err == "" && doc.bodies.len() == 2 && doc.error_count() == 0
+    assert !doc.bodies[0].reference && doc.bodies[0].solid.is_closed()
+    assert absf(doc.bodies[0].solid.volume() - 200000.0) < 0.01
+    assert doc.bodies[1].reference && doc.bodies[1].name == "Part 201"
+    assert r.notes.len() == 2
+    assert r.notes[0] == "The file has 201 bodies: the closed ones are now one body and the open ones are another"
+    assert r.notes[1] == "Part 201 is an open surface: it is a reference body"
+    // As solids only: the message names the open part.
+    let no = Doc.new()
+    assert no.import_meshes(doc_in_row(201, [200u64]), DOC_IN_SOLID).err == "Part 201 is an open surface. Import it as a reference body."
+    assert no.d.features.len() == 0
+    let many = Doc.new()
+    let g = many.import_meshes(doc_in_row(206, [1u64, 3u64, 5u64, 7u64, 9u64]), DOC_IN_AUTO)
+    assert g.err == "" && many.bodies.len() == 2 && !many.bodies[0].reference && many.bodies[1].reference
+    assert g.notes[1] == "Part 2, Part 4, Part 6 and 2 more are not closed: together they are a reference body"
+    // All closed: one body, as before.
+    let shut = Doc.new()
+    let c = shut.import_meshes(doc_in_row(201, []), DOC_IN_AUTO)
+    assert c.err == "" && shut.bodies.len() == 1 && !shut.bodies[0].reference
+    assert c.notes[0] == "The file has 201 bodies: they are now one body"
 }
