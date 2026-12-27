@@ -1,0 +1,376 @@
+/// Placed bodies in the session: the space of the steps, the space of the view, and Place itself.
+///
+/// The rule: selections, hits and steps hold points in the space of the steps of a body. Drawing
+/// and the pointer use the space of the view. Only the functions here and `Body.to_shown` convert.
+namespace bw
+
+pub fn ses_dir_shown(b: Body, d: V3) -> V3 { b.place.x.scale(d.x).madd(b.place.y, d.y).madd(b.place.z, d.z) }
+
+/// A point of body `id` where it shows.
+pub fn ses_shown_at(bodies: [Body], id: u64, p: V3) -> V3 {
+    if ses_find_body(bodies, id) is .Some(i) { return bodies[i].to_shown(p) }
+    p
+}
+
+pub fn ses_shown_points(b: Body, pts: [V3]) -> Vec<V3> {
+    let out: Vec<V3> = Vec.with_capacity<V3>(pts.len())
+    for p in pts { out.push(b.to_shown(p)) }
+    out
+}
+
+/// The tight box of a body where it shows.
+pub fn ses_shown_box(b: Body) -> Aabb {
+    if !b.is_placed() { return b.solid.bbox() }
+    let out = Aabb.empty()
+    for i in 0..b.solid.pos.len() { out = out.add(b.to_shown(b.solid.pos[i])) }
+    out
+}
+
+/// Adds the placement of a body to a cache key.
+pub fn ses_place_key(mut t: str, b: Body) {
+    if !b.is_placed() { return }
+    for p in [b.place.o, b.place.x, b.place.y] {
+        for k in 0..3u64 { t.push("${std.f64.to_bits(p.get(k))},") }
+    }
+}
+
+/// Where the shape of step `i` shows: the placement of the body it belongs to.
+pub fn ses_step_place(s: Session, i: u64) -> Frame {
+    let fresh = feat_makes_shape(s.doc.d.features[i].kind) && s.doc.d.features[i].op == FOP_NEW
+    if fresh {
+        if ses_find_body(s.doc.bodies, s.doc.d.features[i].id) is .Some(b) { return s.doc.bodies[b].place }
+        return Frame.world()
+    }
+    if ses_find_body(s.live.base, s.doc.d.features[i].body) is .Some(b) { return s.live.base[b].place }
+    Frame.world()
+}
+
+/// The frame of a step as the replay uses it: on its face, or in its construction plane.
+pub fn ses_live_frame(s: Session, f: Feature) -> Frame {
+    if f.plane is .Some(pid) {
+        if s.doc.frame_of(pid) is .Some(base) { return doc_frame_in(base, f.frame) }
+    }
+    doc_frame(f, if s.live.on { s.live.base } else { s.doc.bodies })
+}
+
+/// A new body made on the face of a placed body stands on that face where it shows.
+pub fn ses_new_place(mut s: Session) {
+    if !s.live.is_new { return }
+    if ses_step_index(s) is .Some(i) {
+        if !feat_makes_shape(s.doc.d.features[i].kind) || s.doc.d.features[i].op != FOP_NEW { return }
+        let want = Frame.world()
+        if s.doc.d.features[i].faces.len() > 0 {
+            if ses_find_body(s.live.base, s.doc.d.features[i].faces[0].body) is .Some(b) { want = s.live.base[b].place }
+        }
+        if ses_find_body(s.doc.bodies, s.live.step) is .Some(b) {
+            let now = s.doc.bodies[b].place
+            if now.o.dist(want.o) + now.x.dist(want.x) + now.y.dist(want.y) > 0.000000001 { s.doc.place(s.live.step, want) }
+        }
+    }
+}
+
+/// Turns the placement of a body into a Move step. No checkpoint and no replay.
+pub fn ses_unplace(mut doc: Doc, id: u64) {
+    if doc.body_index(id) is .Some(b) {
+        if !doc.bodies[b].is_placed() { return }
+        let m = feat_new(FK_MOVE)
+        m.body = id
+        m.name = "Placement of ${doc.bodies[b].name}"
+        m.x = doc_move_exprs(doc.bodies[b].place, doc.bodies[b].solid.bbox().center())
+        let _ = doc.add(move m)
+        doc.place(id, Frame.world())
+    }
+}
+
+/// Steps that work in world directions, or on several bodies or planes: they need the body where
+/// it shows. The other steps use only faces and edges of one body and leave a placement alone.
+priv fn ses_needs_home(f: Feature) -> bool {
+    if f.plane is .Some(_) { return true }
+    if feat_makes_shape(f.kind) { return f.op != FOP_NEW && f.faces.len() == 0 }
+    let k = f.kind
+    !(k == FK_FILLET || k == FK_CHAMFER || k == FK_SHELL || k == FK_PUSHPULL || k == FK_HOLE || k == FK_THREAD_HOLE || k == FK_OFFSET
+        || k == FK_MAGNET || k == FK_SCALE_FACE || k == FK_RESIZE_CYL || k == FK_TWEAK_FACE || k == FK_MERGE_FACES || k == FK_DEFEATURE)
+}
+
+/// Before a step is added: placements that the step cannot work with become Move steps. The
+/// references in the step and in the selection move along. True when there were any.
+pub fn ses_settle_for(mut s: Session, mut f: Feature) -> bool {
+    let was: Vec<Body> = []
+    for i in 0..s.doc.bodies.len() {
+        if s.doc.bodies[i].is_placed() { was.push(s.doc.bodies[i].clone()) }
+    }
+    if was.len() == 0 { return false }
+    if ses_needs_home(f) {
+        let ids = feat_reads(f)
+        for i in 0..ids.len() {
+            let id = ids[i]
+            if ses_find_body(was, id) is .Some(w) {
+                ses_unplace(mut s.doc, id)
+                ses_move_refs(mut f, was[w])
+                if f.faces.len() > 0 && f.faces[0].body == id && !(f.plane is .Some(_)) { f.frame = doc_frame_in(was[w].place, f.frame) }
+            }
+        }
+    }
+    let _ = s.doc.settle(mut f)
+    let any = false
+    let old = s.sel.clone()
+    for i in 0..was.len() {
+        if ses_find_body(s.doc.bodies, was[i].id) is .Some(b) {
+            if s.doc.bodies[b].is_placed() { continue }
+            any = true
+            for k in 0..s.sel.len() { if s.sel[k].body == was[i].id { s.sel[k] = ses_sel_moved(s.sel[k], was[i]) } }
+            for k in 0..s.live.plane_face.len() {
+                if s.live.plane_face[k].body == was[i].id { s.live.plane_face[k] = ses_face_moved(s.live.plane_face[k], was[i]) }
+            }
+        }
+    }
+    if any { s.live.sel_keep = move old }
+    any
+}
+
+priv fn ses_face_moved(r: FRef, b: Body) -> FRef { FRef { p: b.to_shown(r.p), n: ses_dir_shown(b, r.n), ..r } }
+
+priv fn ses_sel_moved(x: SesSel, b: Body) -> SesSel {
+    SesSel { fr: ses_face_moved(x.fr, b), er: ERef { p: b.to_shown(x.er.p), ..x.er }, ..x }
+}
+
+priv fn ses_move_refs(mut f: Feature, b: Body) {
+    for k in 0..f.faces.len() { if f.faces[k].body == b.id { f.faces[k] = ses_face_moved(f.faces[k], b) } }
+    for k in 0..f.edges.len() { if f.edges[k].body == b.id { f.edges[k] = ERef { p: b.to_shown(f.edges[k].p), ..f.edges[k] } } }
+}
+
+/// `f` measured in `base`: the opposite of `doc_frame_in`.
+pub fn ses_frame_into(base: Frame, f: Frame) -> Frame {
+    let turn = Frame { o: zero3(), ..base }
+    Frame { o: base.local(f.o), x: turn.local(f.x), y: turn.local(f.y), z: turn.local(f.z) }
+}
+
+/// Value `k` of the open Move step or of Place.
+pub fn ses_grab_value(s: Session, k: u64) -> f64 {
+    if ses_placing(s) { return if k < s.live.place_vals.len() { s.live.place_vals[k] } else { 0.0 } }
+    if ses_step_index(s) is .Some(i) { return ses_slot_value(s, i, k) }
+    0.0
+}
+
+// ---------------- Place ----------------
+
+/// True while Place is open: a body moves without a step.
+pub fn ses_placing(s: Session) -> bool { s.live.on && s.live.tool == CMD_PLACE }
+
+/// Place: the selected body follows the mouse. No step is added and nothing is replayed.
+pub fn ses_place_start(mut s: Session) {
+    ses_accept(mut s)
+    let id = ses_target(s)
+    if ses_find_body(s.doc.bodies, id) is .Some(bi) {
+        ses_begin(mut s, CMD_PLACE)
+        s.live.place_id = id
+        s.live.place_from = s.doc.bodies[bi].place
+        s.live.place_vals = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+        s.sel.clear()
+        s.sel.push(ses_sel_body(id))
+        s.live.grab = 1
+        s.live.axis = 3
+        s.live.follow = true
+        ses_grab_restart(mut s)
+        if s.ptr.inside {
+            s.live.have_start = true
+            s.live.start = v2(s.ptr.x, s.ptr.y)
+        }
+        return
+    }
+    s.say("Click a body to place")
+}
+
+/// Move or turn while Place is open.
+pub fn ses_place_mode(mut s: Session, turn: bool) {
+    s.live.grab = if turn { 2u8 } else { 1u8 }
+    s.live.axis = 3
+    s.live.follow = true
+    ses_grab_restart(mut s)
+    if s.ptr.inside {
+        s.live.have_start = true
+        s.live.start = v2(s.ptr.x, s.ptr.y)
+    }
+    s.view_dirty = true
+}
+
+/// Shows the body at the six values: turned about its middle, then moved, from where it was.
+pub fn ses_place_write(mut s: Session, vals: Vec<f64>) {
+    if vals.len() < 6 { return }
+    let same = true
+    for k in 0..6u64 { if absf(vals[k] - s.live.place_vals[k]) > 0.0000000001 { same = false } }
+    if same { return }
+    ses_touch(mut s)
+    s.live.place_vals = vals.clone()
+    let c = ses_body_box(s.live.base, s.live.place_id).center()
+    let m = M4.rotate_about(c, V3.axis(0), deg(vals[3]))
+    m = M4.rotate_about(c, V3.axis(1), deg(vals[4])).mul(m)
+    m = M4.rotate_about(c, V3.axis(2), deg(vals[5])).mul(m)
+    m = M4.translate(v3(vals[0], vals[1], vals[2])).mul(m)
+    let f = s.live.place_from
+    s.doc.place(s.live.place_id, Frame { o: m.point(f.o), x: m.dir(f.x), y: m.dir(f.y), z: m.dir(f.z) })
+    s.doc.dirty = true
+    s.view_dirty = true
+}
+
+pub fn ses_place_fields(s: Session) -> Vec<SesField> {
+    let names: Vec<str> = ["Move X", "Move Y", "Move Z", "Turn X", "Turn Y", "Turn Z"]
+    let out: Vec<SesField> = []
+    for k in 0..6u64 {
+        let error = ""
+        let value = expr_fmt(s.live.place_vals[k])
+        if k < s.live.bad.len() && s.live.errs[k] != "" {
+            value = s.live.bad[k].clone()
+            error = s.live.errs[k].clone()
+        }
+        out.push(SesField { label: names[k].clone(), value, suffix: if k < 3 { "mm" } else { "deg" }, error, slot: k })
+    }
+    out
+}
+
+pub fn ses_place_set(mut s: Session, k: u64, text: str) {
+    if k >= 6 { return }
+    while s.live.bad.len() < 6 {
+        s.live.bad.push("")
+        s.live.errs.push("")
+    }
+    let err = ""
+    let x = expr_eval(text, s.doc.env) catch {
+        ExprError { msg } => {
+            err = msg.clone()
+            0.0
+        }
+    }
+    if err == "" && absf(x) > 100000.0 { err = "Too large" }
+    s.live.bad[k] = if err == "" { "" } else { text.clone() }
+    s.live.errs[k] = err.clone()
+    if err != "" { return }
+    let vals = s.live.place_vals.clone()
+    vals[k] = x
+    s.live.follow = false
+    ses_place_write(mut s, vals)
+}
+
+pub fn ses_place_panel(s: Session, mut p: SesPanel) {
+    p.title = "Place"
+    p.hint = "Move the mouse, click to keep. X, Y, Z lock an axis, R turns. Place adds no step: it only sets where the body stands."
+    p.buttons.push(ses_button(CMD_ACCEPT, "OK", true))
+    p.buttons.push(ses_button(CMD_CANCEL, "Cancel", false))
+    if s.live.grab == 2 { p.buttons.push(ses_button(CMD_MOVE, "Move", false)) } else { p.buttons.push(ses_button(CMD_ROTATE, "Turn", false)) }
+    p.buttons.push(ses_button(CMD_AXIS_X, "Lock X", false))
+    p.buttons.push(ses_button(CMD_AXIS_Y, "Lock Y", false))
+    p.buttons.push(ses_button(CMD_AXIS_Z, "Lock Z", false))
+}
+
+// ---------------- body commands ----------------
+
+/// The bodies the selection means, each once.
+pub fn ses_selected_bodies(s: Session) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.sel.len() {
+        let id = s.sel[i].body
+        if s.sel[i].kind == SES_FRAME || out.contains(id) { continue }
+        if ses_find_body(s.doc.bodies, id) is .Some(_) { out.push(id) }
+    }
+    out
+}
+
+/// Puts selected bodies back where their steps made them.
+priv fn ses_place_reset(mut s: Session, ids: [u64]) {
+    let any = false
+    for i in 0..ids.len() {
+        if ses_find_body(s.doc.bodies, ids[i]) is .Some(b) { if s.doc.bodies[b].is_placed() { any = true } }
+    }
+    if !any {
+        s.say("This body already stands where its steps made it")
+        return
+    }
+    s.doc.checkpoint()
+    for i in 0..ids.len() { s.doc.place(ids[i], Frame.world()) }
+}
+
+priv fn ses_group_name(doc: Doc) -> str {
+    let all = doc.groups()
+    for n in 1..10000u64 {
+        let name = "Group $n"
+        let used = false
+        for i in 0..all.len() { if all[i] == name { used = true } }
+        if !used { return name }
+    }
+    "Group"
+}
+
+/// Group, Ungroup, Bake, Reference body, and Place's reset.
+pub fn ses_body_command(mut s: Session, cmd: u64) {
+    ses_accept(mut s)
+    let ids = ses_selected_bodies(s)
+    if ids.len() == 0 && s.doc.bodies.len() == 1 { ids.push(s.doc.bodies[0].id) }
+    if ids.len() == 0 {
+        s.say("Select a body first")
+        return
+    }
+    if cmd == CMD_PLACE_RESET {
+        ses_place_reset(mut s, ids)
+    } else if cmd == CMD_GROUP {
+        let name = ses_group_name(s.doc)
+        s.doc.checkpoint()
+        for i in 0..ids.len() { s.doc.set_body_group(ids[i], name) }
+        s.say("$name has ${ids.len()} ${if ids.len() == 1 { "body" } else { "bodies" }}")
+    } else if cmd == CMD_UNGROUP {
+        s.doc.checkpoint()
+        for i in 0..ids.len() { s.doc.set_body_group(ids[i], "") }
+    } else if cmd == CMD_REFERENCE {
+        // One switch for all of them: when any is a normal body, all become reference bodies.
+        let on = false
+        for i in 0..ids.len() { if !s.doc.is_reference(ids[i]) { on = true } }
+        s.doc.checkpoint()
+        for i in 0..ids.len() { s.doc.set_body_reference(ids[i], on) }
+        s.doc.regen()
+        s.say(if on { "Reference body: shown, but not printed, checked or exported" } else { "Normal body again" })
+    } else if cmd == CMD_BAKE {
+        let r = s.doc.bake(ids[0])
+        if r.err != "" {
+            s.say(r.err)
+            return
+        }
+        s.sel.clear()
+        s.sel.push(ses_sel_body(r.id))
+        s.say(if r.by_steps { "Baked into a new body. Its old steps stay, other bodies need them" } else { "Baked: ${r.removed} steps became one. Undo brings them back" })
+    }
+    s.check_key = ""
+    s.view_dirty = true
+}
+
+/// Renames a group (all its bodies).
+pub fn ses_rename_group(mut s: Session, old: str, name: str) {
+    if name == "" || name == old { return }
+    ses_accept(mut s)
+    s.doc.checkpoint()
+    for i in 0..s.doc.bodies.len() {
+        if s.doc.bodies[i].group == old { s.doc.set_body_group(s.doc.bodies[i].id, name) }
+    }
+}
+
+/// A click on a group in the list selects its bodies.
+pub fn ses_click_group(mut s: Session, name: str, add: bool) {
+    if s.live.on || s.sketching { return }
+    if !add { s.sel.clear() }
+    for i in 0..s.doc.bodies.len() {
+        if s.doc.bodies[i].group != name || ses_body_selected(s, s.doc.bodies[i].id) { continue }
+        s.sel.push(ses_sel_body(s.doc.bodies[i].id))
+    }
+    s.view_dirty = true
+}
+
+/// Shows the bodies of a group, or hides them when one shows.
+pub fn ses_hide_group(mut s: Session, name: str) {
+    ses_accept(mut s)
+    let any = false
+    for i in 0..s.doc.bodies.len() { if s.doc.bodies[i].group == name && !s.doc.bodies[i].hidden { any = true } }
+    s.doc.checkpoint()
+    for i in 0..s.doc.bodies.len() {
+        if s.doc.bodies[i].group == name { s.doc.set_body_hidden(s.doc.bodies[i].id, any) }
+    }
+    s.check_key = ""
+    s.view_dirty = true
+}

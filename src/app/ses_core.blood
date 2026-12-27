@@ -5,6 +5,8 @@ pub const SES_NOTHING: u8 = 0u8
 pub const SES_BODY: u8 = 1u8
 pub const SES_FACE: u8 = 2u8
 pub const SES_EDGE: u8 = 3u8
+/// A construction plane or axis: `body` is the id of its step.
+pub const SES_FRAME: u8 = 4u8
 
 /// One selected (or hovered) thing, held by reference so it survives a replay.
 @derive(Copy)
@@ -101,16 +103,20 @@ pub fn ses_face_frame(s: Solid, face: u64) -> Frame {
 
 // ---------------- picking ----------------
 
+/// `p` is in the space of the steps of the body (see `Body.to_history`); `t` is along the ray.
 @derive(Copy)
 pub struct SesHit { pub bi: u64, pub face: u64, pub p: V3, pub t: f64 }
 
 /// The nearest shown surface under the point (x, y), in points.
 pub fn ses_pick_face(bodies: [Body], cam: Camera, w: f64, h: f64, x: f64, y: f64) -> Option<SesHit> {
-    let (ro, rd) = cam.ray(x, y, w, h)
+    let (eye, look) = cam.ray(x, y, w, h)
     let best: Option<SesHit> = .None
     let bt: f64 = 1000000000000.0
     for i in 0..bodies.len() {
         if bodies[i].hidden { continue }
+        // A placed body is hit where it shows; the result is in the space of its steps.
+        let ro = bodies[i].to_history(eye)
+        let rd = bodies[i].dir_to_history(look)
         if pc_raycast(bodies[i].solid, ro, rd) is .Some((t, tri)) {
             if t < bt {
                 bt = t
@@ -145,8 +151,8 @@ pub fn ses_pick_edge(bodies: [Body], meshes: [SesMesh], cam: Camera, w: f64, h: 
             for k in 0..segs {
                 let a = meshes[i].curves[c].pts[k]
                 let b = meshes[i].curves[c].pts[(k + 1) % n]
-                let pa = cam.project(a, w, h)
-                let pb = cam.project(b, w, h)
+                let pa = cam.project(bodies[i].to_shown(a), w, h)
+                let pb = cam.project(bodies[i].to_shown(b), w, h)
                 if pa.z <= 0.1 || pb.z <= 0.1 { continue }
                 let dx = pb.x - pa.x
                 let dy = pb.y - pa.y
@@ -176,7 +182,7 @@ pub fn ses_pick_edge(bodies: [Body], meshes: [SesMesh], cam: Camera, w: f64, h: 
         let (ro, _) = cam.ray(spots[at].x, spots[at].y, w, h)
         let hidden = false
         if ses_pick_face(bodies, cam, w, h, spots[at].x, spots[at].y) is .Some(hit) {
-            if hit.t < ro.dist(cands[at].p) - 3.0 * view.pixel_mm(cam.dist) - 0.05 { hidden = true }
+            if hit.t < ro.dist(bodies[cands[at].bi].to_shown(cands[at].p)) - 3.0 * view.pixel_mm(cam.dist) - 0.05 { hidden = true }
         }
         if !hidden { return .Some(cands[at]) }
         cands[at] = SesEdgeHit { d: 0.0 - 1.0, ..cands[at] }
@@ -244,6 +250,10 @@ pub fn ses_click_body(mut s: Session, id: u64, add: bool) {
         ses_combine_with(mut s, id)
         return
     }
+    if s.live.on && ses_is_make(ses_kind_of_tool(s.live.tool)) {
+        ses_make_body(mut s, id)
+        return
+    }
     if !add {
         s.sel.clear()
         s.sel.push(ses_sel_body(id))
@@ -288,12 +298,15 @@ priv fn ses_size_of(b: Aabb) -> str {
 
 /// What one selected thing is, in plain words.
 priv fn ses_describe(s: Session, sel: SesSel) -> str {
+    if sel.kind == SES_FRAME && s.doc.index_of(sel.body) is .Some(i) {
+        return "${if ses_is_axis(s, sel.body) { "Axis" } else { "Plane" }}: ${s.doc.d.features[i].name}"
+    }
     if sel.kind == SES_BODY {
         if ses_find_body(s.doc.bodies, sel.body) is .Some(bi) {
             let cm3 = s.doc.bodies[bi].solid.volume() / 1000.0
             let g = cm3 * ses_material_of(s.doc.d.material).density
             let grams = if g >= 10.0 { ses_num((g + 0.5).floor()) } else { ses_num(g) }
-            return "Body ${s.doc.bodies[bi].name}: ${ses_size_of(s.doc.bodies[bi].solid.bbox())}, ${ses_num((cm3 * 10.0 + 0.5).floor() / 10.0)} cm3, about $grams g ${s.doc.d.material}"
+            return "Body ${s.doc.bodies[bi].name}: ${ses_size_of(ses_shown_box(s.doc.bodies[bi]))}, ${ses_num((cm3 * 10.0 + 0.5).floor() / 10.0)} cm3, about $grams g ${s.doc.d.material}"
         }
     } else if sel.kind == SES_FACE {
         if ses_resolve_face(s.doc.bodies, sel.fr) is .Some(r) {
@@ -345,8 +358,10 @@ priv fn ses_readout_pair(s: Session) -> str {
                 let f = s.doc.bodies[x.0].solid.faces[x.1]
                 let g = s.doc.bodies[y.0].solid.faces[y.1]
                 if f.kind == PLANE && g.kind == PLANE {
-                    let c = clampf(f.n.dot(g.n), 0.0 - 1.0, 1.0)
-                    if absf(c) > 0.99999 { return "Distance ${ses_num(absf(g.o.sub(f.o).dot(f.n)))} mm" }
+                    let fnn = ses_dir_shown(s.doc.bodies[x.0], f.n)
+                    let gap = s.doc.bodies[y.0].to_shown(g.o).sub(s.doc.bodies[x.0].to_shown(f.o))
+                    let c = clampf(fnn.dot(ses_dir_shown(s.doc.bodies[y.0], g.n)), 0.0 - 1.0, 1.0)
+                    if absf(c) > 0.99999 { return "Distance ${ses_num(absf(gap.dot(fnn)))} mm" }
                     return "Angle ${ses_num(to_deg(std.f64.acos(c)))} deg"
                 }
             }
@@ -356,12 +371,12 @@ priv fn ses_readout_pair(s: Session) -> str {
         if ses_resolve_edge(s.doc.bodies, s.meshes, a.er) is .Some(x) {
             if ses_resolve_edge(s.doc.bodies, s.meshes, b.er) is .Some(y) {
                 if s.meshes[x.0].curves[x.1].kind == OPS_CIRCLE && s.meshes[y.0].curves[y.1].kind == OPS_CIRCLE {
-                    return "Distance ${ses_num(s.meshes[x.0].curves[x.1].c.dist(s.meshes[y.0].curves[y.1].c))} mm"
+                    return "Distance ${ses_num(s.doc.bodies[x.0].to_shown(s.meshes[x.0].curves[x.1].c).dist(s.doc.bodies[y.0].to_shown(s.meshes[y.0].curves[y.1].c)))} mm"
                 }
-                let p = s.meshes[x.0].curves[x.1].pts[0]
-                let q = s.meshes[x.0].curves[x.1].pts[1]
-                let m = s.meshes[y.0].curves[y.1].pts[0]
-                let n = s.meshes[y.0].curves[y.1].pts[1]
+                let p = s.doc.bodies[x.0].to_shown(s.meshes[x.0].curves[x.1].pts[0])
+                let q = s.doc.bodies[x.0].to_shown(s.meshes[x.0].curves[x.1].pts[1])
+                let m = s.doc.bodies[y.0].to_shown(s.meshes[y.0].curves[y.1].pts[0])
+                let n = s.doc.bodies[y.0].to_shown(s.meshes[y.0].curves[y.1].pts[1])
                 let u = q.sub(p).norm()
                 let w = n.sub(m).norm()
                 // Parallel edges: the distance between their lines. Else between their midpoints.
@@ -398,7 +413,16 @@ pub fn ses_hint(s: Session) -> str {
         if s.doc.d.features.len() == 0 { return "Start with Box or Sketch on the left" }
         return ses_hint_idle()
     }
-    if s.sel[s.sel.len() - 1].kind == SES_EDGE { return "Drag the edge: into the body rounds it, out of the body chamfers it. Shift+click adds edges." }
+    let last = s.sel[s.sel.len() - 1]
+    if last.kind == SES_FRAME {
+        return if ses_is_axis(s, last.body) { "Shift+click a body, then Turn: it turns about the axis" } else { "Sketch draws on the plane. Shift+click a body, then Split or Mirror" }
+    }
+    if last.kind == SES_FACE && ses_resolve_face(s.doc.bodies, last.fr) is .Some(r) {
+        let k = s.doc.bodies[r.0].solid.faces[r.1].kind
+        if k == PLANE { return "Drag the face to push or pull it. Shift+click adds faces, double-click takes the body" }
+        if ses_full_round(s.doc.bodies[r.0].solid, r.1) { return "Drag the round wall to change its diameter. Shift+click adds faces" }
+    }
+    if last.kind == SES_EDGE { return "Drag the edge: into the body rounds it, out of the body chamfers it. Shift+click adds edges." }
     "G moves, R turns, S scales. Double-click selects the whole body. Delete removes it."
 }
 
@@ -438,6 +462,7 @@ pub fn ses_meshes_now(mut s: Session) -> Vec<SesMesh> {
 }
 
 pub fn ses_sel_alive(s: Session, sel: SesSel) -> bool {
+    if sel.kind == SES_FRAME { return s.doc.frame_of(sel.body) is .Some(_) }
     if ses_find_body(s.doc.bodies, sel.body) is .Some(bi) {
         if s.doc.bodies[bi].hidden { return false }
     } else {
@@ -466,6 +491,7 @@ priv fn ses_signature(p: SesPanel, groups: [SesGroup]) -> str {
     for i in 0..p.flags.len() { t.push("|${p.flags[i].label}:${p.flags[i].on}") }
     for i in 0..p.choices.len() { t.push("|${p.choices[i].label}#${p.choices[i].current}/${p.choices[i].options.len()}") }
     for i in 0..p.buttons.len() { t.push("|${p.buttons[i].label}") }
+    for i in 0..p.more.len() { t.push("|m${p.more[i].cmd}") }
     for i in 0..groups.len() {
         t.push("|${groups[i].title}")
         for k in 0..groups[i].tools.len() {

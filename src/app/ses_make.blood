@@ -1,0 +1,728 @@
+/// The shape and face tools: Taper, Magnet, the face edits, Align, Sew, Separate, Patch, Fill, Loft
+/// and the pockets of a Gridfinity bin.
+///
+/// One rule for all: the step is made from the selection. A tool that needs more waits, each click
+/// adds to the selection, and the step starts as soon as there is enough.
+namespace bw
+
+pub fn ses_is_make(kind: u64) -> bool {
+    kind == FK_TAPER || kind == FK_MAGNET_BODY || (kind >= FK_MOVE_FACE && kind <= FK_MOVE_HOLE) || (kind >= FK_SEPARATE && kind <= FK_ALIGN)
+}
+
+/// Kinds that take faces, and among them the ones that take more than one.
+priv fn ses_wants_faces(kind: u64) -> bool { (kind >= FK_MOVE_FACE && kind <= FK_MOVE_HOLE) || kind == FK_MAGNET_BODY }
+priv fn ses_wants_many(kind: u64) -> bool { kind == FK_MERGE_FACES || kind == FK_DEFEATURE }
+
+/// True when the round face goes all the way around (not the round of an edge).
+pub fn ses_full_round(s: Solid, face: u64) -> bool {
+    if s.faces[face].kind != CYL { return false }
+    let sum = zero3()
+    let area: f64 = 0.0
+    for t in 0..s.ntri() {
+        if s.tface[t] != face { continue }
+        let n = s.tri_normal(t)
+        sum = sum.add(n)
+        area += n.len()
+    }
+    area > 0.0 && sum.len() < area * 0.01
+}
+
+/// True when the round face looks at its own axis: the wall of a hole.
+pub fn ses_is_hole_wall(s: Solid, face: u64) -> bool {
+    if s.faces[face].kind != CYL { return false }
+    for t in 0..s.ntri() {
+        if s.tface[t] != face { continue }
+        let n = s.tri_normal(t)
+        if n.len() < 0.000000000001 { continue }
+        let d = s.tri_center(t).sub(s.faces[face].o)
+        return d.madd(s.faces[face].n, 0.0 - d.dot(s.faces[face].n)).dot(n) < 0.0
+    }
+    false
+}
+
+/// A selected face among the bodies before the live step.
+@derive(Copy)
+struct SesFaceAt { bi: u64, face: u64, r: FRef }
+
+priv fn ses_faces_at(s: Session) -> Vec<SesFaceAt> {
+    let out: Vec<SesFaceAt> = []
+    for i in 0..s.sel.len() {
+        if s.sel[i].kind != SES_FACE { continue }
+        if ses_resolve_face(s.live.base, s.sel[i].fr) is .Some(x) { out.push(SesFaceAt { bi: x.0, face: x.1, r: s.sel[i].fr }) }
+    }
+    out
+}
+
+/// The straight or round edge of `face` that is farthest from `p`: the hinge when a face is
+/// grabbed at `p`.
+priv fn ses_far_edge(s: Session, bi: u64, face: u64, p: V3) -> Option<ERef> {
+    let best: Option<ERef> = .None
+    let bd: f64 = 0.0 - 1.0
+    if bi >= s.live.base_meshes.len() { return .None }
+    for c in 0..s.live.base_meshes[bi].curves.len() {
+        let f = s.live.base_meshes[bi].curves[c].f
+        let g = s.live.base_meshes[bi].curves[c].g
+        let n = s.live.base_meshes[bi].curves[c].pts.len()
+        if (f != face && g != face) || n != 2 { continue }
+        let a = s.live.base_meshes[bi].curves[c].pts[0]
+        let b = s.live.base_meshes[bi].curves[c].pts[1]
+        let d = ses_seg_dist3(p, a, b)
+        if d > bd {
+            bd = d
+            best = .Some(doc_edge_ref(s.live.base[bi], f, g, a.lerp(b, 0.5)))
+        }
+    }
+    best
+}
+
+/// The faces that touch `face` and lie in its plane (or on its cylinder), `face` first.
+priv fn ses_same_plane(s: Solid, face: u64) -> Vec<u64> {
+    let out: Vec<u64> = [face]
+    let es = s.feature_edges()
+    let a = s.faces[face]
+    let k: u64 = 0
+    while k < out.len() {
+        for i in 0..es.len() {
+            let other = if es[i].f == out[k] { es[i].g } else if es[i].g == out[k] { es[i].f } else { NONE }
+            if other == NONE || out.contains(other) || s.faces[other].kind != a.kind { continue }
+            let b = s.faces[other]
+            let along = b.n.dot(a.n)
+            let d = b.o.sub(a.o)
+            let same = if a.kind == PLANE {
+                along > 0.999999 && absf(d.dot(a.n)) < 0.0001
+            } else {
+                absf(along) > 0.999999 && absf(a.r - b.r) < 0.0001 && d.madd(a.n, 0.0 - d.dot(a.n)).len() < 0.0001
+            }
+            if same { out.push(other) }
+        }
+        k += 1
+    }
+    out
+}
+
+/// A point on a face, for a reference to it.
+priv fn ses_point_on(s: Solid, face: u64) -> V3 {
+    for t in 0..s.ntri() { if s.tface[t] == face { return s.tri_center(t) } }
+    s.faces[face].o
+}
+
+/// Turns the tilt so that a positive angle leans the face out of the body, away from its hinge.
+priv fn ses_tilt_feature(s: Session, at: SesFaceAt) -> Option<Feature> {
+    let hinge: Option<ERef> = .None
+    for i in 0..s.sel.len() {
+        if s.sel[i].kind != SES_EDGE || s.sel[i].body != at.r.body { continue }
+        if ses_resolve_edge(s.live.base, s.live.base_meshes, s.sel[i].er) is .Some(e) {
+            let c = s.live.base_meshes[e.0].curves[e.1].clone()
+            if c.f == at.face || c.g == at.face { hinge = .Some(s.sel[i].er) }
+        }
+    }
+    if hinge is .None { hinge = ses_far_edge(s, at.bi, at.face, at.r.p) }
+    if hinge is .Some(h) {
+        let f = feat_new(FK_TWEAK_FACE)
+        f.body = at.r.body
+        f.faces.push(at.r)
+        f.edges.push(h)
+        return .Some(move f)
+    }
+    .None
+}
+
+/// The space at which Fill works for a click along a ray: a closed hollow first, else a part that
+/// bodies share, else the inside of one body.
+priv fn ses_fill_point(s: Session, x: f64, y: f64) -> Option<V3> {
+    let (ro, rd) = s.cam.ray(x, y, s.vw, s.vh)
+    let ts: Vec<f64> = []
+    let parts: Vec<Solid> = []
+    for i in 0..s.live.base.len() {
+        if s.live.base[i].hidden || s.live.base[i].reference { continue }
+        let solid = s.live.base[i].placed()
+        let t0: f64 = 0.0
+        for _ in 0..64u64 {
+            if pc_raycast(solid, ro.madd(rd, t0), rd) is .Some((t, _)) {
+                t0 += t + 0.001
+                ts.push(t0)
+            } else { break }
+        }
+        parts.push(move solid)
+    }
+    ts.sort_by() { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let best: Option<V3> = .None
+    let rank: u64 = 9
+    for i in 0..ts.len() {
+        if i + 1 >= ts.len() || ts[i + 1] - ts[i] < 0.01 { continue }
+        let p = ro.madd(rd, (ts[i] + ts[i + 1]) * 0.5)
+        let n: u64 = 0
+        for k in 0..parts.len() { if parts[k].contains_point(p) { n += 1 } }
+        let r: u64 = if n == 0 { 0 } else if n > 1 { 1 } else { 2 }
+        if r >= rank { continue }
+        if n == 0 {
+            let cell = shp_fill(parts, p) catch { ShpError { .. } => Solid.new() }
+            if cell.is_empty() { continue }
+        }
+        rank = r
+        best = .Some(p)
+    }
+    best
+}
+
+priv fn ses_fill_feature(s: Session, p: V3) -> Feature {
+    let f = feat_new(FK_FILL)
+    f.frame = Frame { o: p, ..Frame.world() }
+    let ids: Vec<u64> = []
+    for i in 0..s.live.base.len() {
+        if !s.live.base[i].hidden && !s.live.base[i].reference { ids.push(s.live.base[i].id) }
+    }
+    f.bodies = .Some(move ids)
+    f
+}
+
+/// A magnet for the pocket that is selected (its floor, its wall, or the face at its mouth), or for
+/// the last pocket when nothing is selected. It has the size of the pocket and lies inside it.
+priv fn ses_magnet_in_pocket(s: Session, faces: Vec<SesFaceAt>) -> Option<Feature> {
+    let n = if s.doc.d.cursor < s.doc.d.features.len() { s.doc.d.cursor } else { s.doc.d.features.len() }
+    for back in 0..n {
+        let i = n - 1 - back
+        let p = s.doc.d.features[i].clone()
+        if p.kind != FK_MAGNET || p.off || (i < s.doc.errors.len() && s.doc.errors[i] != "") { continue }
+        if ses_find_body(s.live.base, p.body) is .Some(bi) {
+            let fr = doc_frame(p, s.live.base)
+            let hit = faces.len() == 0 && s.sel.len() == 0
+            if faces.len() > 0 && faces[0].bi == bi {
+                hit = s.live.base[bi].solid.faces[faces[0].face].feat == p.id || faces[0].r.p.dist(fr.o) < 3.0
+            }
+            if !hit { continue }
+            // A sealed pocket is under a roof of two layers.
+            let roof = if p.flag_on(0) { 2.0 * ses_slot_value(s, i, 2) } else { 0.0 }
+            let f = feat_new(FK_MAGNET_BODY)
+            f.x[0] = p.x[0].clone()
+            f.frame = doc_frame_in(s.live.base[bi].place, Frame { o: fr.o.madd(fr.z, 0.0 - roof), ..fr })
+            return .Some(move f)
+        }
+    }
+    .None
+}
+
+/// The step the selection makes, or None when something is missing.
+priv fn ses_make_feature(s: Session, kind: u64) -> Option<Feature> {
+    let faces = ses_faces_at(s)
+    let f = feat_new(kind)
+    if kind == FK_TAPER || kind == FK_SEPARATE || kind == FK_PATCH {
+        let id = ses_target(s)
+        if id == 0 { return .None }
+        f.body = id
+        if kind == FK_TAPER {
+            for i in 0..faces.len() {
+                if f.faces.len() > 0 || faces[i].r.body != id || s.live.base[faces[i].bi].solid.faces[faces[i].face].kind != PLANE { continue }
+                f.faces.push(faces[i].r)
+                f.frame = ses_face_frame(s.live.base[faces[i].bi].solid, faces[i].face)
+            }
+        }
+        return .Some(move f)
+    }
+    if kind == FK_FILL {
+        // The middle of the selected bodies, when there is something to fill.
+        let ids = ses_selected_bodies(s)
+        if ids.len() < 2 { return .None }
+        let box = Aabb.empty()
+        for i in 0..ids.len() { box = box.join(ses_body_box(s.live.base, ids[i])) }
+        let g = ses_fill_feature(s, box.center())
+        let parts: Vec<Solid> = []
+        for i in 0..s.live.base.len() {
+            if !s.live.base[i].hidden && !s.live.base[i].reference { parts.push(s.live.base[i].placed()) }
+        }
+        let cell = shp_fill(parts, box.center()) catch { ShpError { .. } => Solid.new() }
+        return if cell.is_empty() { .None } else { .Some(move g) }
+    }
+    if kind == FK_SEW || kind == FK_ALIGN {
+        let ids = ses_selected_bodies(s)
+        if ids.len() < 2 && s.live.base.len() == 2 && s.sel.len() == 0 { ids = [s.live.base[0].id, s.live.base[1].id] }
+        // One body selected and only one other in the document: that is the other one.
+        if ids.len() == 1 && s.live.base.len() == 2 && (kind == FK_SEW || s.sel[0].kind == SES_BODY) {
+            ids.push(if s.live.base[0].id == ids[0] { s.live.base[1].id } else { s.live.base[0].id })
+        }
+        if ids.len() < 2 { return .None }
+        f.body = ids[0]
+        f.tool = ids[1]
+        if ids.len() > 2 {
+            let more: Vec<u64> = []
+            for i in 2..ids.len() { more.push(ids[i]) }
+            f.bodies = .Some(move more)
+        }
+        if kind == FK_ALIGN {
+            let two = false
+            if faces.len() >= 2 {
+                for i in 1..faces.len() {
+                    if two || faces[i].r.body == faces[0].r.body { continue }
+                    if s.live.base[faces[0].bi].solid.faces[faces[0].face].kind != PLANE { continue }
+                    if s.live.base[faces[i].bi].solid.faces[faces[i].face].kind != PLANE { continue }
+                    f.body = faces[0].r.body
+                    f.tool = faces[i].r.body
+                    f.faces.push(faces[0].r)
+                    f.faces.push(faces[i].r)
+                    f.bodies = .None
+                    two = true
+                }
+            }
+            // Two bodies: middle on middle, and the first stands on the second.
+            if !two {
+                f.x[1] = "2"
+                f.x[2] = "2"
+                f.x[3] = "4"
+            }
+        }
+        return .Some(move f)
+    }
+    if kind == FK_MAGNET_BODY {
+        if ses_magnet_in_pocket(s, faces) is .Some(g) { return .Some(move g) }
+    }
+    if faces.len() == 0 { return .None }
+    let first = faces[0]
+    let solid = s.live.base[first.bi].solid.clone()
+    let face = solid.faces[first.face]
+    f.body = first.r.body
+    if kind == FK_MAGNET_BODY {
+        if face.kind != PLANE { return .None }
+        let fr = ses_face_frame(solid, first.face)
+        let q = fr.local2(first.r.p)
+        let at = fr.at(std.f64.round(q.x * 2.0) / 2.0, std.f64.round(q.y * 2.0) / 2.0, 0.0)
+        f.frame = doc_frame_in(s.live.base[first.bi].place, Frame { o: at, ..fr })
+        f.body = 0
+        return .Some(move f)
+    }
+    if kind == FK_TWEAK_FACE { return if face.kind == PLANE { ses_tilt_feature(s, first) } else { .None } }
+    if kind == FK_MERGE_FACES {
+        for i in 0..faces.len() { if faces[i].bi == first.bi { f.faces.push(faces[i].r) } }
+        if f.faces.len() == 1 {
+            let all = ses_same_plane(solid, first.face)
+            for i in 1..all.len() { f.faces.push(doc_face_ref(s.live.base[first.bi], all[i], ses_point_on(solid, all[i]))) }
+        }
+        return if f.faces.len() < 2 { .None } else { .Some(move f) }
+    }
+    if kind == FK_DEFEATURE {
+        for i in 0..faces.len() { if faces[i].bi == first.bi { f.faces.push(faces[i].r) } }
+        if f.faces.len() == 1 && face.kind == CYL {
+            // The whole hole: wall, floor, counterbore.
+            let alone: Vec<u64> = [first.face]
+            let all = dir_hole_faces(solid, first.face) catch { DirError { .. } => move alone }
+            for i in 0..all.len() {
+                if all[i] != first.face { f.faces.push(doc_face_ref(s.live.base[first.bi], all[i], ses_point_on(solid, all[i]))) }
+            }
+        }
+        return .Some(move f)
+    }
+    f.faces.push(first.r)
+    if kind == FK_MOVE_FACE {
+        if face.kind != PLANE { f.flag[0] = false }
+    } else if kind == FK_SCALE_FACE {
+        if face.kind != PLANE { return .None }
+        f.x[0] = "1.2"
+    } else {
+        // Resize and Move hole work on a wall that goes all the way around.
+        if !ses_full_round(solid, first.face) { return .None }
+        if kind == FK_MOVE_HOLE && !ses_is_hole_wall(solid, first.face) { return .None }
+        if kind == FK_RESIZE_CYL { f.x[0] = expr_fmt(face.r * 2.0) }
+    }
+    .Some(move f)
+}
+
+/// Starts one of these tools from what is selected, or waits for clicks.
+pub fn ses_make_start(mut s: Session, cmd: u64) {
+    let kind = ses_kind_of_tool(cmd)
+    ses_begin(mut s, cmd)
+    ses_make_try(mut s, kind, false)
+}
+
+/// Makes the step when the selection is enough for it. `clicked` tells the person what is missing.
+priv fn ses_make_try(mut s: Session, kind: u64, clicked: bool) {
+    let made = ses_make_feature(s, kind)
+    if made is .Some(f) {
+        let _ = ses_add_step(mut s, f.clone())
+        return
+    }
+    // What was selected does not fit this tool: start clean.
+    let keep = kind == FK_SEW || kind == FK_ALIGN || kind == FK_FILL || kind == FK_MERGE_FACES
+    if !keep && s.sel.len() > 0 {
+        s.sel.clear()
+        if clicked { s.say(ses_make_hint(s, kind, true)) }
+    }
+    s.view_dirty = true
+}
+
+/// A click while one of these tools is open.
+pub fn ses_make_click(mut s: Session, x: f64, y: f64) {
+    let kind = ses_kind_of_tool(s.live.tool)
+    if ses_step_index(s) is .Some(i) {
+        kind = s.doc.d.features[i].kind
+        ses_make_change(mut s, i, kind, x, y)
+        return
+    }
+    if kind == FK_FILL {
+        if ses_fill_point(s, x, y) is .Some(p) {
+            let f = ses_fill_feature(s, p)
+            let _ = ses_add_step(mut s, move f)
+        } else {
+            s.say("There is no closed space behind this point")
+        }
+        return
+    }
+    let hit = if kind == FK_TWEAK_FACE {
+        ses_pick_any(s.live.base, s.live.base_meshes, s.cam, s.vw, s.vh, x, y)
+    } else if ses_pick_face(s.live.base, s.cam, s.vw, s.vh, x, y) is .Some(h) {
+        ses_sel_face(s.live.base[h.bi], h.face, h.p)
+    } else {
+        ses_sel_none()
+    }
+    if hit.kind == SES_NOTHING { return }
+    for i in 0..s.sel.len() {
+        if ses_same(s.live.base, s.live.base_meshes, s.sel[i], hit) {
+            let _ = s.sel.remove(i) ?? hit
+            s.view_dirty = true
+            return
+        }
+    }
+    s.sel.push(hit)
+    ses_make_try(mut s, kind, true)
+}
+
+/// A click on a body in the list while one of these tools waits.
+pub fn ses_make_body(mut s: Session, id: u64) {
+    let kind = ses_kind_of_tool(s.live.tool)
+    if ses_step_index(s) is .Some(i) {
+        if kind == FK_SEW { ses_sew_more(mut s, i, id) }
+        return
+    }
+    if ses_wants_faces(kind) {
+        s.say(ses_make_hint(s, kind, true))
+        return
+    }
+    if !ses_body_selected(s, id) { s.sel.push(ses_sel_body(id)) }
+    ses_make_try(mut s, kind, true)
+}
+
+/// Adds a body to a Sew step, or takes it out.
+priv fn ses_sew_more(mut s: Session, i: u64, id: u64) {
+    if id == s.doc.d.features[i].body || id == s.doc.d.features[i].tool { return }
+    ses_touch(mut s)
+    let list: Vec<u64> = []
+    let had = false
+    if s.doc.d.features[i].bodies is .Some(bs) {
+        for k in 0..bs.len() { if bs[k] == id { had = true } else { list.push(bs[k]) } }
+    }
+    if !had { list.push(id) }
+    s.doc.d.features[i].bodies = if list.len() == 0 { .None } else { .Some(move list) }
+    s.doc.regen()
+    s.view_dirty = true
+}
+
+/// A click changes what the open step uses.
+priv fn ses_make_change(mut s: Session, i: u64, kind: u64, x: f64, y: f64) {
+    if kind == FK_SEPARATE || kind == FK_PATCH || kind == FK_ALIGN { return }
+    if kind == FK_FILL {
+        if ses_fill_point(s, x, y) is .Some(p) {
+            ses_touch(mut s)
+            s.doc.d.features[i].frame = Frame { o: p, ..Frame.world() }
+            s.doc.regen()
+            s.view_dirty = true
+        }
+        return
+    }
+    if kind == FK_TWEAK_FACE {
+        let hit = ses_pick_any(s.live.base, s.live.base_meshes, s.cam, s.vw, s.vh, x, y)
+        if hit.kind == SES_EDGE && hit.body == s.doc.d.features[i].body {
+            ses_touch(mut s)
+            s.doc.d.features[i].edges = [hit.er]
+            s.doc.regen()
+            s.view_dirty = true
+            return
+        }
+    }
+    if ses_pick_face(s.live.base, s.cam, s.vw, s.vh, x, y) is .Some(hit) {
+        let b = s.live.base[hit.bi].clone()
+        let r = doc_face_ref(b, hit.face, hit.p)
+        if kind == FK_SEW {
+            ses_sew_more(mut s, i, b.id)
+            return
+        }
+        if ses_wants_many(kind) {
+            if b.id != s.doc.d.features[i].body {
+                s.say("Pick faces on the same body")
+                return
+            }
+            let at = NONE
+            for k in 0..s.doc.d.features[i].faces.len() {
+                if doc_find_face(b.solid, s.doc.d.features[i].faces[k]) is .Some(fi) { if fi == hit.face { at = k } }
+            }
+            if at != NONE && s.doc.d.features[i].faces.len() == 1 {
+                s.say("Keep at least one face, or press Cancel")
+                return
+            }
+            ses_touch(mut s)
+            if at != NONE { let _ = s.doc.d.features[i].faces.remove(at) ?? r } else { s.doc.d.features[i].faces.push(r) }
+            s.doc.regen()
+            s.view_dirty = true
+            return
+        }
+        if kind == FK_TAPER {
+            if b.id != s.doc.d.features[i].body || b.solid.faces[hit.face].kind != PLANE { return }
+            ses_touch(mut s)
+            s.doc.d.features[i].faces = [r]
+            s.doc.d.features[i].frame = ses_face_frame(b.solid, hit.face)
+            s.doc.regen()
+            s.view_dirty = true
+            return
+        }
+        // The tools for one face: the same step on another face, with the sizes typed so far.
+        let old = s.sel.clone()
+        s.sel = [ses_sel_face(b, hit.face, hit.p)]
+        let next = ses_make_feature(s, kind)
+        s.sel = move old
+        if next is .Some(g) {
+            ses_touch(mut s)
+            s.doc.d.features[i].body = g.body
+            s.doc.d.features[i].faces = g.faces.clone()
+            s.doc.d.features[i].edges = g.edges.clone()
+            s.doc.d.features[i].frame = g.frame
+            if kind == FK_RESIZE_CYL { s.doc.d.features[i].x = g.x.clone() }
+            s.doc.regen()
+            s.view_dirty = true
+        } else {
+            s.say(ses_make_hint(s, kind, true))
+        }
+    }
+}
+
+/// What to do next in one of these tools.
+pub fn ses_make_hint(s: Session, kind: u64, waiting: bool) -> str {
+    if waiting {
+        if kind == FK_MAGNET_BODY { return "Click a magnet pocket, or a flat face where the magnet goes" }
+        if kind == FK_MOVE_FACE { return "Click the face to move" }
+        if kind == FK_SCALE_FACE { return "Click a flat face to make larger or smaller" }
+        if kind == FK_RESIZE_CYL { return "Click the round wall of a hole or of a boss" }
+        if kind == FK_TWEAK_FACE { return "Click a flat face to tilt" }
+        if kind == FK_MERGE_FACES { return "Click two or more faces that lie in one plane" }
+        if kind == FK_DEFEATURE { return "Click the hole, pocket or round to remove" }
+        if kind == FK_MOVE_HOLE { return "Click the round wall of a hole" }
+        if kind == FK_FILL { return "Click where the closed space is" }
+        if kind == FK_SEW { return if s.sel.len() == 0 { "Click the first body" } else { "Now click the next body" } }
+        if kind == FK_ALIGN { return if s.sel.len() == 0 { "Click the face or body that moves" } else { "Now click the face or body it goes to" } }
+        return "Click the body to change"
+    }
+    if kind == FK_LOFT { return "The shape goes through the sketches in order. Add section draws one more" }
+    if kind == FK_THREAD { return "Click a flat face or the bed to move the rod. Pitch 0 takes the standard pitch" }
+    if kind == FK_TAPER { return "Type the angle. Click a flat face to taper along another direction" }
+    if kind == FK_MAGNET_BODY { return "The magnet is a reference body: it is not printed or exported" }
+    if kind == FK_MOVE_FACE { return "Drag the arrow or type a distance. The faces around it follow" }
+    if kind == FK_SCALE_FACE { return "Type the factor: 1.2 is 20% larger. The faces around it follow" }
+    if kind == FK_RESIZE_CYL { return "Type the new diameter, or click another hole or boss" }
+    if kind == FK_TWEAK_FACE { return "Type the angle. Click another edge to tilt about it" }
+    if ses_wants_many(kind) { return "Click more faces to add or remove them" }
+    if kind == FK_MOVE_HOLE { return "Type how far the hole moves, across its own direction" }
+    if kind == FK_SEPARATE { return "Each loose piece becomes a body of its own" }
+    if kind == FK_SEW { return "Click more bodies to add or remove them" }
+    if kind == FK_PATCH { return "Every hole in the surface is closed with a new face" }
+    if kind == FK_FILL { return "Click another closed space to fill that one" }
+    if kind == FK_ALIGN { return "Choose how the bodies line up. Gap keeps them apart" }
+    "Set the values, then press OK"
+}
+
+// ---------------- direct drag of a face ----------------
+
+/// A press on a selected flat face or round wall: what a drag pulls, and the size it has now
+/// (0 for a flat face, the diameter for a round one).
+pub fn ses_face_grab_at(s: Session, x: f64, y: f64) -> Option<SesArrow> {
+    if s.live.on || s.sketching || s.fx.photo || s.tool != CMD_SELECT { return .None }
+    let any = false
+    for i in 0..s.sel.len() { if s.sel[i].kind == SES_FACE { any = true } }
+    if !any { return .None }
+    if ses_pick_face(s.doc.bodies, s.cam, s.vw, s.vh, x, y) is .Some(h) {
+        let b = s.doc.bodies[h.bi].id
+        for i in 0..s.sel.len() {
+            if s.sel[i].kind != SES_FACE || s.sel[i].body != b { continue }
+            if ses_resolve_face(s.doc.bodies, s.sel[i].fr) is .Some(r) {
+                if r.1 != h.face { continue }
+                let face = s.doc.bodies[h.bi].solid.faces[h.face]
+                let o = s.doc.bodies[h.bi].to_shown(h.p)
+                if face.kind == PLANE { return .Some(SesArrow { o, dir: ses_dir_shown(s.doc.bodies[h.bi], face.n), value: 0.0 }) }
+                if ses_full_round(s.doc.bodies[h.bi].solid, h.face) {
+                    let d = h.p.sub(face.o)
+                    let out = d.madd(face.n, 0.0 - d.dot(face.n)).norm()
+                    return .Some(SesArrow { o, dir: ses_dir_shown(s.doc.bodies[h.bi], out), value: face.r * 2.0 })
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// How far a pointer movement goes along `dir`, in mm. A direction that points at the viewer has
+/// no length on the screen: then up is out.
+priv fn ses_drag_along(s: Session, o: V3, dir: V3, delta: V2) -> f64 {
+    let px = rs_view(s.cam, s.vw, s.vh).pixel_mm(s.cam.dist)
+    let a = s.cam.project(o, s.vw, s.vh)
+    let b = s.cam.project(o.madd(dir, 10.0), s.vw, s.vh)
+    let d = v2(b.x - a.x, b.y - a.y)
+    if d.len() * px < 2.5 { return (0.0 - delta.y) * px }
+    delta.dot(d) / d.dot(d) * 10.0
+}
+
+/// The drag of a selected face: a flat face is pushed or pulled, a round wall gets a new diameter.
+/// The step opens on the first movement and stays open.
+pub fn ses_face_pull(mut s: Session, a: SesArrow, delta: V2) {
+    let moved = ses_drag_along(s, a.o, a.dir, delta)
+    let round = a.value > 0.0
+    if !s.live.on {
+        // Only the face under the pointer.
+        if ses_pick_face(s.doc.bodies, s.cam, s.vw, s.vh, s.ptr.sx, s.ptr.sy) is .Some(h) {
+            s.sel = [ses_sel_face(s.doc.bodies[h.bi], h.face, h.p)]
+        }
+        ses_start_tool(mut s, if round { CMD_RESIZE } else { CMD_PUSHPULL })
+    }
+    if ses_step_index(s) is .Some(i) {
+        if round {
+            ses_arrow_to(mut s, i, maxf(a.value + 2.0 * moved, 0.5), false)
+        } else {
+            let size = maxf(absf(moved), 0.5)
+            ses_arrow_to(mut s, i, if moved < 0.0 { 0.0 - size } else { size }, false)
+        }
+    }
+}
+
+// ---------------- loft ----------------
+
+/// The outline of a flat face as a sketch on that face, where the body shows.
+priv fn ses_face_section(b: Body, face: u64) -> Option<FeatPart> {
+    let shape = ops_face_shape(b.solid, face) catch { OpsError { .. } => return .None }
+    if shape.profile.loops.len() == 0 { return .None }
+    let rings: Vec<Vec<V2>> = [shape.profile.loops[0].pts.clone()]
+    let shapes = sk_from_loops(rings) catch { IoError { .. } => return .None }
+    if shapes.len() == 0 { return .None }
+    let sk = Sketch.new()
+    let _ = sk.add(shapes[0].clone())
+    .Some(FeatPart { frame: doc_frame_in(b.place, shape.frame), sketch: move sk })
+}
+
+/// Loft: through the selected flat faces. With one face or none it asks for the other sketches.
+pub fn ses_loft_start(mut s: Session) {
+    ses_accept(mut s)
+    let parts: Vec<FeatPart> = []
+    let body: u64 = 0
+    for i in 0..s.sel.len() {
+        if s.sel[i].kind != SES_FACE { continue }
+        if ses_resolve_face(s.doc.bodies, s.sel[i].fr) is .Some(r) {
+            if s.doc.bodies[r.0].solid.faces[r.1].kind != PLANE { continue }
+            if ses_face_section(s.doc.bodies[r.0], r.1) is .Some(p) {
+                parts.push(move p)
+                if body == 0 { body = s.doc.bodies[r.0].id }
+            }
+        }
+    }
+    if parts.len() >= 2 {
+        ses_loft_make(mut s, move parts, body)
+        return
+    }
+    let plane = ses_selected_frame(s, false)
+    s.sk = ses_sketch_none()
+    if parts.len() == 1 {
+        ses_loft_next(mut s, move parts, body, 0)
+        return
+    }
+    if plane is .Some(id) { ses_sketch_on_plane(mut s, id) } else { ses_sketch_on_bed(mut s) }
+    s.sk.lofting = true
+    s.sk.plane = 0
+}
+
+/// Opens the sketch of the next section, 20 mm above the last one.
+priv fn ses_loft_next(mut s: Session, move parts: Vec<FeatPart>, body: u64, step: u64) {
+    let list = move parts
+    let last = list[list.len() - 1].frame
+    ses_sketch_on_bed(mut s)
+    s.sk.lofting = true
+    s.sk.loft_step = step
+    s.sk.loft_body = body
+    s.sk.up_from = last
+    s.sk.up = 20.0
+    s.sk.frame = Frame { o: last.o.madd(last.z, 20.0), ..last }
+    s.sk.loft = move list
+}
+
+/// Sets how far the sketch plane of the next section is above the last one.
+pub fn ses_loft_height(mut s: Session, h: f64) {
+    if absf(h) < 0.1 || absf(h) > 10000.0 {
+        s.say("Use a height from 0.1 to 10000 mm")
+        return
+    }
+    s.sk.up = h
+    s.sk.frame = Frame { o: s.sk.up_from.o.madd(s.sk.up_from.z, h), ..s.sk.up_from }
+    s.view_dirty = true
+}
+
+/// Finish sketch while a loft is drawn: the next section, or the step when there are two.
+pub fn ses_loft_finish(mut s: Session) {
+    let parts = std.mem.replace(mut s.sk.loft, [])
+    parts.push(FeatPart { frame: s.sk.frame, sketch: s.sk.sk.clone() })
+    let step = s.sk.loft_step
+    let body = s.sk.loft_body
+    ses_sketch_leave(mut s)
+    if step != 0 {
+        if s.doc.index_of(step) is .Some(i) {
+            let dirty = s.doc.dirty
+            let keep = s.doc.redo_stack.clone()
+            s.doc.checkpoint()
+            let more: Vec<FeatPart> = []
+            for k in 1..parts.len() { more.push(parts[k].clone()) }
+            s.doc.d.features[i].parts = .Some(move more)
+            s.doc.regen()
+            ses_open_step(mut s, step)
+            s.live.redo_keep = move keep
+            s.live.checkpointed = true
+            s.live.was_dirty = dirty
+        }
+        return
+    }
+    if parts.len() < 2 { ses_loft_next(mut s, move parts, body, 0) } else { ses_loft_make(mut s, move parts, body) }
+}
+
+priv fn ses_loft_make(mut s: Session, move parts: Vec<FeatPart>, body: u64) {
+    let all = move parts
+    let f = feat_new(FK_LOFT)
+    f.sketch = all[0].sketch.clone()
+    f.frame = all[0].frame
+    f.body = body
+    let more: Vec<FeatPart> = []
+    for k in 1..all.len() { more.push(all[k].clone()) }
+    f.parts = .Some(move more)
+    ses_begin(mut s, CMD_LOFT)
+    let _ = ses_add_step(mut s, move f)
+    s.sel.clear()
+}
+
+/// Add section on an open Loft.
+pub fn ses_loft_more(mut s: Session) {
+    if ses_step_index(s) is .Some(i) && s.doc.d.features[i].kind == FK_LOFT {
+        let id = s.live.step
+        let parts: Vec<FeatPart> = [FeatPart { frame: s.doc.d.features[i].frame, sketch: s.doc.d.features[i].sketch.clone() }]
+        if s.doc.d.features[i].parts is .Some(ps) { for k in 0..ps.len() { parts.push(ps[k].clone()) } }
+        let body = s.doc.d.features[i].body
+        ses_accept(mut s)
+        ses_loft_next(mut s, move parts, body, id)
+        return
+    }
+    ses_loft_start(mut s)
+}
+
+// ---------------- Gridfinity pockets ----------------
+
+/// Opens the sketch of the pockets of the open bin, in its top plane.
+pub fn ses_pockets_edit(mut s: Session) {
+    if ses_step_index(s) is .Some(i) && s.doc.d.features[i].kind == FK_GF_BIN {
+        let id = s.live.step
+        let high = 7.0 * ses_slot_value(s, i, 2)
+        ses_sketch_edit(mut s, id)
+        s.sk.pockets = true
+        s.sk.tool = CMD_SK_RECT
+        s.tool = CMD_SK_RECT
+        s.sk.frame = Frame { o: s.sk.frame.o.madd(s.sk.frame.z, high), ..s.sk.frame }
+        return
+    }
+    s.say("Open a Gridfinity bin first")
+}

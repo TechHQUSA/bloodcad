@@ -5,7 +5,22 @@ namespace bw
 // ---- view-model cache --------------------------------------------------------
 // `draw` reads only this cache. `shell_sync` fills it from the session; the tests fill it with samples.
 
-pub struct ShellBodyRow { pub id: u64, pub name: str, pub color: u32, pub hidden: bool, pub selected: bool }
+pub struct ShellBodyRow {
+    pub id: u64
+    pub name: str
+    pub color: u32
+    pub hidden: bool
+    pub selected: bool
+    /// The group it is in, or "".
+    pub group: str = ""
+    /// A body to look at only: not printed or exported.
+    pub reference: bool = false
+    /// It has a placement outside the steps.
+    pub placed: bool = false
+}
+/// One line of the body list: a body, or the heading of a group (`body` is then its first body).
+@derive(Copy)
+struct ShellBodyLine { body: u64, head: bool }
 pub struct ShellStepRow { pub id: u64, pub name: str, pub off: bool, pub selected: bool, pub error: str }
 pub struct ShellValueRow { pub name: str, pub expr: str, pub result: str }
 
@@ -73,6 +88,8 @@ fn shell_empty_view() -> ShellView {
 pub const SHELL_RENAME_NONE: u8 = 0u8
 pub const SHELL_RENAME_BODY: u8 = 1u8
 pub const SHELL_RENAME_STEP: u8 = 2u8
+/// A group: `rename_id` is the id of its first body.
+pub const SHELL_RENAME_GROUP: u8 = 3u8
 
 pub const SHELL_PICK_NONE: u64 = 1000
 pub const SHELL_PICK_PRINTER: u64 = 1001
@@ -184,6 +201,9 @@ pub enum ShellMsg {
     BodyDown { id: u64, clicks: u64, shift: bool }
     BodyEye { id: u64 }
     BodyColor { id: u64 }
+    /// A group in the body list, by its first body.
+    GroupDown { id: u64, clicks: u64, shift: bool }
+    GroupEye { id: u64 }
     StepDown { id: u64, clicks: u64 }
     StepToggle { id: u64 }
     StepDelete { id: u64 }
@@ -253,6 +273,9 @@ fn shell_sync_lists(mut s: Shell) {
             color: s.ses.doc.bodies[i].color,
             hidden: s.ses.doc.bodies[i].hidden,
             selected,
+            group: s.ses.doc.bodies[i].group.clone(),
+            reference: s.ses.doc.bodies[i].reference,
+            placed: s.ses.doc.bodies[i].is_placed(),
         })
     }
     s.view.bodies = move bodies
@@ -417,6 +440,8 @@ fn shell_commit_rename(mut s: Shell) {
     shell_note(mut s, "rename ${s.rename_id} $name")
     if kind == SHELL_RENAME_BODY {
         s.ses.rename_body(s.rename_id, name)
+    } else if kind == SHELL_RENAME_GROUP {
+        ses_rename_group(mut s.ses, s.rename_saved, name)
     } else {
         s.ses.rename_step(s.rename_id, name)
     }
@@ -531,12 +556,20 @@ fn shell_pointer(mut s: Shell, move ev: ui.InputEvent) {
     }
 }
 
+/// The group of a body in the list.
+fn shell_group_of(s: Shell, id: u64) -> str {
+    for i in 0..s.view.bodies.len() { if s.view.bodies[i].id == id { return s.view.bodies[i].group.clone() } }
+    ""
+}
+
 fn shell_start_rename(mut s: Shell, kind: u8, id: u64) {
     let name = ""
     if kind == SHELL_RENAME_BODY {
         for i in 0..s.view.bodies.len() {
             if s.view.bodies[i].id == id { name = s.view.bodies[i].name.clone() }
         }
+    } else if kind == SHELL_RENAME_GROUP {
+        name = shell_group_of(s, id)
     } else {
         for i in 0..s.view.steps.len() {
             if s.view.steps[i].id == id { name = s.view.steps[i].name.clone() }
@@ -673,6 +706,23 @@ pub fn shell_on(mut s: Shell, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) 
             shell_note(mut s, "eye $id")
             s.ses.toggle_body_hidden(id)
         }
+        .GroupDown { id, clicks, shift } => {
+            shell_flush(mut s)
+            if clicks >= 2 {
+                shell_start_rename(mut s, SHELL_RENAME_GROUP, id)
+                cmds.focus(shell_group_rename_id(id))
+            } else {
+                let name = shell_group_of(s, id)
+                shell_note(mut s, "group $name")
+                ses_click_group(mut s.ses, name, shift)
+            }
+        }
+        .GroupEye { id } => {
+            shell_flush(mut s)
+            let name = shell_group_of(s, id)
+            shell_note(mut s, "group eye $name")
+            ses_hide_group(mut s.ses, name)
+        }
         .BodyColor { id } => {
             shell_flush(mut s)
             for i in 0..s.view.bodies.len() {
@@ -793,6 +843,7 @@ pub fn shell_value_id(ix: u64) -> ui.Id { shell_values_id().child("v").index(ix)
 pub fn shell_new_name_id() -> ui.Id { shell_values_id().child("add").child("n").child("name") }
 pub fn shell_new_expr_id() -> ui.Id { shell_values_id().child("add").child("e").child("expr") }
 pub fn shell_body_rename_id(id: u64) -> ui.Id { shell_right_id().child("bodies").child("b").index(id).child("name").child("rename") }
+pub fn shell_group_rename_id(id: u64) -> ui.Id { shell_right_id().child("bodies").child("g").index(id).child("name").child("rename") }
 pub fn shell_step_rename_id(id: u64) -> ui.Id { shell_right_id().child("steps").child("s").index(id).child("line").child("name").child("rename") }
 pub fn shell_query_id() -> ui.Id { ui.key("app").child("pal").child("center").child("middle").child("panel").child("query") }
 /// A top bar button.
@@ -1131,19 +1182,82 @@ fn shell_row_style(mut v: ui.View<ShellMsg>, selected: bool, th: Theme) -> ui.St
     })
 }
 
+/// The lines of the body list: a group shows as a heading with its bodies under it, where its first
+/// body is.
+fn shell_body_lines(bodies: Vec<ShellBodyRow>) -> Vec<ShellBodyLine> {
+    let out: Vec<ShellBodyLine> = []
+    for i in 0..bodies.len() {
+        if bodies[i].group.is_empty() {
+            out.push(ShellBodyLine { body: i, head: false })
+            continue
+        }
+        let first = true
+        for k in 0..i { if bodies[k].group == bodies[i].group { first = false } }
+        if !first { continue }
+        out.push(ShellBodyLine { body: i, head: true })
+        for k in i..bodies.len() { if bodies[k].group == bodies[i].group { out.push(ShellBodyLine { body: k, head: false }) } }
+    }
+    out
+}
+
+/// The heading of a group. A click selects its bodies, a double click renames it.
+fn shell_draw_group(s: Shell, mut v: ui.View<ShellMsg>, bodies: Vec<ShellBodyRow>, first: u64) {
+    let id = bodies[first].id
+    let count: u64 = 0
+    let all = true
+    let hidden = true
+    for k in 0..bodies.len() {
+        if bodies[k].group != bodies[first].group { continue }
+        count += 1
+        if !bodies[k].selected { all = false }
+        if !bodies[k].hidden { hidden = false }
+    }
+    let row = shell_row_style(mut v, all, s.ses.theme)
+    let ink = shell_rgb(if hidden { s.ses.theme.faint } else { s.ses.theme.dim })
+    v.row_at("g", id, ui.Box { h: .Fixed { pt: 26.0 }, gap: 6.0, align: .Center, style: row }) { mut v =>
+        shell_icon_button(mut v, "eye", if hidden { "eye.slash" } else { "eye" }, ink, ShellMsg.GroupEye { id }, s.ses.theme)
+        shell_symbol(mut v, "f", "folder", 11.0, ink)
+        let renaming = s.rename_kind == SHELL_RENAME_GROUP && s.rename_id == id
+        v.col("name", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, justify: .Center }) { mut v =>
+            if renaming {
+                shell_rename_field(s, mut v)
+            } else {
+                shell_line(mut v, "t", bodies[first].group, 13.0, ui.FACE_SEMIBOLD, shell_rgb(if hidden { s.ses.theme.faint } else { s.ses.theme.text }), 170.0)
+            }
+        }
+        if !renaming {
+            v.on_input { move e =>
+                match e.kind {
+                    .Down { clicks, .. } => .Send(ShellMsg.GroupDown { id, clicks: clicks.to_u64(), shift: e.mods.shift })
+                    _ => .Pass
+                }
+            }
+        }
+        // After the handler: `on_input` belongs to the node closed just before it, the name.
+        shell_text(mut v, "n", "$count", 10.0, ui.FACE_TABULAR_MONO, shell_rgb(s.ses.theme.dim))
+    }
+}
+
 fn shell_draw_bodies(s: Shell, mut v: ui.View<ShellMsg>, bodies: Vec<ShellBodyRow>, max_rows: u64) {
     shell_heading(mut v, "bh", "Bodies", if bodies.is_empty() { "" } else { "${bodies.len()}" }, s.ses.theme)
     if bodies.is_empty() {
         shell_text(mut v, "bnone", "Nothing yet. Add a box or a sketch.", 11.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.dim))
         return
     }
-    let shown = if bodies.len() < max_rows { bodies.len() } else { max_rows }
+    let lines = shell_body_lines(bodies)
+    let shown = if lines.len() < max_rows { lines.len() } else { max_rows }
     v.scroll("bodies", ui.Box { h: .Fixed { pt: shown.to_f32() * 28.0 }, gap: 2.0 }) { mut v =>
-        for i in 0..bodies.len() {
+        for n in 0..lines.len() {
+            let i = lines[n].body
             let id = bodies[i].id
+            if lines[n].head {
+                shell_draw_group(s, mut v, bodies, i)
+                continue
+            }
             let row = shell_row_style(mut v, bodies[i].selected, s.ses.theme)
             let quiet = shell_rgb(if bodies[i].hidden { s.ses.theme.faint } else { s.ses.theme.dim })
             v.row_at("b", id, ui.Box { h: .Fixed { pt: 26.0 }, gap: 6.0, align: .Center, style: row }) { mut v =>
+                if !bodies[i].group.is_empty() { shell_bar(mut v, "in", .Fixed { pt: 8.0 }, 1.0, v.style(ui.Style { bg: .Some(shell_rgb(s.ses.theme.line)) })) }
                 shell_icon_button(mut v, "eye", if bodies[i].hidden { "eye.slash" } else { "eye" }, quiet, ShellMsg.BodyEye { id }, s.ses.theme)
                 // The body's own colour: the theme never changes it.
                 let chip = v.style(ui.Style { bg: .Some(shell_rgb(bodies[i].color)), radius: 3.0, border: .Some(shell_rgb(s.ses.theme.line)), border_w: 1.0 })
@@ -1155,7 +1269,7 @@ fn shell_draw_bodies(s: Shell, mut v: ui.View<ShellMsg>, bodies: Vec<ShellBodyRo
                     if renaming {
                         shell_rename_field(s, mut v)
                     } else {
-                        shell_line(mut v, "t", bodies[i].name, 13.0, ui.FACE_REGULAR, shell_rgb(if bodies[i].hidden { s.ses.theme.faint } else { s.ses.theme.text }), 200.0)
+                        shell_line(mut v, "t", bodies[i].name, 13.0, ui.FACE_REGULAR, shell_rgb(if bodies[i].hidden { s.ses.theme.faint } else { s.ses.theme.text }), if bodies[i].reference || bodies[i].placed || !bodies[i].group.is_empty() { 156.0 } else { 200.0 })
                     }
                 }
                 if !renaming {
@@ -1166,6 +1280,9 @@ fn shell_draw_bodies(s: Shell, mut v: ui.View<ShellMsg>, bodies: Vec<ShellBodyRo
                         }
                     }
                 }
+                // Marks: placed outside the steps, and reference body. They come after the handler, which belongs to the name.
+                if bodies[i].placed { shell_symbol(mut v, "placed", "hand.draw", 11.0, shell_rgb(s.ses.theme.dim)) }
+                if bodies[i].reference { shell_symbol(mut v, "ref", "eyeglasses", 11.0, shell_rgb(s.ses.theme.dim)) }
             }
         }
     }
@@ -1347,7 +1464,14 @@ fn shell_draw_field(s: Shell, mut v: ui.View<ShellMsg>, i: u64, f: SesField) {
 }
 
 fn shell_draw_panel(s: Shell, mut v: ui.View<ShellMsg>, p: SesPanel) {
-    if p.title.is_empty() { return }
+    if p.title.is_empty() {
+        // No tool is open: the other tools that start from the selection.
+        if !p.more.is_empty() {
+            shell_heading(mut v, "moreh", "More tools for this", "", s.ses.theme)
+            v.col("more", ui.Box { gap: 6.0 }) { mut v => shell_draw_buttons(mut v, p.more, s.ses.theme) }
+        }
+        return
+    }
     v.col("panel", ui.Box { gap: 6.0 }) { mut v =>
         let pad = v.style(ui.Style { pad: ui.Insets { left: 1.0, top: 8.0, right: 0.0, bottom: 0.0 } })
         v.row("title", ui.Box { gap: 7.0, align: .Center, style: pad }) { mut v =>
@@ -1483,7 +1607,7 @@ fn shell_draw_right(s: Shell, mut v: ui.View<ShellMsg>) {
     // The lists are capped so that the tool's panel stays on screen.
     let small = shell_small(s)
     v.col("right", ui.Box { w: .Fixed { pt: 290.0 }, h: .Fill, gap: 4.0, style: panel }) { mut v =>
-        shell_draw_bodies(s, mut v, s.view.bodies, if small { 2 } else { 4 })
+        shell_draw_bodies(s, mut v, s.view.bodies, if small { 2 } else { 5 })
         shell_draw_steps(s, mut v, s.view.steps, s.view.cursor, if small { 122.0 } else { 196.0 })
         let line = v.style(ui.Style { bg: .Some(shell_rgb(s.ses.theme.line)) })
         shell_bar(mut v, "rule", .Fill, 1.0, line)
