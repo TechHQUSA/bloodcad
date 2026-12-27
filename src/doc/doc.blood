@@ -10,7 +10,7 @@ pub const FK_CONE: u64 = 4
 pub const FK_TORUS: u64 = 5
 pub const FK_EXTRUDE: u64 = 10
 pub const FK_REVOLVE: u64 = 11
-/// 12 is kept for Sweep.
+pub const FK_SWEEP: u64 = 12
 pub const FK_LOFT: u64 = 13
 pub const FK_FILLET: u64 = 20
 pub const FK_CHAMFER: u64 = 21
@@ -34,7 +34,7 @@ pub const FK_NUT: u64 = 43
 pub const FK_THREAD_HOLE: u64 = 44
 pub const FK_MAGNET: u64 = 45
 pub const FK_MAGNET_BODY: u64 = 46
-/// 47 is kept for Unfold.
+pub const FK_UNFOLD: u64 = 47
 pub const FK_THREAD: u64 = 48
 pub const FK_IMPORT: u64 = 50
 /// Direct edits of faces.
@@ -245,6 +245,8 @@ pub fn feat_slots(kind: u64) -> Vec<DocSlotDef> {
             doc_choice("Thread form", 0, th_forms()),
         ]
     }
+    if kind == FK_SWEEP { return [doc_slot("Twist", "0", DOC_SLOT_DEG, 0.0 - 36000.0, 36000.0), doc_slot("End scale", "1", DOC_SLOT_NUM, 0.01, 100.0)] }
+    if kind == FK_UNFOLD { return [doc_slot("K factor", "0.4", DOC_SLOT_NUM, 0.0, 1.0), doc_choice("Pattern", 0, ["Sheet metal", "Paper net"])] }
     if kind == FK_TAPER { return [doc_angle("Angle", "5", 0.0 - 45.0, 45.0)] }
     if kind == FK_MAGNET {
         // The layer height comes from the printer of the project: a sealed pocket has a roof of two layers.
@@ -268,6 +270,7 @@ pub fn feat_slots(kind: u64) -> Vec<DocSlotDef> {
 /// The yes/no options of a step kind, in the order of `Feature.flag`.
 pub fn feat_flags(kind: u64) -> Vec<DocFlagDef> {
     if kind == FK_EXTRUDE { return [doc_flag("Both ways", false), doc_flag("Flip direction", false), doc_flag("Through everything", false)] }
+    if kind == FK_SWEEP { return [doc_flag("Closed path", false)] }
     if kind == FK_REVOLVE { return [doc_flag("Around the red axis", false)] }
     if kind == FK_HOLE { return [doc_flag("Teardrop shape (prints sideways)", false)] }
     if kind == FK_COMBINE { return [doc_flag("Keep the second body", false)] }
@@ -310,6 +313,8 @@ pub fn feat_title(kind: u64) -> str {
     if kind == FK_PLANE { return "Plane" }
     if kind == FK_AXIS { return "Axis" }
     if kind == FK_LOFT { return "Loft" }
+    if kind == FK_SWEEP { return "Sweep" }
+    if kind == FK_UNFOLD { return "Unfold" }
     if kind == FK_TAPER { return "Taper" }
     if kind == FK_THREAD { return "Threaded rod" }
     if kind == FK_MAGNET { return "Magnet pocket" }
@@ -331,7 +336,7 @@ pub fn feat_title(kind: u64) -> str {
 
 /// True when the step makes a shape that `op` then starts, adds, cuts or intersects.
 pub fn feat_makes_shape(kind: u64) -> bool {
-    kind <= FK_REVOLVE || kind == FK_LOFT || kind == FK_GF_BIN || kind == FK_GF_PLATE || kind == FK_BOLT || kind == FK_NUT || kind == FK_THREAD || kind == FK_IMPORT
+    kind <= FK_REVOLVE || kind == FK_SWEEP || kind == FK_LOFT || kind == FK_GF_BIN || kind == FK_GF_PLATE || kind == FK_BOLT || kind == FK_NUT || kind == FK_THREAD || kind == FK_IMPORT
 }
 
 /// The id of body `k` (from 0) that the step `step` makes beyond its own.
@@ -411,9 +416,10 @@ pub struct DocData {
 
 pub struct DocSet { pub id: u64, pub solid: Solid }
 /// What one step did: bodies it set or removed, or why it failed.
+/// `note` is a remark on a step that worked: something came out in another way than asked.
 /// In the cache a result can lose its mesh (an empty `solid`) to save memory; `tris` keeps its size.
-pub struct DocStep { pub set: Vec<DocSet>, pub del: Vec<u64>, pub err: str, pub tris: Vec<u64> }
-pub fn DocStep.new() -> DocStep { DocStep { set: [], del: [], err: "", tris: [] } }
+pub struct DocStep { pub set: Vec<DocSet>, pub del: Vec<u64>, pub err: str, pub note: str, pub tris: Vec<u64> }
+pub fn DocStep.new() -> DocStep { DocStep { set: [], del: [], err: "", note: "", tris: [] } }
 
 /// A stored mesh. `stamp` is a hash of its content. A baked mesh keeps its face tags when a step imports it.
 pub struct DocAsset { pub key: str, pub solid: Solid, pub stamp: u64, pub baked: bool }
@@ -433,6 +439,8 @@ pub struct Doc {
     pub srcs: Vec<u64>
     /// One entry per step: "" or why the step failed.
     pub errors: Vec<str>
+    /// One entry per step: "" or a remark on a step that worked ("The pockets are 1.65 mm deep, not 12 mm").
+    pub notes: Vec<str>
     pub env: Env
     pub param_error: str
     /// Goes up at every replay, so views know when to rebuild.
@@ -473,6 +481,7 @@ pub fn Doc.new() -> Doc {
         bodies: [],
         srcs: [],
         errors: [],
+        notes: [],
         env: Env.new(),
         param_error: "",
         rev: 0,
@@ -753,7 +762,7 @@ pub fn doc_body_at(bodies: [Body], id: u64) -> u64 fails { DocError } {
     fail DocError { msg: "The body this step changes is gone" }
 }
 
-priv fn doc_csg_in(a: Solid, b: Solid, op: u8, mut left: u64) -> Solid fails { DocError } {
+pub fn doc_csg_in(a: Solid, b: Solid, op: u8, mut left: u64) -> Solid fails { DocError } {
     csg_boolean_in(a, b, op, mut left) catch { CsgError { msg } => fail DocError { msg } }
 }
 
@@ -1019,6 +1028,9 @@ pub fn doc_in_reach(f: Feature) -> bool {
 
 priv fn doc_sketch_limit_of(sk: Sketch, mut total: u64) -> str {
     if sk.shapes.len() > SK_MAX_SHAPES { return "The sketch has more than 400 shapes" }
+    if sk.cons is .Some(cs) {
+        if cs.len() > SK_MAX_CONS { return "The sketch has more than 800 constraints" }
+    }
     for i in 0..sk.shapes.len() {
         if sk.shapes[i].id > DOC_MAX_ID || sk.shapes[i].pts.len() > SK_MAX_POINTS { return "The sketch of this step is damaged" }
         total = total + sk.shapes[i].pts.len()
@@ -1120,10 +1132,133 @@ pub fn doc_check_data(mut d: DocData) fails { DocError } {
     if d.next_id <= top { d.next_id = top + 1 }
 }
 
-priv fn doc_exec(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], mut step: DocStep) fails { DocError } {
+/// True when a sketch of the step has a constraint.
+priv fn doc_has_cons(f: Feature) -> bool {
+    if sk_cons(f.sketch).len() > 0 { return true }
+    if f.parts is .Some(ps) {
+        for i in 0..ps.len() { if sk_cons(ps[i].sketch).len() > 0 { return true } }
+    }
+    false
+}
+
+priv fn doc_con_name(kind: u8) -> str {
+    let names = ["Coincident", "Horizontal", "Vertical", "Parallel", "Perpendicular", "Equal", "Distance", "Angle", "Radius", "Fix", "Tangent", "Midpoint", "Concentric", "On line"]
+    if kind >= 1 && kind.to_u64() <= names.len() { return names[kind.to_u64() - 1].clone() }
+    "Unknown"
+}
+
+priv fn doc_con_has_value(kind: u8) -> bool { kind == SKC_DISTANCE || kind == SKC_ANGLE || kind == SKC_RADIUS }
+
+/// Adds the values of the constraints to a hash. The text of a constraint is part of the step's own
+/// hash, but a named value in it can change while the text stays the same.
+priv fn doc_cons_hash(h0: u64, sk: Sketch, env: Env) -> u64 {
+    let h = h0
+    let cs = sk_cons(sk)
+    for i in 0..cs.len() {
+        if !doc_con_has_value(cs[i].kind) { continue }
+        let why = ""
+        let x = expr_eval(cs[i].value, env) catch {
+            ExprError { msg } => {
+                why = msg.clone()
+                0.0
+            }
+        }
+        h = doc_mix(h, std.f64.to_bits(x))
+        if why != "" { h = doc_hash(doc_mix(h, 31), why) }
+    }
+    h
+}
+
+/// The same for every sketch of a step. A step without constraints does not change the hash.
+priv fn doc_step_cons_hash(h0: u64, f: Feature, env: Env) -> u64 {
+    if !doc_has_cons(f) { return h0 }
+    let h = doc_cons_hash(doc_mix(h0, 40503), f.sketch, env)
+    if f.parts is .Some(ps) {
+        for i in 0..ps.len() { h = doc_cons_hash(doc_mix(h, i + 1), ps[i].sketch, env) }
+    }
+    h
+}
+
+/// Moves the shapes of a sketch so that its constraints hold, with the named values of now.
+/// Fails with the constraints that cannot hold.
+pub fn doc_solve_sketch(mut sk: Sketch, env: Env) fails { DocError } {
+    let cs = sk_cons(sk)
+    if cs.len() == 0 { return }
+    for i in 0..cs.len() {
+        if !doc_con_has_value(cs[i].kind) { continue }
+        let _ = expr_eval(cs[i].value, env) catch { ExprError { msg } => fail DocError { msg: "${doc_con_name(cs[i].kind)} constraint of the sketch: $msg" } }
+    }
+    let rep = sks_solve(mut sk, env, skr_none())
+    if rep.ok { return }
+    let names = ""
+    let n: u64 = 0
+    for i in 0..cs.len() {
+        let hit = false
+        for k in 0..rep.failed.len() { if rep.failed[k] == cs[i].id { hit = true } }
+        if !hit { continue }
+        n += 1
+        if n > 3 { continue }
+        if n > 1 { names.push(", ") }
+        names.push(doc_con_name(cs[i].kind))
+        if doc_con_has_value(cs[i].kind) { names.push(" ${cs[i].value}") }
+    }
+    if n > 3 { names.push(" and ${n - 3} more") }
+    if rep.worst == 0.0 {
+        // The solver did not start.
+        if n == cs.len() && rep.free > SKS_MAX_UNKNOWNS { fail DocError { msg: "The sketch is too large to solve its constraints (more than $SKS_MAX_UNKNOWNS free sizes)" } }
+        fail DocError { msg: "A constraint of the sketch does not fit its shapes or has a value that cannot be used: $names" }
+    }
+    fail DocError { msg: "The constraints of the sketch cannot all hold: $names. Change or remove one." }
+}
+
+/// The step with every sketch solved: what the replay builds from. The step in the document keeps
+/// its sketch as it was drawn.
+pub fn doc_solved(f: Feature, env: Env) -> Feature fails { DocError } {
+    let g = f.clone()
+    doc_solve_sketch(mut g.sketch, env)?
+    if f.parts is .Some(ps) {
+        let next: Vec<FeatPart> = []
+        for i in 0..ps.len() {
+            let sk = ps[i].sketch.clone()
+            doc_solve_sketch(mut sk, env)?
+            next.push(FeatPart { frame: ps[i].frame, sketch: move sk })
+        }
+        g.parts = .Some(move next)
+    }
+    g
+}
+
+/// How deep the pockets of a bin are: from the rim of their walls (local 11) to their floor (local 12).
+priv fn doc_pocket_depth(s: Solid) -> f64 {
+    let hi: f64 = 0.0 - 1.0e300
+    let lo: f64 = 1.0e300
+    for t in 0..s.ntri() {
+        let l = s.faces[s.tface[t]].local
+        if l != 11 && l != 12 { continue }
+        for k in 0..3u64 {
+            let z = s.pos[s.tri[t * 3 + k]].z
+            hi = maxf(hi, z)
+            lo = minf(lo, z)
+        }
+    }
+    if hi > lo { hi - lo } else { 0.0 }
+}
+
+priv fn doc_exec(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], env: Env, mut step: DocStep) fails { DocError } {
     if !doc_in_reach(f) { fail DocError { msg: "This step holds a position that is not a number or is too far away" } }
     let why = doc_sketch_limit(f)
     if why != "" { fail DocError { msg: why } }
+    if doc_has_cons(f) {
+        let g = doc_solved(f, env)?
+        if !doc_in_reach(g) { fail DocError { msg: "The constraints move the sketch too far away" } }
+        doc_exec_kind(g, v, bodies, assets, mut step)?
+        return
+    }
+    doc_exec_kind(f, v, bodies, assets, mut step)?
+}
+
+/// Runs a step whose sketches are solved and whose numbers are in reach.
+priv fn doc_exec_kind(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], mut step: DocStep) fails { DocError } {
     let k = f.kind
     if k == FK_BOX {
         let s = prim_box(v3(0.0 - v[0] * 0.5, 0.0 - v[1] * 0.5, 0.0), v3(v[0] * 0.5, v[1] * 0.5, v[2]))
@@ -1154,11 +1289,13 @@ priv fn doc_exec(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], mut s
     }
     if k == FK_EXTRUDE {
         let s = doc_extrude(f, v, bodies)?
+        if doc_has_text(f.sketch) { doc_split_bent(mut s) }
         doc_apply_shape(f, bodies, move s, mut step)?
         return
     }
     if k == FK_REVOLVE {
         let s = doc_revolve(f, v, bodies)?
+        if doc_has_text(f.sketch) { doc_split_bent(mut s) }
         doc_apply_shape(f, bodies, move s, mut step)?
         return
     }
@@ -1183,6 +1320,13 @@ priv fn doc_exec(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], mut s
             opt.pockets.push(GfPocket { outline: profs[i].loops[0].pts.clone(), depth: v[9], finger: if f.flag_on(3) { v[10] } else { 0.0 } })
         }
         let s = gf_bin_opt(spec, opt) catch { CsgError { msg } => fail DocError { msg } }
+        if opt.pockets.len() > 0 {
+            let deep = doc_pocket_depth(s)
+            if deep < v[9] - 0.001 {
+                let more = if f.flag_on(2) { "Use more height units for a deeper pocket." } else { "Make the bin a solid block for a deeper pocket." }
+                step.note = "The pockets are ${expr_fmt(deep)} mm deep, not ${expr_fmt(v[9])} mm: the bin has no more material. $more"
+            }
+        }
         let walls = gf_dividers_opt(spec, opt)
         for i in 0..walls.len() { s = doc_csg(s, walls[i], CSG_UNION)? }
         s.transform(doc_frame(f, bodies).matrix())
@@ -1219,6 +1363,10 @@ priv fn doc_exec(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], mut s
         if assets[ai].baked && f.op == FOP_NEW {
             // A baked body keeps its face tags, so that later steps find their faces and edges.
             if s.is_empty() { fail DocError { msg: "This step makes no shape" } }
+            // A body from a STEP, IGES or BREP file is stored the same way, but its faces belong to no step yet.
+            let own = true
+            for i in 0..s.faces.len() { if s.faces[i].feat != 0 { own = false } }
+            if own { s.retag(f.id) }
             step.set.push(DocSet { id: f.id, solid: move s })
             return
         }
@@ -1517,9 +1665,11 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64) -> D
         for k in 0..doc.recent[r].len() { w.keep.insert(doc.recent[r][k], true) }
     }
     doc.errors.clear()
+    doc.notes.clear()
     doc.writes.clear()
     for i in 0..doc.d.features.len() {
         doc.errors.push("")
+        doc.notes.push("")
         doc.writes.push(DocWrite { set: [], del: [] })
     }
     let refs: Vec<u64> = []
@@ -1584,6 +1734,7 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64) -> D
                 if w.tagmap.contains(refs[r]) { fh = doc_mix(doc_mix(fh, 7919), refs[r]) }
             }
         }
+        fh = doc_step_cons_hash(fh, doc.d.features[i], doc.env)
         let key = doc_step_key(doc.d.features[i], vals, w, reads, all, doc.assets, fh)
         if kind == FK_PLANE || kind == FK_AXIS {
             if doc.frame_cache.lookup(key) is .Some(fr) {
@@ -1644,9 +1795,9 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64) -> D
             let st = DocStep.new()
             if has_base {
                 let g = Feature { frame: doc_frame_in(base, doc_square_frame(doc.d.features[i].frame)), ..doc.d.features[i].clone() }
-                doc_exec(g, vals, w.bodies, doc.assets, mut st) catch { DocError { msg } => { st.err = msg.clone() } }
+                doc_exec(g, vals, w.bodies, doc.assets, doc.env, mut st) catch { DocError { msg } => { st.err = msg.clone() } }
             } else {
-                doc_exec(doc.d.features[i], vals, w.bodies, doc.assets, mut st) catch { DocError { msg } => { st.err = msg.clone() } }
+                doc_exec(doc.d.features[i], vals, w.bodies, doc.assets, doc.env, mut st) catch { DocError { msg } => { st.err = msg.clone() } }
             }
             if st.err == "" { st.err = doc_step_limit(st) }
             if st.err != "" {
@@ -1669,6 +1820,7 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64) -> D
         let serr = ""
         if doc.cache.get_view(key) is .Some(st) {
             serr = st.err.clone()
+            if serr == "" { doc.notes[i] = st.note.clone() }
             for k in 0..st.set.len() {
                 ids.push(st.set[k].id)
                 tris.push(if k < st.tris.len() { st.tris[k] } else { st.set[k].solid.ntri() })
@@ -1697,6 +1849,7 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64) -> D
         }
         if block != "" {
             doc.errors[i] = move block
+            doc.notes[i] = ""
             continue
         }
         doc.errors[i] = move serr
@@ -1724,7 +1877,11 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64) -> D
                     // A body a step made beyond its own: "Split 1 (2)".
                     let from = (id - DOC_DERIVED) / DOC_DERIVED_MAX
                     let nth = (id - DOC_DERIVED) % DOC_DERIVED_MAX + 2
-                    if doc.index_of(from) is .Some(fi) { name = "${doc.d.features[fi].name} ($nth)" }
+                    if doc.index_of(from) is .Some(fi) {
+                        name = "${doc.d.features[fi].name} ($nth)"
+                        // Unfold has no body of its own: its first piece takes the name of the step.
+                        if doc.d.features[fi].kind == FK_UNFOLD { name = if nth == 2 { doc.d.features[fi].name.clone() } else { "${doc.d.features[fi].name} (${nth - 1})" } }
+                    }
                 }
                 w.bodies.push(Body { id, name, color: doc_palette(w.bodies.len()), hidden: false, solid: Solid.new(), group: "", reference: doc_has(refs, id), place: Frame.world() })
                 w.tags.push(tag)
