@@ -4,5 +4,6 @@ Check scripts for the 3D export writers (package X1). Run them by hand from the 
   /Applications/Blender.app/Contents/MacOS/Blender --background --python-exit-code 1 --python tools/check/check_gltf.py
   /Applications/FreeCAD-1.1.1.app/Contents/Resources/bin/freecadcmd tools/check/check_export.py
 
-Each script prints one PASS or FAIL line per file. `blood test` does not run a test again when it passed
-before and nothing changed, so look at the times of the files in out/x.
+Each script prints one PASS or FAIL line per file. Look at the times of the files in out/x before you trust
+a result. If the test did not write them again, run it with BLOOD_NO_VERDICT_CACHE=1.
+The files take about 20 MB (the sphere is the largest); out/ is not in git.
