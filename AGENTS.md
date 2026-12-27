@@ -128,10 +128,12 @@ out/bloodcad --shot out/app.png --demo     # a picture of the app without a pers
 | `src/kernel/csg.blood` | `csg_union/subtract/intersect/boolean(a, b, op)`, `CSG_UNION/SUBTRACT/INTERSECT`, `CsgError`; results pass `is_closed()` |
 | `src/kernel/ops.blood` | `ops_curves` (`OPS_LINE/CIRCLE/ARC/OTHER`), `ops_fillet/chamfer`, `ops_push_pull`, `ops_shell`, `ops_offset`, `ops_hole`, `ops_mirror`, `ops_pattern_linear/circular`, `ops_split`, `ops_face_shape`, `OpsError` |
 | `src/doc/sketch.blood` | `Sketch`, `SkShape`, `sk_rect/circle/polygon/slot/rrect/path`, `sk_profiles`, `sk_snap`, `sk_pick`, `sk_dims`, `sk_set_dim`, `sk_from_drag`, `sk_segments` |
+| `src/doc/sk_nurbs.blood` | `skn_*`: the exact curve (`BrlCurve`) of a spline, `SK_CURVE` or `SK_BRIDGE`: `skn_build`, `skn_bridge`, `skn_curve`, `skn_end`, and `skn_flat/points` for the mesh path. The 3D curve step uses `skn_build` and `skn_bridge` too |
 | `src/doc/doc.blood`, `docops.blood` | `Doc` (steps, replay with cache, undo, project file), `Feature`, `FK_*`, `FOP_*`, `feat_new/slots/flags/title`, `FRef`, `ERef`, `doc_face_ref`, `doc_edge_ref`, `Body`, `DocError` |
 | `src/maker/gridfinity.blood`, `thread.blood`, `fasteners.blood` | `gf_bin`, `gf_baseplate`, `GfBin`; `th_bolt/nut/tap/rod`; `fs_table`, `fs_find`, `FsSize` |
 | `src/render/font.blood` | `Canvas.text2`, `Canvas.label2`, `font_width` |
 | `src/app/session.blood`, `ses_*.blood` | `Session`: tools as live steps, selection, sketch mode, picking, viewport drawing (see `docs/app-spec.md`) |
+| `src/app/ses_curve.blood` | `sesc_*`: the curve tools in the window: 3D curve and 3D bridge, sketch curve and bridge, control polygon, comb, Raise degree, Rebuild, the path of a sweep |
 | `src/app/shell_old.blood` | the first start after the rename: takes the settings from `~/.bendwright` and offers its unsaved work; only reads that folder |
 | `src/app/shell.blood` | the window: panels, hotkeys, dialogs, main loop, `--shot` screenshots (`app_run`) |
 | `src/cli/cli.blood` | `cli_run(args)`, `cli_exec(args, mut out)`: the command line |

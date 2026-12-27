@@ -60,13 +60,15 @@ rebuilds. A size can be a number or a formula with named values, for example `wa
 ### Tools
 
 - **Shapes:** box, cylinder, sphere, cone, ring. Each can make a new body, add to a body, cut from it, or keep the overlap.
-- **Sketch:** rectangle, circle, polygon, slot, rounded rectangle, line path, with snapping and live sizes. Then extrude or revolve.
+- **Sketch:** rectangle, circle, polygon, slot, rounded rectangle, line path, curve (control points),
+  bridge (a smooth join between two ends), with snapping and live sizes. Then extrude or revolve.
+- **Curves in space:** 3D curve and 3D bridge, with a curvature comb, Raise degree and Rebuild. A sweep can follow one.
 - **Change:** push/pull a face, round or chamfer edges, shell, hole (clearance, tap drill, heat-set insert,
   counterbore, countersunk, teardrop), threaded hole, move/turn/scale, combine, mirror, row and circle patterns,
   split, grow/shrink for fit clearance.
 - **Maker:** Gridfinity bin (lip, magnets, compartments) and baseplate, bolts and nuts M2 to M12 with printable threads.
 - **Print:** print check (closed mesh, bed fit, overhang area, thin walls, volume, mass, layers), lay flat, drop to bed.
-- **Files:** project `.bloodcad` (projects with the old ending `.bwproj` open too, and keep their name when saved); import STL and 3MF; export STL, 3MF and OBJ; screenshot.
+- **Files:** project `.bloodcad` (projects with the old ending `.bwproj` open too, and keep their name when saved); import STEP, IGES, BREP, STL and 3MF; export STEP, IGES, BREP, STL, 3MF and OBJ; screenshot.
 
 ## Command line
 
@@ -121,10 +123,13 @@ Read `AGENTS.md` before you write Blood. The design is in
 
 ## Limits (v0.1)
 
-- Shapes are triangle meshes. There is no STEP or IGES. Old `.flexproj` files do not open.
+- Shapes are triangle meshes inside the program. Import reads STEP, IGES and BREP and makes triangles of them (0.02 mm by default).
+  Export writes STEP, IGES and BREP: flat faces, whole cylinders and rounds on straight edges are exact there, every other surface is
+  many small flat faces. A very large model is refused for these formats.
+- Curves and bridges are exact curves, but a body made from one (extrude, sweep) is still triangles.
+- Old `.flexproj` files do not open.
 - Round and chamfer work on straight edges, on circles, and on arcs where a flat face meets a rounded corner. Other edges are refused with a reason.
 - Shell refuses a wall that is thicker than the shape allows.
-- Sketches have shapes and snapping, not constraints.
 - Split keeps one side. Duplicate the body first to keep both.
 - A teardrop hole cannot have a counterbore or a countersink yet.
 - A fault inside the program closes it. Unsaved work goes to the recovery file about 10 seconds after each change.
