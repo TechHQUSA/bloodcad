@@ -34,7 +34,7 @@ Please send me files that break the import or the booleans. Tell me where the pr
 
 ### 1. An AI wrote this. Is the code any good?
 
-Claude agents wrote the code, the tests and the documents. There are 838 tests. The scripted pass found 63 faults: 4 blockers, 20 major, 39 minor. No run crashed, and each body that a step made was closed. The pass has a gap: 399 of its 693 extra scripts have only general checks, so they do not see a wrong size.
+Claude agents wrote the code, the tests and the documents. There are 838 tests. The scripted pass covers 160 commands: the 150 of the command list and 10 more buttons. It found 63 faults: 4 blockers, 20 major, 39 minor. No run crashed, and each body that a step made was closed. The pass has a gap: 399 of its 693 extra scripts have only general checks, so they do not see a wrong size.
 
 `[owner]` Say how long it took before somebody asks. The git history shows 271 commits, from 26 December 2026 at 12:24 to 27 December at 17:53. The commits name the Claude models. Say also what you read and tried yourself.
 
@@ -71,12 +71,9 @@ Flat faces, whole cylinders and rounds on straight edges are exact. Each other c
 
 ### 8. You want it fast on old hardware. Where is the proof?
 
-There is none yet, and the page says so. These numbers are from one Apple M4:
+There is none yet, and the page says so. What exists is from one Apple M4: the example project with six steps rebuilds in 4.481 ms from an empty cache, median of five. One of six later runs took 9.07 ms, and the cause is not proven. The test of the frame time has not run yet.
 
-- The example project with six steps rebuilds in 4.481 ms from an empty cache, median of five. One of six later runs took 9.07 ms, and the cause is not proven.
-- A whole frame takes 10.6 ms while the view turns, in a window of 1280 x 800. With only the slow cores it takes 41.8 ms.
-
-Anybody with the source can repeat the first test: `out/bloodcad_next --exact-check out/xc`.
+Anybody with the source can repeat the rebuild test: `out/bloodcad_next --exact-check out/xc`.
 
 ### 9. Why this name?
 

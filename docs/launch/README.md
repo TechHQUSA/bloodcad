@@ -83,7 +83,7 @@ grep -nE '79,|838|13 constraints|150 commands|8 printers|\b(36|63|71|158|160|271
 | 79,160 lines | `find src -name '*.blood' -print0 \| xargs -0 cat \| wc -l` |
 | 838 tests | `grep -rhE --include='*.blood' '^[[:space:]]*test "' src \| wc -l` |
 | 150 commands, 13 constraints | `ses_command_table()` in `src/app/ses_cmds.blood`: 139 single rows, and one loop that adds 11 |
-| Speed table, 10.6 ms, 41.8 ms | `docs/exact-status.md` and the speed gate in the layout design |
+| Speed table | `docs/exact-status.md` |
 | Stage 1 of 6 | The stage table in the design of the exact kernel |
 | Blood 0.0.23 | `AGENTS.md`, section Commands |
 | 3,328 mm², 5.5 mm | The `.jsonl` files that `pictures.sh` leaves in `out/launch` |
@@ -119,7 +119,7 @@ Short names: **layout** is `docs/superpowers/specs/2026-12-27-quiet-layout-desig
 | 120 passes; the bolt and the nut are M10 | `docs/launch/pictures.sh` |
 | Solids are triangle meshes that know their faces | first:45, `README.md:126` |
 | Each solid of a step was closed, and no run crashed | `docs/click-through.md:27` |
-| Six stages, stage 1 done | exact:352-366, `README.md:65` |
+| Six stages, stage 1 done | exact:352-366, `docs/exact-status.md:75-77`. What stage 1 does not have: `docs/exact-status.md:128-137` |
 | What is exact in STEP, IGES and BREP files | `README.md:126-129` |
 | Blood 0.0.23, native code, changes between releases | `README.md:15`, and the Blood documentation ("no back-compat before 1.0") |
 | Window toolkit, zip and image code come with Blood | `package.blood:5` |
@@ -130,10 +130,10 @@ Short names: **layout** is `docs/superpowers/specs/2026-12-27-quiet-layout-desig
 | Gridfinity options, pockets for tools | `src/doc/doc.blood:317`, `src/app/ses_panel.blood:310` |
 | M2 to M12, hole types, fit clearance | `src/maker/fasteners.blood:40`, `README.md:66-69` |
 | Times to rebuild a project | `docs/exact-status.md:31-40`, the slow run in `docs/exact-status.md:105-110`. The document does not name the computer. The page says Apple M4, because the repository was only ever on this Mac. Confirm that. |
-| 10.6 ms and 41.8 ms for a frame, on an Apple M4, without a window | layout:653-668 |
+| The processor draws the view, and only when something changes | `README.md:5` |
 | No old computer has been tested | layout:52 |
 | 63 faults, 36 commands without a fault | `docs/click-through.md:11-21` |
-| 158 of 160 commands, 2,382 runs | `docs/click-through.md:163-164` |
+| 158 of 160 commands, 2,382 runs | `docs/click-through.md:163-164`. The 160 are the 150 of the command list and 10 buttons outside it, such as Draw pockets and Recover. |
 | 71 commands in eight views | `docs/click-through.md:169-170` |
 | 399 of 693 extra scripts have only general checks | `docs/click-through.md:172` |
 | The first five lines of "Does not work yet" | `docs/click-through.md:80-83`, `docs/click-through.md:102` |
@@ -145,6 +145,7 @@ Short names: **layout** is `docs/superpowers/specs/2026-12-27-quiet-layout-desig
 ## Left out, because nothing proves it
 
 - That it is fast on old hardware. The page says it is the goal, and that no old computer was tested.
+- The time of a frame. layout:666-668 has 10.6 ms, and 41.8 ms on the slow cores, from scripted traces without a window. The speed gate with `--bench` has not run yet. Use its numbers when it has.
 - That every command ran in eight views. It was 71 commands.
 - That the fault list is open today. It will be public with the source.
 - That STEP files are exact in general, or that OBJ files can be opened. OBJ can only be written.
