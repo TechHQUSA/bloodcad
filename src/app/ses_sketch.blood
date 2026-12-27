@@ -3,7 +3,12 @@ namespace bw
 
 pub struct SesSketchState {
     pub sk: Sketch
+    /// The sketch plane where it shows.
     pub frame: Frame
+    /// The same plane as the steps of the body see it: what the new step stores.
+    pub home: Frame
+    /// The Plane step the sketch lies on, 0 = none.
+    pub plane: u64
     pub has_face: bool
     pub face: FRef
     pub body: u64
@@ -27,13 +32,24 @@ pub struct SesSketchState {
     pub revolve: bool
     pub grab: V2
     pub moved_once: bool
+    /// The sketch is a section of a Loft. `loft` holds the sections before it; `up_from` is the
+    /// plane of the last one and `up` the distance to it. `loft_step` is an existing Loft, or 0.
+    pub lofting: bool
+    pub loft: Vec<FeatPart>
+    pub loft_step: u64
+    pub loft_body: u64
+    pub up_from: Frame
+    pub up: f64
+    /// The sketch holds the pockets of a Gridfinity bin.
+    pub pockets: bool
 }
 
 pub fn ses_sketch_none() -> SesSketchState {
     SesSketchState {
-        sk: Sketch.new(), frame: Frame.world(), has_face: false, face: FRef { body: 0, feat: 0, local: 0, p: zero3(), n: zero3() },
+        sk: Sketch.new(), frame: Frame.world(), home: Frame.world(), plane: 0, has_face: false, face: FRef { body: 0, feat: 0, local: 0, p: zero3(), n: zero3() },
         body: 0, edit_step: 0, tool: CMD_SK_RECT, pts: [], fresh: false, cur: v2(0.0, 0.0), have_cur: false, snap: SK_SNAP_NONE,
         undo: [], redo: [], pick: 0, sides: 6, slot_w: 8.0, revolve: false, grab: v2(0.0, 0.0), moved_once: false,
+        lofting: false, loft: [], loft_step: 0, loft_body: 0, up_from: Frame.world(), up: 0.0, pockets: false,
     }
 }
 
@@ -70,11 +86,22 @@ pub fn ses_sketch_on_face(mut s: Session, bi: u64, face: u64) {
     s.sk.revolve = revolve
     s.sk.tool = tool
     let b = s.doc.bodies[bi].clone()
-    s.sk.frame = ses_face_frame(b.solid, face)
+    let home = ses_face_frame(b.solid, face)
+    s.sk.frame = doc_frame_in(b.place, home)
+    s.sk.home = home
     s.sk.has_face = true
-    s.sk.face = doc_face_ref(b, face, s.sk.frame.o)
+    s.sk.face = doc_face_ref(b, face, home.o)
     s.sk.body = b.id
     ses_sketch_enter(mut s)
+}
+
+/// Opens an empty sketch on a construction plane. The new step stays on it when the plane moves.
+pub fn ses_sketch_on_plane(mut s: Session, id: u64) {
+    if s.doc.frame_of(id) is .Some(fr) {
+        ses_sketch_on_bed(mut s)
+        s.sk.plane = id
+        s.sk.frame = fr
+    }
 }
 
 pub fn ses_sketch_on_bed(mut s: Session) {
@@ -93,6 +120,10 @@ pub fn ses_sketch_start(mut s: Session, tool: u64, revolve: bool) {
     s.sk = ses_sketch_none()
     s.sk.tool = tool
     s.sk.revolve = revolve
+    if ses_selected_frame(s, false) is .Some(id) {
+        ses_sketch_on_plane(mut s, id)
+        return
+    }
     if ses_selected_flat(s) is .Some(r) {
         ses_sketch_on_face(mut s, r.0, r.1)
         return
@@ -104,6 +135,11 @@ pub fn ses_sketch_start(mut s: Session, tool: u64, revolve: bool) {
 
 /// The click that chooses where to draw.
 pub fn ses_sketch_pick_plane(mut s: Session, x: f64, y: f64) {
+    let at = ses_pick_shown(s, x, y)
+    if at.kind == SES_FRAME && !ses_is_axis(s, at.body) {
+        ses_sketch_on_plane(mut s, at.body)
+        return
+    }
     if ses_pick_face(s.doc.bodies, s.cam, s.vw, s.vh, x, y) is .Some(h) {
         if s.doc.bodies[h.bi].solid.faces[h.face].kind != PLANE {
             s.say("That face is curved. Click a flat face or the bed")
@@ -123,7 +159,11 @@ pub fn ses_sketch_edit(mut s: Session, id: u64) {
         let f = s.doc.d.features[i].clone()
         s.sk = ses_sketch_none()
         s.sk.sk = f.sketch.clone()
-        s.sk.frame = doc_frame(f, s.doc.bodies)
+        // The plane where it shows: the step may belong to a body that was placed.
+        let at = Frame.world()
+        let owner = if feat_makes_shape(f.kind) && f.op == FOP_NEW { f.id } else { f.body }
+        if ses_find_body(s.doc.bodies, owner) is .Some(bi) { at = s.doc.bodies[bi].place }
+        s.sk.frame = doc_frame_in(at, ses_live_frame(s, f))
         s.sk.edit_step = id
         s.sk.tool = CMD_SK_PICK
         s.sk.revolve = f.kind == FK_REVOLVE
@@ -145,13 +185,20 @@ pub fn ses_sketch_finish(mut s: Session, revolve: bool) {
     if !s.sketching { return }
     // A path with three or more points closes itself.
     if s.sk.tool == CMD_SK_LINE && s.sk.pts.len() >= 3 { ses_close_path(mut s) }
-    if sk_profiles(s.sk.sk).len() == 0 {
+    let pockets = s.sk.pockets
+    // A bin without pockets is fine: that takes them out again.
+    if sk_profiles(s.sk.sk).len() == 0 && !pockets {
         s.say("Draw a closed shape first")
+        return
+    }
+    if s.sk.lofting {
+        ses_loft_finish(mut s)
         return
     }
     let sk = s.sk.sk.clone()
     let edit = s.sk.edit_step
-    let frame = s.sk.frame
+    let frame = s.sk.home
+    let plane = s.sk.plane
     let has_face = s.sk.has_face
     let face = s.sk.face
     let body = s.sk.body
@@ -161,6 +208,8 @@ pub fn ses_sketch_finish(mut s: Session, revolve: bool) {
             let dirty = s.doc.dirty
             let keep = s.doc.redo_stack.clone()
             s.doc.checkpoint()
+            // Pockets need material: a bin that gets its first pocket becomes a solid block.
+            if pockets && s.doc.d.features[i].sketch.is_empty() && !sk.is_empty() && s.doc.d.features[i].flag.len() > 2 { s.doc.d.features[i].flag[2] = true }
             s.doc.d.features[i].sketch = move sk
             s.doc.regen()
             ses_open_step(mut s, edit)
@@ -182,6 +231,7 @@ pub fn ses_sketch_finish(mut s: Session, revolve: bool) {
     let f = feat_new(kind)
     f.sketch = move sk
     f.frame = frame
+    if plane != 0 { f.plane = .Some(plane) }
     if has_face {
         f.faces.push(face)
         f.body = body
@@ -452,6 +502,8 @@ pub fn ses_sketch_title(s: Session) -> str {
     if s.sk.tool == CMD_SK_PICK && s.sk.pick != 0 {
         if s.sk.sk.index_of(s.sk.pick) is .Some(i) { return sk_describe(s.sk.sk.shapes[i]) }
     }
+    if s.sk.pockets { return "Pockets" }
+    if s.sk.lofting { return "Loft section ${s.sk.loft.len() + 1}" }
     "Sketch"
 }
 
@@ -463,6 +515,8 @@ pub fn ses_sketch_hint(s: Session) -> str {
         return if first { "Click to place the first point" } else { "Click more points. Click the first one, or press Enter, to close" }
     }
     if !first { return "Click to place the shape, or type a size and press Enter" }
+    if s.sk.pockets { return "Draw a shape for each pocket, then press Finish sketch" }
+    if s.sk.lofting && s.sk.sk.is_empty() { return "Draw one closed shape for this section, then press Finish sketch" }
     if s.sk.sk.is_empty() {
         return "Click and drag to draw a shape"
     }
@@ -472,6 +526,7 @@ pub fn ses_sketch_hint(s: Session) -> str {
 /// The editable numbers: the picked shape's sizes, else the settings of the drawing tool.
 pub fn ses_sketch_fields(s: Session) -> Vec<SesField> {
     let out: Vec<SesField> = []
+    if ses_loft_has_height(s) { out.push(SesField { label: "Above the last section", value: expr_fmt(s.sk.up), suffix: "mm", error: "" }) }
     if s.sk.tool == CMD_SK_PICK {
         if s.sk.sk.index_of(s.sk.pick) is .Some(i) {
             let dims = sk_dims(s.sk.sk.shapes[i])
@@ -489,7 +544,10 @@ pub fn ses_sketch_fields(s: Session) -> Vec<SesField> {
     out
 }
 
-pub fn ses_sketch_set_field(mut s: Session, i: u64, text: str) {
+priv fn ses_loft_has_height(s: Session) -> bool { s.sk.lofting && s.sk.loft.len() > 0 }
+
+pub fn ses_sketch_set_field(mut s: Session, at_field: u64, text: str) {
+    let i = at_field
     let bad = false
     let x = expr_eval(text, s.doc.env) catch {
         ExprError { msg } => {
@@ -499,6 +557,13 @@ pub fn ses_sketch_set_field(mut s: Session, i: u64, text: str) {
         }
     }
     if bad { return }
+    if ses_loft_has_height(s) {
+        if i == 0 {
+            ses_loft_height(mut s, x)
+            return
+        }
+        i -= 1
+    }
     if s.sk.tool == CMD_SK_PICK {
         if s.sk.sk.index_of(s.sk.pick) is .Some(at) {
             let dims = sk_dims(s.sk.sk.shapes[at])
