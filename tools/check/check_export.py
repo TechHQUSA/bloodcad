@@ -13,7 +13,7 @@ bad = 0
 for line in open(os.path.join(root, "expect.txt")).read().splitlines():
     w = line.split()
     name, curved, parts = w[0], int(w[1]), int(w[2])
-    mesh, exact = float(w[4]), float(w[12])
+    mesh, exact, parts = float(w[4]), float(w[12]), int(w[13])
     for ext in ("step", "brep", "igs"):
         path = os.path.join(root, name + "." + ext)
         if not os.path.exists(path):

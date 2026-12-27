@@ -37,6 +37,20 @@ priv fn x3d_hollow() -> Solid {
     s
 }
 
+/// An L bracket with a hole, made with booleans.
+priv fn x3d_bracket() -> Solid fails { CsgError } {
+    let l = csg_union(prim_box(v3(0.0, 0.0, 0.0), v3(50.0, 30.0, 5.0)), prim_box(v3(0.0, 0.0, 0.0), v3(5.0, 30.0, 40.0)))?
+    csg_subtract(l, prim_cylinder(Frame { o: v3(30.0, 15.0, -1.0), ..Frame.world() }, 4.0, 7.0))?
+}
+
+/// Two boxes that share one edge: four faces meet there.
+priv fn x3d_touch() -> Solid {
+    let s = x3d_box()
+    s.append(prim_box(v3(40.0, 30.0, 0.0), v3(50.0, 40.0, 20.0)))
+    s.weld(0.000001)
+    s
+}
+
 priv fn x3d_samples() -> Vec<X3dSample> fails { CsgError, OpsError } {
     let out: Vec<X3dSample> = []
     out.push(x3d_one("box", false, 0xC8C8C8u32, x3d_box()))
@@ -50,12 +64,16 @@ priv fn x3d_samples() -> Vec<X3dSample> fails { CsgError, OpsError } {
     ]
     out.push(X3dSample { name: "two", curved: true, parts: move two })
     out.push(x3d_one("hollow", false, 0xA0A0A0u32, x3d_hollow()))
+    out.push(x3d_one("sphere", true, 0xD0B040u32, prim_sphere(v3(0.0, 0.0, 0.0), 15.0)))
+    out.push(x3d_one("cone", true, 0x9060C0u32, prim_cone(Frame.world(), 12.0, 4.0, 20.0)))
+    out.push(x3d_one("bracket", true, 0x50A0A0u32, x3d_bracket()?))
+    out.push(x3d_one("touch", false, 0x707070u32, x3d_touch()))
     out
 }
 
 test "x3d samples are valid solids" {
     let all = x3d_samples()?
-    assert all.len() == 7
+    assert all.len() == 11
     for i in 0..all.len() {
         for k in 0..all[i].parts.len() { assert all[i].parts[k].solid.is_closed() }
     }
@@ -63,7 +81,7 @@ test "x3d samples are valid solids" {
 
 /// Writes out/x/NAME.glb, .step, .brep and .igs, and out/x/expect.txt. A line of expect.txt is: name,
 /// 1 when the sample has curved faces, parts, triangles, volume and area of the mesh, the box
-/// (lo x y z, hi x y z), then the volume with true cylinders. All in mm.
+/// (lo x y z, hi x y z), then the volume with true cylinders and the number of solids. All in mm.
 test "x3d writes the check files" {
     let all = x3d_samples()?
     provide { std.sys.Host } {
@@ -75,13 +93,16 @@ test "x3d writes the check files" {
             let vol: f64 = 0.0
             let area: f64 = 0.0
             let exact: f64 = 0.0
+            let pieces: u64 = 0
             let box = Aabb.empty()
             for k in 0..all[i].parts.len() {
                 tris += all[i].parts[k].solid.ntri()
                 vol = vol + all[i].parts[k].solid.volume()
                 area = area + all[i].parts[k].solid.area()
                 box = box.join(all[i].parts[k].solid.bbox())
-                exact = exact + stpo_brep(all[i].parts[k].solid).volume()
+                let model = stpo_brep(all[i].parts[k].solid)
+                exact = exact + model.volume()
+                for p in model.shell_parent { if p == NONE { pieces += 1 } }
             }
             list.push("$name ${if all[i].curved { 1u64 } else { 0u64 }} ${all[i].parts.len()} $tris")
             let nums: Vec<f64> = [vol, area, box.lo.x, box.lo.y, box.lo.z, box.hi.x, box.hi.y, box.hi.z, exact]
@@ -89,10 +110,11 @@ test "x3d writes the check files" {
                 list.push(" ")
                 std.text.push_f64(mut list, x, 6)
             }
-            list.push("\n")
+            list.push(" $pieces\n")
             std.sys.Fs.write("out/x/$name.glb", gltf_encode(all[i].parts))?
             std.sys.Fs.write("out/x/$name.step", std.bytes.of_str(stpo_encode(all[i].parts)))?
             std.sys.Fs.write("out/x/$name.brep", std.bytes.of_str(brpo_encode(all[i].parts)))?
+            std.sys.Fs.write("out/x/$name.igs", std.bytes.of_str(igso_encode(all[i].parts)))?
         }
         std.sys.Fs.write("out/x/expect.txt", std.bytes.of_str(list))?
     }
@@ -193,9 +215,7 @@ test "the boundary model tells an open body, two bodies and a cavity apart" {
     assert absf(h.volume() - (24000.0 - 6000.0)) < 0.000001
 
     // Two boxes that share an edge: four faces meet there, and each box stays one shell.
-    let touch = x3d_box()
-    touch.append(prim_box(v3(40.0, 30.0, 0.0), v3(50.0, 40.0, 20.0)))
-    touch.weld(0.000001)
+    let touch = x3d_touch()
     assert touch.is_closed() && !touch.is_valid()
     let t = stpo_brep(touch)
     assert x3d_model_problem(t) == ""
@@ -292,4 +312,61 @@ test "BREP writes a seam for a true cylinder, two shells for a cavity, and leave
 
     let none: Vec<XPart> = []
     assert brpo_encode(none).contains("\nTShapes 1\nCo\n\n1100000\n*\n")
+}
+
+/// How many directory entries of `text` (IGES) have the entity type `kind`.
+priv fn x3d_entities(text: str, kind: str) -> u64 {
+    let n: u64 = 0
+    for line in text.lines() {
+        if line.len() == 80 && line.byte(72) == 'D' && line[0..8].trim() == kind { n += 1 }
+    }
+    n / 2
+}
+
+test "IGES of a box is a solid of 6 plane faces, in lines of 80 columns" {
+    let parts: Vec<XPart> = [XPart { name: "Box, one; \u{e9}", color: 0xFF0000u32, solid: x3d_box() }]
+    let text = igso_encode(parts)
+    let s: u64 = 0
+    let g: u64 = 0
+    let d: u64 = 0
+    let p: u64 = 0
+    let last: str = ""
+    for line in text.lines() {
+        assert line.len() == 80
+        let c = line.byte(72)
+        if c == 'S' { s += 1 }
+        if c == 'G' { g += 1 }
+        if c == 'D' { d += 1 }
+        if c == 'P' { p += 1 }
+        last = line.clone()
+    }
+    assert s == 1 && g == 3 && d % 2 == 0 && p > 0
+    assert last.starts_with("S0000001G0000003D") && last.ends_with("T0000001")
+    assert d == 108 && last.contains("D0000108P")
+    assert text.contains(",2HMM,") && text.contains(",11,0,")
+    assert x3d_entities(text, "186") == 1 && x3d_entities(text, "514") == 1 && x3d_entities(text, "510") == 6
+    assert x3d_entities(text, "508") == 6 && x3d_entities(text, "504") == 1 && x3d_entities(text, "502") == 1
+    assert x3d_entities(text, "190") == 6 && x3d_entities(text, "110") == 12 && x3d_entities(text, "314") == 1
+    assert x3d_entities(text, "144") == 0
+    // The name loses the characters that IGES text cannot hold; red is 100 % red.
+    assert text.contains("406,1,12HBox_ one_ __;")
+    assert text.contains("314,100.,0.,0.;")
+    assert text.contains("514,6,")
+}
+
+test "IGES writes a hole as a cylinder surface with two circles, and a cavity as a void shell" {
+    let parts: Vec<XPart> = [
+        XPart { name: "", color: 0u32, solid: x3d_box_hole()? },
+        XPart { name: "", color: 0u32, solid: x3d_hollow() },
+        XPart { name: "", color: 0u32, solid: Solid.new() },
+    ]
+    let text = igso_encode(parts)
+    assert x3d_entities(text, "186") == 2 && x3d_entities(text, "514") == 3
+    assert x3d_entities(text, "192") == 1 && x3d_entities(text, "100") == 2 && x3d_entities(text, "124") == 2
+    assert x3d_entities(text, "510") == 19
+    assert text.contains("406,1,6HPart 1;") && text.contains("406,1,6HPart 2;") && !text.contains("HPart 3;")
+    for line in text.lines() { assert line.len() == 80 }
+    let none: Vec<XPart> = []
+    let blank = igso_encode(none)
+    assert blank.lines().len() == 5 && blank.contains("S0000001G0000003D0000000P0000000")
 }
