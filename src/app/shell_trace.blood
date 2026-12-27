@@ -1,0 +1,1062 @@
+/// The trace of a `--run` script, and the script actions that work as a hand does.
+///
+/// `--trace FILE` writes one JSON line after every action of the script, with the state a person would see
+/// (`ShtLine`). Line 0 is the state before the first action. A line is on disk before the next action starts, so
+/// a script that stops the program leaves the lines up to the action that did it. The trace only reads: the
+/// same script without it makes the same document. `tools/check/pass` tests every command with it.
+///
+/// The actions of `shell_script_step` work on the session. These are new:
+///
+/// Positions in points inside the 3D view. MODS is `-`, or letters: `s` Shift, `o` Option, `c` Cmd, `t` Ctrl.
+///   `click:MODS:x:y`   `drag:MODS:x0:y0:x1:y1`   `wheel:MODS:x:y:dx:dy` (two fingers)   `notch:MODS:x:y:n` (a mouse wheel)
+/// Positions in the model (mm), wherever the camera shows them.
+///   `at:MODS:X:Y:Z`    click                     `twice:X:Y:Z`   double click        `over:X:Y:Z`   move the pointer
+///   `pull:MODS:X0:Y0:Z0:X1:Y1:Z1`                drag from one point to another
+///   `tug:MODS:X:Y:Z:dx:dy`                       drag from a point by dx, dy points on the screen
+///   `arrow:MM`                                   drag the arrow of the open tool by MM along its direction
+/// The property panel, by its labels.
+///   `set:LABEL:TEXT`   `flag:LABEL`   `way:LABEL:OPTION`
+/// Through the real events of the window. Each one is followed by one turn of the window's loop, so the file
+/// commands are carried out too. A letter `r` in MODS is the right mouse button.
+///   `do:CMD`           run command CMD           `press:CMD`     press its button (panel, toolbar, bars, menu, list)
+///   `tap:TEXT[:N]`     press where TEXT stands   `field:LABEL`   press in a field of the panel
+///   `key:NAME[:MODS]`  a key: a character, or esc enter tab space back del left right up down
+///   `type:TEXT`        text into the field that has the focus
+///   `vclick:MODS:x:y`  `vdrag:MODS:x0:y0:x1:y1`  `vover:x:y`     as click, drag and move, through the window
+///   `voice:CMD`        press the button as an assistive tool does
+///   `reply:save:PATH`  `reply:open:PATH`         the answer of the next file panel (without one: Cancel)
+///   `wait:MS`          time passes               `offered:FILE`  offer the unsaved work in FILE
+///   `look`             draw the window; the line lists its texts and buttons (`seen`)
+///   `seen`             the same for the frame that is on the screen now, without a new one
+namespace bw
+
+// ---- the line ----------------------------------------------------------------
+
+/// The panel has no disabled state for a field or a button (`SesField`, `SesButton`): what it shows can be
+/// used, so `enabled` is always true today.
+@derive(std.Json)
+struct ShtField { label: str, value: str, suffix: str, error: str, enabled: bool }
+@derive(std.Json)
+struct ShtFlag { label: str, on: bool }
+@derive(std.Json)
+struct ShtChoice { label: str, options: Vec<str>, current: str }
+@derive(std.Json)
+struct ShtButton { cmd: u64, label: str, primary: bool, enabled: bool }
+@derive(std.Json)
+struct ShtPanel {
+    title: str
+    hint: str
+    error: str
+    fields: Vec<ShtField>
+    flags: Vec<ShtFlag>
+    choices: Vec<ShtChoice>
+    buttons: Vec<ShtButton>
+    more: Vec<ShtButton>
+}
+/// A tool of the toolbar that is off now, and what its tip says.
+@derive(std.Json)
+struct ShtOff { cmd: u64, label: str, tip: str }
+/// `state`: "ok", "error", "off" (switched off), "after" (after the history marker).
+@derive(std.Json)
+struct ShtStep { id: u64, title: str, kind: str, state: str, error: str, note: str, open: bool }
+/// `problem` is `Solid.problem`, `gap` is `Solid.closed_problem`: "" = sound. `shape` changes with every point.
+@derive(std.Json)
+struct ShtBody { id: u64, name: str, shown: bool, reference: bool, group: str, triangles: u64, volume: f64, lo: V3, hi: V3, problem: str, gap: str, shape: str }
+/// The document. An undo must bring back exactly this.
+@derive(std.Json)
+struct ShtDoc { data: str, marker: u64, steps: Vec<ShtStep>, bodies: Vec<ShtBody> }
+@derive(std.Json)
+struct ShtSel { kind: str, body: str, at: V3, normal: V3 }
+@derive(std.Json)
+struct ShtView { name: str, flat: bool, w: f64, h: f64, target: V3, yaw: f64, pitch: f64, dist: f64 }
+@derive(std.Json)
+struct ShtSketch {
+    tool: u64
+    shapes: u64
+    constraints: u64
+    /// Points clicked for the shape that is being drawn.
+    clicked: u64
+    selected: u64
+    free: u64
+    conflicts: u64
+    undo: u64
+    redo: u64
+    o: V3
+    normal: V3
+    data: str
+}
+@derive(std.Json)
+struct ShtModes { edges: bool, snap: bool, check: bool, comb: bool, photo: bool, studio: u64, finish: u64, printed: bool, theme: str }
+/// A file panel that the action opened: what it offers, and the answer it got.
+@derive(std.Json)
+struct ShtAsk { kind: str, title: str, name: str, folder: str, endings: Vec<str> }
+/// A text on the screen. `cut`: "" = whole, "end" = shortened with "…", "lines" = it wrapped into more than one
+/// line, "box" = the edge of its box cuts it.
+@derive(std.Json)
+struct ShtText { text: str, x: f64, y: f64, w: f64, h: f64, size: f64, cut: str }
+@derive(Copy, std.Json)
+struct ShtPlace { cmd: u64, x: f64, y: f64, w: f64, h: f64 }
+@derive(std.Json)
+struct ShtSeen { texts: Vec<ShtText>, buttons: Vec<ShtPlace>, layout: Vec<str>, tip: str, focus: bool }
+
+@derive(std.Json)
+struct ShtLine {
+    n: u64
+    act: str
+    /// Why the script could not do the action, "" = it did.
+    miss: str
+    title: str
+    hint: str
+    hint_len: u64
+    /// How many characters of a hint show: in this window, in one 1280 points wide, and in the smallest (1000).
+    hint_room: Vec<u64>
+    /// The message that this action showed.
+    toast: str
+    dialog: str
+    tool: u64
+    /// The step that the open tool edits, 0 = none.
+    live: u64
+    typed: str
+    panel: ShtPanel
+    quick: Vec<ShtButton>
+    off: Vec<ShtOff>
+    lit: Vec<u64>
+    doc: ShtDoc
+    dirty: bool
+    path: str
+    undo: u64
+    redo: u64
+    sel: Vec<ShtSel>
+    readout: str
+    view: ShtView
+    sketch: Option<ShtSketch>
+    modes: ShtModes
+    check: Vec<str>
+    /// The file command that waits for the window, 0 = none. The session actions of a script drop it.
+    asked: u64
+    files: Vec<ShtAsk>
+    seen: Option<ShtSeen>
+}
+
+/// What a run of a script keeps between its actions.
+struct ShtRun {
+    /// The trace file, "" = none.
+    file: str
+    n: u64
+    /// `Session.toast_seq` after the last line: a higher number is a new message.
+    toast: u64
+    /// The clock of the window events, in ns.
+    now: u64
+    miss: str
+    asked: u64
+    saves: u64
+    opens: u64
+    seen: Option<ShtSeen>
+}
+
+/// How many characters of the hint a view `w` points wide shows at `q` pixels per point, as `ses_hud` cuts it.
+pub fn sht_hint_room(w: f64, q: f64) -> u64 {
+    let cell = (FONT_W * ses_text_scale(q)).to_f64()
+    let room = w * q - 248.0 * q
+    if room <= cell * 8.0 { return 0 }
+    ((room - 19.0 * q) / cell).floor().to_u64()
+}
+
+fn sht_len(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += 1 }
+    n
+}
+
+/// The first character of a text, 0 for none.
+fn sht_char(text: str) -> u32 {
+    for c in text.chars() { return c }
+    0u32
+}
+
+/// A short name for a text that must be compared, not read.
+fn sht_mark(text: str) -> str { "${std.hash.fnv1a(std.bytes.of_str(text))}" }
+
+/// The same for a shape: every coordinate and every triangle counts.
+fn sht_shape(b: Solid) -> str {
+    let h: u64 = b.tri.len()
+    for i in 0..b.pos.len() {
+        h = std.hash.mix64(h ^ std.f64.to_bits(b.pos[i].x))
+        h = std.hash.mix64(h ^ std.f64.to_bits(b.pos[i].y))
+        h = std.hash.mix64(h ^ std.f64.to_bits(b.pos[i].z))
+    }
+    for i in 0..b.tri.len() { h = std.hash.mix64(h ^ b.tri[i]) }
+    "$h"
+}
+
+fn sht_buttons(from: Vec<SesButton>) -> Vec<ShtButton> {
+    let out: Vec<ShtButton> = []
+    for i in 0..from.len() { out.push(ShtButton { cmd: from[i].cmd, label: from[i].label.clone(), primary: from[i].primary, enabled: true }) }
+    out
+}
+
+fn sht_panel(p: SesPanel) -> ShtPanel {
+    let fields: Vec<ShtField> = []
+    for i in 0..p.fields.len() {
+        fields.push(ShtField { label: p.fields[i].label.clone(), value: p.fields[i].value.clone(), suffix: p.fields[i].suffix.clone(), error: p.fields[i].error.clone(), enabled: true })
+    }
+    let flags: Vec<ShtFlag> = []
+    for i in 0..p.flags.len() { flags.push(ShtFlag { label: p.flags[i].label.clone(), on: p.flags[i].on }) }
+    let choices: Vec<ShtChoice> = []
+    for i in 0..p.choices.len() {
+        let at = p.choices[i].current
+        let current = if at < p.choices[i].options.len() { p.choices[i].options[at].clone() } else { "" }
+        choices.push(ShtChoice { label: p.choices[i].label.clone(), options: p.choices[i].options.clone(), current })
+    }
+    ShtPanel { title: p.title.clone(), hint: p.hint.clone(), error: p.error.clone(), fields, flags, choices, buttons: sht_buttons(p.buttons), more: sht_buttons(p.more) }
+}
+
+fn sht_doc(s: Session) -> ShtDoc {
+    let steps: Vec<ShtStep> = []
+    for i in 0..s.doc.d.features.len() {
+        let id = s.doc.d.features[i].id
+        let error = ses_step_why(s, i)
+        let state = if s.doc.d.features[i].off { "off" } else if i >= s.doc.d.cursor { "after" } else if !error.is_empty() { "error" } else { "ok" }
+        let note = if i < s.doc.notes.len() { s.doc.notes[i].clone() } else { "" }
+        steps.push(ShtStep { id, title: ses_step_title(s, i), kind: feat_title(s.doc.d.features[i].kind), state, error, note, open: s.step_selected(id) })
+    }
+    let bodies: Vec<ShtBody> = []
+    for i in 0..s.doc.bodies.len() {
+        let box = s.doc.bodies[i].solid.bbox()
+        bodies.push(ShtBody {
+            id: s.doc.bodies[i].id
+            name: s.doc.bodies[i].name.clone()
+            shown: !s.doc.bodies[i].hidden
+            reference: s.doc.bodies[i].reference
+            group: s.doc.bodies[i].group.clone()
+            triangles: s.doc.bodies[i].solid.ntri()
+            volume: s.doc.bodies[i].solid.volume()
+            lo: box.lo
+            hi: box.hi
+            problem: s.doc.bodies[i].solid.problem()
+            gap: s.doc.bodies[i].solid.closed_problem()
+            shape: sht_shape(s.doc.bodies[i].solid)
+        })
+    }
+    ShtDoc { data: sht_mark(std.json.encode(s.doc.d)), marker: s.doc.d.cursor, steps, bodies }
+}
+
+fn sht_body_name(s: Session, id: u64) -> str {
+    for i in 0..s.doc.bodies.len() { if s.doc.bodies[i].id == id { return s.doc.bodies[i].name.clone() } }
+    ""
+}
+
+fn sht_sel(s: Session) -> Vec<ShtSel> {
+    let out: Vec<ShtSel> = []
+    for i in 0..s.sel.len() {
+        let k = s.sel[i].kind
+        let kind = if k == SES_BODY { "body" } else if k == SES_FACE { "face" } else if k == SES_EDGE { "edge" } else { "frame" }
+        let at = if k == SES_FACE { s.sel[i].fr.p } else if k == SES_EDGE { s.sel[i].er.p } else { zero3() }
+        out.push(ShtSel { kind, body: sht_body_name(s, s.sel[i].body), at, normal: if k == SES_FACE { s.sel[i].fr.n } else { zero3() } })
+    }
+    out
+}
+
+fn sht_sketch(s: Session) -> Option<ShtSketch> {
+    if !s.sketching { return .None }
+    let cons = if s.sk.sk.cons is .Some(c) { c.len() } else { 0u64 }
+    .Some(ShtSketch {
+        tool: s.sk.tool
+        shapes: s.sk.sk.shapes.len()
+        constraints: cons
+        clicked: s.sk.pts.len()
+        selected: s.sk.sel.len()
+        free: s.sk.solve.free
+        conflicts: s.sk.solve.failed.len()
+        undo: s.sk.undo.len()
+        redo: s.sk.redo.len()
+        o: s.sk.frame.o
+        normal: s.sk.frame.z
+        data: sht_mark(std.json.encode(s.sk.sk))
+    })
+}
+
+/// The dialog, menu or field that is open over the window.
+fn sht_dialog(s: Shell) -> str {
+    if !s.offer.is_empty() { return "Unsaved work found" }
+    if s.confirm != 0 { return "Save changes?" }
+    if s.palette { return "Commands" }
+    if s.menu { return "Export" }
+    if s.open_pick != SHELL_PICK_NONE { return "List ${s.open_pick}" }
+    if s.rename_kind != SHELL_RENAME_NONE { return "Rename" }
+    ""
+}
+
+/// What shows now. It reads the session, not `Shell.view`: a script does not refresh that after each action.
+fn sht_line(s: Shell, r: ShtRun, act: str, files: Vec<ShtAsk>) -> ShtLine {
+    let off: Vec<ShtOff> = []
+    let lit: Vec<u64> = []
+    let groups = s.ses.toolbar()
+    for g in 0..groups.len() {
+        for t in 0..groups[g].tools.len() {
+            if !groups[g].tools[t].enabled { off.push(ShtOff { cmd: groups[g].tools[t].cmd, label: groups[g].tools[t].label.clone(), tip: groups[g].tools[t].tip.clone() }) }
+            if groups[g].tools[t].active { lit.push(groups[g].tools[t].cmd) }
+        }
+    }
+    let quick: Vec<ShtButton> = []
+    let q = s.ses.quick()
+    if q.on { for i in 0..q.tools.len() { quick.push(ShtButton { cmd: q.tools[i].cmd, label: q.tools[i].label.clone(), primary: false, enabled: q.tools[i].enabled }) } }
+    let check: Vec<str> = []
+    if s.ses.check_on { for i in 0..s.ses.checks.len() { check.push("${s.ses.checks[i].level} ${s.ses.checks[i].text}") } }
+    let sides = (SHELL_LEFT_W + SHELL_RIGHT_W).to_f64()
+    ShtLine {
+        n: r.n
+        act: act.clone()
+        miss: r.miss.clone()
+        title: s.ses.title()
+        hint: s.ses.hint.clone()
+        hint_len: sht_len(s.ses.hint)
+        hint_room: [sht_hint_room(s.ses.vw, s.ses.scale), sht_hint_room(1280.0 - sides, 2.0), sht_hint_room(1000.0 - sides, 2.0)]
+        toast: if s.ses.toast_seq != r.toast { s.ses.toast.clone() } else { "" }
+        dialog: sht_dialog(s)
+        tool: s.ses.tool
+        live: if s.ses.live.on { s.ses.live.step } else { 0u64 }
+        typed: s.ses.typed.clone()
+        panel: sht_panel(s.ses.panel())
+        quick
+        off
+        lit
+        doc: sht_doc(s.ses)
+        dirty: s.ses.doc.dirty
+        path: s.ses.path.clone()
+        undo: s.ses.doc.undo_stack.len()
+        redo: s.ses.doc.redo_stack.len()
+        sel: sht_sel(s.ses)
+        readout: s.ses.readout.clone()
+        view: ShtView {
+            name: ses_view_name(s.ses.cam), flat: s.ses.cam.ortho, w: s.ses.vw, h: s.ses.vh
+            target: s.ses.cam.target, yaw: s.ses.cam.yaw, pitch: s.ses.cam.pitch, dist: s.ses.cam.dist
+        }
+        sketch: sht_sketch(s.ses)
+        modes: ShtModes {
+            edges: s.ses.show_edges, snap: s.ses.snap_on, check: s.ses.check_on, comb: s.ses.curves.comb, photo: s.ses.photo_on()
+            studio: s.ses.fx.studio, finish: s.ses.fx.finish, printed: s.ses.fx.printed, theme: s.ses.theme.name.clone()
+        }
+        check
+        asked: r.asked
+        files: files.clone()
+        seen: r.seen.clone()
+    }
+}
+
+// ---- the screen --------------------------------------------------------------
+
+/// Everything the last frame of the window shows.
+fn sht_look(s: Shell, w: ui.Scene<ShellMsg>, sh: ui.Window) -> ShtSeen {
+    let texts: Vec<ShtText> = []
+    let n = sh.core.fb.runs.len()
+    for i in 0..n {
+        let run = sh.core.fb.runs[i]
+        let lo = run.byte_off.to_u64()
+        let hi = lo + run.byte_len.to_u64()
+        // A frame without a text field being edited has its texts in the scene.
+        let text = if sh.core.fb.text.len() > 0 {
+            if hi > sh.core.fb.text.len() { continue }
+            std.text.from_utf8_lossy(sh.core.fb.text.view_of()[lo..hi])
+        } else {
+            if hi > w.slab.v.decl.bytes.len() { continue }
+            std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of()[lo..hi])
+        }
+        // Capitals of a heading stand apart with thin spaces.
+        let plain = text.replace("\u{200A}", "")
+        if plain.trim().is_empty() { continue }
+        let box = std.simd.f32x4.to_array(run.rect)
+        let size = run.size_milli.to_f64() / 16.0
+        let cut = ""
+        if plain.ends_with("…") {
+            cut = "end"
+        } else if box[3].to_f64() > size * 1.9 {
+            cut = "lines"
+        } else if (run.align & ui.engine.RUN_CLIP_INDEX) == 0u8 {
+            let clip = std.simd.f32x4.to_array(run.clip)
+            if clip[2] > 0.0 && (box[0] + 1.0 < clip[0] || box[1] + 1.0 < clip[1] || box[0] + box[2] > clip[0] + clip[2] + 1.0 || box[1] + box[3] > clip[1] + clip[3] + 1.0) { cut = "box" }
+        }
+        texts.push(ShtText { text: plain, x: box[0].to_f64(), y: box[1].to_f64(), w: box[2].to_f64(), h: box[3].to_f64(), size, cut })
+    }
+    let buttons: Vec<ShtPlace> = []
+    for i in 0..s.commands.len() {
+        let id = s.commands[i].id
+        if sht_find(s, w, id) is .Some(at) {
+            if w.rect_of(at) is .Some(b) { buttons.push(ShtPlace { cmd: id, x: b.x.to_f64(), y: b.y.to_f64(), w: b.w.to_f64(), h: b.h.to_f64() }) }
+        }
+    }
+    let layout: Vec<str> = []
+    let found = ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, s.win_w, s.win_h) })
+    for i in 0..found.len() {
+        let f = found[i].clone()
+        // The labels of the tool buttons start at the left on purpose.
+        if f.rule is .PillPadAsymmetry { continue }
+        layout.push("${f.rule.slug()}: ${f.detail} at ${ses_num(f.rect.x.to_f64())} ${ses_num(f.rect.y.to_f64())} size ${ses_num(f.rect.w.to_f64())} ${ses_num(f.rect.h.to_f64())}")
+    }
+    ShtSeen { texts, buttons, layout, tip: s.tip.clone(), focus: !w.focused().is_none() && w.focused() != shell_vp_id() }
+}
+
+/// The buttons of `Session.panel` in the place where they are drawn.
+fn sht_find_in(w: ui.Scene<ShellMsg>, box: ui.Id, buttons: Vec<SesButton>, cmd: u64) -> Option<ui.Id> {
+    for k in 0..buttons.len() {
+        if buttons[k].cmd != cmd { continue }
+        let id = box.child("br").index(k / 2).index(k).child("b")
+        if w.rect_of(id) is .Some(_) { return .Some(id) }
+    }
+    .None
+}
+
+/// The button on the screen that runs command `cmd`: in an open list or menu, the quick bar, the panel, the
+/// top bar or the toolbar.
+fn sht_find(s: Shell, w: ui.Scene<ShellMsg>, cmd: u64) -> Option<ui.Id> {
+    let app = ui.key("app")
+    let first: Vec<ui.Id> = [
+        app.child("pal").child("center").child("middle").child("panel").child("list").child("cmd").index(cmd),
+        shell_menu_id(cmd),
+        app.child("quick").child("box").child("q").index(cmd),
+    ]
+    for i in 0..first.len() { if w.rect_of(first[i]) is .Some(_) { return .Some(first[i]) } }
+    let p = s.ses.panel()
+    let places: Vec<ui.Id> = [shell_right_id().child("foot"), shell_body_id().child("panel"), shell_body_id().child("morebox").child("panel")]
+    for i in 0..places.len() { if sht_find_in(w, places[i], p.buttons, cmd) is .Some(id) { return .Some(id) } }
+    if sht_find_in(w, shell_body_id().child("more"), p.more, cmd) is .Some(id) { return .Some(id) }
+    // On macOS the bar is inside the strip of the window buttons.
+    let tops: Vec<ui.Id> = [shell_top_id(cmd), shell_root_id().child("topc").child("top").child("b").index(cmd)]
+    for i in 0..tops.len() { if w.rect_of(tops[i]) is .Some(_) { return .Some(tops[i]) } }
+    if cmd == CMD_THEME { if w.rect_of(shell_theme_id()) is .Some(_) { return .Some(shell_theme_id()) } }
+    let groups = s.ses.toolbar()
+    for g in 0..groups.len() {
+        for t in 0..groups[g].tools.len() {
+            if groups[g].tools[t].cmd != cmd { continue }
+            let id = shell_tool_id(g, t, cmd)
+            if w.rect_of(id) is .Some(_) { return .Some(id) }
+        }
+    }
+    .None
+}
+
+// ---- the window's loop -------------------------------------------------------
+
+fn sht_present(s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window) needs { ui.WindowHost } {
+    let kind = w.step_host_with(s, mut sh, shell_draw)
+    if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present_offscreen(mut w, kind, false) }
+}
+
+/// One turn of the window's loop after an event: a frame, the file command that was asked for, the picture of
+/// the view, the message and the tip, then a second frame only when one of these changed. It is a copy of the
+/// order in `shell_live`, which needs a real window: a change there must come here too.
+fn sht_turn(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, now: u64) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
+    sht_present(s, mut w, mut sh)
+    let changed = false
+    let action = shell_take_request(mut s)
+    if action != 0 {
+        shell_run_action(mut s, action, "")
+        s.held = false
+        changed = true
+    }
+    if shell_fit_viewport(mut s, mut w, sh) { changed = true }
+    if s.ses.photo_on() {
+        let passes = s.ses.photo_passes()
+        if s.ses.photo_step(1) {
+            shell_upload(mut s, mut sh)
+            changed = true
+        }
+        if !s.ses.photo_on() || s.ses.photo_passes() != passes { changed = true }
+    } else if s.ses.render(false) {
+        shell_upload(mut s, mut sh)
+        changed = true
+    }
+    if shell_tick_toast(mut s, now) { changed = true }
+    if shell_hover_tip(mut s, w) { changed = true }
+    if changed {
+        shell_sync(mut s)
+        w.invalidate()
+        sht_present(s, mut w, mut sh)
+    }
+}
+
+/// A window event `ms` after the last one, then a turn of the loop.
+fn sht_send(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun, ms: u64, kind: u32, mods: u32, a: i32, b: i32) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
+    r.now += ms * 1_000_000
+    w.input_with(mut s, .Tick { now_ns: r.now }, shell_draw, shell_on)
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: r.now }
+    let _ = sh.route_event_with(ev, mut w, mut s, shell_draw, shell_on)
+    sht_turn(mut s, mut w, mut sh, r.now)
+}
+
+fn sht_fx(x: f64) -> i32 { (clampf(x, 0.0 - 8000.0, 8000.0) * 16.0).to_i32() }
+
+/// One press at a place of the window, long after the one before: two of them are not a double click.
+fn sht_press(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun, x: f64, y: f64, bits: u32) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
+    sht_send(mut s, mut w, mut sh, mut r, 700, ui.engine.EV_MOVE, bits & 15u32, sht_fx(x), sht_fx(y))
+    sht_send(mut s, mut w, mut sh, mut r, 40, ui.engine.EV_DOWN, bits, sht_fx(x), sht_fx(y))
+    sht_send(mut s, mut w, mut sh, mut r, 60, ui.engine.EV_UP, bits, sht_fx(x), sht_fx(y))
+}
+
+/// The state shows on the screen: `Shell.view` follows the session, then a frame.
+fn sht_fresh(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun) needs { ui.WindowHost } {
+    shell_sync(mut s)
+    w.invalidate()
+    r.now += 400_000_000
+    w.input_with(mut s, .Tick { now_ns: r.now }, shell_draw, shell_on)
+    // The layout first, then the frame that a scrolled list needs to rest.
+    sht_present(s, mut w, mut sh)
+    r.now += 400_000_000
+    w.input_with(mut s, .Tick { now_ns: r.now }, shell_draw, shell_on)
+    sht_present(s, mut w, mut sh)
+}
+
+/// Scrolls the panel that holds `id` until the middle of `id` is on the screen.
+fn sht_reveal(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun, id: ui.Id) -> Option<ui.Rect> needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
+    for k in 0..60u64 {
+        let .Some(b) = w.rect_of(id) else { return .None }
+        let mid = b.y + b.h / 2.0
+        let side = b.x < SHELL_LEFT_W || b.x > s.win_w - SHELL_RIGHT_W
+        let top = shell_top_h(s) + 4.0
+        let end = s.win_h - SHELL_STATUS_H - 4.0
+        // The lists of bodies and steps stand above the panel, and OK can stand below it.
+        if b.x > s.win_w - SHELL_RIGHT_W { if w.rect_of(shell_body_id()) is .Some(p) {
+            if b.y >= p.y - 400.0 && k == 0 && mid > p.y + p.h && mid < end { return .Some(b) }
+            if mid >= p.y { end = p.y + p.h }
+        } }
+        if !side || (mid >= top && mid <= end) || k == 59 { return .Some(b) }
+        sht_send(mut s, mut w, mut sh, mut r, 40, ui.engine.EV_MOVE, 0u32, sht_fx((b.x + b.w / 2.0).to_f64()), sht_fx(((top + end) / 2.0).to_f64()))
+        sht_send(mut s, mut w, mut sh, mut r, 40, ui.engine.EV_SCROLL, ui.engine.WHEEL_PRECISE, 0, sht_fx(if mid > end { 0.0 - 40.0 } else { 40.0 }))
+    }
+    w.rect_of(id)
+}
+
+// ---- the actions -------------------------------------------------------------
+
+/// The actions of a script. They stand between commas; `\,` is a comma inside an action.
+fn sht_actions(script: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = ""
+    let bar = false
+    for c in script.chars() {
+        if bar {
+            if c != ',' { now.push("\\") }
+            now.push_char(c)
+            bar = false
+        } else if c == '\\' {
+            bar = true
+        } else if c == ',' {
+            out.push(now.trim())
+            now = ""
+        } else {
+            now.push_char(c)
+        }
+    }
+    if bar { now.push("\\") }
+    out.push(now.trim())
+    let kept: Vec<str> = []
+    for i in 0..out.len() { if !out[i].is_empty() { kept.push(out[i].clone()) } }
+    kept
+}
+
+/// The held keys as the session gets them.
+fn sht_mods(text: str) -> SesMods {
+    SesMods { shift: text.contains("s"), cmd: text.contains("c"), opt: text.contains("o"), ctrl: text.contains("t") }
+}
+
+/// The held keys and the mouse button as the host sends them.
+fn sht_bits(text: str) -> u32 {
+    let m = sht_mods(text)
+    let bits = ui.engine.mac_mod_bits(ui.Mods { cmd: m.cmd, shift: m.shift, opt: m.opt, ctrl: m.ctrl })
+    if text.contains("r") { bits | (1u32 << ui.engine.BUTTON_SHIFT) } else { bits }
+}
+
+/// The key code of the host, 0 = a plain character.
+fn sht_key(name: str) -> i32 {
+    let names: Vec<str> = ["esc", "enter", "tab", "space", "back", "del", "up", "down", "left", "right"]
+    let codes: Vec<i32> = [27i32, 13i32, 9i32, 32i32, 127i32, 63272i32, 63232i32, 63233i32, 63234i32, 63235i32]
+    for i in 0..names.len() { if names[i] == name { return codes[i] } }
+    0i32
+}
+
+/// Everything after the first `n` colons.
+fn sht_rest(text: str, n: u64) -> str {
+    let left = n
+    for i in 0..text.len() {
+        if text.byte(i) != ':' { continue }
+        left -= 1
+        if left == 0 {
+            let out = ""
+            out.push(text[i + 1..text.len()])
+            return out
+        }
+    }
+    ""
+}
+
+fn sht_num(a: Vec<str>, i: u64) -> f64 { if i < a.len() { std.num.parse_f64(a[i]) ?? 0.0 } else { 0.0 } }
+fn sht_point(a: Vec<str>, i: u64) -> V3 { V3 { x: sht_num(a, i), y: sht_num(a, i + 1), z: sht_num(a, i + 2) } }
+
+/// Where the view shows a point of the model, in points inside the view.
+fn sht_screen(s: Session, p: V3) -> V2 {
+    let q = s.cam.project(p, s.vw, s.vh)
+    v2(q.x, q.y)
+}
+
+fn sht_click(mut s: Session, at: V2, mods: SesMods, clicks: u64) {
+    s.pointer_move(at.x, at.y)
+    for k in 1..clicks + 1 {
+        s.pointer_down(at.x, at.y, mods, k)
+        s.pointer_up(at.x, at.y)
+    }
+}
+
+/// A drag in eight moves, as `d:` does it, with keys held.
+fn sht_drag(mut s: Session, from: V2, to: V2, mods: SesMods) {
+    s.pointer_move(from.x, from.y)
+    s.pointer_down(from.x, from.y, mods, 1)
+    for k in 1..9u64 {
+        let t = k.to_f64() / 8.0
+        s.pointer_move(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t)
+    }
+    s.pointer_up(to.x, to.y)
+}
+
+/// The actions that work on the session. False = `text` is another action.
+fn sht_hand(mut s: Shell, mut r: ShtRun, op: str, a: Vec<str>, text: str) -> bool {
+    let mods = if a.len() > 1 { sht_mods(a[1]) } else { SesMods.none() }
+    if op == "click" && a.len() >= 4 {
+        sht_click(mut s.ses, v2(sht_num(a, 2), sht_num(a, 3)), mods, 1)
+    } else if op == "drag" && a.len() >= 6 {
+        sht_drag(mut s.ses, v2(sht_num(a, 2), sht_num(a, 3)), v2(sht_num(a, 4), sht_num(a, 5)), mods)
+    } else if op == "wheel" && a.len() >= 6 {
+        s.ses.wheel(sht_num(a, 2), sht_num(a, 3), sht_num(a, 4), sht_num(a, 5), true, mods)
+    } else if op == "notch" && a.len() >= 5 {
+        s.ses.wheel(sht_num(a, 2), sht_num(a, 3), 0.0, sht_num(a, 4), false, mods)
+    } else if op == "at" && a.len() >= 5 {
+        let at = sht_screen(s.ses, sht_point(a, 2))
+        sht_click(mut s.ses, at, mods, 1)
+    } else if op == "twice" && a.len() >= 4 {
+        let at = sht_screen(s.ses, sht_point(a, 1))
+        sht_click(mut s.ses, at, SesMods.none(), 2)
+    } else if op == "over" && a.len() >= 4 {
+        let at = sht_screen(s.ses, sht_point(a, 1))
+        s.ses.pointer_move(at.x, at.y)
+    } else if op == "pull" && a.len() >= 8 {
+        let from = sht_screen(s.ses, sht_point(a, 2))
+        let to = sht_screen(s.ses, sht_point(a, 5))
+        sht_drag(mut s.ses, from, to, mods)
+    } else if op == "tug" && a.len() >= 7 {
+        let from = sht_screen(s.ses, sht_point(a, 2))
+        sht_drag(mut s.ses, from, from.add(v2(sht_num(a, 5), sht_num(a, 6))), mods)
+    } else if op == "arrow" && a.len() >= 2 {
+        if ses_arrow(s.ses) is .Some(arrow) {
+            let tip = ses_arrow_tip(s.ses, arrow)
+            let from = sht_screen(s.ses, tip)
+            let to = sht_screen(s.ses, tip.madd(arrow.dir, sht_num(a, 1)))
+            sht_drag(mut s.ses, from, to, SesMods.none())
+        } else {
+            r.miss = "the open tool has no arrow"
+        }
+    } else if op == "set" && a.len() >= 3 {
+        let p = s.ses.panel()
+        for i in 0..p.fields.len() {
+            if p.fields[i].label == a[1] {
+                s.ses.set_field(i, sht_rest(text, 2))
+                return true
+            }
+        }
+        r.miss = "the panel has no field ${a[1]}"
+    } else if op == "flag" && a.len() >= 2 {
+        let p = s.ses.panel()
+        for i in 0..p.flags.len() {
+            if p.flags[i].label == a[1] {
+                s.ses.toggle_flag(i)
+                return true
+            }
+        }
+        r.miss = "the panel has no option ${a[1]}"
+    } else if op == "way" && a.len() >= 3 {
+        let p = s.ses.panel()
+        for i in 0..p.choices.len() {
+            if p.choices[i].label != a[1] { continue }
+            for k in 0..p.choices[i].options.len() {
+                if p.choices[i].options[k] == a[2] {
+                    s.ses.choose(i, k)
+                    return true
+                }
+            }
+        }
+        r.miss = "the panel has no choice ${a[1]}: ${a[2]}"
+    } else {
+        return false
+    }
+    true
+}
+
+/// The actions that go through the window. False = `text` is another action.
+fn sht_window(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun, op: str, a: Vec<str>, text: str) -> bool needs { ui.WindowHost, ui.desktop.Host, ui.desktop.MemoryDesktopCtrl, std.sys.Fs, std.tasks.Tasks } {
+    let none: i32 = 0
+    if op == "seen" {
+        r.seen = .Some(sht_look(s, w, sh))
+        return true
+    }
+    if op == "reply" && a.len() >= 3 {
+        let path = sht_rest(text, 2)
+        if a[1] == "save" { ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(path)) } else { ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some([path])) }
+        return true
+    }
+    if op == "offered" && a.len() >= 2 {
+        s.offer = sht_rest(text, 1)
+        return true
+    }
+    let known: Vec<str> = ["do", "press", "tap", "field", "key", "type", "vclick", "vdrag", "vover", "voice", "wait", "look"]
+    let mine = false
+    for i in 0..known.len() { if known[i] == op { mine = true } }
+    if !mine { return false }
+    // What the session actions before this one changed is on the screen first.
+    sht_fresh(mut s, mut w, mut sh, mut r)
+    if op == "look" {
+        // The still view: sharp, as it is when the hand rests.
+        if !s.ses.photo_on() && s.ses.settle() { shell_upload(mut s, mut sh) }
+        let _ = shell_tick_toast(mut s, r.now)
+        let _ = shell_hover_tip(mut s, w)
+        sht_fresh(mut s, mut w, mut sh, mut r)
+        r.seen = .Some(sht_look(s, w, sh))
+        return true
+    }
+    if op == "wait" {
+        let left = clampf(sht_num(a, 1), 0.0, 60000.0).to_u64()
+        while left > 0 {
+            let part = if left > 100 { 100u64 } else { left }
+            left -= part
+            r.now += part * 1_000_000
+            w.input_with(mut s, .Tick { now_ns: r.now }, shell_draw, shell_on)
+            sht_turn(mut s, mut w, mut sh, r.now)
+        }
+        return true
+    }
+    if op == "do" {
+        shell_command(mut s, sht_num(a, 1).to_u64())
+        r.asked = s.ses.request
+        shell_sync(mut s)
+        w.invalidate()
+        sht_turn(mut s, mut w, mut sh, r.now)
+        return true
+    }
+    if op == "press" || op == "voice" {
+        let cmd = sht_num(a, 1).to_u64()
+        let .Some(id) = sht_find(s, w, cmd) else {
+            r.miss = "no button on the screen runs command $cmd"
+            return true
+        }
+        let .Some(b) = sht_reveal(mut s, mut w, mut sh, mut r, id) else {
+            r.miss = "the button of command $cmd is gone"
+            return true
+        }
+        let before = s.last_cmd
+        s.last_cmd = 0
+        if op == "voice" {
+            let low = (id.bits & 0xFFFFFFFF).to_u32().to_i32()
+            let high = (id.bits >> 32).to_u32().to_i32()
+            sht_send(mut s, mut w, mut sh, mut r, 700, ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS, low, high)
+        } else {
+            sht_press(mut s, mut w, mut sh, mut r, (b.x + b.w / 2.0).to_f64(), (b.y + b.h / 2.0).to_f64(), 0u32)
+        }
+        if s.last_cmd != cmd {
+            r.miss = "the press did not run command $cmd"
+            if s.last_cmd == 0 { s.last_cmd = before }
+        }
+        return true
+    }
+    if op == "tap" && a.len() >= 2 {
+        let now = sht_look(s, w, sh)
+        let skip = sht_num(a, 2).to_u64()
+        for i in 0..now.texts.len() {
+            if now.texts[i].text != a[1] { continue }
+            if skip > 0 {
+                skip -= 1
+                continue
+            }
+            let t = now.texts[i].clone()
+            sht_press(mut s, mut w, mut sh, mut r, t.x + t.w / 2.0, t.y + t.h / 2.0, 0u32)
+            return true
+        }
+        r.miss = "the window does not show ${a[1]}"
+        return true
+    }
+    if op == "field" && a.len() >= 2 {
+        for i in 0..s.view.panel.fields.len() {
+            if s.view.panel.fields[i].label != a[1] { continue }
+            if sht_reveal(mut s, mut w, mut sh, mut r, shell_field_id(i)) is .Some(b) {
+                sht_press(mut s, mut w, mut sh, mut r, (b.x + b.w / 2.0).to_f64(), (b.y + b.h / 2.0).to_f64(), 0u32)
+                return true
+            }
+        }
+        r.miss = "the panel has no field ${a[1]}"
+        return true
+    }
+    if op == "key" && a.len() >= 2 {
+        let bits = if a.len() > 2 { sht_bits(a[2]) } else { 0u32 }
+        let code = sht_key(a[1])
+        let ch = sht_char(a[1])
+        if code != 0 {
+            sht_send(mut s, mut w, mut sh, mut r, 200, ui.engine.EV_KEY, bits, code, none)
+        } else if sht_len(a[1]) != 1 {
+            r.miss = "no key ${a[1]}"
+        } else if (bits & 13u32) != 0u32 {
+            // With Cmd, Option or Ctrl the host sends the key, else the character.
+            sht_send(mut s, mut w, mut sh, mut r, 200, ui.engine.EV_KEY, bits, ch.to_i32(), none)
+        } else {
+            sht_send(mut s, mut w, mut sh, mut r, 200, ui.engine.EV_TEXT, bits, none, ch.to_i32())
+        }
+        return true
+    }
+    if op == "type" && a.len() >= 2 {
+        if w.focused().is_none() || w.focused() == shell_vp_id() {
+            r.miss = "no field has the focus"
+            return true
+        }
+        r.now += 200_000_000
+        w.input_with(mut s, .Tick { now_ns: r.now }, shell_draw, shell_on)
+        w.input_with(mut s, .Commit { text: sht_rest(text, 1) }, shell_draw, shell_on)
+        sht_turn(mut s, mut w, mut sh, r.now)
+        return true
+    }
+    let .Some(v) = w.rect_of(shell_vp_id()) else {
+        r.miss = "the window has no view"
+        return true
+    }
+    let x0 = v.x.to_f64()
+    let y0 = v.y.to_f64()
+    if op == "vclick" && a.len() >= 4 {
+        sht_press(mut s, mut w, mut sh, mut r, x0 + sht_num(a, 2), y0 + sht_num(a, 3), sht_bits(a[1]))
+        return true
+    }
+    if op == "vover" && a.len() >= 3 {
+        sht_send(mut s, mut w, mut sh, mut r, 700, ui.engine.EV_MOVE, 0u32, sht_fx(x0 + sht_num(a, 1)), sht_fx(y0 + sht_num(a, 2)))
+        return true
+    }
+    if op == "vdrag" && a.len() >= 6 {
+        let bits = sht_bits(a[1])
+        let from = v2(x0 + sht_num(a, 2), y0 + sht_num(a, 3))
+        let to = v2(x0 + sht_num(a, 4), y0 + sht_num(a, 5))
+        sht_send(mut s, mut w, mut sh, mut r, 700, ui.engine.EV_MOVE, bits & 15u32, sht_fx(from.x), sht_fx(from.y))
+        sht_send(mut s, mut w, mut sh, mut r, 40, ui.engine.EV_DOWN, bits, sht_fx(from.x), sht_fx(from.y))
+        for k in 1..9u64 {
+            let at = from.add(to.sub(from).scale(k.to_f64() / 8.0))
+            sht_send(mut s, mut w, mut sh, mut r, 40, ui.engine.EV_MOVE, bits & 15u32, sht_fx(at.x), sht_fx(at.y))
+        }
+        sht_send(mut s, mut w, mut sh, mut r, 40, ui.engine.EV_UP, bits, sht_fx(to.x), sht_fx(to.y))
+        return true
+    }
+    r.miss = "$op needs more numbers"
+    true
+}
+
+/// True when `shell_script_step` knows the action. It passes over one that it does not know.
+fn sht_known(op: str, n: u64) -> bool {
+    if n == 1 { return (std.num.parse_u64(op) ?? 0u64) != 0 }
+    let ops: Vec<str> = ["c", "s", "2", "d", "m", "f", "o", "h", "g", "k", "t", "b", "e"]
+    let least: Vec<u64> = [3, 3, 3, 5, 3, 3, 3, 3, 2, 3, 2, 2, 2]
+    for i in 0..ops.len() { if ops[i] == op { return n >= least[i] } }
+    false
+}
+
+/// One action of a script.
+fn sht_act(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun, text: str) needs { ui.WindowHost, ui.desktop.Host, ui.desktop.MemoryDesktopCtrl, std.sys.Fs, std.tasks.Tasks } {
+    if text.starts_with("r:") {
+        // The recent projects listed in a folder, only to show them: nothing is written.
+        shell_recent_load(mut s, text.replace("r:", ""))
+        while shell_recent_step(mut s, mut sh) {}
+        return
+    }
+    if text == "offer" {
+        s.offer = "-"
+        return
+    }
+    if text.starts_with("i:") {
+        shell_import_file(mut s, text.replace("i:", ""))
+        return
+    }
+    let a = text.split(":")
+    let op = a[0].clone()
+    if sht_window(mut s, mut w, mut sh, mut r, op, a, text) { return }
+    if !sht_hand(mut s, mut r, op, a, text) {
+        if !sht_known(op, a.len()) { r.miss = "no such action" }
+        shell_script_step(mut s, text)
+    }
+    // No file work for a session action: `do` and `press` carry it out.
+    r.asked = s.ses.request
+    s.ses.request = 0
+}
+
+// ---- the run -----------------------------------------------------------------
+
+fn sht_add(path: str, line: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Append) catch { std.sys.IoError { .. } => return false }
+    let ok = true
+    std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n")) catch { std.sys.IoError { .. } => { ok = false } }
+    std.sys.Fs.close_quiet(move fd)
+    ok
+}
+
+/// The file panels that opened since the last line.
+fn sht_files(mut r: ShtRun) -> Vec<ShtAsk> needs { ui.desktop.MemoryDesktopCtrl } {
+    let out: Vec<ShtAsk> = []
+    let saves = ui.desktop.MemoryDesktopCtrl.save_calls()
+    for i in r.saves..saves.len() {
+        out.push(ShtAsk { kind: "save", title: saves[i].title.clone() ?? "", name: saves[i].default_name.clone() ?? "", folder: saves[i].directory.clone() ?? "", endings: saves[i].allowed_extensions.clone() })
+    }
+    let opens = ui.desktop.MemoryDesktopCtrl.open_calls()
+    for i in r.opens..opens.len() {
+        out.push(ShtAsk { kind: "open", title: opens[i].title.clone() ?? "", name: "", folder: opens[i].directory.clone() ?? "", endings: opens[i].allowed_extensions.clone() })
+    }
+    r.saves = saves.len()
+    r.opens = opens.len()
+    out
+}
+
+/// Runs a script. With a `file`, line 0 is the state before it and each action adds one line. File panels do
+/// not open: they get the answers of `reply:`. False = the trace cannot be written.
+fn sht_run(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, script: str, file: str) -> bool needs { ui.WindowHost, std.sys.Fs, std.tasks.Tasks } {
+    provide { ui.desktop.Host.Memory } {
+        let r = ShtRun { file: file.clone(), n: 0, toast: s.ses.toast_seq, now: 1_000_000_000, miss: "", asked: 0, saves: 0, opens: 0, seen: .None }
+        let ok = true
+        if !file.is_empty() {
+            std.sys.Fs.write(file, std.bytes.of_str("")) catch { std.sys.IoError { .. } => { ok = false } }
+            if ok { ok = sht_add(file, std.json.encode(sht_line(s, r, "", []))) }
+        }
+        let acts = sht_actions(script)
+        for i in 0..acts.len() {
+            r.n = i + 1
+            r.miss = ""
+            r.asked = 0
+            r.seen = .None
+            r.toast = s.ses.toast_seq
+            sht_act(mut s, mut w, mut sh, mut r, acts[i])
+            if !file.is_empty() && ok {
+                let files = sht_files(mut r)
+                ok = sht_add(file, std.json.encode(sht_line(s, r, acts[i], files)))
+            }
+        }
+        ok
+    }
+}
+
+// ---- tests -------------------------------------------------------------------
+
+/// A script with every sort of action: commands, sizes, picks, drags, a sketch, window events, files.
+const SHT_T_SCRIPT: str = "10,set:Width:50,113,at:-:0:0:20,22,arrow:6,113,23,at:-:0:-15:26,113,110,111,2,at:-:-60:-60:0,60,pull:-:-60:-60:0:-40:-45:0,67,113,look,press:128,key:-,key:=,do:120,31,field:Move X,type:5,key:enter,113,vdrag:r:300:300:360:320,wait:300,reply:save:/part.bloodcad,do:102,121,31,tug:-:0:0:10:40:0,114,nothing"
+
+priv struct ShtEnd { data: str, shapes: Vec<str>, cam: str, sel: str, hint: str, toast: str, undo: u64, redo: u64, path: str }
+
+priv fn sht_t_end(s: Shell) -> ShtEnd {
+    let shapes: Vec<str> = []
+    for i in 0..s.ses.doc.bodies.len() { shapes.push(sht_shape(s.ses.doc.bodies[i].solid)) }
+    ShtEnd {
+        data: std.json.encode(s.ses.doc.d), shapes, cam: "${s.ses.cam.yaw} ${s.ses.cam.pitch} ${s.ses.cam.dist} ${s.ses.cam.target.x} ${s.ses.cam.ortho}"
+        sel: std.json.encode(sht_sel(s.ses)), hint: s.ses.hint.clone(), toast: "${s.ses.toast_seq} ${s.ses.toast}"
+        undo: s.ses.doc.undo_stack.len(), redo: s.ses.doc.redo_stack.len(), path: s.ses.path.clone()
+    }
+}
+
+/// The end of a script in a window without a screen, and the lines of its trace.
+priv struct ShtT { end: ShtEnd, lines: Vec<ShtLine> }
+
+priv fn sht_t_run(script: str, file: str) -> ShtT needs { ui.WindowHost, std.sys.Fs, std.tasks.Tasks } {
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+    let s = shell_new(Session.new())
+    s.ses.set_viewport(700.0, 730.0, 1.0)
+    assert sht_run(mut s, mut w, mut sh, script, file)
+    let lines: Vec<ShtLine> = []
+    if !file.is_empty() {
+        let text = std.sys.Fs.read_text(file) catch { std.sys.IoError { .. } => { assert false; "" }, std.Malformed { .. } => { assert false; "" } }
+        for part in text.split("\n") {
+            if part.is_empty() { continue }
+            let one: ShtLine = std.json.decode(part) catch { std.json.Bad { .. } => { assert false; return ShtT { end: sht_t_end(s), lines: [] } } }
+            lines.push(move one)
+        }
+    }
+    ShtT { end: sht_t_end(s), lines }
+}
+
+test "trace: a script with and without a trace makes the same document" {
+    let plain = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks } { sht_t_run(SHT_T_SCRIPT, "").end }
+    let traced = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks } { sht_t_run(SHT_T_SCRIPT, "/t.jsonl") }
+    assert plain.data == traced.end.data
+    assert plain.shapes == traced.end.shapes && plain.shapes.len() == 2
+    assert plain.cam == traced.end.cam && plain.sel == traced.end.sel
+    assert plain.hint == traced.end.hint && plain.toast == traced.end.toast
+    assert plain.undo == traced.end.undo && plain.redo == traced.end.redo
+    assert plain.path == traced.end.path && plain.path == "/part.bloodcad"
+    // One line for the start and one for each action, and only the last action is unknown.
+    assert traced.lines.len() == sht_actions(SHT_T_SCRIPT).len() + 1
+    for i in 0..traced.lines.len() {
+        assert traced.lines[i].n == i
+        let miss = traced.lines[i].miss.clone()
+        assert miss == (if i + 1 == traced.lines.len() { "no such action" } else { "" })
+    }
+}
+
+test "trace: an undo brings back the document of the line before, and a redo the one after" {
+    let lines = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks } { sht_t_run("10,113,at:-:0:0:20,22,set:Distance:7,113,110,111", "/t.jsonl").lines }
+    let docs: Vec<str> = []
+    for i in 0..lines.len() { docs.push(std.json.encode(lines[i].doc)) }
+    assert lines[3].undo == 1 && lines[6].undo == 2 && lines[6].doc.steps.len() == 2
+    assert docs[7] == docs[3] && lines[7].undo == 1 && lines[7].redo == 1
+    assert docs[8] == docs[6] && docs[8] != docs[7]
+    assert lines[6].doc.bodies[0].hi.z == 27.0 && lines[6].doc.bodies[0].problem == "" && lines[6].doc.steps[1].state == "ok"
+    // The message of an action stands only on its line.
+    let quiet = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks } { sht_t_run("110,121", "/t.jsonl").lines }
+    assert quiet[1].toast == "Nothing to undo" && quiet[2].toast == "" && quiet[2].view.name == "Front"
+}
+
+test "trace: the keys - and =, Option with a drag, the right button and a disabled tool" {
+    let lines = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks } { sht_t_run("key:-,key:=,key:5,key:c,key:esc,10,113,do:30,voice:127,key:s:c", "/t.jsonl").lines }
+    let far = lines[0].view.dist
+    assert lines[1].view.dist > far * 1.1 && (lines[2].view.dist - far).abs() < 0.001
+    assert lines[3].view.flat && lines[4].tool == CMD_CYLINDER && lines[5].doc.steps.len() == 0
+    // Combine needs two bodies: it changes nothing.
+    assert lines[8].off.len() == 1 && lines[8].off[0].cmd == CMD_COMBINE
+    assert std.json.encode(lines[8].doc) == std.json.encode(lines[7].doc) && lines[8].undo == lines[7].undo
+    assert lines[9].miss == "" && lines[9].view.name == "Iso"
+    // Without an answer the file panel is cancelled. The line says what it offered.
+    assert lines[10].files.len() == 1 && lines[10].files[0].kind == "save" && lines[10].path == "" && lines[10].dirty
+    // Option holds a point of a 3D curve on its normal.
+    let curve = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks } { sht_t_run("47,at:-:0:0:0,at:-:30:0:0,at:-:30:30:0,tug:o:30:0:0:0:-60", "/t.jsonl").lines }
+    let flat = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks } { sht_t_run("47,at:-:0:0:0,at:-:30:0:0,at:-:30:30:0,tug:-:30:0:0:0:-60", "/t.jsonl").lines }
+    assert curve[5].doc.data != curve[4].doc.data && flat[5].doc.data != flat[4].doc.data
+    assert curve[5].doc.data != flat[5].doc.data
+}
+
+/// The picture of a view with a hint of `n` characters that ends in `end`.
+priv fn sht_t_hud(w: f64, q: f64, n: u64, end: str) -> u64 {
+    let hint = ""
+    for i in 0..n - 1 { hint.push("a") }
+    hint.push(end)
+    let cv = Canvas.new((w * q).to_u64(), (300.0 * q).to_u64())
+    ses_hud(mut cv, Camera.default(), SesHud { view: "Iso", ortho: false, tris: 0, ms: 0.0, hint, note: "" }, q, thm_named("Blood"))
+    std.hash.fnv1a(cv.rgba.view_of())
+}
+
+test "trace: the room for a hint is what the view draws" {
+    for w in [500.0f64, 700.0f64, 780.0f64] {
+        for q in [1.0f64, 1.5f64, 2.0f64] {
+            let room = sht_hint_room(w, q)
+            assert room > 8
+            // The last character shows in a hint of that length, and not in one that is longer by one.
+            assert sht_t_hud(w, q, room, "b") != sht_t_hud(w, q, room, "c")
+            assert sht_t_hud(w, q, room + 1, "b") == sht_t_hud(w, q, room + 1, "c")
+        }
+    }
+}
+
+test "trace: the actions of a script" {
+    assert sht_actions("10, 113 ,,f:0:1\\,5,t:a\\b") == ["10", "113", "f:0:1,5", "t:a\\b"]
+    assert sht_rest("set:Width:a:b", 2) == "a:b" && sht_rest("type:5", 1) == "5" && sht_rest("x", 1) == ""
+    assert sht_bits("-") == 0u32 && sht_bits("sr") == (2u32 | (1u32 << 16u32)) && sht_bits("o") == 4u32
+    // Every action that `shell_script_step` lists is known, with its numbers.
+    for a in ["10", "c:1:2", "s:1:2", "2:1:2", "d:1:2:3:4", "m:1:2", "f:0:5", "g:0", "k:0:1", "o:0:1", "h:0:1", "t:12", "b:0", "e:0"] {
+        let parts = a.split(":")
+        assert sht_known(parts[0], parts.len())
+    }
+    assert !sht_known("d", 3) && !sht_known("q", 2) && !sht_known("zz", 1)
+    assert shell_shot_args(["--trace", "t.jsonl", "--run", "10"]).trace == "t.jsonl"
+}
