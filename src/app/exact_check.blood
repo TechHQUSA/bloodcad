@@ -1,15 +1,22 @@
-/// `bloodcad --exact-check FOLDER [--record | --old]`: the speed and the results of today's kernel, kept as
+/// `bloodcad --exact-check FOLDER [--record | --record-curves | --old]`: the speed and the results of today's kernel, kept as
 /// numbers, so that a later kernel can be held against them. Run it from the project folder.
 ///
 /// Without an option: the replay times beside `tools/check/baseline.json`. `--record` writes that file,
 /// and makes the fixed set of old projects when it does not exist yet. `--old` opens the fixed set and
 /// compares each body with `tools/check/exact_old.txt`. FOLDER gets what this run measured.
+///
+/// The curve steps have their own list of cases (`exc_curve_cases`), which is not part of the fixed set. A run
+/// without an option measures them too. `--record-curves` writes only their times, to
+/// `tools/check/baseline_curves.json`.
 namespace bw
 
 priv const EXC_DIR: str = "tools/check"
 /// How many projects the fixed set has, and how often each replay is timed.
 priv const EXC_PROJECTS: u64 = 200
 priv const EXC_RUNS: u64 = 5
+/// The times in a file are in steps of 0.001 ms. A curve alone takes about that long: its steps are finer.
+priv const EXC_PARTS: f64 = 1000.0
+priv const EXC_CURVE_PARTS: f64 = 1000000.0
 /// How many draws one project may take, and the most triangles a body of the fixed set may have.
 priv const EXC_DRAWS: u64 = 200
 priv const EXC_MAX_TRIS: u64 = 20000
@@ -274,7 +281,8 @@ priv fn exc_diff(want: [ExcBody], now: [ExcBody]) -> Vec<str> {
 
 // ---- Times ----
 
-priv fn exc_median(v: Vec<f64>) -> f64 {
+/// The middle time, rounded to 1 / `parts` ms.
+priv fn exc_median(v: Vec<f64>, parts: f64) -> f64 {
     if v.len() == 0 { return 0.0 }
     let s = v.clone()
     for i in 1..s.len() {
@@ -286,12 +294,11 @@ priv fn exc_median(v: Vec<f64>) -> f64 {
             k -= 1
         }
     }
-    // Three decimals are enough for a file.
-    (s[s.len() / 2] * 1000.0 + 0.5).floor() / 1000.0
+    (s[s.len() / 2] * parts + 0.5).floor() / parts
 }
 
-/// The median times of `EXC_RUNS` replays of `src`, each with an empty cache.
-priv fn exc_time(project: str, src: Doc) -> ExcTime {
+/// The median times of `EXC_RUNS` replays of `src`, each with an empty cache, rounded to 1 / `parts` ms.
+priv fn exc_time(project: str, src: Doc, parts: f64) -> ExcTime {
     let all: Vec<f64> = []
     let steps: Vec<Vec<f64>> = []
     for i in 0..src.d.features.len() { steps.push([]) }
@@ -303,8 +310,8 @@ priv fn exc_time(project: str, src: Doc) -> ExcTime {
         all.push(doc.regen_ms)
         for i in 0..steps.len() { steps[i].push(if i < doc.step_ms.len() { doc.step_ms[i] } else { 0.0 }) }
     }
-    let out = ExcTime { project: project.clone(), replay_ms: exc_median(all), steps: [] }
-    for i in 0..steps.len() { out.steps.push(ExcStep { id: src.d.features[i].id, kind: src.d.features[i].kind, ms: exc_median(steps[i].clone()) }) }
+    let out = ExcTime { project: project.clone(), replay_ms: exc_median(all, parts), steps: [] }
+    for i in 0..steps.len() { out.steps.push(ExcStep { id: src.d.features[i].id, kind: src.d.features[i].kind, ms: exc_median(steps[i].clone(), parts) }) }
     out
 }
 
@@ -418,8 +425,8 @@ priv fn exc_check_old(dir: str, mut bad: u64) needs { std.sys.Fs, std.sys.Stdio 
 /// Times the four examples and the demo model. With `record` the times become the baseline.
 priv fn exc_speed(dir: str, record: bool, mut bad: u64) needs { std.sys.Fs, std.sys.Stdio } fails { DocError } {
     let times: Vec<ExcTime> = []
-    for name in exc_examples() { times.push(exc_time(name, doc_open("examples/$name.bloodcad")?)) }
-    times.push(exc_time("demo", ses_demo_doc()))
+    for name in exc_examples() { times.push(exc_time(name, doc_open("examples/$name.bloodcad")?, EXC_PARTS)) }
+    times.push(exc_time("demo", ses_demo_doc(), EXC_PARTS))
     let text = std.json.encode_pretty(times)
     exc_write("$dir/times.json", text)?
     if record { exc_write("$EXC_DIR/baseline.json", text)? }
@@ -442,16 +449,517 @@ priv fn exc_speed(dir: str, record: bool, mut bad: u64) needs { std.sys.Fs, std.
     }
 }
 
-/// The folder and the mode (0 = compare the times, 1 = record, 2 = the fixed set), or why the arguments are wrong.
+// ---- The curves group ----
+
+/// What a case measures.
+priv const EXC_CONTROL: u64 = 0
+priv const EXC_THROUGH: u64 = 1
+priv const EXC_BRIDGE: u64 = 2
+priv const EXC_AREA: u64 = 3
+priv const EXC_SWEEP: u64 = 4
+
+/// The limits: a distance (mm), an angle between tangents (degrees), and goal 4 (percent).
+priv const EXC_LIM_DIST: f64 = 0.000001
+priv const EXC_LIM_ANGLE: f64 = 0.001
+priv const EXC_LIM_CURV: f64 = 1.0
+/// Straight pieces that measure a length or an area.
+priv const EXC_FINE: u64 = 20000
+/// A sweep of the group has a circle of this radius (mm).
+priv const EXC_SWEEP_R: f64 = 2.0
+
+/// One case. `step` is the index of the step that is measured, and `shape` the place of the curve in its sketch
+/// (`NONE` = the step is a Curve step, or a sweep that follows one). The rest is what was asked for.
+pub struct ExcCurveCase {
+    pub name: str
+    pub what: u64
+    pub doc: Doc
+    pub step: u64
+    pub shape: u64
+    pub pts: Vec<V3>
+    pub degree: u64
+    pub closed: bool
+    pub ga: u64
+    pub gb: u64
+    /// The two ends that a bridge joins, worked out by hand; an end without a tangent is measured.
+    pub known: Vec<NbEnd>
+}
+
+/// What a case gave. A number that the case does not have is 0.
+pub struct ExcCurveRes { pub ok: bool, pub text: str, pub dist: f64, pub angle: f64, pub curv: f64, pub vol: f64 }
+
+/// A small number: "3.1e-14", "0.0213".
+priv fn exc_tiny(x: f64) -> str {
+    let t: str = ""
+    if x != 0.0 && absf(x) < 0.001 { std.text.push_f64_sci(mut t, x, 1) } else { std.text.push_f64_trimmed(mut t, x, 4) }
+    t
+}
+
+priv fn exc_no_end() -> NbEnd { NbEnd { p: zero3(), tan: zero3(), curv: zero3() } }
+
+/// The end of a curve without weights, from six points of its first or last span. A span is a polynomial of
+/// degree 5 or less, so the differences of six points give its derivatives exactly. The derivatives of
+/// `nurbs.blood`, which made the bridge, are not used.
+priv fn exc_end(c: BrlCurve, last: bool) -> NbEnd {
+    let lo = brl_curve_lo(c)
+    let hi = brl_curve_hi(c)
+    let from = if last { hi } else { lo }
+    let to = if last { lo } else { hi }
+    let eps = (hi - lo) * 0.000000001
+    for k in c.knots {
+        if last && k < hi - eps && k > to { to = k }
+        if !last && k > lo + eps && k < to { to = k }
+    }
+    let d: Vec<V3> = []
+    for i in 0..6u64 { d.push(brl_curve_at(c, from + (to - from) * i.to_f64() / 5.0)) }
+    let p = d[0]
+    // d[i] becomes the difference of order i.
+    for r in 1..6u64 {
+        let i: u64 = 5
+        while i >= r {
+            d[i] = d[i].sub(d[i - 1])
+            i -= 1
+        }
+    }
+    let d1 = d[1].madd(d[2], 0.0 - 0.5).madd(d[3], 1.0 / 3.0).madd(d[4], 0.0 - 0.25).madd(d[5], 0.2)
+    let d2 = d[2].madd(d[3], 0.0 - 1.0).madd(d[4], 11.0 / 12.0).madd(d[5], 0.0 - 5.0 / 6.0)
+    let s2 = d1.len2()
+    if !(s2 > 0.0) { return NbEnd { p, tan: zero3(), curv: zero3() } }
+    let curv = d2.madd(d1, 0.0 - d2.dot(d1) / s2).scale(1.0 / s2)
+    NbEnd { p, tan: if last { d1.norm().neg() } else { d1.norm() }, curv }
+}
+
+/// The angle between two directions, in degrees.
+priv fn exc_angle(a: V3, b: V3) -> f64 { std.f64.atan2(a.cross(b).len(), a.dot(b)) * 180.0 / PI }
+
+/// The difference of two curvature vectors in percent of the asked one. A straight end has no curvature to
+/// take a part of: then it is in percent of the curvature 1 / `chord`.
+priv fn exc_curv_diff(want: V3, got: V3, chord: f64) -> f64 {
+    let k = want.len()
+    let base = if k * chord > 0.000001 { k } else { 1.0 / chord }
+    want.dist(got) / base * 100.0
+}
+
+/// The point at `f` (0 to 1) of the uniform B-spline with these control points: clamped, or periodic when it is
+/// closed. De Boor's steps, straight from the definition.
+priv fn exc_boor(cps: [V3], p: u64, closed: bool, f: f64) -> V3 {
+    let n = cps.len()
+    let spans = if closed { n } else { n - p }
+    let t = clampf(f, 0.0, 1.0) * spans.to_f64()
+    let s = minf(t.floor(), spans.to_f64() - 1.0).to_u64()
+    let q: Vec<V3> = []
+    for i in 0..(p + 1) { q.push(cps[(s + i) % n]) }
+    for r in 1..(p + 1) {
+        let i = p
+        while i >= r {
+            // Knot number s + i of the point, and the one p + 1 - r further on.
+            let a = s.to_f64() + i.to_f64() - p.to_f64()
+            let b = s.to_f64() + (i + 1 - r).to_f64()
+            if !closed {
+                a = clampf(a, 0.0, spans.to_f64())
+                b = clampf(b, 0.0, spans.to_f64())
+            }
+            q[i] = q[i - 1].lerp(q[i], (t - a) / (b - a))
+            i -= 1
+        }
+    }
+    q[p]
+}
+
+priv fn exc_length(c: BrlCurve) -> f64 {
+    let lo = brl_curve_lo(c)
+    let hi = brl_curve_hi(c)
+    let sum: f64 = 0.0
+    let was = brl_curve_at(c, lo)
+    for i in 1..(EXC_FINE + 1) {
+        let p = brl_curve_at(c, lo + (hi - lo) * i.to_f64() / EXC_FINE.to_f64())
+        sum += p.dist(was)
+        was = p
+    }
+    sum
+}
+
+/// The points of an open curve and of a ring, 8 each.
+priv fn exc_line_pts() -> Vec<V3> {
+    [v3(0.0, 0.0, 0.0), v3(20.0, 5.0, 3.0), v3(40.0, 25.0, 0.0), v3(65.0, 30.0, 12.0), v3(90.0, 15.0, 25.0), v3(110.0, 25.0, 30.0), v3(125.0, 50.0, 22.0), v3(150.0, 60.0, 10.0)]
+}
+priv fn exc_ring_pts() -> Vec<V3> {
+    [v3(60.0, 0.0, 0.0), v3(45.0, 40.0, 8.0), v3(0.0, 55.0, 12.0), v3(0.0 - 40.0, 45.0, 4.0), v3(0.0 - 65.0, 0.0, 0.0), v3(0.0 - 45.0, 0.0 - 42.0, 6.0), v3(0.0, 0.0 - 60.0, 10.0), v3(42.0, 0.0 - 40.0, 3.0)]
+}
+
+priv fn exc_curve_step(pts: [V3], way: u64, degree: u64, closed: bool) -> Feature {
+    let f = feat_new(FK_CURVE)
+    let ps: Vec<V3> = []
+    for p in pts { ps.push(p) }
+    f.pts3 = .Some(move ps)
+    f.x[0] = "$degree"
+    f.x[1] = "$way"
+    f.flag[0] = closed
+    f
+}
+
+priv fn exc_bridge_step(a: u64, la: bool, b: u64, lb: bool, ga: u64, gb: u64, tension: f64) -> Feature {
+    let f = feat_new(FK_CURVE)
+    f.x[1] = "$DOC_CURVE_BRIDGE"
+    f.x[2] = "$ga"
+    f.x[3] = "$gb"
+    f.x[4] = expr_fmt(tension)
+    f.ends = .Some([FeatEnd { step: a, last: la }, FeatEnd { step: b, last: lb }])
+    f
+}
+
+priv fn exc_blank_case(name: str, what: u64, move doc: Doc, step: u64) -> ExcCurveCase {
+    ExcCurveCase { name: name.clone(), what, doc: move doc, step, shape: NONE, pts: [], degree: 0, closed: false, ga: 0, gb: 0, known: [] }
+}
+
+/// Two curves in space, the second one 45 mm away from the end of the first.
+priv fn exc_two_curves() -> Doc {
+    let doc = Doc.new()
+    let _ = doc.push(exc_curve_step([v3(0.0, 0.0, 0.0), v3(20.0, 0.0, 10.0), v3(35.0, 15.0, 10.0), v3(50.0, 20.0, 0.0), v3(60.0, 10.0, 0.0)], DOC_CURVE_CONTROL, 3, false))
+    let _ = doc.push(exc_curve_step([v3(95.0, 30.0, 20.0), v3(110.0, 45.0, 20.0), v3(130.0, 45.0, 30.0), v3(150.0, 30.0, 25.0), v3(160.0, 10.0, 10.0)], DOC_CURVE_THROUGH, 3, false))
+    doc
+}
+
+/// A bridge in space between an end of the first and an end of the second curve.
+priv fn exc_bridge_case(name: str, la: bool, lb: bool, ga: u64, gb: u64, tension: f64) -> ExcCurveCase {
+    let doc = exc_two_curves()
+    let a = doc.d.features[0].id
+    let b = doc.d.features[1].id
+    let _ = doc.push(exc_bridge_step(a, la, b, lb, ga, gb, tension))
+    ExcCurveCase { ga, gb, ..exc_blank_case(name, EXC_BRIDGE, move doc, 2) }
+}
+
+/// An Extrude step of a circle beside the two shapes and the bridge between them, at place 2 of its sketch.
+priv fn exc_sketch_case(name: str, move a: SkShape, la: u64, ka: NbEnd, move b: SkShape, lb: u64, kb: NbEnd, g: u64, tension: f64) -> ExcCurveCase {
+    let f = feat_new(FK_EXTRUDE)
+    let _ = f.sketch.add(move a)
+    let _ = f.sketch.add(move b)
+    let _ = f.sketch.add(sk_bridge(skr(1, SKR_POINT, la), skr(2, SKR_POINT, lb), g.to_u8(), g.to_u8(), tension))
+    let _ = f.sketch.add(sk_circle(v2(0.0, 0.0 - 100.0), 10.0))
+    let doc = Doc.new()
+    let _ = doc.push(move f)
+    ExcCurveCase { shape: 2, ga: g, gb: g, known: [ka, kb], ..exc_blank_case(name, EXC_BRIDGE, move doc, 0) }
+}
+
+/// A quarter of a circle with radius 10 around (30, 20), from (30, 10) to (40, 20).
+priv fn exc_quarter() -> SkShape {
+    let sh = sk_open_path([v2(30.0, 10.0), v2(40.0, 20.0)])
+    sh.bulge = .Some([(PI / 8.0).tan(), 0.0])
+    sh
+}
+
+/// A sweep of a circle along Curve step `at`, which is square to the start of the curve.
+priv fn exc_sweep_case(name: str, move doc: Doc, at: u64) -> ExcCurveCase {
+    let d = move doc
+    let id = d.d.features[at].id
+    let f = feat_new(FK_SWEEP)
+    let e = exc_end(d.curve_of(id) ?? brl_polyline([zero3(), v3(1.0, 0.0, 0.0)]), false)
+    f.frame = Frame.from_normal(e.p, e.tan)
+    let _ = f.sketch.add(sk_circle(v2(0.0, 0.0), EXC_SWEEP_R))
+    f.path = .Some(id)
+    let _ = d.push(move f)
+    let step = d.d.features.len() - 1
+    exc_blank_case(name, EXC_SWEEP, move d, step)
+}
+
+/// The fixed list of the group. A case is never changed: a new one goes to the end, so that a pass rate means
+/// the same from one stage to the next.
+pub fn exc_curve_cases() -> Vec<ExcCurveCase> {
+    let out: Vec<ExcCurveCase> = []
+    for way in 0..2u64 {
+        for ring in 0..2u64 {
+            for degree in 2..6u64 {
+                let closed = ring == 1
+                let pts = if closed { exc_ring_pts() } else { exc_line_pts() }
+                let doc = Doc.new()
+                let _ = doc.push(exc_curve_step(pts, way, degree, closed))
+                let name = "${if way == 0 { "control" } else { "through" }}-${if closed { "closed" } else { "open" }}-d$degree"
+                out.push(ExcCurveCase { pts, degree, closed, ..exc_blank_case(name, if way == 0 { EXC_CONTROL } else { EXC_THROUGH }, move doc, 0) })
+            }
+        }
+    }
+    let tensions: Vec<f64> = [0.2, 1.0, 3.0]
+    for g in 0..3u64 {
+        for t in tensions { out.push(exc_bridge_case("bridge-g$g-t${expr_fmt(t)}", true, false, g, g, t)) }
+    }
+    out.push(exc_bridge_case("bridge-g0-g2", true, false, 0, 2, 1.0))
+    out.push(exc_bridge_case("bridge-g2-g1", true, false, 2, 1, 1.0))
+    out.push(exc_bridge_case("bridge-g2-start-to-end", false, true, 2, 2, 1.0))
+    // A bridge that joins another bridge to the first curve.
+    {
+        let doc = exc_two_curves()
+        let a = doc.d.features[0].id
+        let b = doc.d.features[1].id
+        let c = doc.push(exc_bridge_step(a, true, b, false, 2, 2, 1.0))
+        let _ = doc.push(exc_curve_step([v3(60.0, 80.0, 40.0), v3(80.0, 90.0, 40.0), v3(100.0, 85.0, 30.0)], DOC_CURVE_CONTROL, 2, false))
+        let far = doc.d.features[3].id
+        let _ = doc.push(exc_bridge_step(c, true, far, false, 2, 2, 1.0))
+        out.push(ExcCurveCase { ga: 2, gb: 2, ..exc_blank_case("bridge-on-bridge", EXC_BRIDGE, move doc, 4) })
+    }
+    // Sketches. The ends of a line and of an arc are known without a measurement.
+    let line_end = NbEnd { p: v3(10.0, 0.0, 0.0), tan: V3.axis(0), curv: zero3() }
+    let arc_start = NbEnd { p: v3(30.0, 10.0, 0.0), tan: V3.axis(0), curv: v3(0.0, 0.1, 0.0) }
+    let arc_end = NbEnd { p: v3(40.0, 20.0, 0.0), tan: V3.axis(1), curv: v3(0.0 - 0.1, 0.0, 0.0) }
+    let spline: Vec<V2> = [v2(70.0, 40.0), v2(90.0, 45.0), v2(105.0, 30.0), v2(120.0, 35.0)]
+    let first: Vec<V2> = [v2(0.0, 0.0), v2(15.0, 12.0), v2(30.0, 12.0), v2(40.0, 0.0)]
+    let second: Vec<V2> = [v2(75.0, 20.0), v2(85.0, 35.0), v2(100.0, 35.0), v2(110.0, 15.0), v2(125.0, 10.0)]
+    for g in 1..3u64 {
+        for t in tensions {
+            if g == 1 && t != 1.0 { continue }
+            let tail = "g$g-t${expr_fmt(t)}"
+            out.push(exc_sketch_case("sketch-line-arc-$tail", sk_open_path([v2(0.0, 0.0), v2(10.0, 0.0)]), 1, line_end, exc_quarter(), 0, arc_start, g, t))
+            out.push(exc_sketch_case("sketch-arc-spline-$tail", exc_quarter(), 1, arc_end, sk_spline(spline, false), 0, exc_no_end(), g, t))
+            out.push(exc_sketch_case("sketch-curve-curve-$tail", sk_curve(first, 3, false), 3, exc_no_end(), sk_curve(second, 4, false), 0, exc_no_end(), g, t))
+        }
+    }
+    for degree in 2..6u64 {
+        let f = feat_new(FK_EXTRUDE)
+        let ps: Vec<V2> = []
+        let flat: Vec<V3> = []
+        for p in exc_ring_pts() {
+            ps.push(v2(p.x, p.y))
+            flat.push(v3(p.x, p.y, 0.0))
+        }
+        let _ = f.sketch.add(sk_curve(ps, degree, true))
+        let doc = Doc.new()
+        let _ = doc.push(move f)
+        out.push(ExcCurveCase { shape: 0, pts: move flat, degree, closed: true, ..exc_blank_case("sketch-closed-d$degree", EXC_AREA, move doc, 0) })
+    }
+    // Sweeps: along each way to make a curve, and along a bridge of a sketch.
+    for k in 0..4u64 {
+        let doc = Doc.new()
+        let ring = k == 2
+        let pts: Vec<V3> = if ring { exc_ring_pts() } else { exc_line_pts() }
+        if k == 3 {
+            // A screw line with more points than the window makes itself.
+            pts.clear()
+            for i in 0..150u64 {
+                let a = i.to_f64() * 0.05
+                pts.push(v3(80.0 * a.sin(), 80.0 - 80.0 * a.cos(), i.to_f64()))
+            }
+        }
+        let _ = doc.push(exc_curve_step(pts, if k == 0 { DOC_CURVE_CONTROL } else { DOC_CURVE_THROUGH }, 3, ring))
+        out.push(exc_sweep_case(if k == 0 { "sweep-control" } else if k == 1 { "sweep-through" } else if ring { "sweep-closed" } else { "sweep-150-points" }, move doc, 0))
+    }
+    {
+        let doc = exc_two_curves()
+        let a = doc.d.features[0].id
+        let b = doc.d.features[1].id
+        let _ = doc.push(exc_bridge_step(a, true, b, false, 2, 2, 1.0))
+        out.push(exc_sweep_case("sweep-bridge", move doc, 2))
+    }
+    {
+        // The bridge comes first in the sketch, so it is the path.
+        let sk = Sketch.new()
+        let _ = sk.add(sk_bridge(skr(2, SKR_POINT, 1), skr(3, SKR_POINT, 0), 2u8, 2u8, 1.0))
+        let _ = sk.add(sk_open_path([v2(0.0, 0.0), v2(10.0, 0.0)]))
+        let _ = sk.add(sk_spline(spline, false))
+        let f = feat_new(FK_SWEEP)
+        f.frame = Frame.from_normal(v3(10.0, 0.0, 0.0), V3.axis(0))
+        let _ = f.sketch.add(sk_circle(v2(0.0, 0.0), EXC_SWEEP_R))
+        f.parts = .Some([FeatPart { frame: Frame.world(), sketch: move sk }])
+        let doc = Doc.new()
+        let _ = doc.push(move f)
+        out.push(ExcCurveCase { shape: 0, ..exc_blank_case("sweep-sketch-bridge", EXC_SWEEP, move doc, 0) })
+    }
+    out
+}
+
+priv fn exc_curve_bad(why: str) -> ExcCurveRes { ExcCurveRes { ok: false, text: why.clone(), dist: 0.0, angle: 0.0, curv: 0.0, vol: 0.0 } }
+
+/// The exact curve that case `c` measures, from the replayed document `doc`.
+priv fn exc_curve_got(c: ExcCurveCase, doc: Doc) -> Option<BrlCurve> {
+    let f = doc.d.features[c.step]
+    if c.shape == NONE { return doc.curve_of(if c.what == EXC_SWEEP { f.path ?? 0 } else { f.id }) }
+    if c.what == EXC_SWEEP {
+        if f.parts is .Some(ps) {
+            if ps.len() > 0 { return .Some(skn_curve(ps[0].sketch, c.shape) catch { NbError { .. } => return .None }) }
+        }
+        return .None
+    }
+    .Some(skn_curve(f.sketch, c.shape) catch { NbError { .. } => return .None })
+}
+
+/// The two ends a bridge joins, with their directions along the bridge.
+priv fn exc_curve_joins(c: ExcCurveCase, doc: Doc) -> Vec<NbEnd> {
+    let out: Vec<NbEnd> = []
+    let f = doc.d.features[c.step]
+    for k in 0..2u64 {
+        let last = false
+        let from: Option<BrlCurve> = .None
+        if c.shape == NONE {
+            if f.ends is .Some(es) {
+                if es.len() != 2 { return [] }
+                last = es[k].last
+                from = doc.curve_of(es[k].step)
+            }
+        } else if f.sketch.shapes[c.shape].ends is .Some(es) {
+            if es.len() != 2 || es[k].shape == 0 { return [] }
+            last = es[k].index != 0
+            // A path has no exact curve: its end is in `known`.
+            if !(c.known[k].tan.len2() > 0.0) { from = .Some(skn_curve(f.sketch, es[k].shape - 1) catch { NbError { .. } => return [] }) }
+        }
+        let e = if c.shape != NONE { c.known[k] } else { exc_no_end() }
+        if from is .Some(q) { e = exc_end(q, last) }
+        // The bridge leaves the first curve at its end and enters the second one at its start.
+        if last == (k == 1) { e.tan = e.tan.neg() }
+        out.push(e)
+    }
+    out
+}
+
+/// Measures a replayed document against what the case asked for.
+pub fn exc_curve_measure(c: ExcCurveCase, doc: Doc) -> ExcCurveRes {
+    if c.step >= doc.d.features.len() { return exc_curve_bad("the step is gone") }
+    for i in 0..doc.errors.len() { if doc.errors[i] != "" { return exc_curve_bad("step ${i + 1}: ${doc.errors[i]}") } }
+    let .Some(got) = exc_curve_got(c, doc) else { return exc_curve_bad("there is no curve") }
+    let r = ExcCurveRes { ok: true, text: "", dist: 0.0, angle: 0.0, curv: 0.0, vol: 0.0 }
+    let lo = brl_curve_lo(got)
+    let hi = brl_curve_hi(got)
+    // The body of a sketch, and of a sweep.
+    if c.shape != NONE || c.what == EXC_SWEEP {
+        if doc.bodies.len() != 1 { return exc_curve_bad("${doc.bodies.len()} bodies, not 1") }
+        let why = doc.bodies[0].solid.problem()
+        if why != "" { return exc_curve_bad("the body: $why") }
+    }
+    if c.what == EXC_CONTROL || c.what == EXC_THROUGH {
+        if got.degree != c.degree || got.closed != c.closed { return exc_curve_bad("degree ${got.degree}, not ${c.degree}, or open for closed") }
+        if c.closed {
+            let a = exc_end(got, false)
+            let b = exc_end(got, true)
+            r.angle = exc_angle(a.tan, b.tan)
+            r.dist = a.p.dist(b.p)
+        }
+    }
+    if c.what == EXC_CONTROL {
+        for i in 0..1001u64 {
+            let f = i.to_f64() / 1000.0
+            r.dist = maxf(r.dist, brl_curve_at(got, lo + (hi - lo) * f).dist(exc_boor(c.pts, c.degree, c.closed, f)))
+        }
+        r.text = "${exc_tiny(r.dist)} mm from the curve of the definition"
+    } else if c.what == EXC_THROUGH {
+        // The curve is at each point when its parameter is the part of the chords that lie before it.
+        let n = c.pts.len()
+        let sum: Vec<f64> = [0.0]
+        for i in 0..n { sum.push(sum[i] + c.pts[i].dist(c.pts[(i + 1) % n])) }
+        let all = if c.closed { sum[n] } else { sum[n - 1] }
+        for i in 0..n { r.dist = maxf(r.dist, brl_curve_at(got, lo + (hi - lo) * sum[i] / all).dist(c.pts[i])) }
+        r.text = "${exc_tiny(r.dist)} mm from its points"
+    } else if c.what == EXC_BRIDGE {
+        let want = exc_curve_joins(c, doc)
+        if want.len() != 2 { return exc_curve_bad("the bridge has no two ends") }
+        let chord = want[0].p.dist(want[1].p)
+        for k in 0..2u64 {
+            let g = if k == 0 { c.ga } else { c.gb }
+            let e = exc_end(got, k == 1)
+            let gap = e.p.dist(want[k].p)
+            r.dist = maxf(r.dist, gap)
+            r.text.push("${if k == 0 { "start" } else { ", end" }} G$g: gap ${exc_tiny(gap)} mm")
+            if !(gap <= EXC_LIM_DIST) { r.ok = false }
+            if g >= 1 {
+                let a = exc_angle(want[k].tan, e.tan)
+                r.angle = maxf(r.angle, a)
+                r.text.push(", tangents ${exc_tiny(a)} degrees")
+                if !(a <= EXC_LIM_ANGLE) || !(e.tan.len2() > 0.5) { r.ok = false }
+            }
+            if g >= 2 {
+                let q = exc_curv_diff(want[k].curv, e.curv, chord)
+                r.curv = maxf(r.curv, q)
+                r.text.push(", curvature ${exc_tiny(q)} %")
+                if !(q < EXC_LIM_CURV) { r.ok = false }
+            }
+        }
+    } else if c.what == EXC_AREA {
+        let twice: f64 = 0.0
+        let round: f64 = 0.0
+        let was = exc_boor(c.pts, c.degree, true, 0.0)
+        for i in 1..(EXC_FINE + 1) {
+            let p = exc_boor(c.pts, c.degree, true, i.to_f64() / EXC_FINE.to_f64())
+            twice += was.x * p.y - was.y * p.x
+            round += p.dist(was)
+            was = p
+        }
+        let area = absf(twice) * 0.5
+        // The outline is drawn with chords at most `CHORD_TOL` from the curve: the area can be wrong by this
+        // distance along the whole outline, and by no more.
+        let most = CHORD_TOL * round / area * 100.0
+        r.vol = absf(doc.bodies[0].solid.volume() / (area * 10.0) - 1.0) * 100.0
+        r.text = "volume ${exc_tiny(r.vol)} % from area times height, limit ${exc_tiny(most)} %"
+        if !(r.vol <= most) { r.ok = false }
+    } else {
+        let long = exc_length(got)
+        let v = doc.bodies[0].solid.volume()
+        // The section is a polygon in the mesh, so its own area counts. The path is made of chords at most
+        // `CHORD_TOL` from the curve: at a bend with radius R they are CHORD_TOL / (3 R) shorter, and R is larger
+        // than the radius of the section, or the sweep would cut itself.
+        let most = CHORD_TOL / (3.0 * EXC_SWEEP_R) * 100.0
+        r.vol = absf(v / (long * sk_area(doc.d.features[c.step].sketch)) - 1.0) * 100.0
+        let full = (v / (long * PI * EXC_SWEEP_R * EXC_SWEEP_R) - 1.0) * 100.0
+        r.text = "closed solid, volume ${exc_tiny(r.vol)} % from length times section, limit ${exc_tiny(most)} % (${exc_tiny(full)} % from a true circle)"
+        if !(r.vol <= most) { r.ok = false }
+    }
+    if !(r.dist <= EXC_LIM_DIST) || !(r.angle <= EXC_LIM_ANGLE) { r.ok = false }
+    r
+}
+
+/// Saves and opens the project of the case, and measures what was opened.
+priv fn exc_curve_run(c: ExcCurveCase) -> ExcCurveRes {
+    let bytes = doc_save_bytes(c.doc) catch { DocError { msg } => return exc_curve_bad("it does not save: $msg") }
+    let doc = doc_load_bytes(bytes) catch { DocError { msg } => return exc_curve_bad("it does not open: $msg") }
+    if doc.curves.len() != c.doc.curves.len() { return exc_curve_bad("the opened project has another count of curves") }
+    for i in 0..doc.curves.len() {
+        if doc_curve_hash(doc.curves[i].curve) != doc_curve_hash(c.doc.curves[i].curve) { return exc_curve_bad("the opened project has another curve") }
+    }
+    exc_curve_measure(c, doc)
+}
+
+/// Runs the group and times each case. With `record` the times become the baseline of the curves.
+priv fn exc_curves(dir: str, record: bool, mut bad: u64) needs { std.sys.Fs, std.sys.Stdio } fails { DocError } {
+    let cases = exc_curve_cases()
+    let times: Vec<ExcTime> = []
+    for i in 0..cases.len() { times.push(exc_time(cases[i].name, cases[i].doc, EXC_CURVE_PARTS)) }
+    let text = std.json.encode_pretty(times)
+    exc_write("$dir/times_curves.json", text)?
+    if record { exc_write("$EXC_DIR/baseline_curves.json", text)? }
+    let base: Vec<ExcTime> = std.json.decode(exc_read("$EXC_DIR/baseline_curves.json")?) catch { _ => fail DocError { msg: "$EXC_DIR/baseline_curves.json is damaged" } }
+    let good: u64 = 0
+    let over: u64 = 0
+    let worst = exc_curve_bad("")
+    for i in 0..cases.len() {
+        let r = exc_curve_run(cases[i])
+        let was: f64 = 0.0
+        for k in 0..base.len() { if base[k].project == cases[i].name { was = base[k].replay_ms } }
+        let now = times[i].replay_ms
+        if was > 0.0 && now > 2.0 * was { over += 1 }
+        let line = "curves ${cases[i].name}: ${r.text}; replay ${exc_tiny(now)} ms, baseline ${exc_tiny(was)} ms, ${exc_ratio(was, now)}"
+        if !r.ok {
+            exc_fail(line, mut bad)
+        } else {
+            std.sys.Stdio.eprintln("ok   $line")
+            good += 1
+        }
+        // A replay under 50 ms is not held to 2 times: most of these take less than 0.1 ms, and noise is larger.
+        if !(was > 0.0) { exc_fail("curves ${cases[i].name} has no baseline", mut bad) }
+        if was > 0.0 && !(now <= maxf(2.0 * was, 50.0)) { exc_fail("curves ${cases[i].name}: the replay is more than 2 times its baseline and 50 ms", mut bad) }
+        worst.dist = maxf(worst.dist, r.dist)
+        worst.angle = maxf(worst.angle, r.angle)
+        worst.curv = maxf(worst.curv, r.curv)
+        worst.vol = maxf(worst.vol, r.vol)
+    }
+    std.sys.Stdio.eprintln("curves group: $good of ${cases.len()} pass (${exc_tiny(good.to_f64() * 100.0 / cases.len().to_f64())} %), $over replays over 2 times their baseline")
+    std.sys.Stdio.eprintln("goal 4: the worst G2 curvature difference is ${exc_tiny(worst.curv)} %, limit 1 %; worst tangent angle ${exc_tiny(worst.angle)} degrees, distance ${exc_tiny(worst.dist)} mm, volume ${exc_tiny(worst.vol)} %")
+}
+
+/// The folder and the mode (0 = compare, 1 = record, 2 = the fixed set, 3 = record the times of the curves), or
+/// why the arguments are wrong.
 priv struct ExcArgs { pub dir: str, pub mode: u64, pub err: str }
 
 priv fn exc_args(args: [str]) -> ExcArgs {
     let out = ExcArgs { dir: "", mode: 0, err: "" }
     for i in 0..args.len() {
         let a = args[i].clone()
-        if a == "--record" || a == "--old" {
-            if out.mode != 0 { out.err = "Use --record or --old, one time" }
-            out.mode = if a == "--record" { 1 } else { 2 }
+        if a == "--record" || a == "--old" || a == "--record-curves" {
+            if out.mode != 0 { out.err = "Use one of --record, --record-curves and --old, one time" }
+            out.mode = if a == "--record" { 1 } else if a == "--old" { 2 } else { 3 }
         } else if a.starts_with("-") || a == "" || out.dir != "" {
             out.err = "This argument is not known: $a"
         } else {
@@ -466,7 +974,7 @@ priv fn exc_args(args: [str]) -> ExcArgs {
 pub fn exc_main(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let a = exc_args(args)
     if a.err != "" {
-        std.sys.Stdio.eprintln("${a.err}\nbloodcad --exact-check FOLDER [--record | --old]")
+        std.sys.Stdio.eprintln("${a.err}\nbloodcad --exact-check FOLDER [--record | --record-curves | --old]")
         return 2u8
     }
     if !(std.sys.Fs.exists(EXC_DIR) ?? false) || !(std.sys.Fs.exists("examples") ?? false) {
@@ -490,7 +998,12 @@ priv fn exc_run(a: ExcArgs, mut bad: u64) needs { std.sys.Fs, std.sys.Stdio } fa
         exc_check_old(a.dir, mut bad)?
         return
     }
+    if a.mode == 3 {
+        exc_curves(a.dir, true, mut bad)?
+        return
+    }
     exc_speed(a.dir, a.mode == 1, mut bad)?
+    if a.mode == 0 { exc_curves(a.dir, false, mut bad)? }
     if a.mode == 1 {
         // The fixed set is made one time only: later programs are held against it.
         if std.sys.Fs.exists("$EXC_DIR/exact_old.txt") ?? false {
@@ -560,7 +1073,7 @@ test "exact check: a replay tells the time of each step that ran" {
     assert doc.step_ms.len() == 2 && doc.step_ms[0] == 0.0 && doc.step_ms[1] > 0.0
     doc.regen()
     assert doc.step_ms == [0.0, 0.0]
-    let t = exc_time("two", doc)
+    let t = exc_time("two", doc, EXC_PARTS)
     assert t.steps.len() == 2 && t.steps[1].kind == FK_SPHERE && t.steps[0].id == doc.d.features[0].id
     assert t.replay_ms >= t.steps[0].ms && t.steps[1].ms > 0.0
 }
@@ -581,7 +1094,7 @@ test "exact check: the limits of goal 9" {
     assert exc_slow(base, now)[2].contains("not the step")
     let _ = now.steps.pop()?
     assert exc_slow(base, now)[1].contains("1 steps")
-    assert exc_median([3.0, 1.0, 2.0]) == 2.0 && exc_median([]) == 0.0
+    assert exc_median([3.0, 1.0, 2.0], EXC_PARTS) == 2.0 && exc_median([], EXC_PARTS) == 0.0
     let list: Vec<ExcTime> = [base.clone()]
     let back: Vec<ExcTime> = std.json.decode(std.json.encode_pretty(list))?
     assert back[0].steps[1].ms == 90.0 && back[0].project == "a"
@@ -590,5 +1103,66 @@ test "exact check: the limits of goal 9" {
 test "exact check: the arguments" {
     assert exc_args(["out/e", "--old"]).mode == 2 && exc_args(["--record", "out/e"]).dir == "out/e"
     assert exc_args(["out/e"]).err == "" && exc_args([]).err != "" && exc_args(["--old"]).err != ""
+    assert exc_args(["out/e", "--record-curves"]).mode == 3 && exc_args(["a", "--record", "--record-curves"]).err != ""
     assert exc_args(["a", "b"]).err != "" && exc_args(["a", "--old", "--record"]).err != "" && exc_args(["a", "--no"]).err != ""
+}
+
+test "exact check: every case of the curves group passes, and each has its own name" {
+    let cases = exc_curve_cases()
+    assert cases.len() >= 30
+    let names: Map<str, bool> = Map.new()
+    for i in 0..cases.len() {
+        names.insert(cases[i].name.clone(), true)
+        let r = exc_curve_run(cases[i])
+        let why = if r.ok { "" } else { "${cases[i].name}: ${r.text}" }
+        assert why == ""
+    }
+    assert names.len() == cases.len()
+}
+
+test "exact check: the curves group sees a wrong curve" {
+    let cases = exc_curve_cases()
+    let seen: u64 = 0
+    for i in 0..cases.len() {
+        let c = cases[i].clone()
+        let doc = c.doc.clone()
+        let at = c.step
+        if c.name == "control-open-d3" || c.name == "through-closed-d4" {
+            // One point 0.001 mm away.
+            let ps: Vec<V3> = c.pts.clone()
+            ps[3] = ps[3].add(v3(0.0, 0.0, 0.001))
+            doc.d.features[at].pts3 = .Some(move ps)
+        } else if c.name == "control-open-d4" {
+            doc.d.features[at].x[0] = "3"
+        } else if c.name == "bridge-g2-t1" || c.name == "sketch-arc-spline-g2-t1" || c.name == "sketch-line-arc-g2-t1" {
+            // A tangent join where curvature was asked for.
+            if c.shape == NONE { doc.d.features[at].x[3] = "1" } else { doc.d.features[at].sketch.shapes[c.shape].n = 4 }
+        } else if c.name == "bridge-g1-t1" {
+            doc.d.features[at].x[2] = "0"
+        } else if c.name == "bridge-g0-t1" {
+            // The bridge ends beside the second curve.
+            doc.curves[2].curve.cps[5] = doc.curves[2].curve.cps[5].add(v3(0.001, 0.0, 0.0))
+            let r = exc_curve_measure(c, doc)
+            assert !r.ok && r.dist > 0.0009
+            seen += 1
+            continue
+        } else if c.name == "sketch-closed-d3" {
+            doc.d.features[at].sketch.shapes[0].n = 2
+        } else if c.name == "sweep-control" {
+            // A body that is 1 % too large.
+            doc.bodies[0].solid.transform(M4.scale(v3(1.0, 1.0, 1.01)))
+            let r = exc_curve_measure(c, doc)
+            assert !r.ok
+            seen += 1
+            continue
+        } else {
+            continue
+        }
+        doc.regen()
+        let r = exc_curve_measure(c, doc)
+        let same = if r.ok { c.name.clone() } else { "" }
+        assert same == ""
+        seen += 1
+    }
+    assert seen == 10
 }

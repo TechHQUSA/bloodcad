@@ -209,6 +209,140 @@ test "geo check: the example projects are found from the folder of the program" 
     }
 }
 
+/// A box, a curve through 150 points (the window does not make it itself), a short curve, a bridge between the two
+/// and a sweep along the long one.
+priv fn geo_curve_doc() -> Doc {
+    let doc = Doc.new()
+    let _ = doc.push(feat_new(FK_BOX))
+    let cut = feat_new(FK_CYLINDER)
+    cut.op = FOP_CUT
+    cut.body = 1
+    cut.x[0] = "5"
+    cut.x[1] = "40"
+    let _ = doc.push(move cut)
+    let long = feat_new(FK_CURVE)
+    let ps: Vec<V3> = []
+    for i in 0..150u64 {
+        let a = i.to_f64() * 0.05
+        ps.push(v3(200.0 + 80.0 * a.sin(), 80.0 - 80.0 * a.cos(), i.to_f64()))
+    }
+    long.pts3 = .Some(move ps)
+    long.x[1] = "$DOC_CURVE_THROUGH"
+    let a = doc.push(move long)
+    let short = feat_new(FK_CURVE)
+    short.pts3 = .Some([v3(400.0, 0.0, 0.0), v3(440.0, 0.0, 10.0), v3(460.0, 40.0, 0.0)])
+    let b = doc.push(move short)
+    let join = feat_new(FK_CURVE)
+    join.x[1] = "$DOC_CURVE_BRIDGE"
+    join.ends = .Some([FeatEnd { step: a, last: true }, FeatEnd { step: b, last: false }])
+    let _ = doc.push(move join)
+    let s = feat_new(FK_SWEEP)
+    s.frame = Frame { o: v3(200.0, 0.0, 0.0), x: V3.axis(1), y: V3.axis(2), z: V3.axis(0) }
+    let _ = s.sketch.add(sk_circle(v2(0.0, 0.0), 2.0))
+    s.path = .Some(a)
+    let _ = doc.push(move s)
+    doc.undo_stack.clear()
+    doc
+}
+
+/// Sends a replay of the document by itself and gives the answer, so that it can be counted what came.
+priv fn geo_ask_once(mut l: GeoLink, doc: Doc) -> Option<GeoAns> needs { std.sys.Process, std.sys.Fs } {
+    l.n += 1
+    l.flying = l.n
+    let t = std.perf.now_ns()
+    geo_say(mut l, GEO_REPLAY, geo_req_encode(geo_req_of(doc, l.n, 0)))
+    let out: Option<GeoAns> = .None
+    while std.perf.now_ns() - t < 20000000000 {
+        let _ = geo_flush(mut l)
+        if !geo_read(mut l, 100000000) { break }
+        let got = geo_listen(mut l, std.perf.now_ns()) catch { GeoBad { .. } => .None }
+        if move got is .Some(a) {
+            out = .Some(move a)
+            break
+        }
+    }
+    l.flying = 0
+    l.step = 0
+    out
+}
+
+/// Curve steps with a real process.
+priv fn geo_check_curves(exe: str, dir: str, mut bad: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let doc = geo_curve_doc()
+    let at: u64 = 2
+    let errs = ""
+    for i in 0..doc.errors.len() { errs.push(doc.errors[i]) }
+    if errs != "" || doc.curves.len() != 3 || doc.bodies.len() != 2 {
+        geo_line(false, "the project with curves does not build: $errs", mut bad)
+        return
+    }
+    let id = doc.d.features[at].id
+    {
+        let l = geo_link_open(dir)
+        let s = geo_fresh(doc.d, true)
+        let sent = doc_curve_heavy(s.doc.d.features[at]) && s.doc.geo.waiting && s.doc.curve_cache.len() == 0
+        let r = geo_turns(mut l, mut s, 60000.0)
+        let same = geo_same(s.doc, doc)
+        let mine = doc.curve_of(id) ?? brl_polyline([])
+        let far = s.doc.curve_of(id) ?? brl_polyline([])
+        geo_line(sent && r.ok && l.answers > 0 && same == "" && far.cps.len() == 150 && doc_curve_hash(far) == doc_curve_hash(mine), "a curve through 150 points, its bridge and its sweep: the same from the process (${ses_num(r.ms)} ms) $same", mut bad)
+        // Another section for the sweep: only the sweep comes back.
+        let key = NONE
+        for i in 0..s.doc.curves.len() { if s.doc.curves[i].id == id { key = s.doc.curves[i].key } }
+        s.doc.checkpoint()
+        s.doc.d.features[5].sketch.shapes[0].r = 3.0
+        s.doc.regen()
+        let wait = s.doc.geo.waiting
+        let steps: u64 = 0
+        let curves: u64 = NONE
+        if geo_ask_once(mut l, s.doc) is .Some(a) {
+            steps = a.steps.len()
+            curves = a.curves.len()
+        }
+        // The other way round: a window that lost its curves gets them again.
+        let kept = std.mem.replace(mut s.doc.curve_cache, Map.new())
+        let again = false
+        let count: u64 = 0
+        if geo_ask_once(mut l, s.doc) is .Some(a) {
+            count = a.curves.len()
+            for i in 0..a.curves.len() { if a.curves[i].key == key { again = true } }
+        }
+        s.doc.curve_cache = move kept
+        geo_line(wait && steps == 1 && curves == 0 && again && count == 3, "an edit of the sweep: the answer holds $steps step and ${if curves == NONE { "no answer" } else { "$curves" }} curves; a window without curves gets $count", mut bad)
+        let e = geo_turns(mut l, mut s, 60000.0)
+        let want = Doc.new()
+        want.d = s.doc.d.clone()
+        want.regen()
+        let other = geo_same(s.doc, want)
+        geo_line(e.ok && other == "" && l.starts == 1, "the edited sweep is the same from the process (${ses_num(e.ms)} ms) $other", mut bad)
+        geo_link_close(move l)
+    }
+    // Killed while the curve is made: the curve goes off, not the cut before it.
+    {
+        let d = doc.d.clone()
+        d.features[at].name = "Long curve"
+        let l = geo_link_new(exe, geo_check_args(dir, "hang:Long curve"), dir)
+        let s = geo_fresh(d, true)
+        let on = geo_until(mut l, mut s, id)
+        let was = l.pid()
+        l.args = geo_check_args(dir, "")
+        std.sys.Process.kill(was, 9i32) catch { std.os.Errno { .. } => () }
+        std.sys.Clock.sleep(std.time.millis(50))
+        let r = geo_turns(mut l, mut s, 60000.0)
+        let off: Vec<u64> = []
+        for i in 0..s.doc.d.features.len() { if s.doc.d.features[i].off { off.push(i) } }
+        geo_line(on && r.ok && off == [at] && l.pid() != was && s.doc.d.features.len() == d.features.len(), "killed at 'Long curve': ${s.toast}", mut bad)
+        let _ = s.doc.undo()
+        let u = geo_turns(mut l, mut s, 60000.0)
+        let want = Doc.new()
+        want.d = d.clone()
+        want.regen()
+        let same = geo_same(s.doc, want)
+        geo_line(u.ok && same == "", "undo brings the curve, the bridge and the sweep back $same", mut bad)
+        geo_link_close(move l)
+    }
+}
+
 /// `first` is a folder for the messages, or an option. 0 when all checks passed.
 pub fn geo_check_main(first: str) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let bad: u64 = 0
@@ -306,6 +440,7 @@ pub fn geo_check_main(first: str) -> u8 needs { std.sys.Env, std.sys.Process, st
         geo_line(live && !s.live.on && s.doc.d.features.len() == steps && geo_same(s.doc, want) == "", "cancel leaves no live step", mut bad)
         geo_link_close(move l)
     }
+    geo_check_curves(exe, dir, mut bad)
     // Killed at a step: the step goes off. The process holds that step, so the kill cannot come too late.
     {
         let hit = 6u64

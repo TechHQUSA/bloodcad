@@ -71,3 +71,67 @@ writes only the baseline.
 | Box, Cylinder, Sphere, Extrude | 149, 153, 162, 139 |
 | Hole, Round edge, Chamfer, Shell | 61, 31, 44, 27 |
 | Combine, Mirror, Row pattern, Move | 21, 106, 111, 96 |
+
+## Stage 1 (2026-12-27)
+
+Stage 1 gives the curve library, control-point curves, curves through points, bridges in 3D and in a sketch,
+and a sweep along a 3D curve. 803 of 803 tests pass.
+
+### Goal 4: curves
+
+`--exact-check FOLDER` runs the curves group: 51 fixed cases. Each case is a project that is saved, opened
+and replayed. **51 of 51 pass (100 %).** The end tangent and curvature come from the points of the curve
+(differences), not from the function that made the bridge.
+
+| Measure | Worst value | Limit |
+|---|---|---|
+| Curvature difference at a G2 end | 1.0e-10 % | 1 % |
+| Angle between tangents at a G1 or G2 end | 2.8e-10 degrees | 0.001 degrees |
+| Distance between a bridge end and its curve | 6.0e-14 mm | 0.000001 mm |
+| Volume of a sweep against curve length times section | 0.0673 % | 0.3333 % |
+
+The section in the last row is the polygon that the program draws for the circle (radius 2 mm). Against a
+true circle the sweeps are 1.15 to 1.20 % too small, because the bodies are still triangles.
+
+### Goal 9: speed
+
+Six compare runs of `out/bloodcad_next --exact-check out/xc` against the stage 0 baseline. **One of the six
+failed.** Its worst ratio is the worst of all: 2.02 times.
+
+| Run | Four examples | demo | Worst single step | Result |
+|---|---|---|---|---|
+| 1 | 0.94 to 0.98 | 1.08 | 1.14 | pass |
+| 2 | 0.92 to 0.99 | 1.04 | 1.14 | pass |
+| 3 | 0.96 to 1.07 | **2.02** (9.07 ms, baseline 4.48 ms) | 2.12 (Round edge, 7.34 ms) | **fail: more than 2 times** |
+| 4 | 0.95 to 1.00 | 1.09 | 1.57 (Extrude, 0.01 ms) | pass |
+| 5 | 0.94 to 1.02 | 1.07 | 1.18 | pass |
+| 6 | 0.94 to 1.00 | 1.08 | 1.29 | pass |
+
+The cause of run 3 is not proven. Other work ran on the Mac, and the five other runs gave 1.04 to 1.09 for the
+demo. A single step fails only above 50 ms, so the step in run 3 did not fail. The question of stage 0 is still
+open for the owner: a lower bound of 50 ms for a whole replay.
+
+The curves group has its own baseline, `tools/check/baseline_curves.json`, written only by
+`--exact-check FOLDER --record-curves`. Its replays take 0.001 to 0.8 ms. They were at most 1.29 times the
+baseline in five runs, and 2.85 times in run 3. A curves replay fails only above 2 times and above 50 ms.
+
+### Goal 10: old projects
+
+`--exact-check out/xc --old`: 204 projects, 335 bodies, 0 failures. Every recorded hash and volume is the same.
+
+### The geometry process
+
+`--geo-check out/gc`: 0 FAIL. A curve through 150 points, its bridge and its sweep are the same from the
+process as in the window. An edit of the sweep does not send the curve again. When the process is killed in
+the curve step, the message names the curve step.
+
+### What stage 1 does not have
+
+- Bodies are still triangles. A body from a curve is made from points on the curve.
+- There is no exact body, no "Exact bodies" switch and no "exact" or "faceted" label.
+- There is no FreeCAD referee (`tools/check/exact_ref.py`). That is stage 2.
+- Surface tools, exact booleans and exact rounds do not exist. The curve offset, the curve crossing, the
+  nearest point and the surface functions of `nurbs.blood` have tests, but no tool uses them.
+- The 3D curve tool starts on the bed plane when no plane or face is selected. In a view along that plane (Front, Side) a click
+  that is not on a body places no point. Select a plane first.
+- The curve tools were not tried by hand in the window for this page.
