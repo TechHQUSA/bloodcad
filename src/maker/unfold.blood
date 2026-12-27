@@ -4,6 +4,8 @@
 /// keeps its shape. A bend (a cylinder face) becomes a strip whose length is
 /// `angle * (inside radius + k_factor * thickness)`. A sharp fold is a bend with inside radius 0.
 /// Faces across the thickness are found by the depth of the material behind them and left out.
+/// A flange that is narrower than the edge it is bent from has its true bend line on the inside
+/// of the fold, so such a body is unfolded from that side and the pattern is turned over.
 ///
 /// Paper mode (`uf_net`) lays every triangle of the body flat, in as few pieces as it can
 /// without an overlap.
@@ -32,6 +34,9 @@ pub const UF_NET_GAP: f64 = 5.0
 /// Two faces that meet at less than this angle (radians) are joined without a bend.
 priv const UF_TANGENT: f64 = 0.03
 priv const UF_SKIP: u64 = 18446744073709551614u64
+/// Inner sign of `uf_side`: a fold of the side is a bend along a part of its edge only.
+priv const UF_PARTIAL: str = "partial"
+priv const UF_PARTIAL_MSG: str = "A flange is narrower than the edge it is bent from, on both sides of the sheet. This body cannot be flattened."
 
 /// The welded body with its triangle neighbours and its patches. A patch is a connected part of
 /// one face. `twin[t * 3 + k]` is the triangle across the edge from corner `k` to corner `k + 1`.
@@ -44,7 +49,13 @@ priv struct UfMesh {
 }
 
 @derive(Copy)
-priv struct UfPatch { kind: u8, o: V3, n: V3, r: f64, sign: f64 }
+priv struct UfPatch { kind: u8, solid: bool, o: V3, n: V3, r: f64 }
+
+/// 1 when the material of a cylinder patch is inside the cylinder, -1 when it is outside.
+priv fn uf_sign(p: UfPatch) -> f64 {
+    let one: f64 = 1.0
+    if p.solid { one } else { 0.0 - one }
+}
 
 @derive(Copy)
 priv struct UfHit { t: f64, tri: u64 }
@@ -153,7 +164,7 @@ priv fn uf_patch(m: UfMesh, c: u64) -> UfPatch {
     if f.kind == PLANE {
         let n = zero3()
         for i in 0..cnt { n = n.add(uf_cross(m.s, m.ctris[c][i])) }
-        return UfPatch { kind: PLANE, o: m.s.pos[m.s.tri[t0 * 3]], n: n.norm(), r: 0.0, sign: 1.0 }
+        return UfPatch { kind: PLANE, solid: true, o: m.s.pos[m.s.tri[t0 * 3]], n: n.norm(), r: 0.0 }
     }
     if f.kind == CYL {
         let axis = f.n.norm()
@@ -170,17 +181,16 @@ priv fn uf_patch(m: UfMesh, c: u64) -> UfPatch {
             let dc = m.s.tri_center(t).sub(f.o)
             sgn = sgn + uf_cross(m.s, t).dot(dc.sub(axis.scale(dc.dot(axis))))
         }
-        let one: f64 = 1.0
-        return UfPatch { kind: CYL, o: f.o, n: axis, r: sum / maxf(num, 1.0), sign: if sgn >= 0.0 { one } else { 0.0 - one } }
+        return UfPatch { kind: CYL, solid: sgn >= 0.0, o: f.o, n: axis, r: sum / maxf(num, 1.0) }
     }
-    UfPatch { kind: FREE, o: zero3(), n: V3.axis(2), r: 0.0, sign: 1.0 }
+    UfPatch { kind: FREE, solid: true, o: zero3(), n: V3.axis(2), r: 0.0 }
 }
 
 /// The outward direction of the true surface at `x`.
 priv fn uf_normal_at(p: UfPatch, x: V3) -> V3 {
     if p.kind == CYL {
         let d = x.sub(p.o)
-        return d.sub(p.n.scale(d.dot(p.n))).norm().scale(p.sign)
+        return d.sub(p.n.scale(d.dot(p.n))).norm().scale(uf_sign(p))
     }
     p.n
 }
@@ -289,7 +299,7 @@ priv fn uf_chart_cyl(m: UfMesh, c: u64, pi: UfPatch, rn: f64, slot: [u64], base:
             } else {
                 have_phi[si] = true
                 phi[si] = want
-                suv[base + si] = V2 { x: pi.sign * want * rn, y: q.z }
+                suv[base + si] = V2 { x: uf_sign(pi) * want * rn, y: q.z }
             }
             if !have {
                 have = true
@@ -665,7 +675,7 @@ pub fn uf_outline(tris: [V2]) -> Vec<Vec<V2>> {
 /// The seed is a flat face or a bend of a body with one thickness. `k_factor` (0 to 1, usually
 /// `UF_K_DEFAULT`) puts the neutral line of a bend: a bend of inside radius r and angle a becomes
 /// a strip of length `a * (r + k_factor * thickness)`. Fails with a reason when the side cannot
-/// lie flat or when parts of the pattern would overlap.
+/// lie flat or when parts of the pattern would overlap. The pattern is seen from the picked side.
 pub fn uf_unfold(s: Solid, seed_face: u64, k_factor: f64) -> UfPattern fails { UfError } {
     if seed_face >= s.faces.len() { fail UfError { msg: "Pick a face of the body to unfold from." } }
     let m = uf_prepare(s, UF_MAX_TRIS, true)?
@@ -693,6 +703,100 @@ pub fn uf_unfold(s: Solid, seed_face: u64, k_factor: f64) -> UfPattern fails { U
         let d = absf(info[c0].r - info[hc].r)
         if d > 0.0001 { thick = d }
     }
+    // A face across the thickness has a larger face of the sheet beside it, with less behind it.
+    let a0 = uf_patch_area(m, c0)
+    let near: Set<u64> = Set.new()
+    for i in 0..m.ctris[c0].len() {
+        let t = m.ctris[c0][i]
+        for kk in 0..3u64 {
+            let t2 = m.twin[t * 3 + kk]
+            if t2 == NONE { continue }
+            let g = m.comp[t2]
+            if g == c0 || !near.insert(g) || info[g].kind == FREE { continue }
+            if !(uf_patch_area(m, g) > a0) { continue }
+            let dg = uf_depth(m, g)
+            if dg.tri != NONE && dg.t > 0.0001 && dg.t < thick - minf(0.25 * thick, 0.02 * thick + 0.05) {
+                fail UfError { msg: "Pick a face of the sheet, not a face across its thickness." }
+            }
+        }
+    }
+    // A flange that is narrower than the edge it is bent from has its true bend line on the
+    // inside of the fold only. When the picked side has such a fold, the other side is used and
+    // the pattern is turned over, so that it is still seen from the picked side.
+    let first = uf_side(m, info, c0, thick, k) catch {
+        UfError { msg } => {
+            if msg != UF_PARTIAL { fail UfError { msg } }
+            UfPattern { loops: [], bends: [], thickness: 0.0, area: 0.0 }
+        }
+    }
+    if first.loops.len() > 0 { return first }
+    if hc == c0 || info[hc].kind == FREE { fail UfError { msg: UF_PARTIAL_MSG } }
+    let other = uf_side(m, info, hc, thick, k) catch {
+        UfError { msg } => {
+            if msg == UF_PARTIAL { fail UfError { msg: UF_PARTIAL_MSG } }
+            fail UfError { msg }
+        }
+    }
+    uf_flip(other)
+}
+
+priv fn uf_patch_area(m: UfMesh, c: u64) -> f64 {
+    let a: f64 = 0.0
+    for i in 0..m.ctris[c].len() { a = a + m.s.tri_area(m.ctris[c][i]) }
+    a
+}
+
+/// The pattern seen from its other side: mirrored in X, with the loops turned round.
+priv fn uf_flip(p: UfPattern) -> UfPattern {
+    let w: f64 = 0.0
+    for i in 0..p.loops.len() {
+        for j in 0..p.loops[i].len() { w = maxf(w, p.loops[i][j].x) }
+    }
+    let loops: Vec<Vec<V2>> = []
+    for i in 0..p.loops.len() {
+        let n = p.loops[i].len()
+        let lp: Vec<V2> = Vec.with_capacity<V2>(n)
+        for j in 0..n {
+            let q = p.loops[i][n - 1 - j]
+            lp.push(V2 { x: w - q.x, y: q.y })
+        }
+        loops.push(move lp)
+    }
+    let bends: Vec<Vec<V2>> = []
+    for i in 0..p.bends.len() {
+        let ln: Vec<V2> = []
+        for j in 0..p.bends[i].len() { ln.push(V2 { x: w - p.bends[i][j].x, y: p.bends[i][j].y }) }
+        bends.push(move ln)
+    }
+    UfPattern { loops, bends, thickness: p.thickness, area: p.area }
+}
+
+/// True when the plane patches `a` and `b` lie in one plane and face the same way.
+priv fn uf_coplanar(a: UfPatch, b: UfPatch) -> bool {
+    a.kind == PLANE && b.kind == PLANE && a.n.dot(b.n) > 0.999999 && absf(b.o.sub(a.o).dot(a.n)) < 0.001
+}
+
+/// True when the sheet really bends at `x`, a point of an outside fold edge between the patches
+/// of `tf` and `tg`: behind both faces, close to the edge, there is more material than the
+/// thickness. Beside a flange that is narrower than its edge there is not.
+priv fn uf_fold_real(m: UfMesh, x: V3, edir: V3, tf: u64, nf: V3, tg: u64, ng: V3, sb: f64, thick: f64) -> bool {
+    for side in 0..2u64 {
+        let t = if side == 0 { tf } else { tg }
+        let n = if side == 0 { nf } else { ng }
+        let d = m.s.tri_center(t).sub(x)
+        let inw = d.sub(edir.scale(d.dot(edir))).sub(n.scale(d.dot(n)))
+        if inw.len() < 0.000000001 { return false }
+        let h = uf_ray(m.s, x.add(inw.norm().scale(sb * 0.25)), n.neg())
+        if h.tri == NONE || !(h.t > thick * 1.05 + 0.000001) { return false }
+    }
+    true
+}
+
+/// The flat pattern of the side that holds patch `c0`. Fails with `UF_PARTIAL` when a fold of
+/// this side is a bend along a part of its edge only.
+priv fn uf_side(m: UfMesh, info: [UfPatch], c0: u64, thick: f64, k: f64) -> UfPattern fails { UfError } {
+    let np = m.ctris.len()
+    let nt = m.s.ntri()
     let tol_t = minf(0.25 * thick, 0.02 * thick + 0.05)
 
     // 1. Walk the side: patches with the sheet thickness behind them, joined across edges.
@@ -705,6 +809,7 @@ pub fn uf_unfold(s: Solid, seed_face: u64, k_factor: f64) -> UfPattern fails { U
     let adj_n: Vec<u64> = []
     let raw_edges: Vec<UfEdge> = []
     let pair: Map<u64, u64> = Map.new()
+    let flush: Vec<u64> = []
     let head: u64 = 0
     while head < order.len() {
         let f = order[head]
@@ -724,6 +829,21 @@ pub fn uf_unfold(s: Solid, seed_face: u64, k_factor: f64) -> UfPattern fails { U
                     }
                     state[g] = if skin { 1u8 } else { 2u8 }
                     if skin { order.push(g) }
+                    if !skin && info[g].kind == PLANE {
+                        // A face across the thickness that runs on, in its plane, into a face of
+                        // the sheet: the outside of a flange that is flush with this edge.
+                        for gi in 0..m.ctris[g].len() {
+                            let tg = m.ctris[g][gi]
+                            for k2 in 0..3u64 {
+                                let t3 = m.twin[tg * 3 + k2]
+                                if t3 == NONE { continue }
+                                let hh = m.comp[t3]
+                                if hh == g || !uf_coplanar(info[g], info[hh]) { continue }
+                                flush.push(f)
+                                flush.push(hh)
+                            }
+                        }
+                    }
                 }
                 if state[g] == 1u8 && f < g {
                     let key = f * np + g
@@ -751,6 +871,97 @@ pub fn uf_unfold(s: Solid, seed_face: u64, k_factor: f64) -> UfPattern fails { U
         let e = raw_edges[i]
         eds[e0[e.adj] + fill[e.adj]] = e
         fill[e.adj] = fill[e.adj] + 1
+    }
+
+    // The kind of each join: 0 tangent, 1 a fold seen from its inside, 2 a fold seen from its
+    // outside, 3 no fold (one of the two faces is across the thickness there), 4 a fold along
+    // a part of the edge only.
+    let adj_kind: Vec<u8> = []
+    for a in 0..na {
+        let e = eds[e0[a]]
+        let p = m.s.pos[m.s.tri[uf_fp(e)]]
+        let q = m.s.pos[m.s.tri[uf_fq(e)]]
+        let mid = p.add(q).scale(0.5)
+        let nf = uf_normal_at(info[adj_f[a]], mid)
+        let ng = uf_normal_at(info[adj_g[a]], mid)
+        let th = std.f64.acos(clampf(nf.dot(ng), 0.0 - 1.0, 1.0))
+        if !(th >= UF_TANGENT) {
+            adj_kind.push(0u8)
+            continue
+        }
+        if !(m.s.tri_center(e.tg).sub(mid).dot(nf) < 0.0) {
+            adj_kind.push(1u8)
+            continue
+        }
+        let half = minf(th, 3.0) * 0.5
+        let sb = thick * half.sin() / half.cos()
+        let real: u64 = 0
+        let total: u64 = 0
+        let cnt = e0[a + 1] - e0[a]
+        let stp = if cnt > 16 { cnt / 16 } else { 1u64 }
+        let i = e0[a]
+        while i < e0[a + 1] {
+            let ei = eds[i]
+            let pp = m.s.pos[m.s.tri[uf_fp(ei)]]
+            let qq = m.s.pos[m.s.tri[uf_fq(ei)]]
+            let edir = qq.sub(pp).norm()
+            for j in 0..5u64 {
+                let x = pp.lerp(qq, 0.1 + 0.2 * j.to_f64())
+                total += 1
+                if uf_fold_real(m, x, edir, ei.tf, uf_normal_at(info[adj_f[a]], x), ei.tg, uf_normal_at(info[adj_g[a]], x), sb, thick) { real += 1 }
+            }
+            i += stp
+        }
+        adj_kind.push(if real == total { 2u8 } else if real == 0 { 3u8 } else { 4u8 })
+    }
+    // The side is what the true joins reach from the seed.
+    let nb: Map<u64, Vec<u64>> = Map.new()
+    for a in 0..na {
+        if adj_kind[a] == 3u8 { continue }
+        let l1: Vec<u64> = nb.remove(adj_f[a]) ?? []
+        l1.push(a)
+        nb.insert(adj_f[a], move l1)
+        let l2: Vec<u64> = nb.remove(adj_g[a]) ?? []
+        l2.push(a)
+        nb.insert(adj_g[a], move l2)
+    }
+    for c in 0..np { if state[c] == 1u8 { state[c] = 3u8 } }
+    state[c0] = 1u8
+    order.clear()
+    order.push(c0)
+    let oh: u64 = 0
+    while oh < order.len() {
+        let f = order[oh]
+        oh += 1
+        let lst: Vec<u64> = nb.lookup(f) ?? []
+        for li in 0..lst.len() {
+            let a = lst[li]
+            if adj_kind[a] == 4u8 { fail UfError { msg: UF_PARTIAL } }
+            let other = if adj_f[a] == f { adj_g[a] } else { adj_f[a] }
+            if state[other] == 1u8 { continue }
+            state[other] = 1u8
+            order.push(other)
+        }
+    }
+    // A face with the sheet thickness behind it that is not on this side must be the back of it.
+    // If it is not, it is a flange whose bend is hidden: the bend runs along a part of an edge.
+    for c in 0..np {
+        if state[c] != 3u8 { continue }
+        let dh = uf_depth(m, c)
+        if dh.tri != NONE && absf(dh.t - thick) <= tol_t && state[m.comp[dh.tri]] != 1u8 { fail UfError { msg: UF_PARTIAL } }
+    }
+    // The same for a flange face that is flush with a face across the thickness.
+    let fi: u64 = 0
+    while fi + 1 < flush.len() {
+        let hh = flush[fi + 1]
+        let from = flush[fi]
+        fi += 2
+        if state[from] != 1u8 { continue }
+        if state[hh] == 1u8 { fail UfError { msg: UF_PARTIAL } }
+        if state[hh] == 3u8 { continue }
+        let dh = uf_depth(m, hh)
+        if dh.tri == NONE || absf(dh.t - thick) > tol_t { continue }
+        if state[m.comp[dh.tri]] != 1u8 { fail UfError { msg: UF_PARTIAL } }
     }
 
     // 2. A chart of every patch: each point of a patch gets a slot with a place in 2D.
@@ -786,7 +997,7 @@ pub fn uf_unfold(s: Solid, seed_face: u64, k_factor: f64) -> UfPattern fails { U
             }
         }
         if pi.kind == CYL {
-            let r_in = if pi.sign > 0.0 { maxf(pi.r - thick, 0.0) } else { pi.r }
+            let r_in = if pi.solid { maxf(pi.r - thick, 0.0) } else { pi.r }
             uf_chart_cyl(m, c, pi, r_in + k * thick, slot, base, mut suv)?
             // The centre line of the bend, as two more slots that move with the patch.
             let ulo = suv[base].x
@@ -811,6 +1022,8 @@ pub fn uf_unfold(s: Solid, seed_face: u64, k_factor: f64) -> UfPattern fails { U
     let adj_sb: Vec<f64> = []
     let adj_fold: Vec<bool> = []
     let smax: f64 = 0.0
+    let adj_off: Vec<bool> = []
+    for a in 0..na { adj_off.push(adj_kind[a] == 3u8 || state[adj_f[a]] != 1u8 || state[adj_g[a]] != 1u8) }
     for a in 0..na {
         let e = eds[e0[a]]
         let p = m.s.pos[m.s.tri[uf_fp(e)]]
@@ -819,7 +1032,7 @@ pub fn uf_unfold(s: Solid, seed_face: u64, k_factor: f64) -> UfPattern fails { U
         let nf = uf_normal_at(info[adj_f[a]], mid)
         let ng = uf_normal_at(info[adj_g[a]], mid)
         let th = std.f64.acos(clampf(nf.dot(ng), 0.0 - 1.0, 1.0))
-        if !(th >= UF_TANGENT) {
+        if adj_off[a] || !(th >= UF_TANGENT) {
             adj_w.push(0.0)
             adj_sb.push(0.0)
             adj_fold.push(false)
@@ -835,9 +1048,8 @@ pub fn uf_unfold(s: Solid, seed_face: u64, k_factor: f64) -> UfPattern fails { U
                 }
             }
         }
-        let convex = m.s.tri_center(e.tg).sub(mid).dot(nf) < 0.0
         let half = th * 0.5
-        let sb = if convex { thick * half.sin() / half.cos() } else { 0.0 }
+        let sb = if adj_kind[a] == 2u8 { thick * half.sin() / half.cos() } else { 0.0 }
         adj_w.push(th * k * thick)
         adj_sb.push(sb)
         adj_fold.push(true)
@@ -864,15 +1076,6 @@ pub fn uf_unfold(s: Solid, seed_face: u64, k_factor: f64) -> UfPattern fails { U
     }
 
     // 4. Lay the patches down, one after the other, from the seed.
-    let nb: Map<u64, Vec<u64>> = Map.new()
-    for a in 0..na {
-        let l1: Vec<u64> = nb.remove(adj_f[a]) ?? []
-        l1.push(a)
-        nb.insert(adj_f[a], move l1)
-        let l2: Vec<u64> = nb.remove(adj_g[a]) ?? []
-        l2.push(a)
-        nb.insert(adj_g[a], move l2)
-    }
     let placed: Vec<bool> = Vec.filled<bool>(np, false)
     placed[c0] = true
     let queue: Vec<u64> = []
@@ -886,7 +1089,7 @@ pub fn uf_unfold(s: Solid, seed_face: u64, k_factor: f64) -> UfPattern fails { U
             let a = lst[li]
             let src_is_f = adj_f[a] == f
             let other = if src_is_f { adj_g[a] } else { adj_f[a] }
-            if placed[other] { continue }
+            if adj_off[a] || placed[other] { continue }
             uf_place(eds[e0[a]..e0[a + 1]], src_is_f, adj_w[a], m.s, slot, p_s0[other], p_s1[other], mut suv)?
             placed[other] = true
             queue.push(other)
@@ -896,6 +1099,7 @@ pub fn uf_unfold(s: Solid, seed_face: u64, k_factor: f64) -> UfPattern fails { U
     // 5. Every join must hold: a side that closes on itself has a join that does not.
     let diag = m.s.bbox().diag()
     for a in 0..na {
+        if adj_off[a] { continue }
         let tol = 0.01 + 0.000001 * diag + if adj_fold[a] { 2.0 * smax } else { 0.0 }
         for i in e0[a]..e0[a + 1] {
             let e = eds[i]
@@ -1109,15 +1313,11 @@ pub fn uf_net_try(s: Solid, seed_face: u64) -> Vec<UfPattern> fails { UfError } 
                 let x1 = maxf(p2.x, maxf(q2.x, z2.x))
                 let y0 = minf(p2.y, minf(q2.y, z2.y))
                 let y1 = maxf(p2.y, maxf(q2.y, z2.y))
-                let hit = false
-                for j in 0..ptris.len() {
+                let hit = for j in 0..ptris.len() {
                     if bx0[j] > x1 - eps || bx1[j] < x0 + eps || by0[j] > y1 - eps || by1[j] < y0 + eps { continue }
                     let o = ptris[j]
-                    if uf_tri_hits(q2, p2, z2, uv[o * 3], uv[o * 3 + 1], uv[o * 3 + 2], eps) {
-                        hit = true
-                        break
-                    }
-                }
+                    if uf_tri_hits(q2, p2, z2, uv[o * 3], uv[o * 3 + 1], uv[o * 3 + 2], eps) { break true }
+                } else { false }
                 if hit { continue }
                 cand = t2
                 if k2 == 0 {
