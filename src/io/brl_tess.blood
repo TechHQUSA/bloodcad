@@ -658,6 +658,159 @@ priv fn brl_push_tri(mut tri: Vec<u64>, mut ok: Vec<bool>, a: u64, b: u64, c: u6
     ok.push(flag)
 }
 
+/// Into how many steps the range `a..b` of u (`along_u`) or of v must be cut so that a straight
+/// step is within `w` of the surface. The other parameter runs over `c..d`.
+priv fn brl_seed_worst(s: BrlSurf, curves: [BrlCurve], a: f64, b: f64, c: f64, d: f64, along_u: bool, n: u64) -> f64 {
+    let h = (b - a) / n.to_f64()
+    let worst: f64 = 0.0
+    for i in 0..5u64 {
+        for j in 0..5u64 {
+            // Steps spread over the range, at five places across.
+            let k = if n <= 5 { i % n } else { (n - 1) * i / 4 }
+            let t0 = a + h * k.to_f64()
+            let o = c + (d - c) * (j.to_f64() + 0.5) / 5.0
+            let p0 = if along_u { brl_surf_at(s, curves, t0, o) } else { brl_surf_at(s, curves, o, t0) }
+            let p1 = if along_u { brl_surf_at(s, curves, t0 + h, o) } else { brl_surf_at(s, curves, o, t0 + h) }
+            let pm = if along_u { brl_surf_at(s, curves, t0 + h * 0.5, o) } else { brl_surf_at(s, curves, o, t0 + h * 0.5) }
+            worst = maxf(worst, brl_dev(s, pm, p0.add(p1).scale(0.5)))
+        }
+    }
+    worst
+}
+
+priv fn brl_seed_count(s: BrlSurf, curves: [BrlCurve], a: f64, b: f64, c: f64, d: f64, along_u: bool, w: f64) -> u64 {
+    let n: u64 = 1
+    while n < 2048 && brl_seed_worst(s, curves, a, b, c, d, along_u, n) > w { n = n * 2 }
+    if n < 4 { return n }
+    // The smallest count between the last two tries.
+    let lo = n / 2
+    let hi = n
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if brl_seed_worst(s, curves, a, b, c, d, along_u, mid) > w { lo = mid } else { hi = mid }
+    }
+    hi
+}
+
+/// Puts a grid of points inside the face before the fine split, so that a face with a long thin
+/// outline in (u, v) (a whole sphere: two seams and two poles) does not start from slivers.
+priv fn brl_seed(s: BrlSurf, curves: [BrlCurve], mut pt: BrlPatch, bset: Map<u64, u64>, w: f64, su: f64, sv: f64, budget: u64) {
+    let n0 = pt.u.len()
+    if n0 == 0 { return }
+    let u0 = pt.u[0]
+    let u1 = pt.u[0]
+    let v0 = pt.v[0]
+    let v1 = pt.v[0]
+    for i in 0..n0 {
+        u0 = minf(u0, pt.u[i])
+        u1 = maxf(u1, pt.u[i])
+        v0 = minf(v0, pt.v[i])
+        v1 = maxf(v1, pt.v[i])
+    }
+    if !(u1 > u0) || !(v1 > v0) { return }
+    let nu = brl_seed_count(s, curves, u0, u1, v0, v1, true, w * 0.45)
+    let nv = brl_seed_count(s, curves, v0, v1, u0, u1, false, w * 0.45)
+    if nu < 2 || nv < 2 { return }
+    let cols = nu - 1
+    let rows = nv - 1
+    if cols * rows > 400000 || cols * rows * 2 > budget { return }
+    let du = (u1 - u0) / nu.to_f64()
+    let dv = (v1 - v0) / nv.to_f64()
+    let near = minf(du * su, dv * sv) * 0.25
+    let done: Vec<bool> = Vec.filled<bool>(cols * rows, false)
+    for pass in 0..64u64 {
+        let nt = pt.tri.len() / 3
+        let add: Vec<u64> = Vec.filled<u64>(nt, NONE)
+        let any = false
+        for t in 0..nt {
+            let a = pt.tri[t * 3]
+            let b = pt.tri[t * 3 + 1]
+            let c = pt.tri[t * 3 + 2]
+            let area2 = brl_orient2(pt, a, b, c)
+            if !(area2 > 0.0) { continue }
+            let tu0 = minf(pt.u[a], minf(pt.u[b], pt.u[c]))
+            let tu1 = maxf(pt.u[a], maxf(pt.u[b], pt.u[c]))
+            let tv0 = minf(pt.v[a], minf(pt.v[b], pt.v[c]))
+            let tv1 = maxf(pt.v[a], maxf(pt.v[b], pt.v[c]))
+            let i0 = clampf(((tu0 - u0) / du).ceil(), 1.0, nu.to_f64()).to_u64()
+            let i1 = clampf(((tu1 - u0) / du).floor(), 0.0, cols.to_f64()).to_u64()
+            let j0 = clampf(((tv0 - v0) / dv).ceil(), 1.0, nv.to_f64()).to_u64()
+            let j1 = clampf(((tv1 - v0) / dv).floor(), 0.0, rows.to_f64()).to_u64()
+            if i0 > i1 || j0 > j1 { continue }
+            let cx = (pt.x[a] + pt.x[b] + pt.x[c]) / 3.0
+            let cy = (pt.y[a] + pt.y[b] + pt.y[c]) / 3.0
+            let lab = ((pt.x[b] - pt.x[a]) * (pt.x[b] - pt.x[a]) + (pt.y[b] - pt.y[a]) * (pt.y[b] - pt.y[a])).sqrt()
+            let lbc = ((pt.x[c] - pt.x[b]) * (pt.x[c] - pt.x[b]) + (pt.y[c] - pt.y[b]) * (pt.y[c] - pt.y[b])).sqrt()
+            let lca = ((pt.x[a] - pt.x[c]) * (pt.x[a] - pt.x[c]) + (pt.y[a] - pt.y[c]) * (pt.y[a] - pt.y[c])).sqrt()
+            let rim_ab = bset.contains(brl_ukey(a, b))
+            let rim_bc = bset.contains(brl_ukey(b, c))
+            let rim_ca = bset.contains(brl_ukey(c, a))
+            let best = NONE
+            let best_d: f64 = 1.0e300
+            let bu: f64 = 0.0
+            let bv: f64 = 0.0
+            for i in i0..(i1 + 1) {
+                for j in j0..(j1 + 1) {
+                    let slot = (i - 1) * rows + (j - 1)
+                    if done[slot] { continue }
+                    let gu = u0 + du * i.to_f64()
+                    let gv = v0 + dv * j.to_f64()
+                    let x = gu * su
+                    let y = gv * sv
+                    // Twice the areas of the three parts: all above zero when the point is inside.
+                    let wa = (pt.x[b] - x) * (pt.y[c] - y) - (pt.y[b] - y) * (pt.x[c] - x)
+                    let wb = (pt.x[c] - x) * (pt.y[a] - y) - (pt.y[c] - y) * (pt.x[a] - x)
+                    let wc = (pt.x[a] - x) * (pt.y[b] - y) - (pt.y[a] - y) * (pt.x[b] - x)
+                    let eps = area2 * 0.000001
+                    if wa <= eps || wb <= eps || wc <= eps { continue }
+                    // A point very near the outline would make a sliver: it is left out.
+                    let close = (rim_ab && lab > 0.0 && wc / lab < near) || (rim_bc && lbc > 0.0 && wa / lbc < near) || (rim_ca && lca > 0.0 && wb / lca < near)
+                    if close {
+                        done[slot] = true
+                        continue
+                    }
+                    let d = (x - cx) * (x - cx) + (y - cy) * (y - cy)
+                    if d < best_d {
+                        best_d = d
+                        best = slot
+                        bu = gu
+                        bv = gv
+                    }
+                }
+            }
+            if best == NONE { continue }
+            done[best] = true
+            add[t] = brl_patch_add(mut pt, bu, bv, su, sv, brl_surf_at(s, curves, bu, bv), NONE)
+            any = true
+        }
+        if !any { break }
+        let ntri: Vec<u64> = Vec.with_capacity<u64>(pt.tri.len() * 2)
+        for t in 0..nt {
+            let a = pt.tri[t * 3]
+            let b = pt.tri[t * 3 + 1]
+            let c = pt.tri[t * 3 + 2]
+            let g = add[t]
+            if g == NONE {
+                ntri.push(a)
+                ntri.push(b)
+                ntri.push(c)
+            } else {
+                ntri.push(a)
+                ntri.push(b)
+                ntri.push(g)
+                ntri.push(b)
+                ntri.push(c)
+                ntri.push(g)
+                ntri.push(c)
+                ntri.push(a)
+                ntri.push(g)
+            }
+        }
+        pt.tri = move ntri
+        brl_flip(mut pt, bset)
+    }
+}
+
 /// Splits edges in the middle until every inner edge and every triangle centre is within `w` of the
 /// surface. An edge is split for both triangles that share it, so the mesh keeps no gaps.
 priv fn brl_refine(s: BrlSurf, curves: [BrlCurve], mut pt: BrlPatch, bset: Map<u64, u64>, w: f64, su: f64, sv: f64, budget: u64) {
@@ -1021,6 +1174,7 @@ priv fn brl_face_mesh(m: BrlModel, mut job: BrlJob, f: u64, slot: u64, w: f64) -
     brl_flip(mut pt, bset)
     if kind != BRL_PLANE {
         let room = if job.ntri < BRL_MAX_TRIS { BRL_MAX_TRIS - job.ntri } else { 0 }
+        brl_seed(m.surfs[si], m.curves, mut pt, bset, w, sc.x, sc.y, room)
         brl_refine(m.surfs[si], m.curves, mut pt, bset, w * 1.02, sc.x, sc.y, room)
     }
     // 7. Into the body.
