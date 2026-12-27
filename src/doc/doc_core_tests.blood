@@ -912,3 +912,143 @@ test "core: random edits written straight into the steps give the bodies of a fr
     }
     assert runs > 40
 }
+
+/// A Revolve step of a square 10 to 20 mm from the axis, on its right (green axis) or above it (red axis),
+/// or on the other side of it.
+priv fn doc_ct_turn(red: bool, far_side: bool, angle: str) -> Feature {
+    let f = feat_new(FK_REVOLVE)
+    let from = if far_side { 0.0 - 20.0 } else { 10.0 }
+    let a = if red { v2(10.0, from) } else { v2(from, 10.0) }
+    let _ = f.sketch.add(sk_rect(a, a.add(v2(10.0, 10.0))))
+    f.x[0] = angle.clone()
+    f.flag[0] = red
+    f
+}
+
+/// The box of the only body of a document with this one step, as numbers.
+priv fn doc_ct_box(f: Feature) -> str {
+    let doc = Doc.new()
+    let _ = doc.push(f.clone())
+    if doc.error_count() > 0 { return doc.errors[0].clone() }
+    let s = doc.bodies[0].solid.clone()
+    if s.problem() != "" { return s.problem() }
+    let b = s.bbox()
+    let n: Vec<f64> = [b.lo.x, b.lo.y, b.lo.z, b.hi.x, b.hi.y, b.hi.z]
+    let out: Vec<str> = []
+    for i in 0..n.len() { out.push(expr_fmt((n[i] * 100.0 + 0.5).floor() / 100.0)) }
+    std.text.join(out, " ")
+}
+
+test "core: a revolve by a part of a turn goes up from the bed, and Flip or a negative angle turns it round" {
+    assert doc_ct_box(doc_ct_turn(false, false, "90")) == "0 10 0 20 20 20"
+    assert doc_ct_box(doc_ct_turn(true, false, "90")) == "10 0 0 20 20 20"
+    // 30 degrees reach 20 * sin 30 = 10 mm up.
+    assert doc_ct_box(doc_ct_turn(false, false, "30")) == "8.66 10 0 20 20 10"
+    for red in [false, true] {
+        let up = doc_ct_box(doc_ct_turn(red, false, "90"))
+        let down = up.replace(" 0 20 20 20", " -20 20 20 0")
+        let f = doc_ct_turn(red, false, "90")
+        f.flag[1] = true
+        assert down != up
+        assert doc_ct_box(f) == down
+        assert doc_ct_box(doc_ct_turn(red, false, "-90")) == down
+        f.x[0] = "-90"
+        assert doc_ct_box(f) == up
+    }
+}
+
+test "core: a revolve on a face goes out of it, a cut goes into it, and Flip turns both round" {
+    let quarter = 0.25 * PI * 32.0 * 4.0
+    for red in [false, true] {
+        for far_side in [false, true] {
+            for op in [FOP_ADD, FOP_CUT, FOP_COMMON] {
+                for flip in [false, true] {
+                    let doc = Doc.new()
+                    let box = doc.push(feat_new(FK_BOX))
+                    let f = feat_new(FK_REVOLVE)
+                    let from = if far_side { 0.0 - 6.0 } else { 2.0 }
+                    let a = if red { v2(2.0, from) } else { v2(from, 2.0) }
+                    let _ = f.sketch.add(sk_rect(a, a.add(v2(4.0, 4.0))))
+                    f.x[0] = "90"
+                    f.flag = [red, flip]
+                    f.op = op
+                    f.body = box
+                    f.frame = Frame { o: v3(0.0, 0.0, 20.0), ..Frame.world() }
+                    f.faces.push(doc_face_ref(doc.bodies[0], doc.bodies[0].solid.faces_tagged(box, 5)[0], v3(0.0, 0.0, 20.0)))
+                    let _ = doc.push(move f)
+                    let what = "red $red far $far_side op $op flip $flip"
+                    // Common with Flip leaves nothing: the shape is outside the body.
+                    if op == FOP_COMMON && flip {
+                        assert "$what: ${doc.error_count()}" == "$what: 1"
+                        continue
+                    }
+                    assert "$what: ${doc.errors[1]}" == "$what: "
+                    let want: f64 = 24000.0
+                    if op == FOP_ADD && !flip { want = 24000.0 + quarter }
+                    if op == FOP_CUT && !flip { want = 24000.0 - quarter }
+                    if op == FOP_COMMON { want = quarter }
+                    let got = doc.bodies[0].solid.volume()
+                    assert "$what: ${absf(got - want) < 0.2}" == "$what: true"
+                    let top: f64 = if op == FOP_ADD && !flip { 26.0 } else { 20.0 }
+                    assert "$what: ${absf(doc.bodies[0].solid.bbox().hi.z - top) < 0.000001}" == "$what: true"
+                }
+            }
+        }
+    }
+}
+
+test "core: the angle of a revolve goes from -360 to 360, and 0 says what to do" {
+    let v = feat_slots(FK_REVOLVE)[0]
+    assert v.lo == 0.0 - 360.0 && v.hi == 360.0
+    for text in ["0.5", "0.1", "-0.5", "0.01", "-0.01", "359.9", "-359.9"] {
+        let f = doc_ct_turn(false, false, text)
+        let doc = Doc.new()
+        let box = doc.push(feat_new(FK_BOX))
+        let id = doc.push(f.clone())
+        assert "$text: ${doc.errors[1]}" == "$text: "
+        let s = doc.bodies[doc.body_index(id) ?? 0].solid.clone()
+        assert "$text: ${s.problem()}" == "$text: "
+        let want = absf(expr_eval(text, doc.env)?) / 360.0 * PI * 300.0 * 10.0
+        assert "$text: ${absf(s.volume() - want) < 0.003 * want}" == "$text: true"
+        // The thin wedge joins a body.
+        f.op = FOP_ADD
+        f.body = box
+        let _ = doc.push(move f)
+        assert "$text: ${doc.errors[2]}" == "$text: "
+        assert doc.bodies[0].solid.is_closed()
+    }
+    assert doc_ct_box(doc_ct_turn(false, false, "0")) == "The angle is 0. Type another angle"
+    assert doc_ct_box(doc_ct_turn(false, false, "361")) == "Angle is too large"
+    assert doc_ct_box(doc_ct_turn(false, false, "-361")) == "Angle is too small"
+}
+
+test "core: a revolve saved before Flip direction opens as the same body" {
+    // Written by the program of 2026-12-27 (commit 996e348): one option, and the turn went down from the bed.
+    let head = """
+        {"format":2,"features":[{"id":1,"kind":11,"name":"Revolve 1","off":false,"op":0,"body":0,"tool":0,"frame":{"o":{"x":0.0,"y":0.0,"z":0.0},"x":{"x":1.0,"y":0.0,"z":0.0},"y":{"x":0.0,"y":1.0,"z":0.0},"z":{"x":0.0,"y":0.0,"z":1.0}},"sketch":{"shapes":[{"id":1,"kind":0,"a":{"x":10.0,"y":10.0},"b":{"x":20.0,"y":20.0},"r":0.0,"n":0,"rot":0.0,"pts":[],"bulge":null,"open":null,"text":null,"w":null,"knots":null,"ends":null}],"next_id":2,"cons":null},"x":["90"],"flag":[false],"faces":[],"edges":[],"text":"","parts":null,"plane":null,"bodies":null,"tol":null,"pts3":null,"knots":null,"ends":null,"path":null}],"params":[],"props":[],"next_id":2,"cursor":1,"printer":"Generic 220","material":"PLA","refs":null}
+        """
+    let left = head.replace("\"a\":{\"x\":10.0,\"y\":10.0},\"b\":{\"x\":20.0,\"y\":20.0}", "\"a\":{\"x\":-20.0,\"y\":10.0},\"b\":{\"x\":-10.0,\"y\":20.0}")
+    let red = head.replace("\"flag\":[false]", "\"flag\":[true]")
+    let none = head.replace("\"flag\":[false]", "\"flag\":[]")
+    assert left != head && red != head && none != head
+    let segs = circle_segments(20.0, CHORD_TOL)
+    // The square in (radius, height), and what the old program turned: from +X to -Z about Y, from +Y to +Z about X.
+    let about_y = prim_revolve(Profile.of(loop_rect(v2(10.0, 10.0), v2(20.0, 20.0), 0)), Frame { o: zero3(), x: V3.axis(0), y: V3.axis(2).neg(), z: V3.axis(1) }, deg(90.0), segs)
+    let about_x = prim_revolve(Profile.of(loop_rect(v2(10.0, 10.0), v2(20.0, 20.0), 0)), Frame { o: zero3(), x: V3.axis(1), y: V3.axis(2), z: V3.axis(0) }, deg(90.0), segs)
+    let texts = [head, left, red, none]
+    for i in 0..texts.len() {
+        let a = zip.Archive.new()
+        a.put("doc.json", std.bytes.of_str(texts[i]), .Deflated) catch { _ => fail DocError { msg: "zip" } }
+        let back = doc_load_bytes(a.to_bytes())?
+        assert back.error_count() == 0 && back.bodies.len() == 1
+        let s = back.bodies[0].solid.clone()
+        let want = if i == 2 { about_x.clone() } else { about_y.clone() }
+        assert s.problem() == "" && s.ntri() == 580 && s.pos.len() == want.pos.len()
+        assert s.bbox().lo.dist(want.bbox().lo) == 0.0 && s.bbox().hi.dist(want.bbox().hi) == 0.0
+        assert absf(s.volume() - want.volume()) < 0.000000001
+        // It stays so when it is saved again and opened again.
+        let again = doc_load_bytes(doc_save_bytes(back)?)?
+        assert again.d.features[0].flag.len() == back.d.features[0].flag.len()
+        for k in 0..s.pos.len() { assert again.bodies[0].solid.pos[k].dist(s.pos[k]) == 0.0 }
+    }
+}
