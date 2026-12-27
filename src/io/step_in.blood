@@ -1,0 +1,1027 @@
+/// STEP (ISO 10303-21) reader. The text is parsed into a table of entities; the solids, shells,
+/// faces, edges, curves and surfaces of the table then fill a `BrlModel`. Lengths come out in
+/// millimetres. A part of an assembly comes in without its placement.
+namespace bw
+
+priv const STPI_NUM: u8 = 1u8
+priv const STPI_REF: u8 = 2u8
+priv const STPI_ENUM: u8 = 3u8
+priv const STPI_STR: u8 = 4u8
+priv const STPI_LIST: u8 = 5u8
+priv const STPI_NULL: u8 = 6u8
+
+priv const STPI_MAX_VALUES: u64 = 16000000
+priv const STPI_MAX_DEPTH: u64 = 24
+priv const STPI_QUOTE: u8 = 39u8
+priv const STPI_DQUOTE: u8 = 34u8
+
+priv const STPI_POINT: u64 = 1
+priv const STPI_DIRECTION: u64 = 2
+priv const STPI_VECTOR: u64 = 3
+priv const STPI_AXIS2: u64 = 4
+priv const STPI_AXIS1: u64 = 5
+priv const STPI_LINE: u64 = 6
+priv const STPI_CIRCLE: u64 = 7
+priv const STPI_ELLIPSE: u64 = 8
+priv const STPI_BSC_KNOTS: u64 = 9
+priv const STPI_BSC: u64 = 10
+priv const STPI_BSC_RATIONAL: u64 = 11
+priv const STPI_BEZIER_CURVE: u64 = 12
+priv const STPI_POLYLINE: u64 = 13
+priv const STPI_SURFACE_CURVE: u64 = 14
+priv const STPI_TRIMMED_CURVE: u64 = 17
+priv const STPI_PLANE: u64 = 20
+priv const STPI_CYL: u64 = 21
+priv const STPI_CONE: u64 = 22
+priv const STPI_SPHERE: u64 = 23
+priv const STPI_TORUS: u64 = 24
+priv const STPI_BSS_KNOTS: u64 = 25
+priv const STPI_BSS: u64 = 26
+priv const STPI_BSS_RATIONAL: u64 = 27
+priv const STPI_BEZIER_SURFACE: u64 = 28
+priv const STPI_EXTRUSION: u64 = 29
+priv const STPI_REVOLUTION: u64 = 30
+priv const STPI_TRIMMED_SURFACE: u64 = 31
+priv const STPI_VERTEX: u64 = 40
+priv const STPI_EDGE_CURVE: u64 = 41
+priv const STPI_ORIENTED_EDGE: u64 = 42
+priv const STPI_EDGE_LOOP: u64 = 43
+priv const STPI_VERTEX_LOOP: u64 = 44
+priv const STPI_POLY_LOOP: u64 = 45
+priv const STPI_FACE_BOUND: u64 = 46
+priv const STPI_FACE: u64 = 48
+priv const STPI_SHELL: u64 = 50
+priv const STPI_ORIENTED_SHELL: u64 = 52
+priv const STPI_SOLID: u64 = 53
+priv const STPI_SOLID_VOIDS: u64 = 54
+priv const STPI_SHELL_MODEL: u64 = 56
+priv const STPI_LENGTH_UNIT: u64 = 60
+priv const STPI_SI_UNIT: u64 = 61
+priv const STPI_CONVERSION_UNIT: u64 = 62
+priv const STPI_ANGLE_UNIT: u64 = 63
+priv const STPI_MEASURE: u64 = 64
+priv const STPI_ASSEMBLY: u64 = 67
+priv const STPI_UNIT_CONTEXT: u64 = 69
+
+/// One parameter. NUM: `x`. REF: the entity number `a`. ENUM and STR: the bytes `a..n` of the
+/// text. LIST (a typed value too): `n` values from `a` in the value table.
+@derive(Copy)
+priv struct StpiVal { k: u8, x: f64, a: u64, n: u64 }
+
+/// One `NAME(...)` of an entity: the code of the name (0: not known), the bytes of the name, and
+/// its parameters as `n` values from `a`.
+@derive(Copy)
+priv struct StpiPart { code: u64, na: u64, nb: u64, a: u64, n: u64 }
+
+@derive(Copy)
+priv struct StpiEnt { id: u64, part: u64, nparts: u64 }
+
+priv struct StpiFile {
+    vals: Vec<StpiVal>
+    parts: Vec<StpiPart>
+    ents: Vec<StpiEnt>
+    index: Map<u64, u64>
+}
+
+priv fn stpi_bad(what: str) -> IoError { IoError { msg: "STEP: $what" } }
+
+priv fn stpi_is(data: [u8], from: u64, to: u64, word: str) -> bool {
+    if to < from || to - from != word.len() { return false }
+    for i in 0..word.len() {
+        if data[from + i] != word.byte(i) { return false }
+    }
+    true
+}
+
+priv fn stpi_code(data: [u8], a: u64, b: u64) -> u64 {
+    if b <= a { return 0 }
+    let c = data[a]
+    if c == 'C' {
+        if stpi_is(data, a, b, "CARTESIAN_POINT") { return STPI_POINT }
+        if stpi_is(data, a, b, "CIRCLE") { return STPI_CIRCLE }
+        if stpi_is(data, a, b, "CYLINDRICAL_SURFACE") { return STPI_CYL }
+        if stpi_is(data, a, b, "CONICAL_SURFACE") { return STPI_CONE }
+        if stpi_is(data, a, b, "CLOSED_SHELL") { return STPI_SHELL }
+        if stpi_is(data, a, b, "CONVERSION_BASED_UNIT") { return STPI_CONVERSION_UNIT }
+        return 0
+    }
+    if c == 'D' {
+        if stpi_is(data, a, b, "DIRECTION") { return STPI_DIRECTION }
+        return 0
+    }
+    if c == 'O' {
+        if stpi_is(data, a, b, "ORIENTED_EDGE") { return STPI_ORIENTED_EDGE }
+        if stpi_is(data, a, b, "OPEN_SHELL") { return STPI_SHELL }
+        if stpi_is(data, a, b, "ORIENTED_CLOSED_SHELL") { return STPI_ORIENTED_SHELL }
+        if stpi_is(data, a, b, "ORIENTED_OPEN_SHELL") { return STPI_ORIENTED_SHELL }
+        return 0
+    }
+    if c == 'E' {
+        if stpi_is(data, a, b, "EDGE_CURVE") { return STPI_EDGE_CURVE }
+        if stpi_is(data, a, b, "EDGE_LOOP") { return STPI_EDGE_LOOP }
+        if stpi_is(data, a, b, "ELLIPSE") { return STPI_ELLIPSE }
+        return 0
+    }
+    if c == 'A' {
+        if stpi_is(data, a, b, "AXIS2_PLACEMENT_3D") { return STPI_AXIS2 }
+        if stpi_is(data, a, b, "ADVANCED_FACE") { return STPI_FACE }
+        if stpi_is(data, a, b, "AXIS1_PLACEMENT") { return STPI_AXIS1 }
+        return 0
+    }
+    if c == 'V' {
+        if stpi_is(data, a, b, "VECTOR") { return STPI_VECTOR }
+        if stpi_is(data, a, b, "VERTEX_POINT") { return STPI_VERTEX }
+        if stpi_is(data, a, b, "VERTEX_LOOP") { return STPI_VERTEX_LOOP }
+        return 0
+    }
+    if c == 'L' {
+        if stpi_is(data, a, b, "LINE") { return STPI_LINE }
+        if stpi_is(data, a, b, "LENGTH_UNIT") { return STPI_LENGTH_UNIT }
+        if stpi_is(data, a, b, "LENGTH_MEASURE_WITH_UNIT") { return STPI_MEASURE }
+        return 0
+    }
+    if c == 'F' {
+        if stpi_is(data, a, b, "FACE_BOUND") { return STPI_FACE_BOUND }
+        if stpi_is(data, a, b, "FACE_OUTER_BOUND") { return STPI_FACE_BOUND }
+        if stpi_is(data, a, b, "FACE_SURFACE") { return STPI_FACE }
+        if stpi_is(data, a, b, "FACETED_BREP") { return STPI_SOLID }
+        return 0
+    }
+    if c == 'P' {
+        if stpi_is(data, a, b, "PLANE") { return STPI_PLANE }
+        if stpi_is(data, a, b, "POLYLINE") { return STPI_POLYLINE }
+        if stpi_is(data, a, b, "POLY_LOOP") { return STPI_POLY_LOOP }
+        if stpi_is(data, a, b, "PLANE_ANGLE_UNIT") { return STPI_ANGLE_UNIT }
+        if stpi_is(data, a, b, "PLANE_ANGLE_MEASURE_WITH_UNIT") { return STPI_MEASURE }
+        return 0
+    }
+    if c == 'B' {
+        if stpi_is(data, a, b, "B_SPLINE_CURVE_WITH_KNOTS") { return STPI_BSC_KNOTS }
+        if stpi_is(data, a, b, "B_SPLINE_SURFACE_WITH_KNOTS") { return STPI_BSS_KNOTS }
+        if stpi_is(data, a, b, "B_SPLINE_CURVE") { return STPI_BSC }
+        if stpi_is(data, a, b, "B_SPLINE_SURFACE") { return STPI_BSS }
+        if stpi_is(data, a, b, "BEZIER_CURVE") { return STPI_BEZIER_CURVE }
+        if stpi_is(data, a, b, "BEZIER_SURFACE") { return STPI_BEZIER_SURFACE }
+        if stpi_is(data, a, b, "BREP_WITH_VOIDS") { return STPI_SOLID_VOIDS }
+        return 0
+    }
+    if c == 'S' {
+        if stpi_is(data, a, b, "SPHERICAL_SURFACE") { return STPI_SPHERE }
+        if stpi_is(data, a, b, "SURFACE_CURVE") { return STPI_SURFACE_CURVE }
+        if stpi_is(data, a, b, "SEAM_CURVE") { return STPI_SURFACE_CURVE }
+        if stpi_is(data, a, b, "SURFACE_OF_LINEAR_EXTRUSION") { return STPI_EXTRUSION }
+        if stpi_is(data, a, b, "SURFACE_OF_REVOLUTION") { return STPI_REVOLUTION }
+        if stpi_is(data, a, b, "SI_UNIT") { return STPI_SI_UNIT }
+        if stpi_is(data, a, b, "SHELL_BASED_SURFACE_MODEL") { return STPI_SHELL_MODEL }
+        return 0
+    }
+    if stpi_is(data, a, b, "TOROIDAL_SURFACE") { return STPI_TORUS }
+    if stpi_is(data, a, b, "TRIMMED_CURVE") { return STPI_TRIMMED_CURVE }
+    if stpi_is(data, a, b, "INTERSECTION_CURVE") { return STPI_SURFACE_CURVE }
+    if stpi_is(data, a, b, "RATIONAL_B_SPLINE_CURVE") { return STPI_BSC_RATIONAL }
+    if stpi_is(data, a, b, "RATIONAL_B_SPLINE_SURFACE") { return STPI_BSS_RATIONAL }
+    if stpi_is(data, a, b, "RECTANGULAR_TRIMMED_SURFACE") { return STPI_TRIMMED_SURFACE }
+    if stpi_is(data, a, b, "MANIFOLD_SOLID_BREP") { return STPI_SOLID }
+    if stpi_is(data, a, b, "MEASURE_WITH_UNIT") { return STPI_MEASURE }
+    if stpi_is(data, a, b, "NEXT_ASSEMBLY_USAGE_OCCURRENCE") { return STPI_ASSEMBLY }
+    if stpi_is(data, a, b, "MAPPED_ITEM") { return STPI_ASSEMBLY }
+    if stpi_is(data, a, b, "GLOBAL_UNIT_ASSIGNED_CONTEXT") { return STPI_UNIT_CONTEXT }
+    0
+}
+
+/// Moves `at` over blanks and `/* */` comments.
+priv fn stpi_ws(data: [u8], mut at: u64) {
+    loop {
+        while at < data.len() && (data[at] == ' ' || data[at] == '\n' || data[at] == '\r' || data[at] == '\t') { at += 1 }
+        if at + 1 < data.len() && data[at] == '/' && data[at + 1] == '*' {
+            at += 2
+            while at + 1 < data.len() && !(data[at] == '*' && data[at + 1] == '/') { at += 1 }
+            at = if at + 1 < data.len() { at + 2 } else { data.len() }
+            continue
+        }
+        break
+    }
+}
+
+priv fn stpi_wordc(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+priv fn stpi_numc(c: u8) -> bool {
+    (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.' || c == 'E' || c == 'e'
+}
+
+/// Moves `at` behind the closing quote of the string that starts at `at`. Returns the end of the text.
+priv fn stpi_string(data: [u8], mut at: u64, quote: u8) -> u64 fails { IoError } {
+    at += 1
+    loop {
+        if at >= data.len() { fail stpi_bad("the file ends inside a string") }
+        if data[at] == quote {
+            if quote == STPI_QUOTE && at + 1 < data.len() && data[at + 1] == quote {
+                at += 2
+                continue
+            }
+            break
+        }
+        at += 1
+    }
+    let end = at
+    at += 1
+    end
+}
+
+priv fn stpi_null() -> StpiVal { StpiVal { k: STPI_NULL, x: 0.0, a: 0, n: 0 } }
+
+/// Reads the values up to the closing bracket; `at` is behind the opening bracket.
+priv fn stpi_list(data: [u8], mut at: u64, mut f: StpiFile, depth: u64) -> StpiVal fails { IoError } {
+    if depth > STPI_MAX_DEPTH { fail stpi_bad("the brackets are nested too deep") }
+    let kids: Vec<StpiVal> = []
+    stpi_ws(data, mut at)
+    if at < data.len() && data[at] == ')' {
+        at += 1
+        return StpiVal { k: STPI_LIST, x: 0.0, a: f.vals.len(), n: 0 }
+    }
+    loop {
+        let v = stpi_value(data, mut at, mut f, depth + 1)?
+        kids.push(v)
+        stpi_ws(data, mut at)
+        if at >= data.len() { fail stpi_bad("the file ends inside an entity") }
+        if data[at] == ',' {
+            at += 1
+            continue
+        }
+        if data[at] == ')' {
+            at += 1
+            break
+        }
+        fail stpi_bad("a comma or a closing bracket is missing")
+    }
+    if f.vals.len() + kids.len() > STPI_MAX_VALUES { fail stpi_bad("the file has too many values") }
+    let a = f.vals.len()
+    for k in kids { f.vals.push(k) }
+    StpiVal { k: STPI_LIST, x: 0.0, a, n: kids.len() }
+}
+
+priv fn stpi_value(data: [u8], mut at: u64, mut f: StpiFile, depth: u64) -> StpiVal fails { IoError } {
+    stpi_ws(data, mut at)
+    if at >= data.len() { fail stpi_bad("the file ends inside an entity") }
+    let c = data[at]
+    if c == '$' || c == '*' {
+        at += 1
+        return stpi_null()
+    }
+    if c == '#' {
+        at += 1
+        let id: u64 = 0
+        let digits: u64 = 0
+        while at < data.len() && data[at] >= '0' && data[at] <= '9' {
+            if digits >= 15 { fail stpi_bad("an entity number is too long") }
+            id = id * 10 + (data[at] - '0').to_u64()
+            digits += 1
+            at += 1
+        }
+        if digits == 0 { fail stpi_bad("an entity number is missing after #") }
+        return StpiVal { k: STPI_REF, x: 0.0, a: id, n: 0 }
+    }
+    if c == STPI_QUOTE || c == STPI_DQUOTE {
+        let from = at + 1
+        let end = stpi_string(data, mut at, c)?
+        return StpiVal { k: STPI_STR, x: 0.0, a: from, n: end }
+    }
+    if c == '(' {
+        at += 1
+        return stpi_list(data, mut at, mut f, depth)?
+    }
+    if c == '.' && at + 1 < data.len() && ((data[at + 1] >= 'A' && data[at + 1] <= 'Z') || (data[at + 1] >= 'a' && data[at + 1] <= 'z')) {
+        at += 1
+        let from = at
+        while at < data.len() && stpi_wordc(data[at]) { at += 1 }
+        let end = at
+        if at >= data.len() || data[at] != '.' { fail stpi_bad("a name between dots has no end") }
+        at += 1
+        return StpiVal { k: STPI_ENUM, x: 0.0, a: from, n: end }
+    }
+    if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
+        while at < data.len() && stpi_wordc(data[at]) { at += 1 }
+        stpi_ws(data, mut at)
+        if at >= data.len() || data[at] != '(' { fail stpi_bad("a typed value has no bracket") }
+        at += 1
+        return stpi_list(data, mut at, mut f, depth)?
+    }
+    let from = at
+    while at < data.len() && stpi_numc(data[at]) { at += 1 }
+    if from == at { fail stpi_bad("a character is not expected here") }
+    let x = std.num.parse_f64_bytes(data[from..at]) catch { std.Malformed { .. } => fail stpi_bad("a number is not readable") }
+    StpiVal { k: STPI_NUM, x, a: 0, n: 0 }
+}
+
+/// Reads one `NAME(...)`; `at` is at the name.
+priv fn stpi_read_part(data: [u8], mut at: u64, mut f: StpiFile) fails { IoError } {
+    let na = at
+    while at < data.len() && stpi_wordc(data[at]) { at += 1 }
+    let nb = at
+    if nb == na { fail stpi_bad("an entity has no name") }
+    stpi_ws(data, mut at)
+    if at >= data.len() || data[at] != '(' { fail stpi_bad("an entity has no bracket") }
+    at += 1
+    let v = stpi_list(data, mut at, mut f, 0)?
+    f.parts.push(StpiPart { code: stpi_code(data, na, nb), na, nb, a: v.a, n: v.n })
+}
+
+priv fn stpi_parse(data: [u8]) -> StpiFile fails { IoError } {
+    if data.len() > BRL_MAX_BYTES { fail stpi_bad("the file is larger than 64 MB") }
+    let f = StpiFile { vals: [], parts: [], ents: [], index: Map.new() }
+    let at: u64 = 0
+    stpi_ws(data, mut at)
+    if !(at + 12 <= data.len() && stpi_is(data, at, at + 12, "ISO-10303-21")) { fail stpi_bad("this is not a STEP file") }
+    loop {
+        stpi_ws(data, mut at)
+        if at >= data.len() { break }
+        if data[at] != '#' {
+            // A line of the header, or a section word: go to its end.
+            while at < data.len() && data[at] != ';' {
+                if data[at] == STPI_QUOTE {
+                    let _ = stpi_string(data, mut at, STPI_QUOTE)?
+                } else {
+                    at += 1
+                }
+            }
+            at += 1
+            continue
+        }
+        let idv = stpi_value(data, mut at, mut f, 0)?
+        stpi_ws(data, mut at)
+        if at >= data.len() || data[at] != '=' { fail stpi_bad("an entity has no = sign") }
+        at += 1
+        stpi_ws(data, mut at)
+        if f.ents.len() >= BRL_MAX_ENTITIES { fail stpi_bad("the file has more than 2,000,000 entities") }
+        let first = f.parts.len()
+        if at < data.len() && data[at] == '(' {
+            at += 1
+            loop {
+                stpi_ws(data, mut at)
+                if at >= data.len() { fail stpi_bad("the file ends inside an entity") }
+                if data[at] == ')' {
+                    at += 1
+                    break
+                }
+                stpi_read_part(data, mut at, mut f)?
+            }
+        } else {
+            stpi_read_part(data, mut at, mut f)?
+        }
+        stpi_ws(data, mut at)
+        if at >= data.len() || data[at] != ';' { fail stpi_bad("an entity has no ; at its end") }
+        at += 1
+        f.index.insert(idv.a, f.ents.len())
+        f.ents.push(StpiEnt { id: idv.a, part: first, nparts: f.parts.len() - first })
+    }
+    f
+}
+
+// ---- Reading the table.
+
+priv fn stpi_no_part() -> StpiPart { StpiPart { code: 0, na: 0, nb: 0, a: 0, n: 0 } }
+
+/// The part of entity `id` with the code `code` (0: the first part), or a part with the code 0.
+priv fn stpi_part(f: StpiFile, id: u64, code: u64) -> StpiPart {
+    if f.index.lookup(id) is .Some(i) {
+        let e = f.ents[i]
+        for k in 0..e.nparts {
+            let p = f.parts[e.part + k]
+            if code == 0 || p.code == code { return p }
+        }
+    }
+    stpi_no_part()
+}
+
+/// The code of the first part of entity `id` that is known.
+priv fn stpi_kind(f: StpiFile, id: u64) -> u64 {
+    if f.index.lookup(id) is .Some(i) {
+        let e = f.ents[i]
+        for k in 0..e.nparts {
+            let p = f.parts[e.part + k]
+            if p.code != 0 { return p.code }
+        }
+    }
+    0
+}
+
+priv fn stpi_simple(f: StpiFile, id: u64) -> bool {
+    if f.index.lookup(id) is .Some(i) { return f.ents[i].nparts == 1 }
+    true
+}
+
+priv fn stpi_arg(f: StpiFile, p: StpiPart, i: u64) -> StpiVal {
+    if i >= p.n { return stpi_null() }
+    f.vals[p.a + i]
+}
+
+priv fn stpi_item(f: StpiFile, v: StpiVal, i: u64) -> StpiVal {
+    if v.k != STPI_LIST || i >= v.n { return stpi_null() }
+    f.vals[v.a + i]
+}
+
+priv fn stpi_count(v: StpiVal) -> u64 { if v.k == STPI_LIST { v.n } else { 0 } }
+
+priv fn stpi_num(f: StpiFile, v: StpiVal) -> f64 fails { IoError } {
+    if v.k == STPI_NUM { return v.x }
+    if v.k == STPI_LIST && v.n == 1 && f.vals[v.a].k == STPI_NUM { return f.vals[v.a].x }
+    fail stpi_bad("a number is missing")
+}
+
+priv fn stpi_uint(f: StpiFile, v: StpiVal) -> u64 fails { IoError } {
+    let x = stpi_num(f, v)?
+    if !(x >= 0.0 && x <= 1000000000.0) { fail stpi_bad("a count is out of range") }
+    x.to_u64()
+}
+
+priv fn stpi_ref(v: StpiVal) -> u64 fails { IoError } {
+    if v.k != STPI_REF { fail stpi_bad("a reference to an entity is missing") }
+    v.a
+}
+
+priv fn stpi_true(data: [u8], v: StpiVal) -> bool {
+    v.k == STPI_ENUM && v.n > v.a && data[v.a] == 'T'
+}
+
+priv fn stpi_xyz(f: StpiFile, id: u64) -> V3 fails { IoError } {
+    let p = stpi_part(f, id, 0)
+    if p.code != STPI_POINT && p.code != STPI_DIRECTION { fail stpi_bad("a point or a direction is missing") }
+    let l = stpi_arg(f, p, 1)
+    let n = stpi_count(l)
+    if n == 0 || n > 3 { fail stpi_bad("a point has a wrong number of coordinates") }
+    let x = stpi_num(f, stpi_item(f, l, 0))?
+    let y = if n > 1 { stpi_num(f, stpi_item(f, l, 1))? } else { 0.0 }
+    let z = if n > 2 { stpi_num(f, stpi_item(f, l, 2))? } else { 0.0 }
+    v3(x, y, z)
+}
+
+@derive(Copy)
+priv struct StpiAx { o: V3, x: V3, y: V3, z: V3 }
+
+/// An AXIS2_PLACEMENT_3D or an AXIS1_PLACEMENT as a right-handed frame.
+priv fn stpi_axis(f: StpiFile, id: u64) -> StpiAx fails { IoError } {
+    let p = stpi_part(f, id, 0)
+    if p.code != STPI_AXIS2 && p.code != STPI_AXIS1 { fail stpi_bad("a placement is missing") }
+    let o = stpi_xyz(f, stpi_ref(stpi_arg(f, p, 1))?)?
+    let z = V3.axis(2)
+    let az = stpi_arg(f, p, 2)
+    if az.k == STPI_REF {
+        let d = stpi_xyz(f, az.a)?.norm()
+        if d.len2() > 0.5 { z = d }
+    }
+    let x = V3.axis(0)
+    let ax = stpi_arg(f, p, 3)
+    if p.code == STPI_AXIS2 && ax.k == STPI_REF { x = stpi_xyz(f, ax.a)? }
+    x = x.sub(z.scale(x.dot(z))).norm()
+    if x.len2() < 0.5 { x = z.any_perp().norm() }
+    StpiAx { o, x, y: z.cross(x), z }
+}
+
+/// Flat knots from the lists of multiplicities and values.
+priv fn stpi_knots(f: StpiFile, mults: StpiVal, knots: StpiVal) -> Vec<f64> fails { IoError } {
+    let n = stpi_count(mults)
+    if n == 0 || n != stpi_count(knots) { fail stpi_bad("a B-spline has a wrong knot list") }
+    let out: Vec<f64> = []
+    for i in 0..n {
+        let m = stpi_uint(f, stpi_item(f, mults, i))?
+        let k = stpi_num(f, stpi_item(f, knots, i))?
+        if m > BRL_MAX_DEGREE + 1 || out.len() + m > BRL_MAX_POLES + BRL_MAX_DEGREE + 1 { fail stpi_bad("a B-spline has a wrong knot list") }
+        for j in 0..m { out.push(k) }
+    }
+    out
+}
+
+/// The knots of a Bezier curve or surface direction.
+priv fn stpi_bezier_knots(deg: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..(deg + 1) { out.push(0.0) }
+    for i in 0..(deg + 1) { out.push(1.0) }
+    out
+}
+
+priv fn stpi_name(data: [u8], p: StpiPart) -> str {
+    if p.nb <= p.na || p.nb - p.na > 80 { return "a thing without a name" }
+    std.text.from_utf8_lossy(data[p.na..p.nb])
+}
+
+// ---- From the table to the model.
+
+priv struct StpiCtx {
+    m: BrlModel
+    pmap: Map<u64, u64>
+    cmap: Map<u64, u64>
+    smap: Map<u64, u64>
+    emap: Map<u64, u64>
+    fmap: Map<u64, u64>
+    pemap: Map<u64, u64>
+    /// Radians in one angle unit of the file.
+    ang: f64
+}
+
+/// The model point of a VERTEX_POINT or a CARTESIAN_POINT.
+priv fn stpi_point(f: StpiFile, mut cx: StpiCtx, id: u64) -> u64 fails { IoError } {
+    if cx.pmap.lookup(id) is .Some(i) { return i }
+    let p = stpi_part(f, id, 0)
+    let pos = if p.code == STPI_VERTEX { stpi_xyz(f, stpi_ref(stpi_arg(f, p, 1))?)? } else { stpi_xyz(f, id)? }
+    let i = cx.m.points.len()
+    cx.m.points.push(pos)
+    cx.pmap.insert(id, i)
+    i
+}
+
+priv fn stpi_bspline_curve(f: StpiFile, id: u64) -> BrlCurve fails { IoError } {
+    let simple = stpi_simple(f, id)
+    let off: u64 = if simple { 1 } else { 0 }
+    let base = if simple { stpi_part(f, id, 0) } else { stpi_part(f, id, STPI_BSC) }
+    if base.n == 0 { fail stpi_bad("a B-spline curve has no data") }
+    let deg = stpi_uint(f, stpi_arg(f, base, off))?
+    if deg < 1 || deg > BRL_MAX_DEGREE { fail stpi_bad("a B-spline curve has a degree that is out of range") }
+    let pl = stpi_arg(f, base, off + 1)
+    let n = stpi_count(pl)
+    if n > BRL_MAX_POLES { fail stpi_bad("a B-spline curve has too many points") }
+    let cps: Vec<V3> = Vec.with_capacity<V3>(n)
+    for i in 0..n { cps.push(stpi_xyz(f, stpi_ref(stpi_item(f, pl, i))?)?) }
+    let kp = stpi_part(f, id, STPI_BSC_KNOTS)
+    let knots: Vec<f64> = []
+    if kp.code == STPI_BSC_KNOTS {
+        let ko: u64 = if simple { 6 } else { 0 }
+        knots = stpi_knots(f, stpi_arg(f, kp, ko), stpi_arg(f, kp, ko + 1))?
+    } else if n == deg + 1 {
+        knots = stpi_bezier_knots(deg)
+    } else {
+        fail stpi_bad("a B-spline curve has no knots")
+    }
+    let w: Vec<f64> = []
+    let rp = stpi_part(f, id, STPI_BSC_RATIONAL)
+    if rp.code == STPI_BSC_RATIONAL {
+        let wl = stpi_arg(f, rp, 0)
+        for i in 0..stpi_count(wl) { w.push(stpi_num(f, stpi_item(f, wl, i))?) }
+    }
+    brl_bspline(deg, move knots, move cps, move w)?
+}
+
+/// The model curve of entity `id`. `NONE` for a line, and for a curve that is not read.
+priv fn stpi_curve(data: [u8], f: StpiFile, mut cx: StpiCtx, id: u64, depth: u64) -> u64 fails { IoError } {
+    if cx.cmap.lookup(id) is .Some(i) { return i }
+    let kind = stpi_kind(f, id)
+    let p = stpi_part(f, id, 0)
+    let out: u64 = NONE
+    if kind == STPI_LINE {
+        out = NONE
+    } else if (kind == STPI_SURFACE_CURVE || kind == STPI_TRIMMED_CURVE) && depth < 8 {
+        out = stpi_curve(data, f, mut cx, stpi_ref(stpi_arg(f, p, 1))?, depth + 1)?
+    } else if kind == STPI_CIRCLE {
+        let ax = stpi_axis(f, stpi_ref(stpi_arg(f, p, 1))?)?
+        let r = stpi_num(f, stpi_arg(f, p, 2))?
+        if !(r > 0.0) { fail stpi_bad("a circle has no radius") }
+        out = cx.m.curves.len()
+        cx.m.curves.push(brl_ellipse(ax.o, ax.x.scale(r), ax.y.scale(r)))
+    } else if kind == STPI_ELLIPSE {
+        let ax = stpi_axis(f, stpi_ref(stpi_arg(f, p, 1))?)?
+        let ra = stpi_num(f, stpi_arg(f, p, 2))?
+        let rb = stpi_num(f, stpi_arg(f, p, 3))?
+        if !(ra > 0.0) || !(rb > 0.0) { fail stpi_bad("an ellipse has no radius") }
+        out = cx.m.curves.len()
+        cx.m.curves.push(brl_ellipse(ax.o, ax.x.scale(ra), ax.y.scale(rb)))
+    } else if kind == STPI_BSC_KNOTS || kind == STPI_BSC || kind == STPI_BEZIER_CURVE || kind == STPI_BSC_RATIONAL {
+        let c = stpi_bspline_curve(f, id)?
+        out = cx.m.curves.len()
+        cx.m.curves.push(move c)
+    } else if kind == STPI_POLYLINE {
+        let pl = stpi_arg(f, p, 1)
+        let n = stpi_count(pl)
+        if n < 2 || n > BRL_MAX_POLES { fail stpi_bad("a polyline has a wrong number of points") }
+        let pts: Vec<V3> = Vec.with_capacity<V3>(n)
+        for i in 0..n { pts.push(stpi_xyz(f, stpi_ref(stpi_item(f, pl, i))?)?) }
+        out = cx.m.curves.len()
+        cx.m.curves.push(brl_polyline(move pts))
+    } else {
+        let name = stpi_name(data, p)
+        brl_skip(mut cx.m, "a curve of the type $name is not read; its edge is straight")
+    }
+    cx.cmap.insert(id, out)
+    out
+}
+
+priv fn stpi_bspline_surf(f: StpiFile, id: u64) -> BrlSurf fails { IoError } {
+    let simple = stpi_simple(f, id)
+    let off: u64 = if simple { 1 } else { 0 }
+    let base = if simple { stpi_part(f, id, 0) } else { stpi_part(f, id, STPI_BSS) }
+    if base.n == 0 { fail stpi_bad("a B-spline surface has no data") }
+    let udeg = stpi_uint(f, stpi_arg(f, base, off))?
+    let vdeg = stpi_uint(f, stpi_arg(f, base, off + 1))?
+    if udeg < 1 || udeg > BRL_MAX_DEGREE || vdeg < 1 || vdeg > BRL_MAX_DEGREE { fail stpi_bad("a B-spline surface has a degree that is out of range") }
+    let rows = stpi_arg(f, base, off + 2)
+    let nu = stpi_count(rows)
+    let nv = stpi_count(stpi_item(f, rows, 0))
+    if nu == 0 || nv == 0 || nu > BRL_MAX_POLES || nv > BRL_MAX_POLES || nu * nv > BRL_MAX_POLES { fail stpi_bad("a B-spline surface has a wrong number of points") }
+    let cps: Vec<V3> = Vec.with_capacity<V3>(nu * nv)
+    for i in 0..nu {
+        let row = stpi_item(f, rows, i)
+        if stpi_count(row) != nv { fail stpi_bad("a B-spline surface has rows of different length") }
+        for j in 0..nv { cps.push(stpi_xyz(f, stpi_ref(stpi_item(f, row, j))?)?) }
+    }
+    let kp = stpi_part(f, id, STPI_BSS_KNOTS)
+    let uk: Vec<f64> = []
+    let vk: Vec<f64> = []
+    if kp.code == STPI_BSS_KNOTS {
+        let ko: u64 = if simple { 8 } else { 0 }
+        uk = stpi_knots(f, stpi_arg(f, kp, ko), stpi_arg(f, kp, ko + 2))?
+        vk = stpi_knots(f, stpi_arg(f, kp, ko + 1), stpi_arg(f, kp, ko + 3))?
+    } else if nu == udeg + 1 && nv == vdeg + 1 {
+        uk = stpi_bezier_knots(udeg)
+        vk = stpi_bezier_knots(vdeg)
+    } else {
+        fail stpi_bad("a B-spline surface has no knots")
+    }
+    let w: Vec<f64> = []
+    let rp = stpi_part(f, id, STPI_BSS_RATIONAL)
+    if rp.code == STPI_BSS_RATIONAL {
+        let wl = stpi_arg(f, rp, 0)
+        if stpi_count(wl) != nu { fail stpi_bad("a B-spline surface has wrong weights") }
+        for i in 0..nu {
+            let row = stpi_item(f, wl, i)
+            if stpi_count(row) != nv { fail stpi_bad("a B-spline surface has wrong weights") }
+            for j in 0..nv { w.push(stpi_num(f, stpi_item(f, row, j))?) }
+        }
+    }
+    brl_bsurf(udeg, vdeg, nu, nv, move uk, move vk, move cps, move w)?
+}
+
+/// The model surface of entity `id`, or `NONE` for a surface that is not read.
+priv fn stpi_surf(data: [u8], f: StpiFile, mut cx: StpiCtx, id: u64, depth: u64) -> u64 fails { IoError } {
+    if cx.smap.lookup(id) is .Some(i) { return i }
+    let kind = stpi_kind(f, id)
+    let p = stpi_part(f, id, 0)
+    let out: u64 = NONE
+    let why = ""
+    if kind == STPI_TRIMMED_SURFACE && depth < 8 {
+        out = stpi_surf(data, f, mut cx, stpi_ref(stpi_arg(f, p, 1))?, depth + 1)?
+    } else if kind == STPI_PLANE || kind == STPI_CYL || kind == STPI_CONE || kind == STPI_SPHERE || kind == STPI_TORUS {
+        let ax = stpi_axis(f, stpi_ref(stpi_arg(f, p, 1))?)?
+        let r: f64 = 0.0
+        let r2: f64 = 0.0
+        let bk = BRL_PLANE
+        if kind == STPI_CYL {
+            bk = BRL_CYL
+            r = stpi_num(f, stpi_arg(f, p, 2))?
+        } else if kind == STPI_SPHERE {
+            bk = BRL_SPHERE
+            r = stpi_num(f, stpi_arg(f, p, 2))?
+        } else if kind == STPI_CONE {
+            bk = BRL_CONE
+            r = stpi_num(f, stpi_arg(f, p, 2))?
+            let half = stpi_num(f, stpi_arg(f, p, 3))? * cx.ang
+            if !(half.abs() < 1.5607) { fail stpi_bad("a cone has an angle that is out of range") }
+            r2 = half.tan()
+        } else if kind == STPI_TORUS {
+            bk = BRL_TORUS
+            r = stpi_num(f, stpi_arg(f, p, 2))?
+            r2 = stpi_num(f, stpi_arg(f, p, 3))?
+        }
+        let bad = (bk != BRL_PLANE && bk != BRL_CONE && !(r > 0.0)) || (bk == BRL_CONE && !(r >= 0.0)) || (bk == BRL_TORUS && !(r2 > 0.0))
+        if bad { fail stpi_bad("a round surface has no radius") }
+        out = cx.m.surfs.len()
+        cx.m.surfs.push(brl_surf_frame(bk, ax.o, ax.x, ax.y, ax.z, r, r2))
+    } else if kind == STPI_BSS_KNOTS || kind == STPI_BSS || kind == STPI_BEZIER_SURFACE || kind == STPI_BSS_RATIONAL {
+        let s = stpi_bspline_surf(f, id)?
+        out = cx.m.surfs.len()
+        cx.m.surfs.push(move s)
+    } else if kind == STPI_EXTRUSION || kind == STPI_REVOLUTION {
+        let ci = stpi_curve(data, f, mut cx, stpi_ref(stpi_arg(f, p, 1))?, 0)?
+        if ci == NONE {
+            why = "a swept surface whose curve is a line or is not read"
+        } else {
+            let t0 = brl_curve_lo(cx.m.curves[ci])
+            let t1 = brl_curve_hi(cx.m.curves[ci])
+            if kind == STPI_EXTRUSION {
+                let vp = stpi_part(f, stpi_ref(stpi_arg(f, p, 2))?, 0)
+                if vp.code != STPI_VECTOR { fail stpi_bad("a surface of extrusion has no direction") }
+                let d = stpi_xyz(f, stpi_ref(stpi_arg(f, vp, 1))?)?
+                if !(d.len2() > 0.0) { fail stpi_bad("a surface of extrusion has no direction") }
+                out = cx.m.surfs.len()
+                cx.m.surfs.push(brl_extrude(ci, t0, t1, d))
+            } else {
+                let ax = stpi_axis(f, stpi_ref(stpi_arg(f, p, 2))?)?
+                out = cx.m.surfs.len()
+                cx.m.surfs.push(brl_revolve(ci, t0, t1, ax.o, ax.z))
+            }
+        }
+    } else {
+        let name = stpi_name(data, p)
+        why = "a surface of the type $name"
+    }
+    if out == NONE && why != "" { brl_skip(mut cx.m, "$why is not read; its face is left out") }
+    cx.smap.insert(id, out)
+    out
+}
+
+/// The model edge of an EDGE_CURVE.
+priv fn stpi_edge(data: [u8], f: StpiFile, mut cx: StpiCtx, id: u64) -> u64 fails { IoError } {
+    if cx.emap.lookup(id) is .Some(i) { return i }
+    let p = stpi_part(f, id, 0)
+    if p.code != STPI_EDGE_CURVE { fail stpi_bad("an edge is missing") }
+    let a = stpi_point(f, mut cx, stpi_ref(stpi_arg(f, p, 1))?)?
+    let b = stpi_point(f, mut cx, stpi_ref(stpi_arg(f, p, 2))?)?
+    let ci = stpi_curve(data, f, mut cx, stpi_ref(stpi_arg(f, p, 3))?, 0)?
+    let same = stpi_true(data, stpi_arg(f, p, 4))
+    let e = BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a, b }
+    if ci != NONE {
+        let pa = cx.m.points[a]
+        let pb = cx.m.points[b]
+        let lo = brl_curve_lo(cx.m.curves[ci])
+        let hi = brl_curve_hi(cx.m.curves[ci])
+        let period = brl_curve_period(cx.m.curves[ci])
+        let t0 = brl_curve_param(cx.m.curves[ci], pa)
+        let t1 = brl_curve_param(cx.m.curves[ci], pb)
+        let ring = a == b || pa.dist(pb) <= 0.0000001
+        if period > 0.0 {
+            if ring {
+                t1 = if same { t0 + period } else { t0 - period }
+            } else if same && t1 <= t0 + period * 0.000000001 {
+                t1 += period
+            } else if !same && t1 >= t0 - period * 0.000000001 {
+                t1 -= period
+            }
+        } else if ring {
+            t0 = if same { lo } else { hi }
+            t1 = if same { hi } else { lo }
+        }
+        e = BrlEdge { curve: ci, t0, t1, a, b }
+    }
+    let i = cx.m.edges.len()
+    cx.m.edges.push(e)
+    cx.emap.insert(id, i)
+    i
+}
+
+/// The uses of one FACE_BOUND. Empty for a loop that is one point.
+priv fn stpi_loop(data: [u8], f: StpiFile, mut cx: StpiCtx, bound: u64) -> Vec<BrlUse> fails { IoError } {
+    let uses: Vec<BrlUse> = []
+    let bp = stpi_part(f, bound, 0)
+    if bp.code != STPI_FACE_BOUND { fail stpi_bad("a face has a bound that is not readable") }
+    let flip = !stpi_true(data, stpi_arg(f, bp, 2))
+    let lid = stpi_ref(stpi_arg(f, bp, 1))?
+    let lp = stpi_part(f, lid, 0)
+    if lp.code == STPI_VERTEX_LOOP { return uses }
+    if lp.code == STPI_POLY_LOOP {
+        let pl = stpi_arg(f, lp, 1)
+        let n = stpi_count(pl)
+        if n < 3 { fail stpi_bad("a loop of points has less than 3 points") }
+        for i in 0..n {
+            let a = stpi_point(f, mut cx, stpi_ref(stpi_item(f, pl, i))?)?
+            let b = stpi_point(f, mut cx, stpi_ref(stpi_item(f, pl, (i + 1) % n))?)?
+            if a >= 4294967295 || b >= 4294967295 { fail stpi_bad("the file has too many points") }
+            let key = if a < b { (a << 32u64) | b } else { (b << 32u64) | a }
+            let ei = cx.m.edges.len()
+            if cx.pemap.lookup(key) is .Some(old) {
+                ei = old
+            } else {
+                cx.m.edges.push(BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a, b })
+                cx.pemap.insert(key, ei)
+            }
+            uses.push(BrlUse { edge: ei, rev: (cx.m.edges[ei].a != a) != flip })
+        }
+        return uses
+    }
+    if lp.code != STPI_EDGE_LOOP { fail stpi_bad("a face has a loop that is not readable") }
+    let el = stpi_arg(f, lp, 1)
+    for i in 0..stpi_count(el) {
+        let op = stpi_part(f, stpi_ref(stpi_item(f, el, i))?, 0)
+        if op.code != STPI_ORIENTED_EDGE { fail stpi_bad("a loop has an edge that is not readable") }
+        let ei = stpi_edge(data, f, mut cx, stpi_ref(stpi_arg(f, op, 3))?)?
+        let fwd = stpi_true(data, stpi_arg(f, op, 4))
+        uses.push(BrlUse { edge: ei, rev: (!fwd) != flip })
+    }
+    uses
+}
+
+/// The model face of an ADVANCED_FACE, or `NONE` when its surface is not read.
+priv fn stpi_face(data: [u8], f: StpiFile, mut cx: StpiCtx, id: u64) -> u64 fails { IoError } {
+    if cx.fmap.lookup(id) is .Some(i) { return i }
+    let p = stpi_part(f, id, 0)
+    if p.code != STPI_FACE { fail stpi_bad("a shell has a face that is not readable") }
+    let si = stpi_surf(data, f, mut cx, stpi_ref(stpi_arg(f, p, 2))?, 0)?
+    let out: u64 = NONE
+    if si != NONE {
+        let loops: Vec<Vec<BrlUse>> = []
+        let bl = stpi_arg(f, p, 1)
+        for i in 0..stpi_count(bl) {
+            let uses = stpi_loop(data, f, mut cx, stpi_ref(stpi_item(f, bl, i))?)?
+            if uses.len() > 0 { loops.push(move uses) }
+        }
+        let sense = if stpi_true(data, stpi_arg(f, p, 3)) { 1u8 } else { 2u8 }
+        out = cx.m.faces.len()
+        cx.m.faces.push(BrlFace { surf: si, sense, loops: move loops })
+    }
+    cx.fmap.insert(id, out)
+    out
+}
+
+/// The faces of a CLOSED_SHELL, an OPEN_SHELL or an oriented shell.
+priv fn stpi_shell(data: [u8], f: StpiFile, mut cx: StpiCtx, id: u64) -> Vec<u64> fails { IoError } {
+    let p = stpi_part(f, id, 0)
+    if p.code == STPI_ORIENTED_SHELL {
+        let inner = stpi_ref(stpi_arg(f, p, 2))?
+        p = stpi_part(f, inner, 0)
+    }
+    if p.code != STPI_SHELL { fail stpi_bad("a solid has a shell that is not readable") }
+    let out: Vec<u64> = []
+    let fl = stpi_arg(f, p, 1)
+    for i in 0..stpi_count(fl) {
+        let fi = stpi_face(data, f, mut cx, stpi_ref(stpi_item(f, fl, i))?)?
+        if fi != NONE { out.push(fi) }
+    }
+    out
+}
+
+/// Millimetres (or radians) in one unit `id`.
+priv fn stpi_unit(data: [u8], f: StpiFile, id: u64, depth: u64) -> f64 fails { IoError } {
+    if depth > 4 { return 1.0 }
+    let si = stpi_part(f, id, STPI_SI_UNIT)
+    if si.code == STPI_SI_UNIT && si.n >= 2 {
+        let name = stpi_arg(f, si, si.n - 1)
+        let pre = stpi_arg(f, si, si.n - 2)
+        if !(name.k == STPI_ENUM && stpi_is(data, name.a, name.n, "METRE")) { return 1.0 }
+        if pre.k != STPI_ENUM { return 1000.0 }
+        if stpi_is(data, pre.a, pre.n, "MILLI") { return 1.0 }
+        if stpi_is(data, pre.a, pre.n, "CENTI") { return 10.0 }
+        if stpi_is(data, pre.a, pre.n, "DECI") { return 100.0 }
+        if stpi_is(data, pre.a, pre.n, "MICRO") { return 0.001 }
+        if stpi_is(data, pre.a, pre.n, "KILO") { return 1000000.0 }
+        return 1000.0
+    }
+    let cv = stpi_part(f, id, STPI_CONVERSION_UNIT)
+    if cv.code == STPI_CONVERSION_UNIT && cv.n >= 1 {
+        let mp = stpi_part(f, stpi_ref(stpi_arg(f, cv, cv.n - 1))?, 0)
+        if mp.code != STPI_MEASURE { return 1.0 }
+        let val = stpi_num(f, stpi_arg(f, mp, 0))?
+        let base = stpi_unit(data, f, stpi_ref(stpi_arg(f, mp, 1))?, depth + 1)?
+        return val * base
+    }
+    1.0
+}
+
+/// A STEP file as a model. Lengths are in millimetres.
+pub fn stpi_decode(text: [u8]) -> BrlModel fails { IoError } {
+    let f = stpi_parse(text)?
+    let cx = StpiCtx {
+        m: brl_model_new(), pmap: Map.new(), cmap: Map.new(), smap: Map.new(), emap: Map.new(),
+        fmap: Map.new(), pemap: Map.new(), ang: 1.0,
+    }
+    // Units: the first context that names them.
+    let scale: f64 = 1.0
+    let assembly = false
+    for i in 0..f.ents.len() {
+        let id = f.ents[i].id
+        if stpi_kind(f, id) == STPI_ASSEMBLY { assembly = true }
+        let up = stpi_part(f, id, STPI_UNIT_CONTEXT)
+        if up.code != STPI_UNIT_CONTEXT || scale != 1.0 || cx.ang != 1.0 { continue }
+        let ul = stpi_arg(f, up, 0)
+        for k in 0..stpi_count(ul) {
+            let uv = stpi_item(f, ul, k)
+            if uv.k != STPI_REF { continue }
+            if stpi_part(f, uv.a, STPI_LENGTH_UNIT).code == STPI_LENGTH_UNIT { scale = stpi_unit(text, f, uv.a, 0)? }
+            if stpi_part(f, uv.a, STPI_ANGLE_UNIT).code == STPI_ANGLE_UNIT { cx.ang = stpi_unit(text, f, uv.a, 0)? }
+        }
+    }
+    if !(scale > 0.000000001 && scale < 1000000000.0) { scale = 1.0 }
+    if !(cx.ang > 0.000000001 && cx.ang < 1000.0) { cx.ang = 1.0 }
+    // Solids first.
+    for i in 0..f.ents.len() {
+        let id = f.ents[i].id
+        let p = stpi_part(f, id, 0)
+        if p.code == STPI_SOLID || p.code == STPI_SOLID_VOIDS {
+            let body = BrlBody { shells: [] }
+            let outer = stpi_shell(text, f, mut cx, stpi_ref(stpi_arg(f, p, 1))?)?
+            if outer.len() > 0 { body.shells.push(move outer) }
+            if p.code == STPI_SOLID_VOIDS {
+                let vl = stpi_arg(f, p, 2)
+                for k in 0..stpi_count(vl) {
+                    let sh = stpi_shell(text, f, mut cx, stpi_ref(stpi_item(f, vl, k))?)?
+                    if sh.len() > 0 { body.shells.push(move sh) }
+                }
+            }
+            if body.shells.len() > 0 { cx.m.bodies.push(move body) }
+        } else if p.code == STPI_SHELL_MODEL {
+            let sl = stpi_arg(f, p, 1)
+            for k in 0..stpi_count(sl) {
+                let sh = stpi_shell(text, f, mut cx, stpi_ref(stpi_item(f, sl, k))?)?
+                if sh.len() > 0 {
+                    let body = BrlBody { shells: [] }
+                    body.shells.push(move sh)
+                    cx.m.bodies.push(move body)
+                }
+            }
+        }
+    }
+    // A file with shells only.
+    if cx.m.bodies.len() == 0 {
+        for i in 0..f.ents.len() {
+            let id = f.ents[i].id
+            if stpi_part(f, id, 0).code != STPI_SHELL { continue }
+            let sh = stpi_shell(text, f, mut cx, id)?
+            if sh.len() > 0 {
+                let body = BrlBody { shells: [] }
+                body.shells.push(move sh)
+                cx.m.bodies.push(move body)
+            }
+        }
+    }
+    if cx.m.bodies.len() == 0 { fail stpi_bad("the file has no solid and no shell that can be read") }
+    if assembly { brl_skip(mut cx.m, "the file is an assembly: its parts come in without their placement") }
+    let m = std.mem.replace(mut cx.m, brl_model_new())
+    if scale != 1.0 { brl_model_scale(mut m, scale) }
+    brl_model_check(m)?
+    m
+}
+
+/// Reads a sample file and compares the mesh with the numbers FreeCAD gave for it.
+/// Returns one line of a table: name, solids, triangles, volume error, area error.
+pub fn brl_sample_row(name: str, m: BrlModel, solids: u64, volume: f64, area: f64) -> str fails { IoError } {
+    let r = brl_mesh(m, 0.02)?
+    let vol: f64 = 0.0
+    let ar: f64 = 0.0
+    let tris: u64 = 0
+    let closed = true
+    for i in 0..r.solids.len() {
+        vol += r.solids[i].volume()
+        ar += r.solids[i].area()
+        tris += r.solids[i].ntri()
+        if r.solids[i].problem() != "" { closed = false }
+    }
+    let line = "$name solids ${r.solids.len()} tris $tris closed $closed skipped ${r.skipped.len()} dvol% "
+    std.text.push_f64_trimmed(mut line, (vol - volume) / volume * 100.0, 3)
+    line.push(" darea% ")
+    std.text.push_f64_trimmed(mut line, (ar - area) / area * 100.0, 3)
+    let ok = closed && r.solids.len() == solids && r.skipped.len() == 0 && (vol - volume).abs() <= volume * 0.005 && (ar - area).abs() <= area * 0.01
+    if !ok {
+        for i in 0..r.solids.len() { line.push(" [${r.solids[i].problem()}]") }
+        for i in 0..r.skipped.len() { line.push(" {${r.skipped[i]}}") }
+        fail IoError { msg: line }
+    }
+    line
+}
+
+priv fn stpi_sample(name: str, solids: u64, volume: f64, area: f64, mut bad: u64) needs { std.sys.Fs } {
+    let data = std.sys.Fs.read("tests/data/brep/$name.step") catch { std.sys.IoError { .. } => [] }
+    let row = stpi_sample_row(name, data, solids, volume, area) catch { IoError { msg } => "FAIL $msg" }
+    if row.starts_with("FAIL") { bad += 1 }
+    let _ = dbg(row)
+}
+
+priv fn stpi_sample_row(name: str, data: [u8], solids: u64, volume: f64, area: f64) -> str fails { IoError } {
+    let m = stpi_decode(data)?
+    brl_sample_row(name, m, solids, volume, area)?
+}
+
+priv fn stpi_why(text: str) -> str {
+    let m = stpi_decode(std.bytes.of_str(text)) catch { IoError { msg } => return msg }
+    "read ${m.bodies.len()}"
+}
+
+test "stpi number forms" {
+    let f = StpiFile { vals: [], parts: [], ents: [], index: Map.new() }
+    let data = std.bytes.of_str("(1.,-0.,1.E-07,+2.5,.5,9.184850993605E-16,#12,$,.T.,'it''s',(1,2))")
+    let at: u64 = 1
+    let v = stpi_list(data, mut at, mut f, 0)?
+    assert v.n == 11
+    assert stpi_item(f, v, 0).x == 1.0
+    assert stpi_item(f, v, 2).x == 0.0000001
+    assert stpi_item(f, v, 3).x == 2.5
+    assert stpi_item(f, v, 4).x == 0.5
+    assert stpi_item(f, v, 6).k == STPI_REF && stpi_item(f, v, 6).a == 12
+    assert stpi_item(f, v, 7).k == STPI_NULL
+    assert stpi_true(data, stpi_item(f, v, 8))
+    assert stpi_item(f, v, 9).n - stpi_item(f, v, 9).a == 5
+    assert stpi_count(stpi_item(f, v, 10)) == 2
+}
+
+test "stpi refuses text that is not STEP and text that is cut" {
+    let a = stpi_why("solid x")
+    assert a == "STEP: this is not a STEP file"
+    let b = stpi_why("ISO-10303-21;\nDATA;\n#1 = CARTESIAN_POINT('',(0.,0.")
+    assert b == "STEP: the file ends inside an entity"
+    let c = stpi_why("ISO-10303-21;\nDATA;\n#1 = CARTESIAN_POINT('',(0.,0.,0.));\nENDSEC;\n")
+    assert c == "STEP: the file has no solid and no shell that can be read"
+}
+
+test "stpi reads the FreeCAD samples: closed, volume within 0.5 %" {
+    let bad: u64 = 0
+    provide { std.sys.Host } {
+        stpi_sample("box", 1, 24000.0, 5200.0, mut bad)
+        stpi_sample("box_hole", 1, 22429.2037, 5671.2389, mut bad)
+        stpi_sample("cylinder", 1, 7853.9816, 2199.1149, mut bad)
+        stpi_sample("cone", 1, 4356.3418, 1585.4065, mut bad)
+        stpi_sample("sphere", 1, 14137.1669, 2827.4334, mut bad)
+        stpi_sample("torus", 1, 9869.6044, 3947.8418, mut bad)
+        stpi_sample("box_fillet", 1, 22849.6044, 4563.8229, mut bad)
+        stpi_sample("bracket", 1, 12498.6726, 6275.1327, mut bad)
+        stpi_sample("two_solids", 2, 1603.1858, 1002.1239, mut bad)
+        stpi_sample("spline_prism", 1, 10046.4108, 2932.6985, mut bad)
+        stpi_sample("loft", 1, 9626.5689, 2695.8523, mut bad)
+    }
+    assert bad == 0
+}
