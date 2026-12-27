@@ -925,3 +925,128 @@ pub fn ses_import_all(mut s: Session, name: str, move solids: Vec<Solid>) {
     }
     s.sel.clear()
 }
+
+// ---------------- edge pull ----------------
+
+/// The direction out of the body at an edge: away from both faces that meet there.
+pub fn ses_edge_out(s: Session, bi: u64, c: u64, p: V3) -> V3 {
+    let solid = s.doc.bodies[bi].solid.clone()
+    let f = s.meshes[bi].curves[c].f
+    let g = s.meshes[bi].curves[c].g
+    if f < solid.faces.len() && g < solid.faces.len() && solid.faces[f].kind == PLANE && solid.faces[g].kind == PLANE {
+        let n = solid.faces[f].n.add(solid.faces[g].n)
+        if n.len() > 0.001 { return n.norm() }
+    }
+    // A curved face: away from the middle of the body, across the edge.
+    let out = p.sub(solid.bbox().center())
+    let pts = s.meshes[bi].curves[c].pts.clone()
+    let best: f64 = 1000000000000.0
+    let along = zero3()
+    for k in 0..(pts.len() - 1) {
+        let d = ses_seg_dist3(p, pts[k], pts[k + 1])
+        if d < best {
+            best = d
+            along = pts[k + 1].sub(pts[k])
+        }
+    }
+    if along.len() > 0.000001 {
+        let t = along.norm()
+        out = out.sub(t.scale(out.dot(t)))
+    }
+    if out.len() > 0.000001 { out.norm() } else { v3(0.0, 0.0, 1.0) }
+}
+
+/// A press on a selected edge: the handle to pull. None when the press is not on one.
+pub fn ses_pull_at(s: Session, x: f64, y: f64) -> Option<SesArrow> {
+    if s.live.on || s.sketching || s.fx.photo || s.tool != CMD_SELECT { return .None }
+    if ses_pick_edge(s.doc.bodies, s.meshes, s.cam, s.vw, s.vh, x, y, 10.0) is .Some(e) {
+        let f = s.meshes[e.bi].curves[e.curve].f
+        let g = s.meshes[e.bi].curves[e.curve].g
+        let hit = ses_sel_edge(s.doc.bodies[e.bi], f, g, e.p)
+        for i in 0..s.sel.len() {
+            if s.sel[i].kind == SES_EDGE && ses_same(s.doc.bodies, s.meshes, s.sel[i], hit) {
+                return .Some(SesArrow { o: e.p, dir: ses_edge_out(s, e.bi, e.curve, e.p), value: 0.0 })
+            }
+        }
+    }
+    .None
+}
+
+/// The direction on the screen that pulls the edge out of the body: across the edge as it is
+/// drawn, on the side where "out" points. A unit vector.
+pub fn ses_pull_screen(s: Session, x: f64, y: f64, a: SesArrow) -> V2 {
+    let p0 = s.cam.project(a.o, s.vw, s.vh)
+    let p1 = s.cam.project(a.o.add(a.dir.scale(5.0)), s.vw, s.vh)
+    let out = v2(p1.x - p0.x, p1.y - p0.y)
+    // The edge as drawn: the direction in which the nearest edge point moves along the screen.
+    let across = out
+    if ses_pick_edge(s.doc.bodies, s.meshes, s.cam, s.vw, s.vh, x, y, 12.0) is .Some(e) {
+        let pts = s.meshes[e.bi].curves[e.curve].pts.clone()
+        let best: f64 = 1000000000000.0
+        for k in 0..(pts.len() - 1) {
+            let d = ses_seg_dist3(e.p, pts[k], pts[k + 1])
+            if d < best {
+                best = d
+                let qa = s.cam.project(pts[k], s.vw, s.vh)
+                let qb = s.cam.project(pts[k + 1], s.vw, s.vh)
+                let along = v2(qb.x - qa.x, qb.y - qa.y)
+                if along.len() > 0.01 {
+                    let n = along.norm().perp()
+                    across = if n.dot(out) < 0.0 { n.scale(0.0 - 1.0) } else { n }
+                }
+            }
+        }
+    }
+    if across.len() > 0.000001 { across.norm() } else { v2(0.0, 0.0 - 1.0) }
+}
+
+/// The drag of a selected edge: into the body rounds the selected edges, out of it chamfers them.
+/// The size is how far the pointer went. The step opens on the first movement and stays open.
+pub fn ses_pull_drag(mut s: Session, out: V2, delta: V2) {
+    // One point on the screen is as many millimetres as at the middle of the view: the size
+    // follows the pointer at the same rate from every side.
+    let moved = delta.dot(out) * rs_view(s.cam, s.vw, s.vh).pixel_mm(s.cam.dist)
+    let kind = if moved > 0.0 { FK_CHAMFER } else { FK_FILLET }
+    let size = absf(moved)
+    if s.snap_on { size = std.f64.round(size * 2.0) / 2.0 }
+    size = maxf(size, 0.5)
+    let text = expr_fmt(size)
+    if !s.live.on {
+        let edges = ses_edges_of_selection(s)
+        if edges.len() == 0 { return }
+        ses_begin(mut s, if kind == FK_FILLET { CMD_FILLET } else { CMD_CHAMFER })
+        let f = feat_new(kind)
+        f.body = edges[0].body
+        for i in 0..edges.len() { f.edges.push(edges[i]) }
+        f.x[0] = move text
+        let _ = ses_add_step(mut s, move f)
+        return
+    }
+    if ses_step_index(s) is .Some(i) {
+        let old = s.doc.d.features[i].kind
+        if old != FK_FILLET && old != FK_CHAMFER { return }
+        if old == kind && s.doc.d.features[i].x[0] == text { return }
+        if old != kind {
+            // The other side of the edge: the same step becomes the other kind.
+            let g = feat_new(kind)
+            g.id = s.doc.d.features[i].id
+            g.body = s.doc.d.features[i].body
+            g.edges = s.doc.d.features[i].edges.clone()
+            let n: u64 = 1
+            for k in 0..i { if s.doc.d.features[k].kind == kind { n += 1 } }
+            g.name = "${feat_title(kind)} $n"
+            s.doc.d.features[i] = move g
+            s.live.tool = if kind == FK_FILLET { CMD_FILLET } else { CMD_CHAMFER }
+            s.tool = s.live.tool
+        }
+        s.doc.d.features[i].x[0] = move text
+        s.live.bad.clear()
+        s.live.errs.clear()
+        if s.doc.regen_ms > 60.0 {
+            s.live.pending = true
+        } else {
+            s.doc.regen()
+        }
+        s.view_dirty = true
+    }
+}
