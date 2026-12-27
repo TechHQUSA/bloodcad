@@ -23,8 +23,9 @@ does not need them. They can be built before it or after it.
 There are 3 stages, A, B and C. Each leaves the program working, and the work
 can stop after each. Stage C waits for a measurement of the whole loop.
 
-Fault numbers (F12) are those of `docs/click-through.md` at commit `6223026`.
-Line numbers are of the same commit.
+Fault numbers (F12) are those of `docs/click-through.md`. Line numbers are of
+commit `6223026`. The trace and the command pass changed after it; what this
+document says about them is true for `000a017`.
 
 ### What can go wrong (read this first)
 
@@ -63,7 +64,7 @@ Line numbers are of the same commit.
     `ses_along_axis` (`src/app/ses_grab.blood:211`) gives 0 when 10 mm of the
     axis is shorter than 1 point on the screen. Move with a locked axis uses the
     same function (`:269`). It fails in the same way: in Top, Move with Z locked
-    does nothing (checked in a trace; the fault list does not have it).
+    does nothing (also F12).
 5.  **View commands jump.** Front, Top or Fit show the new picture at once. You
     must find out for yourself which way the model turned.
 
@@ -77,14 +78,15 @@ Line numbers are of the same commit.
         every trace line after the key.
 2.  **An arrow can be dragged in every view.** F12 is gone, also for Move with a
     locked axis.
-    *   Measure: `tools/check/pass/run.sh faults:12` reports no fault, and a
-        script moves a body 10 mm along Z in Top.
+    *   Measure: `tools/check/pass/run.sh faults:12` says "gone and fixed", and
+        a script moves a body 10 mm along Z in Top.
 3.  **A sketch looks straight at its plane.** At all 8 places that open a sketch
     (table below), the view is within 0.01 radians of the normal. After Finish
     or Cancel the old camera is back, to 0.000001 in each value, when the user
     did not orbit.
     *   Measure: `yaw`, `pitch` and `dist` of `view` in the trace lines of
-        `tools/check/pass/turn.txt`, and `run.sh faults:11,14`.
+        `tools/check/pass/turn.txt`, and `run.sh faults:11,14` says "gone and
+        fixed" two times.
 4.  **A camera move ends in time.** For every row of frame times, the end
     picture starts at most one turn after 280 ms.
     *   Measure: a unit test with turns of 1, 5, 16, 33, 34, 50, 200 and 1000
@@ -303,8 +305,8 @@ late result of the second process (`src/app/geo_session.blood:114`) also call
 
 | Stage | Content | Done when |
 |---|---|---|
-| A | A number in a drag; the arrow in every view | `blood test -k "typed drag"` passes; `run.sh drag` has 0 findings; `run.sh faults:12` reports no fault; the live check is written down |
-| B | The sketch turns the view and turns it back | `blood test -k "sketch turn"` passes; `run.sh turn` has 0 findings; `run.sh faults:11,14` reports no fault; the full `run.sh` has no finding that it did not have before |
+| A | A number in a drag; the arrow in every view | `blood test -k "typed drag"` passes; `run.sh drag` has 0 findings; `run.sh faults:12` says "gone and fixed"; `run.sh --strict` ends with 0; the live check is written down |
+| B | The sketch turns the view and turns it back | `blood test -k "sketch turn"` passes; `run.sh turn` has 0 findings; `run.sh faults:11,14` says "gone and fixed" two times; `run.sh --strict` ends with 0 |
 | C | Camera moves | the bench first: median turn at 1280x800 on normal cores at most 16.7 ms; `blood test -k "camera move"` passes; the full `run.sh` gives the same `findings.txt` as before the stage |
 
 `run.sh` is `tools/check/pass/run.sh`. The new tests of each stage have the

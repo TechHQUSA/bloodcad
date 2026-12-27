@@ -35,8 +35,9 @@ Three small changes that were in the first version (a number in a drag, the
 sketch turns the view, camera moves) have their own document,
 `2026-12-27-small-wins-design.md`. They do not depend on this one.
 
-Fault numbers (F23) are those of `docs/click-through.md` at commit `6223026`.
-Line numbers are of the same commit.
+Fault numbers (F23) are those of `docs/click-through.md`. Line numbers are of
+commit `6223026`. The trace and the command pass changed after it; what this
+document says about them is true for `000a017`.
 
 ### What can go wrong (read this first)
 
@@ -69,8 +70,9 @@ The first two are the weakest points of this design.
 6.  **Two layouts live side by side in stage 2.** Every change to a panel must
     work in both. Mitigation: the same trace scripts run in both, and a script
     compares the results.
-7.  **Another worker edits the same files.** `shell_trace.blood` has uncommitted
-    changes now. Stage 1 starts after they are committed.
+7.  **Other work goes on in the same files.** The fault pass changes the window,
+    the trace and the command pass. Each stage starts from a commit without open
+    changes in these files.
 
 The strongest argument against this design: today's left panel is dense, but
 every tool has its name on the screen, and one click starts it. A person who
@@ -169,8 +171,9 @@ Each goal has a number that a test can check, and says how it can still fail.
 4.  **No text is cut.** At 1000x640 every hint, message, label, title and error
     is whole. Names that the user typed may be shortened.
     *   Measure: the whole command pass runs at 1000x640. In every `look` no
-        text has the `cut` "end" or "box", except user names. The value "lines"
-        (the text took a second row) is allowed for messages, errors and notes.
+        text has the `cut` "end", "box" or "all", except user names. The value
+        "lines" (the text took a second row) is allowed for messages, errors and
+        notes.
     *   Can still fail: the runs do not reach every text. `texts.txt` of the
         pass lists those that they reach.
 5.  **Every command has a place and is found by its name.** Each of the 151
@@ -179,7 +182,10 @@ Each goal has a number that a test can check, and says how it can still fail.
     them are in sight in a fly-out and have a path of 2 keys. All 75 commands
     that have a button today are among these or are fixed. All hotkeys of today
     stay.
-    *   Measure: unit tests over the command table.
+    *   Measure: unit tests over the command table. The command pass also
+        presses the button of every command. Today it skips 25, because no
+        button is on the screen. In Quiet it may skip only 210, a button of the
+        constraint panel that is no command of the table.
     *   Can still fail: a row can exist and do nothing in some mode. The command
         pass runs every command in Quiet for this.
 6.  **Assistive tools can press everything outside the 3D view.** Each pressable
@@ -257,7 +263,8 @@ sight.
 *   No rail that the user can arrange, and no user-defined keys.
 *   No animation. Fly-outs, lists and the panel open at once.
 *   No rework of old-layout code that stage 3 removes. In stage 1 one old button
-    changes, as the proof. The other old buttons stay as they are until they go.
+    changes, as the proof. The other buttons of the left panel, the top bar and
+    the status bar stay as they are until they go.
 *   No native macOS menu bar, no font file, no second window, no change for
     touch or pen.
 
@@ -623,10 +630,11 @@ command list at another place, with a better order. It takes command names only.
 5.  the title contains the text
 
 In one class, the commands that can run now come first, then the order of the
-table. The full title always finds its own command, because no two titles are
-the same. Today three titles run another command (F31): "Magnet" runs Magnet
-pocket, "Circle" runs Circle pattern, "Undo" runs Undo placement. The old layout
-uses the same function, so it gets the same order.
+table. With nothing typed the list has the order of the table, as today. The
+full title always finds its own command, because no two titles are the same.
+Today three titles run another command (F31): "Magnet" runs Magnet pocket,
+"Circle" runs Circle pattern, "Undo" runs Undo placement. The old layout uses
+the same function, so it gets the same order.
 
 ## The speed gate
 
@@ -909,26 +917,58 @@ It opens no window.
 
 | Stage | What | Done when |
 |---|---|---|
-| 1. One accessible button | The button "Front" of today's top bar becomes the new kind. Tooltips on macOS. The bench line `turn` and the gate script | `blood test` passes. `run.sh faults:23,26` reports both gone. The full `run.sh` has no new finding, and only the 9 about a tip are gone (F26). The 134 pictures are the same as before, byte for byte. In a live window 3 of 3 accessibility presses on Front turn the view, or the log says where they get lost |
+| 1. One accessible button | The button "Front" of today's top bar becomes the new kind. Tooltips on macOS. The bench line `turn` and the gate script | The 5 checks of stage 1 |
 | Gate | The speed of the larger view | `tools/check/pass/gate.sh` prints PASS, or the owner decides |
-| 2. Quiet behind the setting | Rail, fly-outs, bottom line, search, chips, tool panel, Fit | `blood test` passes in both layouts (goals 1, 2, 5, 6). The old layout has no new finding, and its 134 pictures are the same as before. `run.sh --layouts`: 0 differences. `SIZE=1000x640 LAYOUT="--mac --layout quiet" run.sh`: 0 findings CUT except user names (goal 4), and 0 findings DISABLED or SILENT that the old layout does not have. `SCRIPTS=tools/check/quiet run.sh`: 24 and 22 clicks (goal 3), the chip (goal 8). `gate.sh quiet`: a turn takes at most 1.05 times the turn of the old layout at the same view size. The find test: 4 of 5 |
-| 3. Quiet is the default | First the default changes. Later the old layout goes | The pass in Quiet has no finding that stage 2 did not have. After the removal, `grep -rn -e CMD_LAYOUT -e shell_draw_toolbar -e shell_draw_status src/app` finds nothing |
-| Optional, after 2: colours | The Blood theme, and a mono face for numbers and keys (Appendix A) | The contrast tests of `theme_tests.blood` pass with the new values. The pass in Quiet at 1000x640 still has 0 findings CUT except user names |
+| 2. Quiet behind the setting | Rail, fly-outs, bottom line, search, chips, tool panel, Fit | The 8 checks of stage 2 |
+| 3. Quiet is the default | First the default changes. Later the old layout goes | `run.sh` in Quiet has no finding that stage 2 did not have. After the removal, `grep -rn -e CMD_LAYOUT -e shell_draw_toolbar -e shell_draw_status src/app` finds nothing |
+| Optional, after 2: colours | The Blood theme, and a mono face for numbers and keys (Appendix A) | The contrast tests of `theme_tests.blood` pass with the new values. `run.sh` in Quiet at 1000x640 still has 0 findings CUT except user names |
 
-`run.sh` and `gate.sh` stand in `tools/check/pass/`. "As before" compares two
-runs of `run.sh --shots`, each with its own folder in `OUT`: one with the
-program before the stage, one with the program after it. `diff` compares the two
-`findings.txt`, and `diff -rq -x 'look_14[1345]_*'` the two folders `shots`. The
-six pictures of the photo commands are left out, because their tracing follows
-the clock. The first commit of stage 1 makes the other pictures repeatable (#2).
+The program is useful after each stage, and the work can stop there. `run.sh`
+and `gate.sh` stand in `tools/check/pass/`. "In Quiet" means with
+`LAYOUT="--mac --layout quiet"`.
 
-The program is useful after each stage, and the work can stop there.
+**The checks of stage 1**
+
+1.  `blood test` passes.
+2.  `run.sh --strict` ends with 0. It has no new finding, and only the 9 about a
+    tip are gone (F26).
+3.  `run.sh faults --expect-gone 23,26` ends with 0.
+4.  The 134 pictures are as before, byte for byte.
+5.  In a live window 3 of 3 accessibility presses on Front turn the view, or the
+    log says where they get lost.
+
+**The checks of stage 2**
+
+1.  `blood test` passes in both layouts (goals 1, 2, 5, 6).
+2.  The old layout: `run.sh --strict` ends with 0 and has no new finding. The
+    134 pictures are as before. `run.sh faults --expect-gone 23,26,31,46` ends
+    with 0.
+3.  `run.sh --layouts` has 0 differences.
+4.  In Quiet at `SIZE=1000x640`, `run.sh` has no finding CUT except user names
+    (goal 4), and no finding DISABLED or SILENT that the old layout does not
+    have. It skips only the button 210 (goal 5).
+5.  In Quiet, `run.sh faults:27,31,46,59` says "gone and fixed" four times.
+6.  `SCRIPTS=tools/check/quiet run.sh` in Quiet: 24 and 22 clicks (goal 3), and
+    the chip (goal 8).
+7.  `gate.sh quiet`: a turn takes at most 1.05 times the turn of the old layout
+    at the same view size (goal 7).
+8.  The find test: 4 of 5.
+
+**"As before"** compares two runs of `run.sh --shots`, each with its own folder
+in `OUT`: one with the program before the stage, one with the program after it.
+`diff` compares the two `findings.txt`. `diff -rq -x 'look_14[1345]_*'` compares
+the two folders `shots`, without the six pictures of the photo commands: their
+tracing follows the clock. The other 134 are 133 of today and a new one (#4).
+The first commit of stage 1 makes them repeatable (#2).
+
+`--expect-gone` must name every fault that is gone. If the fault pass has fixed
+more by then, their numbers are added.
 
 ### Stage 1: one accessible button
 
-Only "Front" changes. The other buttons of the old layout stay as they are until
-stage 3 removes them. The other worker's changes to `shell_trace.blood` and to
-`tools/check/pass` must be committed before this stage starts.
+Only "Front" changes. The other buttons of the left panel, the top bar and the
+status bar stay as they are until stage 3 removes them. The rows that both
+layouts have (panels, lists, the command list) change in stage 2 (#13).
 
 #### 1. `src/app/btn.blood` (Create)
 *   **Type / Scope**: The one kind of button for all new code. Prefix `btn_`.
@@ -1013,8 +1053,8 @@ stage 3 removes them. The other worker's changes to `shell_trace.blood` and to
         level deeper (`topc`), so today no id fits and no tooltip comes (F26).
         For Front it gives the node "hit". Callers: `shell_hover_tip`,
         `shell_tests.blood:86`, `sht_find_top`.
-    *   `shell_bench(mut s, mut w, mut sh)`: also prints `turn N ms`, the median
-        of 40 turns of `sht_turn_one` with an orbit of 3 points before each.
+    *   `shell_shot` with `--bench` also prints `turn N ms`, the result of
+        `sht_bench` (#3).
     *   `shell_live`: with the environment variable `BLOODCAD_LOG_A11Y=1` it
         prints each accessibility event of a turn, with its id and the name of
         the node that has this id. The events stay in the buffer of the loop
@@ -1024,7 +1064,8 @@ stage 3 removes them. The other worker's changes to `shell_trace.blood` and to
     pointer on Fit gives the tooltip "Fit view (F)".
 
 #### 3. `src/app/shell_trace.blood` (Modify)
-*   **Type / Scope**: A press that finds its button as an assistive tool does.
+*   **Type / Scope**: A press that finds its button as an assistive tool does,
+    and the time of a turn.
 *   **Proposed Changes**: a new action `say:NAME[:N]`. It reads the
     accessibility list and presses the node with this name. If no node or more
     than one has the name, the script gets a `miss` with the count. N chooses
@@ -1036,18 +1077,29 @@ stage 3 removes them. The other worker's changes to `shell_trace.blood` and to
     takes the id of the button from the program's own table. So it already works
     today, where the live press fails (`10,113,voice:121` turns the view), and
     it is no proof.
+
+    `sht_bench(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window) -> f64`
+    gives the median time in ms of 40 pointer moves of a drag that turns the
+    view, 3 points each. Every move goes through `sht_send`, so it is one event
+    and one whole turn. The files and the file panels are the stand-ins of
+    `sht_script`.
 *   **Tests**: `say:Front view` turns the view. `say:Right` misses with "2 nodes
     have this name": the button and its text, as every old row.
 
 #### 4. `tools/check/pass/gate.sh` (Create), `tools/check/pass/faults.txt`, `tools/check/pass/edit.txt` (Modify)
 *   **Type / Scope**: The gate, a script for F23, and one more picture.
 *   **Proposed Changes**: `gate.sh` as in "The speed gate"; its exit code is 0
-    for PASS and 1 for FAIL. `faults.txt` gets a block for F23 with the script
+    for PASS and 1 for FAIL.
+
+    The block of F23 in `faults.txt` has no script today, only a question for a
+    person: does a live press turn the view? It gets the script
     `10,113,say:Front view`. The fault is there while the last line has a `miss`
-    or another view than Front. It is `fixed` when the view is Front and there
-    is no `miss`. In `edit.txt`, Select gets the picture `shot = the command
-    list | {box},key:k:c`, because none of today's 139 shows the list. It goes
-    in with the first commit of #2.
+    or another view than Front. The question stays, because no trace can answer
+    it.
+
+    In `edit.txt`, Select gets the picture of the command list, because none of
+    today's 139 shows it: `shot = the command list | {box},key:k:c`. It goes in
+    with the first commit of #2.
 *   **Tests**: these are tests.
 
 #### 5. `AGENTS.md`, `docs/ui-cookbook.md` (Modify)
@@ -1157,7 +1209,7 @@ default, and nobody sees Quiet without the setting.
 *   **Type / Scope**: The search, for both layouts. Prefix `cmdf_`.
 *   **Proposed Changes**:
     `cmdf_words(cmd: u64) -> str` holds the other words of a command with a
-    space between them, "" for most.
+    comma between them ("union,subtract,intersect", "offset face"), "" for most.
     `cmdf_class(title: str, others: str, query: str) -> u64` gives 1 to 5 as in
     "The prompt and the command list", 0 = no.
     `cmdf_list(commands: Vec<SesCmd>, can: Vec<bool>, query: str) -> Vec<u64>`
@@ -1337,14 +1389,14 @@ default, and nobody sees Quiet without the setting.
     panel, rail, bottom line, open fly-out. If there is none, they open the
     group of the command first, and its "More" when needed. New field `presses`:
     how many presses the action took. `hint_room` uses the widths of the old
-    sides (`shell_trace.blood:312-320`); in Quiet it is an empty list, because
-    the hint is a text of the window there and `cut` says if it is whole. `off`
-    lists the dim buttons of the left panel; in Quiet it lists every dim row of
-    the rail and its groups, with the reason. Then two checks that `pass.py` has
-    today test the rule for dim rows with every command: DISABLED (a dim tool
-    changed something) and SILENT (a dim tool said nothing). `lit` stays as it
-    is, from `ses_toolbar`. The check HIGHLIGHT compares it with what is drawn,
-    so in Quiet it tests `ses_is_on`.
+    sides; in Quiet it is an empty list, because the hint is a text of the
+    window there and `cut` says if it is whole. `off` lists the dim buttons of
+    the left panel; in Quiet it lists every dim row of the rail and its groups,
+    with the reason. Then two checks that `pass.py` has today test the rule for
+    dim rows with every command: DISABLED (a dim tool changed something) and
+    SILENT (a dim tool said nothing). `lit` stays as it is, from `ses_toolbar`.
+    The check HIGHLIGHT compares it with what is drawn, so in Quiet it tests
+    `ses_is_on`.
 *   **Tests**: `press:11` in Quiet opens the Cylinder tool with `presses` 2, in
     the old layout with 1.
 
@@ -1363,7 +1415,7 @@ default, and nobody sees Quiet without the setting.
 *   **Proposed Changes**:
     *   `pass.py --layouts` runs every script in both layouts and compares each
         line. These fields must be equal:
-        `title, hint, toast, tool, live, typed, panel, quick, lit, doc, dirty, path, undo, redo, sel, readout, sketch, modes, check, asked, files`,
+        `title, hint, toast, tool, live, typed, panel, quick, lit, doc, dirty, copy, path, undo, redo, sel, readout, sketch, modes, check, asked, files`,
         and `name, flat, yaw, pitch` of `view`. Not compared, because the
         layouts differ there: `off`, `hint_room`, `seen`, `dialog`, `presses`,
         `miss`, and `w, h, target, dist` of `view`. A script that presses a
@@ -1377,8 +1429,9 @@ default, and nobody sees Quiet without the setting.
         works without new code, because `LAYOUT` is split into arguments.
     *   `tools/check/quiet/twenty.txt`: the 20 commands in both orders, with
         `presses`. `fail.txt`: a failed step, and the text of the chip. The
-        variable `SCRIPTS` names their folder. (It is in the uncommitted
-        `pass.py` of the other worker. If it does not come, this stage adds it.)
+        variable `SCRIPTS` names their folder.
+    *   `faults.txt`: F27, F46 and F59 get a script or a `fixed` for Quiet.
+        There `hint_room` is empty, and the list of steps starts closed.
     *   `gate.sh quiet`: Quiet at 1280x800 and 1000x640 against the old layout
         at 1724x836 and 1444x676. PASS is at most 1.05.
 *   **Tests**: a trace of the old layout against itself gives 0 differences, and
@@ -1451,6 +1504,7 @@ drag of the tool panel. Fly-outs and the bottom line on a real screen at
     leaves the bed, the grid and the sky, and marks only what is active or
     selected. Recommendation: yes, but only after stage 2, so that you judge one
     change at a time.
+
 ## Appendix A: Colours and type of the optional stage
 
 Read from the CSS of https://blood-lang.org in the built-in browser on
