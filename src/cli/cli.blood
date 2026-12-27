@@ -29,6 +29,10 @@ pub fn cli_help() -> str {
       bendwright export FILE -o OUT   convert to .stl, .3mf or .obj
       bendwright render FILE -o OUT.png [--size 1280x800]
                  [--view iso|front|back|left|right|top|bottom]
+                 [--photo] [--passes 64] [--studio blood|daylight|neon]
+                 [--finish matte|satin|gloss|metal] [--printed]
+                                      --photo makes a ray traced picture;
+                                      --printed shows the layer lines of a print
       bendwright check FILE [--printer NAME] [--material NAME]
                                       is it ready to print?
 
@@ -279,8 +283,11 @@ pub fn cli_render(parts: [TmfPart], w: u64, h: u64, view: u8) -> Vec<u8> fails {
     cam.frame(b)
     // `frame` fits the height; a tall picture needs more distance to fit the width.
     if w < h { cam.dist = cam.dist * (h.to_f64() / w.to_f64()) }
+    // The colours of the default theme, as the app shows them.
+    let th = thm_named(THM_DEFAULT)
     let cv = Canvas.new(w, h)
-    cv.clear(0x333F4Fu32, 0x171C24u32)
+    cv.look = thm_look(th)
+    cv.clear(th.sky_top, th.sky_bottom)
     let reach: f64 = 25.0
     if !b.is_empty() {
         reach = maxf(reach, maxf(absf(b.lo.x), absf(b.hi.x)))
@@ -291,7 +298,7 @@ pub fn cli_render(parts: [TmfPart], w: u64, h: u64, view: u8) -> Vec<u8> fails {
     let meshes: Vec<RenderMesh> = []
     for i in 0..parts.len() { meshes.push(RenderMesh.build(parts[i].solid)) }
     for i in 0..parts.len() { cv.draw_mesh(meshes[i], M4.identity(), cam, parts[i].color, i % 4000, RsTint.none()) }
-    for i in 0..parts.len() { cv.draw_edges(meshes[i], M4.identity(), cam, 0x101820u32, 1.0) }
+    for i in 0..parts.len() { cv.draw_edges(meshes[i], M4.identity(), cam, th.ink, 1.0) }
     png_encode_rgba(cv.rgba, w, h) catch { IoError { msg } => fail DocError { msg } }
 }
 
@@ -378,15 +385,63 @@ priv fn cli_cmd_export(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fai
     0u8
 }
 
-priv fn cli_cmd_render(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
-    let a = cli_parse(args, 2, ["-o", "--size", "--view"], [])?
+priv fn cli_name_index(names: Vec<str>, name: str, what: str) -> u64 fails { CliError } {
+    for i in 0..names.len() { if cli_same(name, names[i]) { return i } }
+    fail cli_usage("Unknown $what '$name' (use ${std.text.join(names, ", ")})")
+}
+
+/// A ray traced picture of the parts as PNG bytes: `passes` samples per pixel in the studio
+/// `studio` (an index into `rt_studio_names()`), every part in the finish `finish`.
+/// `layer_mm` above 0 shows the layer lines of a print.
+pub fn cli_render_photo(parts: [TmfPart], w: u64, h: u64, view: u8, passes: u64, studio: u64, finish: str, layer_mm: f64) -> Vec<u8> needs { std.tasks.Tasks } fails { DocError } {
+    if w == 0 || h == 0 || w > CLI_MAX_SIDE || h > CLI_MAX_SIDE { fail DocError { msg: "The picture size is out of range" } }
+    let cam = Camera.default()
+    cam.set_view(view)
+    cam.frame(cli_bbox(parts))
+    // A little room around the model, and more for a tall picture.
+    cam.dist = cam.dist * 1.12
+    if w < h { cam.dist = cam.dist * (h.to_f64() / w.to_f64()) }
+    let sc = rt_scene_new(RtLook { studio, layer_mm, aperture: ses_photo_lens(cam), ..rt_look_default() })
+    for i in 0..parts.len() {
+        let mesh = RenderMesh.build(parts[i].solid)
+        let _ = sc.add(mesh, M4.identity(), rt_finish(finish, parts[i].color)) catch { RtError { msg } => fail DocError { msg } }
+    }
+    sc.build()
+    let film = rt_film(w, h)
+    for i in 0..passes { rt_pass(sc, cam, mut film) }
+    let rgba: Vec<u8> = []
+    rt_resolve(film, mut rgba)
+    png_encode_rgba(rgba, w, h) catch { IoError { msg } => fail DocError { msg } }
+}
+
+priv fn cli_cmd_render(args: [str], mut out: str) -> u8 needs { std.sys.Fs, std.tasks.Tasks } fails { CliError } {
+    let a = cli_parse(args, 2, ["-o", "--size", "--view", "--passes", "--studio", "--finish"], ["--photo", "--printed"])?
     cli_need(a, 1, "FILE")?
     let to = cli_out_path(a)?
     if !cli_ends(to, ".png") { fail cli_usage("Unknown output format for '$to' (use .png)") }
     let size = cli_size_arg(a.value("--size") ?? "1280x800")?
     let view = cli_view(a.value("--view") ?? "iso")?
+    let photo = a.has("--photo")
+    if !photo {
+        for k in ["--passes", "--studio", "--finish", "--printed"] {
+            if a.has(k) { fail cli_usage("The option $k needs --photo") }
+        }
+    }
+    let passes = cli_number(a.value("--passes") ?? "64", "--passes", 1.0, 4096.0)?.round().to_u64()
+    let studio = cli_name_index(rt_studio_names(), a.value("--studio") ?? "Blood", "studio")?
+    let finishes = rt_finish_names()
+    let finish = finishes[cli_name_index(finishes, a.value("--finish") ?? "Satin", "finish")?].clone()
     let parts = cli_load_shown(a.pos[0])?
-    let png = cli_render(parts, size.0, size.1, view) catch { DocError { msg } => fail cli_failed(msg) }
+    let png: Vec<u8> = []
+    if photo {
+        let t0 = std.perf.now_ns()
+        png = cli_render_photo(parts, size.0, size.1, view, passes, studio, finish, if a.has("--printed") { 0.2 } else { 0.0 }) catch { DocError { msg } => fail cli_failed(msg) }
+        let secs = (std.perf.now_ns() - t0).to_f64() / 1000000000.0
+        cli_write(to, png)?
+        cli_line(mut out, "Wrote $to (${size.0} x ${size.1} pixels, $passes passes in ${cli_num(secs)} s)")
+        return 0u8
+    }
+    png = cli_render(parts, size.0, size.1, view) catch { DocError { msg } => fail cli_failed(msg) }
     cli_write(to, png)?
     cli_line(mut out, "Wrote $to (${size.0} x ${size.1} pixels)")
     0u8
@@ -600,7 +655,7 @@ priv fn cli_cmd_list(args: [str], printers: bool, mut out: str) -> u8 fails { Cl
     0u8
 }
 
-priv fn cli_dispatch(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+priv fn cli_dispatch(args: [str], mut out: str) -> u8 needs { std.sys.Fs, std.tasks.Tasks } fails { CliError } {
     if args.len() < 2 {
         cli_line(mut out, cli_help())
         return 0u8
@@ -630,7 +685,7 @@ priv fn cli_dispatch(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails
 
 /// Runs one command line and collects what it prints. `args[0]` is the program name. Returns the exit code
 /// (0 ok, 1 the command failed, 2 bad usage). Testable: no Stdio.
-pub fn cli_exec(args: [str], mut out: str) -> u8 needs { std.sys.Fs } {
+pub fn cli_exec(args: [str], mut out: str) -> u8 needs { std.sys.Fs, std.tasks.Tasks } {
     cli_dispatch(args, mut out) catch {
         CliError { code, msg } => {
             cli_line(mut out, msg)
@@ -641,7 +696,7 @@ pub fn cli_exec(args: [str], mut out: str) -> u8 needs { std.sys.Fs } {
 }
 
 /// Calls cli_exec and prints `out` (to stdout when the code is 0, else to stderr with `eprintln`).
-pub fn cli_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn cli_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let out = ""
     let code = cli_exec(args, mut out)
     if code == 0 {
@@ -654,14 +709,14 @@ pub fn cli_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 
 // ---------------- tests ----------------
 
-priv fn cli_t(args: [str]) -> (u8, str) needs { std.sys.Fs } {
+priv fn cli_t(args: [str]) -> (u8, str) needs { std.sys.Fs, std.tasks.Tasks } {
     let out = ""
     let code = cli_exec(args, mut out)
     (code, move out)
 }
 
 test "cli help names every command and bad usage returns 2" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         for h in ["help", "--help", "-h"] {
             let r = cli_t(["bendwright", h.clone()])
             assert r.0 == 0u8
@@ -700,7 +755,7 @@ test "cli help names every command and bad usage returns 2" {
 }
 
 test "cli makes gridfinity parts, bolts and nuts" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         assert cli_t(["bendwright", "gridfinity", "--x", "2", "--y", "1", "-o", "/bin.stl"]).0 == 0u8
         let bin = stl_decode(std.sys.Fs.read("/bin.stl")?)?
         assert bin.volume() > 0.0
@@ -723,7 +778,7 @@ test "cli makes gridfinity parts, bolts and nuts" {
 }
 
 test "cli box, export, render and check" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         assert cli_t(["bendwright", "box", "10", "20", "30", "-o", "/b.3mf"]).0 == 0u8
         assert cli_t(["bendwright", "export", "/b.3mf", "-o", "/b.obj"]).0 == 0u8
         assert std.text.from_utf8(std.sys.Fs.read("/b.obj")?)?.contains("\nf ")
@@ -744,7 +799,7 @@ test "cli box, export, render and check" {
 }
 
 test "cli set changes a named value and rebuilds" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let doc = Doc.new()
         assert doc.set_param("w", "10")
         let f = feat_new(FK_BOX)
@@ -774,6 +829,22 @@ test "cli set changes a named value and rebuilds" {
         let checked = cli_t(["bendwright", "check", "/q.bwproj"])
         assert checked.0 == 1u8
         assert checked.1.split("Width is too small").len() == 2
+    }
+}
+
+test "cli render --photo" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert cli_t(["bendwright", "box", "10", "20", "30", "-o", "/b.3mf"]).0 == 0u8
+        let r = cli_t(["bendwright", "render", "/b.3mf", "-o", "/p.png", "--photo", "--passes", "2", "--size", "64x40", "--studio", "neon", "--finish", "metal", "--printed"])
+        assert r.0 == 0u8 && r.1.contains("2 passes")
+        let png = std.sys.Fs.read("/p.png")?
+        assert png.len() > 100 && png[0] == 137u8
+        assert cli_t(["bendwright", "render", "/b.3mf", "-o", "/p.png", "--photo", "--size", "8x8", "--passes", "1"]).0 == 0u8
+        assert cli_t(["bendwright", "render", "/b.3mf", "-o", "/p.png", "--passes", "2"]).0 == 2u8
+        assert cli_t(["bendwright", "render", "/b.3mf", "-o", "/p.png", "--photo", "--studio", "cellar"]).0 == 2u8
+        assert cli_t(["bendwright", "render", "/b.3mf", "-o", "/p.png", "--photo", "--finish", "fur"]).0 == 2u8
+        assert cli_t(["bendwright", "render", "/b.3mf", "-o", "/p.png", "--photo", "--passes", "0"]).0 == 2u8
+        assert cli_t(["bendwright", "render", "/b.3mf", "-o", "/p.png", "--photo", "--passes", "many"]).0 == 2u8
     }
 }
 
