@@ -21,8 +21,7 @@ pub struct UfPattern { pub loops: Vec<Vec<V2>>, pub bends: Vec<Vec<V2>>, pub thi
 
 /// The usual place of the neutral line in a bend, as a part of the thickness from the inside.
 pub const UF_K_DEFAULT: f64 = 0.4
-/// Largest body, in triangles, that `uf_unfold` takes. The time grows with the triangles times
-/// the faces: a plate of 10 000 triangles with 100 holes takes some seconds in a dev build.
+/// Largest body, in triangles, that `uf_unfold` takes.
 pub const UF_MAX_TRIS: u64 = 30000
 /// Largest body, in triangles, that `uf_net` takes.
 pub const UF_NET_MAX_TRIS: u64 = 20000
@@ -38,6 +37,9 @@ priv const UF_TANGENT: f64 = 0.03
 priv const UF_SKIP: u64 = 18446744073709551614u64
 /// Inner sign of `uf_side`: a fold of the side is a bend along a part of its edge only.
 priv const UF_PARTIAL: str = "partial"
+priv const UF_CLOSE_MSG: str = "A hole or an edge is too close to a fold to flatten."
+/// Most points that are looked at to make new triangles for one face.
+priv const UF_TRI_WORK: u64 = 2000000000
 priv const UF_PARTIAL_MSG: str = "Flanges narrower than the edge they are bent from fold both ways on this body. The unfolder cannot do that yet."
 
 /// The welded body with its triangle neighbours and its patches. A patch is a connected part of
@@ -48,7 +50,15 @@ priv struct UfMesh {
     twin_k: Vec<u64>
     comp: Vec<u64>
     ctris: Vec<Vec<u64>>
+    tree: UfTree
 }
+
+/// Boxes around the triangles, for rays. Node 0 is the root. A leaf holds `ids[a..b]`; the
+/// children of any other node are the nodes `a` and `b`.
+priv struct UfTree { nodes: Vec<UfNode>, ids: Vec<u64> }
+
+@derive(Copy)
+priv struct UfNode { lo: V3, hi: V3, a: u64, b: u64, leaf: bool }
 
 @derive(Copy)
 priv struct UfPatch { kind: u8, solid: bool, o: V3, n: V3, r: f64 }
@@ -147,7 +157,7 @@ priv fn uf_prepare(src: Solid, max_tris: u64, closed: bool) -> UfMesh fails { Uf
         }
         ctris.push(move lst)
     }
-    UfMesh { s, twin, twin_k, comp, ctris }
+    UfMesh { s, twin, twin_k, comp, ctris, tree: UfTree { nodes: [], ids: [] } }
 }
 
 priv fn uf_cross(s: Solid, t: u64) -> V3 {
@@ -197,26 +207,130 @@ priv fn uf_normal_at(p: UfPatch, x: V3) -> V3 {
     p.n
 }
 
-/// The nearest triangle that the ray from `o` along `d` meets. `tri` is `NONE` when there is none.
-priv fn uf_ray(s: Solid, o: V3, d: V3) -> UfHit {
+priv fn uf_axis(v: V3, ax: u64) -> f64 { if ax == 0 { v.x } else if ax == 1 { v.y } else { v.z } }
+
+/// Builds the boxes. A node is split at the middle of its longest side.
+priv fn uf_tree(s: Solid) -> UfTree {
+    let nt = s.ntri()
+    let ids: Vec<u64> = Vec.with_capacity<u64>(nt)
+    for t in 0..nt { ids.push(t) }
+    let nodes: Vec<UfNode> = []
+    nodes.push(UfNode { lo: zero3(), hi: zero3(), a: 0, b: nt, leaf: true })
+    let ni: u64 = 0
+    while ni < nodes.len() {
+        let a = nodes[ni].a
+        let b = nodes[ni].b
+        if a >= b { break }
+        let lo = s.pos[s.tri[ids[a] * 3]]
+        let hi = lo
+        let clo = s.tri_center(ids[a])
+        let chi = clo
+        for i in a..b {
+            let c = s.tri_center(ids[i])
+            clo = V3 { x: minf(clo.x, c.x), y: minf(clo.y, c.y), z: minf(clo.z, c.z) }
+            chi = V3 { x: maxf(chi.x, c.x), y: maxf(chi.y, c.y), z: maxf(chi.z, c.z) }
+            for k in 0..3u64 {
+                let p = s.pos[s.tri[ids[i] * 3 + k]]
+                lo = V3 { x: minf(lo.x, p.x), y: minf(lo.y, p.y), z: minf(lo.z, p.z) }
+                hi = V3 { x: maxf(hi.x, p.x), y: maxf(hi.y, p.y), z: maxf(hi.z, p.z) }
+            }
+        }
+        // A ray may pass a triangle a little outside its edge and still count as a hit.
+        let pad = 0.000001 + 0.00000001 * hi.dist(lo)
+        lo = V3 { x: lo.x - pad, y: lo.y - pad, z: lo.z - pad }
+        hi = V3 { x: hi.x + pad, y: hi.y + pad, z: hi.z + pad }
+        if b - a <= 8 {
+            nodes[ni] = UfNode { lo, hi, a, b, leaf: true }
+            ni += 1
+            continue
+        }
+        let sz = chi.sub(clo)
+        let ax: u64 = if sz.x >= sz.y && sz.x >= sz.z { 0u64 } else if sz.y >= sz.z { 1u64 } else { 2u64 }
+        let cut = (uf_axis(clo, ax) + uf_axis(chi, ax)) * 0.5
+        let m = a
+        for i in a..b {
+            if uf_axis(s.tri_center(ids[i]), ax) < cut {
+                let tmp = ids[m]
+                ids[m] = ids[i]
+                ids[i] = tmp
+                m += 1
+            }
+        }
+        // All centres on one side (they lie in one place): split the list in half.
+        if m == a || m == b { m = a + (b - a) / 2 }
+        let left = nodes.len()
+        nodes.push(UfNode { lo, hi, a, b: m, leaf: true })
+        nodes.push(UfNode { lo, hi, a: m, b, leaf: true })
+        nodes[ni] = UfNode { lo, hi, a: left, b: left + 1, leaf: false }
+        ni += 1
+    }
+    UfTree { nodes, ids }
+}
+
+/// How far along the ray from `o` along `d` triangle `t` is met; -1 when the ray misses it.
+priv fn uf_ray_tri(s: Solid, t: u64, o: V3, d: V3) -> f64 {
+    let miss: f64 = 0.0 - 1.0
+    let a = s.pos[s.tri[t * 3]]
+    let e1 = s.pos[s.tri[t * 3 + 1]].sub(a)
+    let e2 = s.pos[s.tri[t * 3 + 2]].sub(a)
+    let h = d.cross(e2)
+    let det = e1.dot(h)
+    if absf(det) < 0.00000000000001 { return miss }
+    let inv = 1.0 / det
+    let sv = o.sub(a)
+    let u = inv * sv.dot(h)
+    if u < 0.0 - 0.000000001 || u > 1.000000001 { return miss }
+    let q = sv.cross(e1)
+    let v = inv * d.dot(q)
+    if v < 0.0 - 0.000000001 || u + v > 1.000000001 { return miss }
+    let tt = inv * e2.dot(q)
+    if tt < 0.000001 { miss } else { tt }
+}
+
+/// True when the ray from `o` along `d` meets the box of `b` before it is `far` long. A negative
+/// `far` has no end.
+priv fn uf_ray_box(b: UfNode, o: V3, d: V3, far: f64) -> bool {
+    let t0: f64 = 0.0
+    let t1: f64 = if far < 0.0 { 1.0e300 } else { far }
+    for ax in 0..3u64 {
+        let p = uf_axis(o, ax)
+        let v = uf_axis(d, ax)
+        let l = uf_axis(b.lo, ax)
+        let h = uf_axis(b.hi, ax)
+        if absf(v) < 0.000000000001 {
+            if p < l || p > h { return false }
+            continue
+        }
+        let x = (l - p) / v
+        let y = (h - p) / v
+        t0 = maxf(t0, minf(x, y))
+        t1 = minf(t1, maxf(x, y))
+        if t0 > t1 { return false }
+    }
+    true
+}
+
+/// The nearest triangle that the ray from `o` along `d` meets; of two at one distance, the first.
+/// `tri` is `NONE` when there is none.
+priv fn uf_ray(m: UfMesh, o: V3, d: V3) -> UfHit {
     let best = UfHit { t: 0.0 - 1.0, tri: NONE }
-    for t in 0..s.ntri() {
-        let a = s.pos[s.tri[t * 3]]
-        let e1 = s.pos[s.tri[t * 3 + 1]].sub(a)
-        let e2 = s.pos[s.tri[t * 3 + 2]].sub(a)
-        let h = d.cross(e2)
-        let det = e1.dot(h)
-        if absf(det) < 0.00000000000001 { continue }
-        let inv = 1.0 / det
-        let sv = o.sub(a)
-        let u = inv * sv.dot(h)
-        if u < 0.0 - 0.000000001 || u > 1.000000001 { continue }
-        let q = sv.cross(e1)
-        let v = inv * d.dot(q)
-        if v < 0.0 - 0.000000001 || u + v > 1.000000001 { continue }
-        let tt = inv * e2.dot(q)
-        if tt < 0.000001 { continue }
-        if best.tri == NONE || tt < best.t { best = UfHit { t: tt, tri: t } }
+    if m.tree.nodes.len() == 0 { return best }
+    let stack: Vec<u64> = []
+    stack.push(0)
+    while stack.len() > 0 {
+        let nd = m.tree.nodes[stack.pop() ?? 0]
+        if !uf_ray_box(nd, o, d, best.t) { continue }
+        if !nd.leaf {
+            stack.push(nd.a)
+            stack.push(nd.b)
+            continue
+        }
+        for i in nd.a..nd.b {
+            let t = m.tree.ids[i]
+            let tt = uf_ray_tri(m.s, t, o, d)
+            if tt < 0.0 { continue }
+            if best.tri == NONE || tt < best.t || (tt == best.t && t < best.tri) { best = UfHit { t: tt, tri: t } }
+        }
     }
     best
 }
@@ -255,7 +369,7 @@ priv fn uf_depth(m: UfMesh, c: u64) -> UfHit {
         let dir = m.s.tri_normal(t).neg()
         for j in 0..6u64 {
             let p = a.scale(wa[j]).add(b.scale(wb[j])).add(cc.scale(1.0 - wa[j] - wb[j]))
-            let h = uf_ray(m.s, p, dir)
+            let h = uf_ray(m, p, dir)
             if h.tri != NONE && (best.tri == NONE || h.t < best.t) { best = h }
         }
     }
@@ -681,6 +795,7 @@ pub fn uf_outline(tris: [V2]) -> Vec<Vec<V2>> {
 pub fn uf_unfold(s: Solid, seed_face: u64, k_factor: f64) -> UfPattern fails { UfError } {
     if seed_face >= s.faces.len() { fail UfError { msg: "Pick a face of the body to unfold from." } }
     let m = uf_prepare(s, UF_MAX_TRIS, true)?
+    m.tree = uf_tree(m.s)
     let k = if k_factor == k_factor { clampf(k_factor, 0.0, 1.0) } else { UF_K_DEFAULT }
     let np = m.ctris.len()
     let nt = m.s.ntri()
@@ -778,6 +893,23 @@ priv fn uf_coplanar(a: UfPatch, b: UfPatch) -> bool {
     a.kind == PLANE && b.kind == PLANE && a.n.dot(b.n) > 0.999999 && absf(b.o.sub(a.o).dot(a.n)) < 0.001
 }
 
+/// True when `g`, a neighbour of the sheet face `f`, is the wall of a hole through the sheet: a
+/// cylinder that stands square on `f`. It can have just the sheet thickness behind it, when the
+/// hole is that far from a fold or from the edge of the sheet. Only with a cylinder round the
+/// same axis behind it (`back`) is it a face of the sheet, a collar round the hole.
+priv fn uf_hole_wall(f: UfPatch, g: UfPatch, back: UfPatch) -> bool {
+    if f.kind != PLANE || g.kind != CYL || absf(f.n.dot(g.n)) < 0.999999 { return false }
+    if back.kind != CYL || absf(back.n.dot(g.n)) < 0.999999 { return true }
+    let d = back.o.sub(g.o)
+    d.sub(g.n.scale(d.dot(g.n))).len() > 0.001
+}
+
+/// True when `g` goes on from the sheet face `f` without a corner at `x`, as the outside of a bend:
+/// its radius is larger than the sheet is thick. (A smaller one is a rounded rim of the sheet.)
+priv fn uf_bends_on(f: UfPatch, g: UfPatch, x: V3, thick: f64) -> bool {
+    g.kind == CYL && g.solid && g.r > thick * 1.02 && uf_normal_at(f, x).dot(uf_normal_at(g, x)) > UF_TANGENT.cos()
+}
+
 /// True when the sheet really bends at `x`, a point of an outside fold edge between the patches
 /// of `tf` and `tg`: behind both faces, close to the edge, there is more material than the
 /// thickness. Beside a flange that is narrower than its edge there is not.
@@ -788,10 +920,117 @@ priv fn uf_fold_real(m: UfMesh, x: V3, edir: V3, tf: u64, nf: V3, tg: u64, ng: V
         let d = m.s.tri_center(t).sub(x)
         let inw = d.sub(edir.scale(d.dot(edir))).sub(n.scale(d.dot(n)))
         if inw.len() < 0.000000001 { return false }
-        let h = uf_ray(m.s, x.add(inw.norm().scale(sb * 0.25)), n.neg())
+        let h = uf_ray(m, x.add(inw.norm().scale(sb * 0.25)), n.neg())
         if h.tri == NONE || !(h.t > thick * 1.05 + 0.000001) { return false }
     }
     true
+}
+
+/// The border of patch `c` as loops of corners (`triangle * 3 + corner`), area on the left. Where
+/// the border touches itself, the walk stays with the same fan of triangles.
+priv fn uf_border(m: UfMesh, c: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let used: Set<u64> = Set.new()
+    let total = m.ctris[c].len() * 3
+    for i in 0..m.ctris[c].len() {
+        for k in 0..3u64 {
+            let e = m.ctris[c][i] * 3 + k
+            let first = m.twin[e]
+            if used.contains(e) || (first != NONE && m.comp[first] == c) { continue }
+            let lp: Vec<u64> = []
+            while used.insert(e) {
+                lp.push(e)
+                // Turn round the end point of this edge to the next border edge.
+                let guard: u64 = 0
+                while guard <= total {
+                    guard += 1
+                    e = e / 3 * 3 + (e % 3 + 1) % 3
+                    let t2 = m.twin[e]
+                    if t2 == NONE || m.comp[t2] != c { break }
+                    e = t2 * 3 + m.twin_k[e]
+                }
+            }
+            out.push(move lp)
+        }
+    }
+    out
+}
+
+/// True when a triangle of the list lies face down in the pattern.
+priv fn uf_turned(list: [u64], slot: [u64], suv: [V2]) -> bool {
+    for t in list {
+        let a = suv[slot[t * 3]]
+        if suv[slot[t * 3 + 1]].sub(a).cross(suv[slot[t * 3 + 2]].sub(a)) < 0.0 - 0.000001 { return true }
+    }
+    false
+}
+
+/// A strip of a face that belongs to a fold: it starts at the edge `p`..`q` and is `w` wide, to
+/// the left of the edge.
+@derive(Copy)
+priv struct UfZone { p: V2, q: V2, w: f64 }
+
+/// New triangles (three slots each) for patch `c` after its fold corners moved. The border keeps
+/// its points; only the triangles between them are new. `was` holds the places before the move,
+/// `moved` the slots that moved, `joined` the slots on an edge to another patch of the pattern.
+/// Fails when a point of the border lies in a strip that a fold uses up.
+priv fn uf_retri(m: UfMesh, c: u64, slot: [u64], suv: [V2], was: [V2], moved: Set<u64>, joined: Set<u64>, zones: [UfZone]) -> Vec<u64> fails { UfError } {
+    let loops: Vec<Vec<u64>> = []
+    let want: f64 = 0.0
+    let border = uf_border(m, c)
+    for li in 0..border.len() {
+        let lp: Vec<u64> = []
+        for i in 0..border[li].len() { lp.push(slot[border[li][i]]) }
+        // On a straight side edge, a point nearer to the fold than the moved corner is passed by
+        // the corner. The point then has no use: drop it. Drop repeated points too.
+        let i: u64 = 0
+        let kept: u64 = 0
+        while lp.len() >= 3 && kept < lp.len() {
+            let n = lp.len()
+            i = i % n
+            let d1 = suv[lp[i]].sub(suv[lp[(i + n - 1) % n]])
+            let d2 = suv[lp[(i + 1) % n]].sub(suv[lp[i]])
+            let back = d1.dot(d2) < 0.0 && absf(d1.cross(d2)) <= 0.0000001 * d1.len() * d2.len()
+            if d1.len() < 0.000000001 || (back && !moved.contains(lp[i]) && !joined.contains(lp[i])) {
+                let _ = lp.remove_copy(i) ?? 0
+                kept = 0
+                i = (i + n - 1) % n
+            } else {
+                kept += 1
+                i += 1
+            }
+        }
+        if lp.len() < 3 { continue }
+        let pts: Vec<V2> = []
+        for j in 0..lp.len() {
+            pts.push(suv[lp[j]])
+            if moved.contains(lp[j]) { continue }
+            let x = was[lp[j]]
+            for z in zones {
+                let len = z.p.dist(z.q)
+                let dir = z.q.sub(z.p).norm()
+                let along = x.sub(z.p).dot(dir)
+                let dep = x.sub(z.p).dot(dir.perp())
+                if along > 0.0 - 0.000001 && along < len + 0.000001 && dep > 0.0 - 0.000001 && dep < z.w - 0.000001 {
+                    fail UfError { msg: UF_CLOSE_MSG }
+                }
+            }
+        }
+        want = want + poly_area(pts)
+        loops.push(move lp)
+    }
+    let left: u64 = UF_TRI_WORK
+    let tris = poly_triangulate_in(suv, loops, mut left) ?? []
+    // A border that crosses itself or a hole outside it has no clean triangles.
+    let got: f64 = 0.0
+    for t in 0..(tris.len() / 3) {
+        let a = suv[tris[t * 3]]
+        let ar = suv[tris[t * 3 + 1]].sub(a).cross(suv[tris[t * 3 + 2]].sub(a))
+        if ar < 0.0 - 0.000001 { fail UfError { msg: UF_CLOSE_MSG } }
+        got = got + ar * 0.5
+    }
+    if tris.len() == 0 || !(absf(got - want) <= 0.0001 + 0.000001 * want) { fail UfError { msg: UF_CLOSE_MSG } }
+    tris
 }
 
 /// The flat pattern of the side that holds patch `c0`. Fails with `UF_PARTIAL` when a fold of
@@ -825,9 +1064,14 @@ priv fn uf_side(m: UfMesh, info: [UfPatch], c0: u64, thick: f64, k: f64) -> UfPa
                 if g == f { continue }
                 if state[g] == 0u8 {
                     let d = uf_depth(m, g)
-                    let skin = d.tri != NONE && absf(d.t - thick) <= tol_t
+                    let skin = d.tri != NONE && absf(d.t - thick) <= tol_t && !uf_hole_wall(info[f], info[g], info[m.comp[if d.tri == NONE { t2 } else { d.tri }]])
                     if skin && info[g].kind == FREE {
                         fail UfError { msg: "This side has a face that curves in two directions. It cannot lie flat." }
+                    }
+                    // The outside of a bend with less than the sheet behind it: a hole cuts into it.
+                    // Without this, the pattern would end at the bend and lose the rest of the sheet.
+                    if !skin && d.tri != NONE && d.t < thick && uf_bends_on(info[f], info[g], m.s.pos[m.s.tri[t * 3 + kk]], thick) {
+                        fail UfError { msg: UF_CLOSE_MSG }
                     }
                     state[g] = if skin { 1u8 } else { 2u8 }
                     if skin { order.push(g) }
@@ -1057,7 +1301,11 @@ priv fn uf_side(m: UfMesh, info: [UfPatch], c0: u64, thick: f64, k: f64) -> UfPa
         adj_fold.push(true)
         if sb > smax { smax = sb }
     }
-    // On the outside of a sharp fold, each face ends short of the fold line by the setback.
+    // On the outside of a sharp fold, each face ends short of the fold line by the setback. That
+    // can turn a long thin triangle over although the border of the face stays sound: its fold
+    // corner moves past the line of its other two points, however far away they are. The faces
+    // where this happens get new triangles in `retri`.
+    let retri: Map<u64, Vec<u64>> = Map.new()
     if smax > 0.0 {
         let disp: Vec<V2> = Vec.filled<V2>(suv.len(), uf_zero2())
         for a in 0..na {
@@ -1074,7 +1322,31 @@ priv fn uf_side(m: UfMesh, info: [UfPatch], c0: u64, thick: f64, k: f64) -> UfPa
                 if moved.insert(slot[uf_gq(ei)]) { disp[slot[uf_gq(ei)]] = disp[slot[uf_gq(ei)]].add(ing) }
             }
         }
+        let was: Vec<V2> = suv.clone()
         for i in 0..suv.len() { suv[i] = suv[i].add(disp[i]) }
+        for oi in 0..order.len() {
+            let c = order[oi]
+            if !uf_turned(m.ctris[c], slot, suv) { continue }
+            let moved: Set<u64> = Set.new()
+            let joined: Set<u64> = Set.new()
+            let zones: Vec<UfZone> = []
+            for a in 0..na {
+                if adj_off[a] || (adj_f[a] != c && adj_g[a] != c) { continue }
+                for i in e0[a]..e0[a + 1] {
+                    let ei = eds[i]
+                    // The edge with this patch on its left.
+                    let p = slot[if adj_f[a] == c { uf_fp(ei) } else { uf_gq(ei) }]
+                    let q = slot[if adj_f[a] == c { uf_fq(ei) } else { uf_gp(ei) }]
+                    let _ = joined.insert(p)
+                    let _ = joined.insert(q)
+                    if !(adj_sb[a] > 0.0) { continue }
+                    let _ = moved.insert(p)
+                    let _ = moved.insert(q)
+                    zones.push(UfZone { p: was[p], q: was[q], w: adj_sb[a] })
+                }
+            }
+            retri.insert(c, uf_retri(m, c, slot, suv, was, moved, joined, zones)?)
+        }
     }
 
     // 4. Lay the patches down, one after the other, from the seed.
@@ -1126,17 +1398,13 @@ priv fn uf_side(m: UfMesh, info: [UfPatch], c0: u64, thick: f64, k: f64) -> UfPa
     let bends: Vec<Vec<V2>> = []
     for oi in 0..order.len() {
         let c = order[oi]
+        if retri.get_view(c) is .Some(lst) {
+            for i in 0..lst.len() { tris.push(suv[lst[i]]) }
+            continue
+        }
+        if uf_turned(m.ctris[c], slot, suv) { fail UfError { msg: UF_CLOSE_MSG } }
         for i in 0..m.ctris[c].len() {
-            let t = m.ctris[c][i]
-            let a = suv[slot[t * 3]]
-            let b = suv[slot[t * 3 + 1]]
-            let cc = suv[slot[t * 3 + 2]]
-            if b.sub(a).cross(cc.sub(a)) < 0.0 - 0.000001 {
-                fail UfError { msg: "A hole or an edge is too close to a fold to flatten." }
-            }
-            tris.push(a)
-            tris.push(b)
-            tris.push(cc)
+            for kk in 0..3u64 { tris.push(suv[slot[m.ctris[c][i] * 3 + kk]]) }
         }
     }
     for a in 0..na {
@@ -1385,4 +1653,26 @@ pub fn uf_net_try(s: Solid, seed_face: u64) -> Vec<UfPattern> fails { UfError } 
 /// `UF_NET_MAX_TRIS` triangles) gives no pieces.
 pub fn uf_net(s: Solid, seed_face: u64) -> Vec<UfPattern> {
     uf_net_try(s, seed_face) catch { UfError { .. } => [] }
+}
+
+test "unfold: rays through the boxes meet the same triangles as a scan of all of them" {
+    let p = Profile.of(loop_rect(v2(0.0, 0.0), v2(60.0, 40.0), 2))
+    p.add(loop_circle_n(v2(20.0, 20.0), 5.0, 6, 24).reversed())
+    let m = uf_prepare(prim_extrude(p, Frame.world(), 0.0, 3.0), UF_MAX_TRIS, true)?
+    m.tree = uf_tree(m.s)
+    let hits: u64 = 0
+    for t in 0..m.s.ntri() {
+        let o = m.s.tri_center(t)
+        for d in [m.s.tri_normal(t).neg(), v3(0.3, -0.5, 0.2).norm(), v3(0.0, 0.0, 1.0), v3(-1.0, 0.0, 0.0)] {
+            let best = UfHit { t: 0.0 - 1.0, tri: NONE }
+            for i in 0..m.s.ntri() {
+                let x = uf_ray_tri(m.s, i, o, d)
+                if x >= 0.0 && (best.tri == NONE || x < best.t) { best = UfHit { t: x, tri: i } }
+            }
+            let h = uf_ray(m, o, d)
+            assert h.tri == best.tri && h.t == best.t
+            if h.tri != NONE { hits += 1 }
+        }
+    }
+    assert hits > m.s.ntri()
 }

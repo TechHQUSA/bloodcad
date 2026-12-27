@@ -576,3 +576,201 @@ test "unfold: the nets of a cylinder and a ball cover the whole surface without 
     assert absf(ob - b.area()) < 0.01
     assert nb.len() < b.ntri() / 4
 }
+
+/// `s` with a round hole of radius `r` from `c` along `d`, 6 mm deep.
+priv fn uf_test_drill(s: Solid, c: V3, d: V3, r: f64) -> Solid fails { CsgError } {
+    csg_subtract(s, prim_cylinder(Frame.from_normal(c, d), r, 6.0))?
+}
+
+/// An L (outer legs `a` and `b`) with inside bend radius `r`, which can be 0.
+priv fn uf_test_any_l(a: f64, b: f64, t: f64, r: f64, depth: f64) -> Solid {
+    if r > 0.0 { uf_test_round_l(a, b, t, r, depth) } else { uf_test_l(a, b, t, depth) }
+}
+
+/// The profile edges of the four large faces of `uf_test_any_l`.
+priv fn uf_test_large(r: f64) -> Vec<u64> {
+    if r > 0.0 { [2u64, 4u64, 6u64, 8u64] } else { [2u64, 4u64, 5u64, 7u64] }
+}
+
+/// The middle of a loop with evenly spread points.
+priv fn uf_test_mid(lp: [V2]) -> V2 {
+    let c = v2(0.0, 0.0)
+    for q in lp { c = c.add(q) }
+    c.scale(1.0 / lp.len().to_f64())
+}
+
+/// The distance from `x` to the line through a bend.
+priv fn uf_test_off(x: V2, bend: [V2]) -> f64 { absf(x.sub(bend[0]).cross(bend[1].sub(bend[0]).norm())) }
+
+/// What is wrong with the pattern of `s` from face `face`: its area must be `area`, and hole `i` of `far` must
+/// be somewhere at that distance from the nearest bend line, with the area `hole`. "" when all is right.
+priv fn uf_test_check(s: Solid, face: u64, area: f64, far: [f64], hole: f64, bends: u64) -> str {
+    let p = uf_unfold(s, face, UF_K_DEFAULT) catch { UfError { msg } => return msg }
+    if absf(p.area - area) > 0.001 * area { return "area ${p.area}, not $area" }
+    if p.bends.len() != bends { return "${p.bends.len()} bends" }
+    if p.loops.len() != far.len() + 1 { return "${p.loops.len()} loops" }
+    let found: Vec<bool> = Vec.filled<bool>(far.len(), false)
+    for i in 1..p.loops.len() {
+        if absf(0.0 - poly_area(p.loops[i]) - hole) > 0.001 * hole { return "hole area ${poly_area(p.loops[i])}, not $hole" }
+        let off: f64 = 1.0e9
+        for b in 0..p.bends.len() { off = minf(off, uf_test_off(uf_test_mid(p.loops[i]), p.bends[b])) }
+        let hit = false
+        for j in 0..far.len() {
+            if !hit && !found[j] && absf(off - far[j]) < 0.01 {
+                found[j] = true
+                hit = true
+            }
+        }
+        if !hit { return "a hole is $off from the bend line" }
+    }
+    let flat = uf_body(p)
+    if !flat.is_closed() || flat.problem() != "" { return "the flat body is not sound" }
+    if absf(flat.volume() - p.area * p.thickness) > 0.01 { return "flat volume ${flat.volume()}" }
+    ""
+}
+
+test "unfold: an L with a hole far from the fold opens from all four faces" {
+    // Moving the fold corners turned long thin triangles at the hole over, at some depths and places only.
+    for depth in [20.0f64, 30.0, 60.0] {
+        for x in [10.0f64, 15.0, 23.0, 25.0, 30.0] {
+            let l = uf_test_l(40.0, 25.0, 2.0, depth)
+            let s = uf_test_drill(l, v3(x, -1.0, depth * 0.5), v3(0.0, 1.0, 0.0), 2.5)?
+            let hole = (l.volume() - s.volume()) / 2.0
+            let strip = (PI / 2.0) * UF_K_DEFAULT * 2.0
+            for local in uf_test_large(0.0) {
+                assert uf_test_check(s, uf_test_face(s, local), (61.0 + strip) * depth - hole, [x - 2.0 + strip / 2.0], hole, 1) == ""
+            }
+        }
+    }
+}
+
+test "unfold: an L with a hole in each flange, thickness 1 to 3, bend radius 0 and 2" {
+    let depth: f64 = 60.0
+    for t in [1.0f64, 2.0, 3.0] {
+        for r in [0.0f64, 2.0] {
+            let l = uf_test_any_l(40.0, 35.0, t, r, depth)
+            let one = uf_test_drill(l, v3(23.0, -1.0, 30.0), v3(0.0, 1.0, 0.0), 2.5)?
+            let s = uf_test_drill(one, v3(-1.0, 19.0, 22.0), v3(1.0, 0.0, 0.0), 2.5)?
+            assert s.is_closed()
+            let hole = (l.volume() - s.volume()) / 2.0 / t
+            let strip = (PI / 2.0) * (r + UF_K_DEFAULT * t)
+            let want = (75.0 - 2.0 * (t + r) + strip) * depth - 2.0 * hole
+            let far: Vec<f64> = [23.0 - t - r + strip / 2.0, 19.0 - t - r + strip / 2.0]
+            for local in uf_test_large(r) {
+                let msg = uf_test_check(s, uf_test_face(s, local), want, far, hole, 1)
+                assert msg == ""
+            }
+        }
+    }
+}
+
+test "unfold: a U channel with a hole in each wall and in the floor" {
+    for t in [1.0f64, 2.0, 3.0] {
+        let u = uf_test_u(50.0, 30.0, t, 60.0)
+        let s1 = uf_test_drill(u, v3(21.0, -1.0, 30.0), v3(0.0, 1.0, 0.0), 2.5)?
+        let s2 = uf_test_drill(s1, v3(-1.0, 14.0, 22.0), v3(1.0, 0.0, 0.0), 2.5)?
+        let s = uf_test_drill(s2, v3(51.0, 17.0, 37.0), v3(-1.0, 0.0, 0.0), 2.5)?
+        assert s.is_closed()
+        let hole = (u.volume() - s.volume()) / 3.0 / t
+        let strip = (PI / 2.0) * UF_K_DEFAULT * t
+        let want = (50.0 - 2.0 * t + 2.0 * (30.0 - t) + 2.0 * strip) * 60.0 - 3.0 * hole
+        let far: Vec<f64> = [21.0 - t + strip / 2.0, 14.0 - t + strip / 2.0, 17.0 - t + strip / 2.0]
+        // Outside: floor and both walls. Inside: the same three.
+        for local in [2u64, 3u64, 9u64, 5u64, 6u64, 7u64] {
+            let msg = uf_test_check(s, uf_test_face(s, local), want, far, hole, 2)
+            assert msg == ""
+        }
+    }
+}
+
+test "unfold: a hole near the fold opens, or is refused when it is in the bend" {
+    // `edge` is the distance from the outside of leg b to the edge of the hole.
+    for edge in [3.0f64, 0.5] {
+        for t in [1.0f64, 2.0, 3.0] {
+            for r in [0.0f64, 2.0] {
+                let l = uf_test_any_l(40.0, 35.0, t, r, 60.0)
+                let x = edge + 2.5
+                let s = csg_subtract(l, prim_cylinder(Frame.from_normal(v3(x, -1.0, 30.0), v3(0.0, 1.0, 0.0)), 2.5, t + 1.5))?
+                assert s.is_closed()
+                let strip = (PI / 2.0) * (r + UF_K_DEFAULT * t)
+                let hole = (l.volume() - s.volume()) / t
+                let want = (75.0 - 2.0 * (t + r) + strip) * 60.0 - hole
+                for local in uf_test_large(r) {
+                    let f = uf_test_face(s, local)
+                    if edge >= t + r {
+                        // The hole ends before the bend (at 3 mm sheet it just touches it).
+                        assert uf_test_check(s, f, want, [x - t - r + strip / 2.0], hole, 1) == ""
+                        continue
+                    }
+                    let msg = uf_test_fails(s, f)
+                    if msg != "" {
+                        assert msg.contains("too close to a fold")
+                        continue
+                    }
+                    let p = uf_unfold(s, f, UF_K_DEFAULT)?
+                    assert absf(p.area - want) < 0.01 * want
+                    assert p.loops.len() == 2
+                    assert uf_body(p).is_closed()
+                }
+            }
+        }
+    }
+}
+
+test "unfold: a point on the side edge near the fold does not stop the pattern" {
+    // The outside of leg a has a corner 1 mm from the fold on each side edge, on one straight line.
+    let z: f64 = 0.0
+    let l = Loop2.new()
+    l.push(v2(z, z), pedge_line(2))
+    l.push(v2(1.0, z), pedge_line(2))
+    l.push(v2(40.0, z), pedge_line(3))
+    l.push(v2(40.0, 2.0), pedge_line(4))
+    l.push(v2(2.0, 2.0), pedge_line(5))
+    l.push(v2(2.0, 25.0), pedge_line(6))
+    l.push(v2(z, 25.0), pedge_line(7))
+    let s = prim_extrude(Profile.of(move l), Frame.world(), 0.0, 30.0)
+    let want = (61.0 + (PI / 2.0) * UF_K_DEFAULT * 2.0) * 30.0
+    for local in uf_test_large(0.0) {
+        assert uf_test_check(s, uf_test_face(s, local), want, [], 1.0, 1) == ""
+    }
+}
+
+test "unfold: an L with a hundred holes opens from its outside in a short time" {
+    let p = Profile.of(loop_rect(v2(0.0, 0.0), v2(220.0, 220.0), 2))
+    for i in 0..10u64 {
+        for j in 0..10u64 {
+            p.add(loop_circle_n(v2(20.0 + 20.0 * i.to_f64(), 20.0 + 20.0 * j.to_f64()), 4.0, 10 + i * 10 + j, 24).reversed())
+        }
+    }
+    let plate = prim_extrude(p, Frame.world(), 0.0, 2.0)
+    let s = csg_union(plate, prim_box(v3(0.0, 0.0, 0.0), v3(2.0, 220.0, 30.0)))?
+    assert s.is_closed()
+    let seed = NONE
+    for i in 0..s.faces.len() { if s.faces[i].kind == PLANE && s.faces[i].n.z < 0.0 - 0.9 { seed = i } }
+    let t0 = std.perf.now_ns()
+    let pat = uf_unfold(s, seed, UF_K_DEFAULT)?
+    let _ = dbg("unfold of ${s.ntri()} triangles: ${(std.perf.now_ns() - t0) / 1000000} ms")
+    assert pat.loops.len() == 101
+    let hole = (220.0 * 220.0 * 2.0 - plate.volume()) / 2.0
+    assert absf(pat.area - ((218.0 + 28.0 + (PI / 2.0) * UF_K_DEFAULT * 2.0) * 220.0 - hole)) < 0.01
+    assert uf_body(pat).is_closed()
+}
+
+test "unfold: a blunt and a sharp fold with a hole open from all four faces" {
+    let t: f64 = 2.0
+    for inside in [60.0f64, 120.0, 150.0] {
+        let phi = deg(inside)
+        let sb = t * (phi * 0.5).cos() / (phi * 0.5).sin()
+        let u = v2(phi.cos(), phi.sin())
+        let z: f64 = 0.0
+        let l = uf_test_extrude([v2(z, z), v2(40.0, z), v2(40.0, t), v2(sb, t), u.scale(35.0).sub(u.perp().scale(t)), u.scale(35.0)], 60.0)
+        assert l.problem() == ""
+        let s = csg_subtract(l, prim_cylinder(Frame.from_normal(v3(23.0, -1.0, 30.0), v3(0.0, 1.0, 0.0)), 2.5, t + 1.5))?
+        let hole = (l.volume() - s.volume()) / t
+        let strip = (PI - phi) * UF_K_DEFAULT * t
+        let want = (75.0 - 2.0 * sb + strip) * 60.0 - hole
+        for local in uf_test_large(0.0) {
+            assert uf_test_check(s, uf_test_face(s, local), want, [23.0 - sb + strip / 2.0], hole, 1) == ""
+        }
+    }
+}
