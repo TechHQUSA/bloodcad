@@ -88,9 +88,21 @@ pub fn doc_bwm_decode(data: [u8]) -> Solid fails { DocError } {
     s
 }
 
-priv fn doc_journal_file(dir: str, a: DocAsset) -> str {
-    let tag = if a.baked { "b" } else { "m" }
-    "$dir/assets/$tag${doc_hex(doc_hash(1469598103934665603, a.key))}.bwm"
+/// The most bytes of one mesh file in a journal.
+priv const DOC_JOURNAL_MESH_MAX: u64 = 536870912
+
+/// Which mesh file belongs to a key: `stamp` is the hash of its content.
+@derive(std.Json)
+priv struct DocJournalMesh { pub key: str, pub stamp: u64, pub baked: bool }
+
+/// What `doc.json` of a journal holds.
+@derive(std.Json)
+priv struct DocJournal { pub doc: DocData, pub meshes: Vec<DocJournalMesh> }
+
+/// The name of a mesh file: it holds the content stamp, so another mesh under the same key gets its own file.
+priv fn doc_journal_name(m: DocJournalMesh) -> str {
+    let tag = if m.baked { "b" } else { "m" }
+    "$tag${doc_hex(doc_hash(1469598103934665603, m.key))}-${doc_hex(m.stamp)}.bwm"
 }
 
 priv fn doc_journal_put(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { DocError } {
@@ -101,19 +113,39 @@ priv fn doc_journal_put(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { 
 }
 
 /// Writes the document to the folder `dir`: `doc.json`, and each mesh a step uses once, under a
-/// name made from its key. Call it after each accepted change.
+/// name made from its key and its content. Mesh files that the document no longer uses go away.
+/// Call it after each accepted change.
 pub fn doc_journal_write(doc: Doc, dir: str) needs { std.sys.Fs } fails { DocError } {
     std.sys.Fs.make_dir_all("$dir/assets") catch { std.sys.IoError { .. } => fail DocError { msg: "Could not make the recovery folder $dir" } }
+    let meshes: Vec<DocJournalMesh> = []
+    let live: Map<str, bool> = Map.new()
     for i in 0..doc.assets.len() {
-        let used = false
-        for k in 0..doc.d.features.len() { if doc.d.features[k].text == doc.assets[i].key { used = true } }
-        if !used { continue }
-        let path = doc_journal_file(dir, doc.assets[i])
+        if !doc_asset_used(doc, doc.assets[i].key) { continue }
+        let m = DocJournalMesh { key: doc.assets[i].key.clone(), stamp: doc.assets[i].stamp, baked: doc.assets[i].baked }
+        let name = doc_journal_name(m)
+        let path = "$dir/assets/$name"
+        live.insert(name, true)
+        meshes.push(move m)
         let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
         if there { continue }
         doc_journal_put(path, doc_bwm_encode(doc.assets[i].solid))?
     }
-    doc_journal_put("$dir/doc.json", std.bytes.of_str(std.json.encode(doc.d)))?
+    let text = std.json.encode(DocJournal { doc: doc.d.clone(), meshes: move meshes })
+    doc_journal_put("$dir/doc.json", std.bytes.of_str(text))?
+    // Only now: until here the old `doc.json` could still need the old files.
+    doc_journal_sweep(dir, live)
+}
+
+/// Removes the mesh files of a journal that `live` does not name.
+priv fn doc_journal_sweep(dir: str, live: Map<str, bool>) needs { std.sys.Fs } {
+    let es = std.sys.Fs.list("$dir/assets") catch { std.sys.IoError { .. } => [] }
+    for i in 0..es.len() {
+        let name = es[i].name.clone()
+        if live.contains(name) { continue }
+        if name.ends_with(".bwm") || name.ends_with(".bwm.tmp") {
+            std.sys.Fs.remove("$dir/assets/$name") catch { std.sys.IoError { .. } => () }
+        }
+    }
 }
 
 /// True when the folder holds a journal.
@@ -121,33 +153,54 @@ pub fn doc_journal_exists(dir: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists("$dir/doc.json") catch { std.sys.IoError { .. } => false }
 }
 
-/// Reads the journal in `dir` and replays it. A mesh file that is missing shows as an error on its step.
+/// The bytes of a file. The size is checked before the read, so a huge file costs no memory.
+priv fn doc_journal_get(path: str, most: u64) -> Vec<u8> needs { std.sys.Fs } fails { DocError } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail DocError { msg: "the file is missing" } }
+    if st.len > most { fail DocError { msg: "the file is too large" } }
+    std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail DocError { msg: "the file could not be read" } }
+}
+
+priv fn doc_journal_mesh(dir: str, m: DocJournalMesh) -> Solid needs { std.sys.Fs } fails { DocError } {
+    let bytes = doc_journal_get("$dir/assets/${doc_journal_name(m)}", DOC_JOURNAL_MESH_MAX)?
+    let s = doc_bwm_decode(bytes)?
+    if doc_solid_stamp(s) != m.stamp { fail DocError { msg: "the file holds another mesh" } }
+    s
+}
+
+/// Reads the journal in `dir` and replays it. A mesh file that is missing or damaged shows as an
+/// error on its step; the rest of the document comes back.
 pub fn doc_journal_read(dir: str) -> Doc needs { std.sys.Fs } fails { DocError } {
-    let raw = std.sys.Fs.read("$dir/doc.json") catch { std.sys.IoError { .. } => fail DocError { msg: "There is no recovery file in $dir" } }
-    if raw.len() > DOC_JOURNAL_MAX { fail DocError { msg: "The recovery file is too large" } }
+    let lost: Vec<str> = []
+    doc_journal_recover(dir, mut lost)?
+}
+
+/// The same, and `lost` gets one line for each mesh that could not be brought back.
+pub fn doc_journal_recover(dir: str, mut lost: Vec<str>) -> Doc needs { std.sys.Fs } fails { DocError } {
+    if !doc_journal_exists(dir) { fail DocError { msg: "There is no recovery file in $dir" } }
+    let raw = doc_journal_get("$dir/doc.json", DOC_JOURNAL_MAX) catch { DocError { msg } => fail DocError { msg: "The recovery file cannot be used: $msg" } }
     let text = std.text.from_utf8(raw) catch { std.Malformed { .. } => fail DocError { msg: "The recovery file is damaged" } }
-    let d: DocData = std.json.decode(text) catch { std.json.Bad { .. } => fail DocError { msg: "The recovery file is damaged or from a newer version" } }
+    let jr: DocJournal = std.json.decode(text) catch { std.json.Bad { .. } => fail DocError { msg: "The recovery file is damaged or from a newer version" } }
+    let d = jr.doc.clone()
     if d.format > DOC_FORMAT { fail DocError { msg: "The recovery file was made by a newer Bendwright" } }
     doc_check_data(mut d)?
     d.format = DOC_FORMAT
+    let used = doc_use_safe_keys(mut d)
     let doc = Doc.new()
     doc.d = move d
-    for i in 0..doc.d.features.len() {
-        let key = doc.d.features[i].text.clone()
-        if key == "" || key.len() > 200 { continue }
-        let held = false
-        for k in 0..doc.assets.len() { if doc.assets[k].key == key { held = true } }
-        if held { continue }
-        for pass in 0..2u64 {
-            let probe = DocAsset { key: key.clone(), solid: Solid.new(), stamp: 0, baked: pass == 0 }
-            let path = doc_journal_file(dir, probe)
-            let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
-            if !there { continue }
-            let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail DocError { msg: "Could not read the recovery file $path" } }
-            let s = doc_bwm_decode(bytes)?
-            doc.assets.push(doc_asset_new(key, move s, pass == 0))
-            break
+    for i in 0..jr.meshes.len() {
+        let key = doc_asset_key(jr.meshes[i].key)
+        // Each name is taken once, so no mesh is read twice.
+        if !(used.remove(key) ?? false) { continue }
+        let why = ""
+        let s = doc_journal_mesh(dir, jr.meshes[i]) catch { DocError { msg } => {
+            why = msg.clone()
+            Solid.new()
+        } }
+        if why != "" {
+            lost.push("The mesh $key could not be brought back: $why")
+            continue
         }
+        doc.assets.push(doc_asset_new(key, move s, jr.meshes[i].baked))
     }
     doc.regen()
     doc
@@ -155,13 +208,68 @@ pub fn doc_journal_read(dir: str) -> Doc needs { std.sys.Fs } fails { DocError }
 
 /// Removes the journal files from `dir` (only the files a journal writes).
 pub fn doc_journal_clear(dir: str) needs { std.sys.Fs } {
-    let es = std.sys.Fs.list("$dir/assets") catch { std.sys.IoError { .. } => [] }
-    for i in 0..es.len() {
-        let name = es[i].name.clone()
-        if name.ends_with(".bwm") || name.ends_with(".bwm.tmp") {
-            std.sys.Fs.remove("$dir/assets/$name") catch { std.sys.IoError { .. } => () }
-        }
-    }
+    let none: Map<str, bool> = Map.new()
+    doc_journal_sweep(dir, none)
     std.sys.Fs.remove("$dir/doc.json") catch { std.sys.IoError { .. } => () }
     std.sys.Fs.remove("$dir/doc.json.tmp") catch { std.sys.IoError { .. } => () }
+}
+
+priv fn doc_journal_test_doc(ball: bool) -> Doc {
+    let doc = Doc.new()
+    let mesh = if ball { prim_sphere(v3(0.0, 0.0, 0.0), 5.0) } else { prim_box(v3(0.0, 0.0, 0.0), v3(2.0, 3.0, 4.0)) }
+    doc.assets.push(doc_asset_new("part", move mesh, false))
+    let im = feat_new(FK_IMPORT)
+    im.text = "part"
+    let _ = doc.push(move im)
+    let _ = doc.push(feat_new(FK_BOX))
+    doc
+}
+
+test "journal: another mesh under the same name is written and read back" {
+    provide { std.sys.MemFs } {
+        let first = doc_journal_test_doc(false)
+        let second = doc_journal_test_doc(true)
+        doc_journal_write(first, "jr")?
+        assert absf(doc_journal_read("jr")?.bodies[0].solid.volume() - 24.0) < 0.000001
+        doc_journal_write(second, "jr")?
+        let back = doc_journal_read("jr")?
+        assert back.error_count() == 0
+        assert absf(back.bodies[0].solid.volume() - second.bodies[0].solid.volume()) < 0.000000001
+        // The mesh that is no longer used is gone.
+        assert std.sys.Fs.list("jr/assets")?.len() == 1
+    }
+}
+
+test "journal: a damaged, missing or huge mesh file costs only its own step" {
+    provide { std.sys.MemFs } {
+        let doc = doc_journal_test_doc(false)
+        doc_journal_write(doc, "jr")?
+        let path = "jr/assets/${std.sys.Fs.list("jr/assets")?[0].name}"
+        let good = std.sys.Fs.read(path)?
+        for case in 0..3u64 {
+            if case == 0 {
+                std.sys.Fs.write(path, std.bytes.of_str("BWM1 but not a mesh of any kind"))?
+            } else if case == 1 {
+                // A good file with another mesh in it.
+                std.sys.Fs.write(path, doc_bwm_encode(prim_box(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0))))?
+            } else {
+                std.sys.Fs.remove(path)?
+            }
+            let lost: Vec<str> = []
+            let back = doc_journal_recover("jr", mut lost)?
+            assert lost.len() == 1 && lost[0].contains("part")
+            assert back.d.features.len() == 2 && back.bodies.len() == 1
+            assert back.errors[0].contains("missing") && back.errors[1] == ""
+        }
+        std.sys.Fs.write(path, good)?
+        assert doc_journal_read("jr")?.error_count() == 0
+        // The size is looked at before the read.
+        let why = ""
+        let none: Vec<u8> = []
+        let _ = doc_journal_get(path, 10) catch { DocError { msg } => {
+            why = msg.clone()
+            none
+        } }
+        assert why.contains("too large")
+    }
 }
