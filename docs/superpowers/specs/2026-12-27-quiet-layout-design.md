@@ -485,8 +485,8 @@ curve) stay on their panel and are not counted.
     It starts at the height of its entry and moves up until it fits.
 4.  **A row that cannot run now is dim, but it takes a press.** A row is dim
     exactly when its command would only give a message ("Add a shape first").
-    The tooltip shows this message, and a press says it. So a wrong answer does
-    no harm: a dim row can still run.
+    The tooltip shows this message, and a press says it. A mistake in this rule
+    does little harm, because a dim row still runs its command.
 
     Today's left panel has its own rule, and it does not always agree with the
     commands. With one body, Combine is dim, but its command opens the tool.

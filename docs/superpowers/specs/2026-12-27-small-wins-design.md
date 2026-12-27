@@ -404,7 +404,8 @@ the fix of F12.
     *   `pub fn ses_keep_in_view(mut s: Session, p: V3)`: when `p` is outside
         the view after the turn, `p` becomes the target. `ses_sketch_on_face`
         calls it with the middle of the face, `ses_sketch_pick_plane` with the
-        clicked point.
+        clicked point. (With the Quiet layout, the view here means its free
+        part, `Session.free`, and `p` goes to the middle of that part.)
     *   `pub fn ses_sketch_blank(mut s: Session)`: the present body of
         `ses_sketch_on_bed`.
 *   **Tests**: one for each "yes" row of the table, and one that
