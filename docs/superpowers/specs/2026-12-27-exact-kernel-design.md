@@ -23,19 +23,26 @@ changes get their own document after this one.
 
 ### What can go wrong (read this first)
 
-1.  **Most bodies end up faceted.** If exact booleans and exact fillets fail
+1.  **Most bodies end up faceted.** If exact booleans and exact rounds fail
     often, real models fall back to meshes after their second or third step.
-    The kernel then exists and gives no benefit. Stages 4 and 5 decide this.
+    The kernel then exists and gives no benefit. Mitigation: pass rates per
+    stage, a pass mark for chains of steps, and a stop rule at stage 4.
 2.  **Slower replays.** An exact boolean between two NURBS faces costs far more
     arithmetic than a mesh boolean. The owner's first goal for the program was
-    "fast on old hardware".
-3.  **Two kernels to keep correct.** Every tool that gets an exact form has two paths, for good: the exact one and the mesh one it falls back to.
-    A fault can sit in one path and not show in the other.
-4.  **Mesh output changes.** A box with a rounded edge will give slightly
-    different triangles when the mesh comes from the exact surface. Files that
-    are byte-identical today will not stay byte-identical.
+    "fast on old hardware". Mitigation: goal 9 and the work budget.
+3.  **Two kernels to keep correct.** Every tool that gets an exact form has two
+    paths, for good: the exact one and the mesh one it falls back to. A fault
+    can sit in one path and not show in the other. Mitigation: every stage
+    runs the tests once with each exact tool forced to fail.
+4.  **Mesh output changes.** With the switch on, the triangles of a body can
+    differ from today's. Mitigation: the exact mesher uses the segment rule of
+    the mesh kernel for circles, and the switch off gives today's meshes.
 5.  **Size.** Commercial kernels took many years. This plan gets a working
     subset. It will not match them on tangent or coincident surfaces.
+    Mitigation: none; those cases fall back and are counted.
+
+The Technical Plan has the risks of the plan itself, under "Risks of the plan
+and mitigations".
 
 The strongest argument against this design: a maker who prints parts gets the
 same print from a mesh at 0.02 mm tolerance. The gain is for people who send
@@ -77,35 +84,48 @@ part of the program.
     valid solid, with the same face count as BloodCAD and a volume within
     1 part in 100,000.
 3.  **Imported surfaces are kept.** A STEP, BREP or IGES body that the reader
-    accepts today stays exact after import. Measure: export it again; FreeCAD
-    reports the same face count and a volume within 1 part in 100,000.
+    accepts today, whose largest gap is 0.01 mm or less and whose face
+    directions are known, stays exact after import. Measure: export it again;
+    FreeCAD reports the same face count and a volume within 1 part in 100,000.
 4.  **Curve tools.** Control-point curve, through-point curve and bridge curve
     in the sketch and in 3D, with drag of a control point, raise degree,
-    rebuild, and a curvature comb. Measure: a bridge curve set to G2 has a
+    rebuild, and a curvature comb. Measure: a bridge curve set to G2 (equal curvature at the join) has a
     curvature difference under 1 % at each end.
 5.  **Surface tools.** Loft, sweep, patch and bridge surface with G0, G1 or G2
     at each boundary, and a zebra-stripe view. Measure: along a G1 boundary the
     angle between the two surface normals stays under 0.1 degrees; along a G2
     boundary the normal curvature differs by under 2 %.
 6.  **Exact booleans.** Union, subtract and intersect of exact bodies give an
-    exact body. Measure, on a fixed set of test pairs checked against FreeCAD
-    (volume within 1 part in 10,000):
-    *   pairs of planes, cylinders, cones, spheres and tori: 95 % pass;
-    *   pairs with a NURBS face: 70 % pass at the end of stage 4, 85 % at the
-        end of stage 6.
+    exact body. Measure, on fixed test sets checked against FreeCAD (volume
+    within 1 part in 10,000). Each set of 60 pairs has 40 pairs that cross
+    cleanly, 10 with two faces on the same surface, and 10 with a tangent
+    contact. A pair that falls back counts as a fail.
+    *   pairs of planes, cylinders, cones, spheres and tori: 80 % pass at the
+        end of stage 4;
+    *   pairs with a NURBS face: 70 % pass at the end of stage 4, 80 % at the
+        end of stage 6;
+    *   20 chains of 10 steps each (make, cut, add, round): reported at the
+        end of stages 4 and 5; 60 % of the chains end exact at the end of
+        stage 6.
 7.  **Exact round, chamfer, shell and offset.** Measure: on the test set of
     straight, arc and circle edges between flat and cylinder faces, 95 % give
-    an exact body that FreeCAD accepts; a round has the asked radius within
+    an exact body that FreeCAD reads as one valid solid; a round has the asked radius within
     0.001 mm.
-8.  **No silent fallback.** Every body shows "exact" or "faceted". A faceted
+8.  **No silent fallback.** With the switch on, every body shows "exact" or "faceted". A faceted
     body names the step that made it faceted and why. Measure: the two
     Gridfinity example projects are 100 % exact bodies at the end of stage 6.
     The bolt and nut examples need exact threads; their share is reported and
     has no pass mark. The share is reported at the end of every stage.
-9.  **Speed.** Stage 1 records the replay time of the four example projects and
-    of the demo model as the baseline. Measure: with the exact path on, each
-    replay takes at most 2 times its baseline, and a single step answers in at
-    most 2 times its baseline or 50 ms, whichever is larger.
+9.  **Speed.** Stage 0 records the replay time of the four example projects,
+    of the demo model and of one project made to fail (its exact steps are
+    forced to fall back) as the baseline. Measure, with the exact path on:
+    *   each replay where no step falls back takes at most 2 times its
+        baseline;
+    *   during a drag, a single step answers in at most 2 times its baseline
+        or 50 ms, whichever is larger;
+    *   on release, a step that falls back costs at most its exact budget on
+        top of its baseline. The budget is 4 times the baseline of the step,
+        at least 50 ms and at most 2 s.
 10. **Old projects open.** Every `.bloodcad` and `.bwproj` file that opens today
     opens after each stage. Measure: the four examples and the 200 generated
     projects of the fixed set (see "The fixed set of old projects") open, pass
@@ -140,69 +160,42 @@ part of the program.
     the opposite of Shapr3D), and whether a mockup comes before the small
     interface changes.
 
-Answered in the Technical Plan: the tolerance model (one tolerance per body),
-what the project file stores (steps only, plus the exact form of imported
-bodies), and which boundary model the kernel uses (`BrlModel`).
-
-## Critical User Journeys (CUJs)
-
-### CUJ 1: A rounded bracket goes to a machine shop
-
-*   **Given**: a plate made by Extrude, with two holes and four rounded edges.
-*   **When**: the user exports STEP and opens the file in FreeCAD.
-*   **Then**: FreeCAD shows one solid. Each hole is one cylinder face and each
-    round is one face with the radius the user typed. The Bodies list in
-    BloodCAD showed the body as exact before the export.
-
-### CUJ 2: A handle drawn with a curve
-
-*   **Given**: an empty project.
-*   **When**: the user draws a control-point curve in 3D, drags one control
-    point, then sweeps a circle along the curve.
-*   **Then**: the handle follows the curve while the point moves. The swept
-    body is exact. The curvature comb shows no jump along the curve.
-
-### CUJ 3: Two surfaces that must meet smoothly
-
-*   **Given**: two lofted bodies with a gap between them.
-*   **When**: the user makes a bridge surface between two edges and sets both
-    sides to G2, then turns on the zebra view.
-*   **Then**: the stripes cross both joins without a kink or a step.
-
-### CUJ 4: A boolean that the exact kernel cannot do
-
-*   **Given**: two exact bodies whose faces touch along a tangent line.
-*   **When**: the user subtracts one from the other and the exact boolean
-    fails.
-*   **Then**: the step still gives a closed body, made by the mesh boolean. The
-    body shows "faceted", and the step shows the reason in one sentence. No
-    crash and no wait longer than 30 s, the limit of a slow step today (`GEO_SLOW_NS`).
-
-### CUJ 5: An old project
-
-*   **Given**: a `.bwproj` file saved before this work.
-*   **When**: the user opens it.
-*   **Then**: it opens with the same steps and the same sizes. Bodies made by
-    tools that are on the exact path show "exact"; the others show "faceted".
 
 ## Technical Plan (Architecture)
 
-### What can go wrong with this plan
+### Risks of the plan and mitigations
 
 1.  **The fallback hides failures.** A tool that fails exactly still gives a
-    body, so a low pass rate does not stop anyone from working. The pass rate
-    must be measured and printed at every stage, or the kernel decays unseen.
-2.  **Trying exact first costs time when it fails.** A step that fails after
-    40 ms of exact work then runs the mesh tool too. The work budget below
-    limits this, and a drag uses a small budget.
-3.  **`BrlModel` was written for reading files.** It has no stored surface
-    derivatives, no curves in the (u, v) of a face, and no tolerance. The plan
-    adds the first, works without the second, and adds the third on the body.
-    If projection of 3D edges into (u, v) is too slow or unstable for booleans,
-    stage 4 must add stored (u, v) curves, which changes the model.
+    body, so a low pass rate does not stop anyone from working. Mitigation: the
+    pass rate is measured and written to `docs/exact-status.md` at every stage.
+2.  **Trying exact first costs time when it fails.** Mitigation: the work
+    budget is tied to the mesh time of the step (goal 9), and the result of a
+    step, exact or not, is cached under its key, so a failure is not tried
+    again until the step or its inputs change.
+3.  **The `BrlModel` risk.** The model was written for reading files. It has
+    first derivatives of B-spline surfaces only (`brl_bsurf_d`), no second
+    derivatives, no derivatives of the other kinds, no curves in the (u, v) of
+    a face, no tolerance, and no explicit seams on a whole sphere or torus.
+    Its point inversion returns a value even when it did not converge.
+    Mitigation: `nurbs.blood` adds the derivatives and a point inversion that
+    reports failure; the normal form below adds seams and known face
+    directions; the file layout reserves a place for (u, v) curves; and stage 2
+    ends with the projection test below. If that test fails, (u, v) curves are
+    added to the model before stage 4 starts.
 4.  **The tessellator becomes the display path for every body.** Today it runs
-    once per import. A fault or a slow case in `brl_tess.blood` will show in
-    every step.
+    once per import. Mitigation: a rigid move reuses the mesh; meshing has its
+    own budget; a mesh failure falls back.
+5.  **Mesh tools get meshes from another mesher.** After an exact step, a mesh
+    tool that falls back reads a mesh made by the tessellator, and some mesh
+    tools depend on the segment counts of `circle_segments` (`ops.blood`).
+    Mitigation: `ex_mesh` cuts every circle and arc with
+    `circle_segments(r, CHORD_TOL)`, as the mesh kernel does, and each stage
+    runs every tool after a forced exact failure.
+
+**Scale limits.** An exact body may have at most 20,000 faces and 200,000
+control points in all; over that, the step falls back with reason 4. The work
+budget bounds time. The limits of the readers (`BRL_MAX_*`) bound an import.
+
 
 ### Decisions
 
@@ -210,11 +203,11 @@ bodies), and which boundary model the kernel uses (`BrlModel`).
 |---|---|---|
 | Which boundary model | `BrlModel` (`src/io/brl.blood`), moved to `src/kernel/` | It has the curve and surface types, evaluation, and a tessellator that gives closed meshes. `StpoBrep` knows planes and whole cylinders only. |
 | What happens to `StpoBrep` | Stays inside the writers, for faceted bodies only, until stage 6. Then a faceted body is turned into a `BrlModel` of planes and cylinders, and `StpoBrep` is removed. | Changing it now would change every export of today and break the byte-identical check of old projects. |
-| Tolerance | One length tolerance per body. A body the kernel makes has 0.000001 mm. An imported body has the largest gap the reader measured, and at least 0.000001 mm. An import with a gap over 0.01 mm stays faceted. | A tolerance on each edge and vertex (as OpenCascade has) is where much of the difficulty of a kernel sits. Bodies we make ourselves are tight. |
-| Edges | An edge keeps its 3D curve only. A face finds the (u, v) of its edges by projection, as the tessellator does now. | No change to the model or the readers. Risk 3 above names the cost. |
+| Tolerance | One length tolerance per body. A body made by the kernel from nothing has 0.00001 mm. An imported body has the largest gap that `ex_gap` measures (loop ends, vertices against surfaces, edge curves against surfaces), and at least 0.00001 mm; over 0.01 mm it stays faceted. The result of a tool has the largest tolerance of its inputs, and every curve or surface the tool fits (intersections, offsets, blends) is fitted within that tolerance. The STEP writer declares the largest tolerance of the exact parts it writes. | A tolerance on each edge and vertex (as OpenCascade has) is where much of the difficulty of a kernel sits. Bodies we make ourselves are tight. |
+| Edges | An edge keeps its 3D curve only. A face finds the (u, v) of its edges by projection, as the tessellator does now. | No change to the model or the readers. The `BrlModel` risk names the cost, and the file layout keeps a place for (u, v) curves. |
 | Project file | Stores the steps, as today. Exact bodies are made again by replay. An imported body also stores its exact form in a new entry `exact/KEY.brx` beside its mesh. | The reader of today skips entries outside `assets/`, so an older BloodCAD still opens a new file. |
-| Geometry process | The exact body travels to the window with the step result. | Export, the zebra view and the continuity measure run in the window. An exact body is smaller than its mesh. |
-| Switch | A setting "Exact bodies" (also `--exact on|off`). Off until stage 2 passes its numbers, then on. | With the switch off, the program gives the same STL, OBJ, 3MF and SVG output as today, byte for byte, and the same STEP, IGES and BREP output as after stage 0. This is the way back. |
+| Geometry process | The exact body travels from the geometry process (which runs the steps) to the window process (which draws and exports), with the step result. | Export, the zebra view and the continuity measure run in the window. An exact body is smaller than its mesh. |
+| Switch | A setting "Exact bodies" (also `--exact on\|off`). Off until stage 2 passes its numbers, then on. | With the switch off, the program gives the same STL, OBJ, 3MF and SVG output as today, byte for byte, and the same STEP, IGES and BREP output as after stage 0. This is the way back. |
 
 ### The exact body
 
@@ -231,11 +224,18 @@ ExBody
     click on the mesh gives the face index, and the face index gives the exact
     face. `FRef` and `ERef` keep working: they name faces by tag, and both forms
     carry the same tags.
+*   **Normal form.** `ex_normalize(body)` runs when a body is made or
+    imported. A whole cylinder, cone, sphere or torus face gets an explicit
+    seam edge. Every face has a known direction (`sense` 1 or 2) and its outer
+    loop first. A face whose direction is not known in the file makes the body
+    faceted. A face that gives no triangles makes the exact result fail.
 *   `ex_problem(body) -> str` is the validity check, like `Solid.problem()`:
-    every edge is used by exactly two faces in opposite directions, every loop
-    closes within `tol`, every vertex lies on its surfaces within `tol`, and the
-    volume is positive. Every exact tool that makes a solid ends with this
-    check. A body that fails it is never kept.
+    the body is in normal form, every edge is used by exactly two faces in
+    opposite directions, every loop closes within `tol`, every vertex lies on
+    its surfaces within `tol`, every edge curve lies on both of its surfaces
+    within `tol` at 8 points, and the volume is positive. Every exact tool
+    that makes a solid ends with this check. A body that fails it is never
+    kept.
 *   `ex_sheet_problem(body) -> str` is the check for an open sheet: the same
     rules, but an edge may be used by one face, and there is no volume rule. An
     open `ExBody` is allowed in two places only: as a reference body (which may
@@ -269,8 +269,11 @@ ExBody
      STEP/IGES/BREP, zebra, continuity  <- exact (or solid when faceted)
 ```
 
-*   **Meshing can fail too.** `ex_mesh` calls `brl_mesh_in` with what is left
-    of the step's budget (not the 20 s limit of the file readers). If the
+*   **Meshing.** `ex_mesh` calls `brl_mesh_in` in a kernel mode: circles and
+    arcs are cut with `circle_segments(r, CHORD_TOL)`, so an exact primitive
+    gets the same segment counts as its `prim_*` mesh. Meshing has its own
+    budget, equal to the exact budget of the step. A move, turn or uniform
+    scale transforms the cached mesh and does not mesh again. If the
     tessellator leaves out a face, or the mesh does not pass `problem() == ""`,
     the exact result is dropped and the step falls back to the mesh tool.
 *   **The reason texts.** `DocStep.faceted` is the first of these that applies:
@@ -280,11 +283,14 @@ ExBody
     4.  "TOOL took too long as exact" (budget used up).
     5.  "TOOL could not do this exactly: REASON" (the tool failed, `ex_problem`
         failed, or the meshing failed; REASON is the message of the failure).
-*   **Work budget.** Each exact tool counts its work in steps of about 1 ns, as
-    `BrlBudget` does for the readers, and fails when the count is used up. A
-    step during a drag gets 30,000,000 (about 30 ms). A step on release or on
-    replay gets 2,000,000,000 (about 2 s). A preview can therefore be faceted
-    and the kept step exact.
+*   **Work budget.** Each exact tool counts its work in units of about 1 ns,
+    as `BrlBudget` does for the readers, and fails when the count is used up.
+    During a drag the budget is 30,000,000 (about 30 ms). On release or on
+    replay it is 4 times the mesh time of the step when it last ran, at least
+    50,000,000 and at most 2,000,000,000 (about 2 s).
+*   **Cache key.** The key of a step also holds the switch and the budget
+    class (drag or full). A result made during a drag is therefore not reused
+    on release, and a change of the switch replays.
 *   **Once faceted, a body stays faceted** in later steps, until a step makes it
     from nothing again. No step turns a mesh back into surfaces, except the
     plane-and-cylinder recognition that `stpo_brep` does at export.
@@ -293,7 +299,7 @@ ExBody
 
 | Stage | New module (name prefix) | What it holds |
 |---|---|---|
-| 0 | none (the three writers change) | A round on a straight edge is written as one cylinder face |
+| 0 | `src/app/exact_check.blood` (`exc_`) | The speed baseline and the fixed set of old projects. In the writers: a round on a straight edge is written as one cylinder face |
 | 1 | `src/kernel/nurbs.blood` (`nb_`) | Derivatives of curves and surfaces, curvature, knot insertion, split, raise degree, rebuild, fit through points, circle and ellipse as rational curves, offset of a curve, nearest point, curve with curve intersection |
 | 1 | `src/doc/sk_nurbs.blood` (`skn_`), `src/app/ses_curve.blood` (`sesc_`) | Control-point curve and bridge curve in the sketch and in 3D, control point drag, curvature comb |
 | 2 | `src/kernel/exact.blood` (`ex_`) | `ExBody`, `ex_problem`, volume and area, exact box, cylinder, cone, sphere, ring, extrude, revolve, move and turn |
@@ -330,13 +336,16 @@ namespace, so no name changes); the three writers get an input path from
 ### Stage 4: booleans
 
 1.  Find face pairs whose boxes overlap.
-2.  Intersect each pair. Closed formulas for plane with plane, cylinder, cone,
-    sphere and torus, for sphere with sphere, and for cylinders with a shared
-    or parallel axis. Every other pair: find start points by subdividing both
-    surfaces, then march along the intersection with a step set by curvature,
-    and fit a NURBS curve through the points within `tol`.
+2.  Intersect each pair. Closed formulas where the result is a line, a circle
+    or another conic: plane with each of plane, cylinder, cone and sphere;
+    sphere with sphere; plane with torus when the plane holds the axis or is
+    square to it; two cylinders with a shared or parallel axis. Every other
+    pair, also crossed cylinders and a tilted plane with a torus: find start
+    points by subdividing both surfaces, then march along the intersection
+    with a step length set by curvature, and fit a NURBS curve through the
+    points within `tol`.
 3.  Cut each intersection curve to the inside of both faces.
-4.  Split each face along its curves. This is a flat problem in (u, v).
+4.  Split each face along its curves. In (u, v) this is a flat problem; a face that wraps around (cylinder, cone, sphere, torus) is first cut at its seam.
 5.  Classify each piece as inside or outside the other body with a ray.
 6.  Keep the pieces the operation asks for, sew them, run `ex_problem`.
 
@@ -357,6 +366,36 @@ fail, and the step falls back.
     intersected again with the stage 4 code. An offset that crosses itself
     fails.
 
+### Stage 6: the remaining tools
+
+Push/Pull, Hole, Mirror and the patterns are built from the stage 2 to 5 tools
+(extrude, boolean, transform). Scale face and the other direct edits change
+one surface and intersect its neighbours again. Gridfinity bodies are
+extrudes, booleans and rounds. A thread is a sweep along a helix. Text stays
+faceted. Then a faceted body is written as a `BrlModel` of planes and
+cylinders at export, and `StpoBrep` is removed.
+
+### The projection test (end of stage 2)
+
+For every face of the stage 2 test bodies and of the imported samples: project
+each edge into the (u, v) of the face at 32 points and map the points back;
+the largest distance must be under `tol`. Then split each face along a test
+curve and check that the two pieces have the area of the whole within 1 part
+in 1,000,000. If under 99 % of faces pass, stored (u, v) curves are added to
+the model before stage 4.
+
+### Goals by stage
+
+| Stage | Goals that must pass |
+|---|---|
+| 0 | A rounded box exports with one face per round and FreeCAD reads it. Baseline and fixed set recorded. |
+| 1 | 4, 9, 10 |
+| 2 | 1, 2, 3, 8 (share reported), 9, 10, and the projection test |
+| 3 | 5, 9, 10 |
+| 4 | 6 at its stage 4 rates, 9, 10 |
+| 5 | 7, 9, 10 |
+| 6 | 6 at its stage 6 rates, 8, 9, 10 |
+
 ### The referee
 
 `out/bloodcad --exact-check FOLDER` writes one STEP file per test case and a
@@ -364,14 +403,14 @@ file with the expected face count and volume of each. `tools/check/exact_ref.py`
 runs under `freecadcmd`, reads each STEP file, and prints per case: valid
 solid or not, face count, volume, pass or fail. It then prints the pass rate
 per group (primitives, export, import, booleans of simple surfaces, booleans
-with NURBS, rounds). It reads files only and does not change FreeCAD settings.
-The test cases are fixed lists in `exact_check.blood`, so a pass rate means the
-same thing from one stage to the next.
+with NURBS, chains, rounds). It reads files only and does not change FreeCAD
+settings. The test cases are fixed lists in `exact_check.blood`, so a pass rate
+means the same thing from one stage to the next.
 
 ### The fixed set of old projects
 
 The check of old projects needs a set that anyone can make again. Before any
-stage 1 code changes replay, `--exact-check FOLDER --record` makes 200 projects
+stage 1 code changes replay (in stage 0), `--exact-check FOLDER --record` makes 200 projects
 from a fixed list of seeds (random tool scripts; the generator is part of
 `exact_check.blood`), replays them and the four examples, and writes the hash
 of each body's STL and its volume to `tools/check/exact_old.txt`, which is
@@ -392,14 +431,16 @@ and are not a durable set.)
 | faces | u64 count; each: surf u64, sense u8, loops (count; each: count, then edge u64 and rev u8 per use) |
 | shells | u64 count; each: count, then face u64 each |
 | tags | one per face: feat u64, local u64 |
+| (u, v) curves | u64 count, 0 in stages 2 and 3; reserved for one curve per edge use |
 
 ### When a stage is done
 
-A stage is done when its goals pass, the full test suite passes with the switch
-on and with it off, the fixed set of old projects gives byte-identical STL with the
-switch off, and the speed goal holds with it on. If the stage 4 pass rate for
-NURBS pairs stays under 70 %, work stops and the owner decides: accept the
-rate, limit exact booleans to the simple surfaces, or spend more time.
+A stage is done when its goals in "Goals by stage" pass, the full test suite
+passes with the switch on, with it off, and with every exact tool forced to
+fail, and the fixed set of old projects gives byte-identical STL with the
+switch off. If the pass rate for NURBS pairs is under 70 % at the end of
+stage 4, work stops and the owner decides: accept the rate, limit exact
+booleans to the simple surfaces, or spend more time.
 
 ## Alternatives Considered
 
@@ -477,7 +518,7 @@ rate, limit exact booleans to the simple surfaces, or spend more time.
     plane-and-cylinder recognition that export already does stays, because it
     checks every point against the plane or cylinder within 0.00001 mm.
 
-### Alternative H: Only teach the writers more face kinds
+### Alternative G: Only teach the writers more face kinds
 
 *   **Pros**: A few hours of work. The mesh kernel already tags a round on a
     straight edge as a cylinder with its axis and radius; only the writer
@@ -490,7 +531,7 @@ rate, limit exact booleans to the simple surfaces, or spend more time.
     because it is cheap and keeps its value for faceted bodies. Rejected as the
     whole answer, because it meets none of goals 3 to 7.
 
-### Alternative G: Keep exact bodies in the geometry process only
+### Alternative H: Keep exact bodies in the geometry process only
 
 *   **Pros**: The wire format between the window and the geometry process does
     not change. Less data crosses it.
@@ -513,7 +554,7 @@ rate, limit exact booleans to the simple surfaces, or spend more time.
     `ex_problem` before the body is used.
 *   **No hang.** Every loop in the exact tools spends from the work budget.
     A used-up budget is a normal failure that falls back.
-*   **Way back.** The "Exact bodies" switch off gives the output of today.
+*   **Way back.** The "Exact bodies" switch off gives today's STL, OBJ, 3MF and SVG output, and the STEP, IGES and BREP output of stage 0, byte for byte.
 
 --------------------------------------------------------------------------------
 
@@ -554,6 +595,20 @@ About 3 hours. It needs no exact kernel and helps every faceted body for good.
     faces; FreeCAD reads it as one valid solid (added to `check_export.py`'s
     list). This changes STEP, IGES and BREP output of today's rounds; STL, OBJ
     and SVG do not change.
+
+#### 0b. `src/app/exact_check.blood` (Create), `src/main.blood` (Modify), `docs/exact-status.md` (Create), `tools/check/exact_old.txt` (Create)
+
+*   **Type / Scope**: Blood module, prefix `exc_`; program entry; records.
+*   **Proposed Changes**: `out/bloodcad --exact-check FOLDER` replays the four
+    example projects, the demo model and the made-to-fail project five times
+    each and writes the median time of each whole replay and of each step to
+    `FOLDER/baseline.json`, as a list of
+    `{ "project": str, "replay_ms": number, "steps": [{ "id": number, "kind": number, "ms": number }] }`.
+    `--record` makes the fixed set of old projects and writes
+    `tools/check/exact_old.txt` (one line per body: project, body id, STL hash,
+    volume). `--old` makes the set again and compares. `main.blood` routes the
+    flag. The numbers go into `docs/exact-status.md`. This runs before any
+    stage 1 change, so the record is of today's program.
 
 ### Stage 1: curves
 
@@ -682,20 +737,17 @@ About 3 hours. It needs no exact kernel and helps every faceted body for good.
     drag a control point, sweep a circle along it, the result passes
     `is_closed()`. Undo restores the dragged point.
 
-#### 13. `src/app/exact_check.blood` (Create), `src/main.blood` (Modify)
+#### 13. `src/app/exact_check.blood` (Modify)
 
-*   **Type / Scope**: Blood module, prefix `exc_`; program entry.
-*   **Proposed Changes**: `out/bloodcad --exact-check FOLDER`. In stage 1 it
-    does one thing: replays the four example projects and the demo model five
-    times each and writes the median time of each whole replay and of each step to `FOLDER/baseline.json`, as a list of `{ "project": str, "replay_ms": number, "steps": [{ "id": number, "kind": number, "ms": number }] }`. With `--record` it also writes the fixed set of old projects. Later
-    stages add the referee cases. `main.blood` routes the flag.
+*   **Type / Scope**: Referee.
+*   **Proposed Changes**: The 3D curve step joins the random tool scripts of
+    the fixed set only in a second list, so the recorded set of stage 0 does
+    not change. A check of goal 4 (bridge curve at G2) is added and printed.
 
-#### 14. `docs/exact-status.md` (Create)
+#### 14. `docs/exact-status.md` (Modify)
 
 *   **Type / Scope**: Record.
-*   **Proposed Changes**: The speed baseline, and after each stage the pass
-    rate per group and the share of exact bodies in the examples. Goals 8 and 9
-    ask for these numbers to be reported.
+*   **Proposed Changes**: The stage 1 numbers (goals 4, 9, 10).
 
 #### 15. `AGENTS.md`, `docs/app-spec.md` (Modify)
 
@@ -710,7 +762,8 @@ About 3 hours. It needs no exact kernel and helps every faceted body for good.
 
 *   **Type / Scope**: Blood module, prefix `ex_`, and its tests.
 *   **Proposed Changes**: `ExBody { m, tags, tol }`, `ExTag { feat, local }`,
-    `ExError { msg }`. `ex_problem(b) -> str`, `ex_sheet_problem(b) -> str`. `ex_mesh(b, tol, mut left: u64) -> Solid fails { ExError }`
+    `ExError { msg }`. `ex_normalize(mut b) fails { ExError }`,
+    `ex_gap(m: BrlModel, mut left: u64) -> f64`, `ex_problem(b) -> str`, `ex_sheet_problem(b) -> str`. `ex_mesh(b, tol, mut left: u64) -> Solid fails { ExError }`
     (calls `brl_mesh_in` with the budget, fails on a left-out face or a mesh
     that is not a valid solid, then writes the tags into the face table).
     `ex_volume(b, mut left) -> f64` and `ex_area` by integration over the faces,
@@ -749,7 +802,17 @@ About 3 hours. It needs no exact kernel and helps every faceted body for good.
     `brl_model_check`. Tests: round trip of every primitive; a cut, a padded
     and a random file fail and do not trap.
 
-#### 19. `src/doc/doc.blood`, `src/doc/doc_body.blood`, `src/doc/docops.blood`, `src/doc/docops_shape.blood` (Modify)
+#### 18b. `src/kernel/brl_tess.blood` (Modify)
+
+*   **Type / Scope**: Tessellator.
+*   **Proposed Changes**: A kernel mode of `brl_mesh_in` (a flag in its
+    arguments; the readers pass false and get today's result): circle and arc
+    edges are cut with `circle_segments(r, CHORD_TOL)`, starting at the edge
+    start, in place of the angle rule of `brl_edge_params`. Test: the mesh of
+    `ex_cylinder` has the vertex count of `prim_cylinder`, for radii 0.5, 5
+    and 50 mm.
+
+#### 19. `src/doc/doc.blood`, `src/doc/doc_body.blood`, `src/doc/doc_key.blood`, `src/doc/docops.blood`, `src/doc/docops_shape.blood` (Modify)
 
 *   **Type / Scope**: Replay.
 *   **Proposed Changes**: `Body.exact`, `DocSet.exact`, `DocAsset.exact`
@@ -757,7 +820,10 @@ About 3 hours. It needs no exact kernel and helps every faceted body for good.
     `doc_exec_kind` tries the exact tool first under the rules of "How one step
     runs", for Box, Cylinder, Sphere, Cone, Ring, Extrude (new body, no draft),
     Revolve (new body), Move, Copy, Delete and Import. Every other kind sets
-    `faceted` to one of the texts listed under "How one step runs". `doc_apply_shape` gets a twin
+    `faceted` to one of the texts listed under "How one step runs". `doc_step_key`
+    (in `doc.blood`) mixes in the switch and the budget class. A test hook
+    `Doc.exact_fail: bool` makes every exact tool fail, for the forced-failure
+    run. Move, turn and uniform scale transform the cached mesh. `doc_apply_shape` gets a twin
     that takes an `ExBody`.
     Project file: write and read `exact/KEY.brx` for an asset that has an exact
     body; a missing or bad entry gives a faceted asset and no error.
@@ -767,7 +833,7 @@ About 3 hours. It needs no exact kernel and helps every faceted body for good.
 *   **Type / Scope**: Import.
 *   **Proposed Changes**: `DocMeshes` gets `bodies: Vec<Option<ExBody>>`, one
     per solid. The model the readers already build is split into one `ExBody`
-    per body. Its `tol` is the larger of 0.000001 mm and the largest gap found between a loop end and the
+    per body, put in normal form with `ex_normalize`. Its `tol` is the larger of 0.00001 mm and what `ex_gap` measures: the largest gap found between a loop end and the
     next loop start. A body with a gap over 0.01 mm, or one that fails
     `ex_problem`, is `None` (faceted, as today). The readers themselves do not
     change what they accept.
