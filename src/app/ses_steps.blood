@@ -1,0 +1,124 @@
+/// The list of steps: which step needs which, moving a step to another place, and why a step fails.
+namespace bw
+
+/// The step that made body `id`. A step gives its own id to its first body.
+pub fn ses_maker_of(id: u64) -> u64 { if id >= DOC_DERIVED { (id - DOC_DERIVED) / DOC_DERIVED_MAX } else { id } }
+
+/// The name of step `i` as the list shows it.
+pub fn ses_step_title(s: Session, i: u64) -> str {
+    if i >= s.doc.d.features.len() { return "" }
+    let name = s.doc.d.features[i].name.clone()
+    if name == "" { feat_title(s.doc.d.features[i].kind) } else { name }
+}
+
+/// True when step `b` names something that step `a` made. Both are indices.
+pub fn ses_step_needs(s: Session, b: u64, a: u64) -> bool {
+    let id = s.doc.d.features[a].id
+    for r in feat_reads(s.doc.d.features[b]) { if ses_maker_of(r) == id { return true } }
+    // The faces and edges a step picks carry the id of the step that made them.
+    for i in 0..s.doc.d.features[b].faces.len() { if s.doc.d.features[b].faces[i].feat == id { return true } }
+    for i in 0..s.doc.d.features[b].edges.len() {
+        let e = s.doc.d.features[b].edges[i]
+        if e.fa == id || e.fb == id { return true }
+    }
+    false
+}
+
+/// The places step `i` can go: slot k is the place before step k, the last slot is the end of the list.
+pub struct SesSlots { pub lo: u64, pub hi: u64 }
+
+pub fn ses_step_slots(s: Session, i: u64) -> SesSlots {
+    let n = s.doc.d.features.len()
+    if i >= n { return SesSlots { lo: 0, hi: 0 } }
+    let lo = i
+    while lo > 0 {
+        if ses_step_needs(s, i, lo - 1) { break }
+        lo -= 1
+    }
+    let hi = i + 1
+    while hi < n {
+        if ses_step_needs(s, hi, i) { break }
+        hi += 1
+    }
+    SesSlots { lo, hi }
+}
+
+/// Moves a step to slot `slot`. The change is taken back when a step that worked before now fails.
+pub fn ses_move_step(mut s: Session, id: u64, slot: u64) -> bool {
+    if s.sketching {
+        s.say("Finish or cancel the sketch first")
+        return false
+    }
+    ses_accept(mut s)
+    let .Some(from) = s.doc.index_of(id) else { return false }
+    let n = s.doc.d.features.len()
+    let to = if slot > n { n } else { slot }
+    // The slots just before and just after a step are its own place.
+    if to == from || to == from + 1 { return false }
+    let can = ses_step_slots(s, from)
+    let name = ses_step_title(s, from)
+    if to < can.lo {
+        s.say("$name needs ${ses_step_title(s, can.lo - 1)}, so it stays after it")
+        return false
+    }
+    if to > can.hi {
+        s.say("${ses_step_title(s, can.hi)} needs $name, so $name stays before it")
+        return false
+    }
+    let failed: Map<u64, bool> = Map.new()
+    for k in 0..s.doc.errors.len() { if k < n && s.doc.errors[k] != "" { failed.insert(s.doc.d.features[k].id, true) } }
+    let was_dirty = s.doc.dirty
+    let redo = s.doc.redo_stack.clone()
+    s.doc.checkpoint()
+    let order: Vec<Feature> = []
+    for k in 0..n {
+        if k == to { order.push(s.doc.d.features[from].clone()) }
+        if k != from { order.push(s.doc.d.features[k].clone()) }
+    }
+    if to == n { order.push(s.doc.d.features[from].clone()) }
+    s.doc.d.features = move order
+    // The marker stays between the same steps. A step that crosses it changes sides.
+    let cursor = s.doc.d.cursor
+    if from < cursor && to > cursor { s.doc.set_cursor(cursor - 1) }
+    if from >= cursor && to < cursor { s.doc.set_cursor(cursor + 1) }
+    s.doc.regen()
+    s.view_dirty = true
+    for k in 0..s.doc.errors.len() {
+        if k >= n || s.doc.errors[k] == "" || failed.contains(s.doc.d.features[k].id) { continue }
+        let why = "$name cannot go there. ${ses_step_title(s, k)}: ${s.doc.errors[k]}"
+        let _ = s.doc.undo()
+        s.doc.redo_stack = move redo
+        s.doc.dirty = was_dirty
+        s.say(why)
+        return false
+    }
+    true
+}
+
+/// What the list says below step `i`: "" when it works, else the reason. When the step only fails because
+/// of an earlier step, that step is the reason.
+pub fn ses_step_why(s: Session, i: u64) -> str {
+    if i >= s.doc.errors.len() || i >= s.doc.d.features.len() { return "" }
+    if s.doc.errors[i] == "" { return "" }
+    let own = s.doc.errors[i].clone()
+    for r in feat_reads(s.doc.d.features[i]) {
+        let made = ses_maker_of(r)
+        let .Some(m) = s.doc.index_of(made) else { return "Needs a step that was deleted" }
+        if m > i { return "Needs ${ses_step_no(s, m)}, which comes later" }
+        if s.doc.d.features[m].off { return "Needs ${ses_step_no(s, m)}, which is off" }
+    }
+    // The nearest failed step before it that this step needs, or that works on the same body.
+    let k = i
+    while k > 0 {
+        k -= 1
+        if k >= s.doc.errors.len() || s.doc.errors[k] == "" { continue }
+        let hit = ses_step_needs(s, i, k)
+        if !hit && s.doc.d.features[k].body != 0 {
+            for r in feat_reads(s.doc.d.features[i]) { if r == s.doc.d.features[k].body { hit = true } }
+        }
+        if hit { return "Needs ${ses_step_no(s, k)}, which failed" }
+    }
+    own
+}
+
+priv fn ses_step_no(s: Session, i: u64) -> str { "step ${i + 1} (${ses_step_title(s, i)})" }
