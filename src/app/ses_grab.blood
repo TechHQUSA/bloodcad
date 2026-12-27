@@ -13,8 +13,117 @@ priv fn ses_snap_value(s: Session, x: f64, step: f64) -> f64 {
 
 /// The evaluated value of slot `k` of step `i` (0 when it does not work).
 pub fn ses_slot_value(s: Session, i: u64, k: u64) -> f64 {
-    if k >= s.doc.d.features[i].x.len() { return 0.0 }
-    expr_eval(s.doc.d.features[i].x[k], s.doc.env) ?? 0.0
+    expr_eval(ses_slot_text(s, i, k), s.doc.env) ?? 0.0
+}
+
+/// The text of slot `k` of step `i` as the panel shows it ("0" when it has none).
+pub fn ses_slot_text(s: Session, i: u64, k: u64) -> str {
+    if s.live.many.len() > 0 && s.doc.d.features[i].id == s.live.step { return if k < s.live.many_x.len() { s.live.many_x[k].clone() } else { "0" } }
+    if k < s.doc.d.features[i].x.len() { s.doc.d.features[i].x[k].clone() } else { "0" }
+}
+
+// ---------------- several bodies ----------------
+
+/// One Move step per body, all in one undo point. They turn and grow about their common middle.
+priv fn ses_start_grab_many(mut s: Session, cmd: u64, ids: [u64], axis: Option<u64>) {
+    if geo_not_yet(mut s) { return }
+    ses_begin(mut s, cmd)
+    let sel = s.sel.clone()
+    ses_touch(mut s)
+    // Placements become Move steps first, so that all bodies are where they show.
+    let had = s.doc.d.features.len()
+    for i in 0..ids.len() { ses_unplace(mut s.doc, ids[i]) }
+    let made = s.doc.d.features.len() - had
+    for i in 0..ids.len() {
+        let f = feat_new(FK_MOVE)
+        f.body = ids[i]
+        if axis is .Some(a) { ses_turn_about(mut f, a) }
+        while f.x.len() < 8 { f.x.push("0") }
+        if i == 0 { s.live.many_x = f.x.clone() }
+        s.live.many.push(s.doc.add(move f))
+    }
+    s.live.step = s.live.many[0]
+    s.doc.regen()
+    if made > 0 {
+        s.live.sel_keep = move sel
+        if s.doc.geo.waiting {
+            s.geo.settle_id = s.live.step
+            s.geo.settle_made = made
+        } else {
+            let why = doc_settle_problem(s.doc, s.live.step, made)
+            if why != "" {
+                ses_cancel(mut s)
+                s.say(why)
+                return
+            }
+        }
+        if ses_step_index(s) is .Some(i) {
+            s.live.base = ses_bodies_before(mut s, i)
+            s.live.base_meshes = ses_build_meshes(s.live.base)
+        }
+    }
+    s.sel.clear()
+    for i in 0..ids.len() { s.sel.push(ses_sel_body(ids[i])) }
+    ses_grab_mode(mut s, cmd)
+    if axis is .Some(_) { s.live.follow = false }
+}
+
+/// Move, Turn or Scale with the mouse from here.
+pub fn ses_grab_mode(mut s: Session, cmd: u64) {
+    s.live.tool = cmd
+    s.tool = cmd
+    s.live.grab = if cmd == CMD_MOVE { 1u8 } else if cmd == CMD_ROTATE { 2u8 } else { 3u8 }
+    s.live.axis = 3
+    s.live.follow = true
+    s.live.free_angle = s.ptr.shift
+    ses_grab_restart(mut s)
+    if s.ptr.inside {
+        s.live.have_start = true
+        s.live.start = v2(s.ptr.x, s.ptr.y)
+    }
+    s.view_dirty = true
+}
+
+/// The box around the bodies that move, among `bodies`.
+pub fn ses_grab_box(s: Session, bodies: [Body]) -> Aabb {
+    let box = Aabb.empty()
+    if s.live.many.len() > 0 {
+        for k in 0..s.live.many.len() {
+            if s.doc.index_of(s.live.many[k]) is .Some(i) { box = box.join(ses_body_box(bodies, s.doc.d.features[i].body)) }
+        }
+        return box
+    }
+    if ses_step_index(s) is .Some(i) { return ses_body_box(bodies, s.doc.d.features[i].body) }
+    box
+}
+
+/// Writes the common values into the Move step of every body. A step turns and scales its body about
+/// the middle of that body, so each one gets the extra way that its middle goes.
+pub fn ses_many_write(mut s: Session) {
+    let v: Vec<f64> = []
+    for k in 0..7u64 { v.push(expr_eval(s.live.many_x[k], s.doc.env) ?? 0.0) }
+    let plain = v[3] == 0.0 && v[4] == 0.0 && v[5] == 0.0 && v[6] == 1.0
+    let mid = ses_grab_box(s, s.live.base).center()
+    let m = M4.scale_about(mid, v3(v[6], v[6], v[6]))
+    m = M4.rotate_about(mid, V3.axis(0), deg(v[3])).mul(m)
+    m = M4.rotate_about(mid, V3.axis(1), deg(v[4])).mul(m)
+    m = M4.rotate_about(mid, V3.axis(2), deg(v[5])).mul(m)
+    let plane: Option<u64> = .None
+    if ses_step_index(s) is .Some(i) { plane = s.doc.d.features[i].plane }
+    for k in 0..s.live.many.len() {
+        if s.doc.index_of(s.live.many[k]) is .Some(i) {
+            let x = s.live.many_x.clone()
+            if !plain {
+                let c = ses_body_box(s.live.base, s.doc.d.features[i].body).center()
+                let d = m.point(c).sub(c)
+                x[0] = ses_exact(v[0] + d.x)
+                x[1] = ses_exact(v[1] + d.y)
+                x[2] = ses_exact(v[2] + d.z)
+            }
+            s.doc.d.features[i].x = move x
+            s.doc.d.features[i].plane = plane
+        }
+    }
 }
 
 /// Starts Move, Turn or Scale on the selected body; reopens the body's own last Move step.
@@ -24,6 +133,11 @@ pub fn ses_start_grab(mut s: Session, cmd: u64) {
     let axis = ses_selected_frame(s, true)
     if ses_find_body(s.doc.bodies, id) is .None {
         s.say("Click a body first")
+        return
+    }
+    let ids = ses_selected_bodies(s)
+    if ids.len() > 1 {
+        ses_start_grab_many(mut s, cmd, ids, axis)
         return
     }
     let again: Option<u64> = .None
@@ -79,11 +193,10 @@ pub fn ses_grab_restart(mut s: Session) {
         s.live.start_texts.clear()
         for k in 0..7u64 {
             s.live.start_vals.push(ses_slot_value(s, i, k))
-            let text = if k < s.doc.d.features[i].x.len() { s.doc.d.features[i].x[k].clone() } else { "0" }
-            s.live.start_texts.push(move text)
+            s.live.start_texts.push(ses_slot_text(s, i, k))
         }
         s.typed = ""
-        s.live.pivot = ses_body_box(s.live.base, s.doc.d.features[i].body).center()
+        s.live.pivot = ses_grab_box(s, s.live.base).center()
         s.live.have_start = false
     }
 }
@@ -119,10 +232,15 @@ priv fn ses_write_move(mut s: Session, vals: Vec<f64>) {
             texts.push(move t)
         }
         let same = true
-        for k in 0..7u64 { if texts[k] != s.doc.d.features[i].x[k] { same = false } }
+        for k in 0..7u64 { if texts[k] != ses_slot_text(s, i, k) { same = false } }
         if same { return }
         ses_touch(mut s)
-        for k in 0..7u64 { s.doc.d.features[i].x[k] = texts[k].clone() }
+        if s.live.many.len() > 0 {
+            for k in 0..7u64 { s.live.many_x[k] = texts[k].clone() }
+            ses_many_write(mut s)
+        } else {
+            for k in 0..7u64 { s.doc.d.features[i].x[k] = texts[k].clone() }
+        }
         s.live.bad.clear()
         s.live.errs.clear()
         if s.doc.regen_ms > 60.0 && !s.doc.geo.away {
