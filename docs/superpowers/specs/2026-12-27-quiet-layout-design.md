@@ -614,7 +614,7 @@ command list at another place, with a better order. It takes command names only.
     The list stands above it: at most 8 whole rows, 28 points each. If more
     commands fit the text, a last line says how many.
 *   A row shows the title, the group where the command is in Quiet, and the
-    hotkey.
+    hotkey. In the old layout it keeps today's word for the group.
 *   Up and Down move the lit row. Enter runs it and closes the list, as today.
     Esc or a click outside closes it.
 
@@ -773,6 +773,9 @@ the longest one will not fit, so a unit test measures every hint. The room of a
 message is the view less 108 points: 20 stay free at each side, and 68 are for
 the other parts of its box.
 
+One hint names a place of the window: "Start with Box or Sketch on the left". It
+stays true, because both stand on the rail.
+
 ## Critical User Journeys
 
 ### CUJ 1: The first part
@@ -917,7 +920,7 @@ It opens no window.
 
 | Stage | What | Done when |
 |---|---|---|
-| 1. One accessible button | The button "Front" of today's top bar becomes the new kind. Tooltips on macOS. The bench line `turn` and the gate script | The 5 checks of stage 1 |
+| 1. One accessible button | The button "Front" of today's top bar becomes the new kind. Tooltips on macOS. The bench line `turn` and the gate script | The 6 checks of stage 1 |
 | Gate | The speed of the larger view | `tools/check/pass/gate.sh` prints PASS, or the owner decides |
 | 2. Quiet behind the setting | Rail, fly-outs, bottom line, search, chips, tool panel, Fit | The 8 checks of stage 2 |
 | 3. Quiet is the default | First the default changes. Later the old layout goes | `run.sh` in Quiet has no finding that stage 2 did not have. After the removal, `grep -rn -e CMD_LAYOUT -e shell_draw_toolbar -e shell_draw_status src/app` finds nothing |
@@ -929,12 +932,14 @@ and `gate.sh` stand in `tools/check/pass/`. "In Quiet" means with
 
 **The checks of stage 1**
 
-1.  `blood test` passes.
-2.  `run.sh --strict` ends with 0. It has no new finding, and only the 9 about a
+1.  After the first commit (#2), two runs of `run.sh --shots` with the same
+    program give 134 equal pictures.
+2.  `blood test` passes.
+3.  `run.sh --strict` ends with 0. It has no new finding, and only the 9 about a
     tip are gone (F26).
-3.  `run.sh faults --expect-gone 23,26` ends with 0.
-4.  The 134 pictures are as before, byte for byte.
-5.  In a live window 3 of 3 accessibility presses on Front turn the view, or the
+4.  `run.sh faults --expect-gone 23,26` ends with 0.
+5.  The 134 pictures are as before, byte for byte.
+6.  In a live window 3 of 3 accessibility presses on Front turn the view, or the
     log says where they get lost.
 
 **The checks of stage 2**
@@ -1034,9 +1039,15 @@ layouts have (panels, lists, the command list) change in stage 2 (#13).
     list (`w.a11y.pack_full`) has one node with the name, and it is a button.
     `ui.Input.Activate` and a click in the middle send the message one time
     each. `w.hovered()` is `btn_id`, also on a row that drags. A press of the
-    pointer there sends the message of `grab` and not `msg`. A name of 40
-    characters does not change the width of a button with a short label. The
-    pictures of 10 kinds of rows in 3 states equal those of a plain row.
+    pointer there sends the message of `grab` and not `msg`.
+
+    Two tests need a window with a surface, drawn with `w.step_host_with`
+    (`ui.SurfaceMode.Headless { scale: .Retina2x }`): a name of 40 characters
+    does not change the width of a button with a short label, and the pictures
+    of 10 kinds of rows in 3 states equal those of a plain row. In
+    `ui.Window.headless`, which `shell_tests.blood` uses, the width of a text is
+    only an estimate. A long name has no effect there, so the first test could
+    not fail.
 
 #### 2. `src/app/shell.blood` (Modify)
 *   **Type / Scope**: The button Front, the tooltips, the bench, a log.
@@ -1086,16 +1097,17 @@ layouts have (panels, lists, the command list) change in stage 2 (#13).
 *   **Tests**: `say:Front view` turns the view. `say:Right` misses with "2 nodes
     have this name": the button and its text, as every old row.
 
-#### 4. `tools/check/pass/gate.sh` (Create), `tools/check/pass/faults.txt`, `tools/check/pass/edit.txt` (Modify)
+#### 4. `tools/check/pass/gate.sh` (Create), `tools/check/pass/gen/flist.py`, `tools/check/pass/edit.txt` (Modify)
 *   **Type / Scope**: The gate, a script for F23, and one more picture.
 *   **Proposed Changes**: `gate.sh` as in "The speed gate"; its exit code is 0
     for PASS and 1 for FAIL.
 
-    The block of F23 in `faults.txt` has no script today, only a question for a
-    person: does a live press turn the view? It gets the script
-    `10,113,say:Front view`. The fault is there while the last line has a `miss`
-    or another view than Front. The question stays, because no trace can answer
-    it.
+    `gen/flist.py` is the source of the faults: `gen/mkfaults.py` writes
+    `faults.txt` from it, and `gen/mkdoc.py` writes `docs/click-through.md`. F23
+    has no script there today, only a question for a person: does a live press
+    turn the view? It gets the script `10,113,say:Front view`. The fault is
+    there while the last line has a `miss` or another view than Front. The
+    question stays, because no trace can answer it.
 
     In `edit.txt`, Select gets the picture of the command list, because none of
     today's 139 shows it: `shot = the command list | {box},key:k:c`. It goes in
@@ -1410,7 +1422,7 @@ default, and nobody sees Quiet without the setting.
     button node has a name, and no name comes two times in one part.
 *   **Tests**: these are tests.
 
-#### 17. `tools/check/pass/pass.py`, `tools/check/pass/run.sh`, `tools/check/pass/gate.sh` (Modify), `tools/check/quiet/*.txt` (Create)
+#### 17. `tools/check/pass/pass.py`, `tools/check/pass/run.sh`, `tools/check/pass/gate.sh`, `tools/check/pass/gen/flist.py` (Modify), `tools/check/quiet/*.txt` (Create)
 *   **Type / Scope**: The command pass in both layouts.
 *   **Proposed Changes**:
     *   `pass.py --layouts` runs every script in both layouts and compares each
@@ -1430,7 +1442,7 @@ default, and nobody sees Quiet without the setting.
     *   `tools/check/quiet/twenty.txt`: the 20 commands in both orders, with
         `presses`. `fail.txt`: a failed step, and the text of the chip. The
         variable `SCRIPTS` names their folder.
-    *   `faults.txt`: F27, F46 and F59 get a script or a `fixed` for Quiet.
+    *   `gen/flist.py`: F27, F46 and F59 get a script or a `fixed` for Quiet.
         There `hint_room` is empty, and the list of steps starts closed.
     *   `gate.sh quiet`: Quiet at 1280x800 and 1000x640 against the old layout
         at 1724x836 and 1444x676. PASS is at most 1.05.
@@ -1502,8 +1514,9 @@ drag of the tool panel. Fly-outs and the bottom line on a real screen at
     decide.
 4.  **Do you want the colours of blood-lang.org?** (Appendix A.) The red then
     leaves the bed, the grid and the sky, and marks only what is active or
-    selected. Recommendation: yes, but only after stage 2, so that you judge one
-    change at a time.
+    selected. The mono face comes with them, but only for numbers, keys and
+    chips: a long hint in it needs 870 points and has 687. Recommendation: yes,
+    but only after stage 2, so that you judge one change at a time.
 
 ## Appendix A: Colours and type of the optional stage
 
