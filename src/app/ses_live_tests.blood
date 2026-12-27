@@ -1,0 +1,135 @@
+/// Session tests of the live tools: where a new shape starts, what a tool does with several bodies,
+/// a second press, a click beside the model, and what Esc takes back.
+namespace bw
+
+priv fn ses_lv_new() -> Session {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    let _ = s.render(false)
+    s
+}
+
+/// A document with one box 40 x 30 x 20 in the middle of the bed, nothing selected.
+priv fn ses_lv_box() -> Session {
+    let s = ses_lv_new()
+    s.command(CMD_BOX)
+    s.command(CMD_ACCEPT)
+    s.sel.clear()
+    let _ = s.render(false)
+    s
+}
+
+priv fn ses_lv_click(mut s: Session, p: V3, shift: bool, clicks: u64) {
+    let q = s.cam.project(p, s.vw, s.vh)
+    s.pointer_move(q.x, q.y)
+    s.pointer_down(q.x, q.y, SesMods { shift, ..SesMods.none() }, clicks)
+    s.pointer_up(q.x, q.y)
+    let _ = s.render(false)
+}
+
+priv fn ses_lv_near(a: f64, b: f64, tol: f64) -> bool {
+    let ok = absf(a - b) <= tol
+    if !ok {
+        let _ = dbg(a)
+        let _ = dbg(b)
+    }
+    ok
+}
+
+/// No step has an error and every body is a closed solid.
+priv fn ses_lv_good(s: Session) -> bool {
+    for i in 0..s.doc.errors.len() {
+        if s.doc.errors[i] != "" {
+            let _ = dbg(s.doc.errors[i].clone())
+            return false
+        }
+    }
+    for i in 0..s.doc.bodies.len() { if !s.doc.bodies[i].solid.is_closed() { return false } }
+    true
+}
+
+priv fn ses_lv_set(mut s: Session, label: str, text: str) -> bool {
+    let p = s.panel()
+    for i in 0..p.fields.len() {
+        if p.fields[i].label == label {
+            s.set_field(i, text)
+            return true
+        }
+    }
+    false
+}
+
+priv fn ses_lv_choose(mut s: Session, label: str, option: str) -> bool {
+    let p = s.panel()
+    for i in 0..p.choices.len() {
+        if p.choices[i].label != label { continue }
+        for k in 0..p.choices[i].options.len() {
+            if p.choices[i].options[k] == option {
+                s.choose(i, k)
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Box, Cylinder, Sphere, Cone, Ring.
+priv fn ses_lv_shapes() -> Vec<u64> { [CMD_BOX, CMD_CYLINDER, CMD_SPHERE, CMD_CONE, CMD_TORUS] }
+
+// ---------------- F7: a new shape stands beside what is there ----------------
+
+test "live: a second shape starts beside the first one, not inside it" {
+    let cmds = ses_lv_shapes()
+    for cmd in cmds {
+        let s = ses_lv_box()
+        s.command(cmd)
+        assert s.doc.bodies.len() == 2
+        let first = s.doc.bodies[0].bbox()
+        let own = s.doc.bodies[1].bbox()
+        // As the Maker parts: 10 mm to the right of everything, to a whole millimetre.
+        assert own.lo.x > first.hi.x + 9.99 && own.lo.x < first.hi.x + 11.01
+        assert ses_lv_near(own.lo.z, 0.0, 0.000001) && ses_lv_near(own.center().y, 0.0, 0.000001)
+        s.command(CMD_ACCEPT)
+        assert ses_lv_good(s) && s.doc.bodies.len() == 2
+        // One undo point: the shape and its place.
+        s.command(CMD_UNDO)
+        assert s.doc.bodies.len() == 1
+    }
+    // The first shape of a document stays in the middle of the bed.
+    let n = ses_lv_new()
+    n.command(CMD_CYLINDER)
+    assert n.doc.bodies[0].bbox().center().dist(v3(0.0, 0.0, 10.0)) < 0.000001
+}
+
+test "live: a shape that starts on a selected face stays on that face" {
+    let cmds = ses_lv_shapes()
+    for cmd in cmds {
+        let s = ses_lv_box()
+        ses_lv_click(mut s, v3(0.0, 0.0, 20.0), false, 1)
+        s.command(cmd)
+        assert s.doc.bodies.len() == 2
+        let own = s.doc.bodies[1].bbox()
+        assert ses_lv_near(own.lo.z, 20.0, 0.000001) && ses_lv_near(own.center().x, 0.0, 0.000001)
+    }
+}
+
+test "live: a shape beside the model goes back to its start when its Result works on the body" {
+    let s = ses_lv_box()
+    s.command(CMD_CYLINDER)
+    assert s.doc.bodies.len() == 2 && s.doc.bodies[1].bbox().lo.x > 29.0
+    assert ses_lv_choose(mut s, "Result", "Cut")
+    // A hole 20 mm wide through the middle of the box, as before.
+    assert ses_lv_good(s) && s.doc.bodies.len() == 1
+    assert ses_lv_near(s.doc.bodies[0].solid.volume(), 24000.0 - PI * 100.0 * 20.0, 30.0)
+    // As a new body it stands beside the box again.
+    assert ses_lv_choose(mut s, "Result", "New body")
+    assert ses_lv_good(s) && s.doc.bodies.len() == 2 && s.doc.bodies[1].bbox().lo.x > 29.0
+    // A click puts it somewhere: from then on it stays there for every Result.
+    ses_lv_click(mut s, v3(0.0 - 60.0, 0.0, 0.0), false, 1)
+    assert ses_lv_near(s.doc.bodies[1].bbox().center().x, 0.0 - 60.0, 0.000001)
+    assert ses_lv_choose(mut s, "Result", "Add")
+    assert ses_lv_good(s) && s.doc.bodies.len() == 1
+    assert ses_lv_near(s.doc.bodies[0].bbox().lo.x, 0.0 - 70.0, 0.01)
+    s.command(CMD_CANCEL)
+    assert s.doc.d.features.len() == 1 && s.doc.bodies.len() == 1
+}
