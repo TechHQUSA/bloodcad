@@ -64,9 +64,9 @@ window because the sides are "too busy".
 All numbers come from the code of commit `2fb561a` and from pictures and traces
 made with `out/bloodcad_next --shot ... --mac`.
 
-1.  **The panels and bars take almost half of the window.** The left panel is 210
-    points wide, the right column 290, the top bar 68 (28 of them for the macOS
-    title strip), the status bar 26.
+1.  **The panels and bars take almost half of the window.** The left panel is
+    210 points wide, the right column 290, the top bar 68 (28 of them for the
+    macOS title strip), the status bar 26.
 
     | Window | View today | Share of the window |
     |---|---|---|
@@ -131,6 +131,8 @@ nothing selected, no tool open, no list open.
         overlay, for both sizes.
 2.  **Few buttons.** At most 13 pressable things in the default state (today
     53): 5 rail icons, Undo, Redo, the prompt, Fit, the View button, 3 chips.
+    The 3D view counts as one area; the balls of its axis gizmo and its handles
+    are not counted.
     *   Measure: the window draws every pressable from tables through one
         function; a test counts the tables for the default state.
 3.  **The common commands stay close.** Each of the 20 most used commands needs
@@ -142,17 +144,24 @@ nothing selected, no tool open, no list open.
     *   The list of 20 is an assumption. No usage data exists.
 4.  **No text is cut.** At 1000x640 every hint, message, field label, command
     title and readout fits the place where it is drawn.
-    *   Measure: every hint is at most 110 characters (the bottom line has room
-        for 115). Every message is at most 2 rows. A window test at 1000x640
-        lays out each text and fails when the ui package reports a cut.
+    *   Measure: the trace scripts of `tools/check/pass/` run every command at
+        1000x640; in every trace line `hint_len` is at most `hint_room` (115
+        characters in Quiet). Every message is at most 2 rows. A window test at
+        1000x640 lays out labels, titles and readout and fails on a cut.
 5.  **Every command has three ways.** Each of the 150 commands has one place in
-    a fly-out (or is one of the 4 fixed buttons), one word for the command line
-    that no other command has, and one key path of at most 2 keys, or its Cmd
-    chord.
-    *   Measure: unit tests over the command table. A missing or doubled place,
-        word or key fails.
-6.  **Assistive tools can press everything.** Every pressable is one
-    accessibility node with a name, and a press on it does what a click does.
+    a fly-out (or is one of the 4 fixed buttons), one short name that finds it
+    first in the command line, and one key path of at most 2 keys, or its Cmd
+    chord. The short name is the title without brackets, dots and lists: "flat
+    view", "import".
+    *   Measure: unit tests over the command table: each command is in one
+        place, its short name typed as a line finds it first, and its key path
+        is its own.
+6.  **Assistive tools can press everything outside the 3D view.** Every
+    pressable is one accessibility node with a name, and a press on it does
+    what a click does. A row of a list is one node for the row and one for each
+    small button on it. The 3D view, its gizmo and its handles stay as they
+    are; the same commands are in the fly-outs. Dragging a step to another
+    place has no key way today, and this design does not add one.
     *   Today: icon-only buttons have no name, and an accessibility press does
         nothing (fault 1).
     *   Measure: the shared button function requires a name; a test checks that
@@ -160,8 +169,9 @@ nothing selected, no tool open, no list open.
         live window (stage 0, stage 2).
 7.  **The moving picture keeps 60 frames where it keeps them today.** On a
     machine where today's window draws a frame of the moving view in 16.7 ms or
-    less, the Quiet window does too. A camera move ends within 300 ms on every
-    machine.
+    less, the Quiet window does too, by drawing a smaller moving picture where
+    it must (the pace rule under "Motion"). A camera move ends within 300 ms on
+    every machine.
     *   Today on the stand-in for old hardware (the slow cores of an M4,
         `taskpolicy -c background`): 13.0 ms at 1280x800, 10.4 ms at 1000x640.
     *   Measure: `--bench` with the Quiet view sizes, on normal and slow cores,
@@ -170,7 +180,9 @@ nothing selected, no tool open, no list open.
     after a change that makes a step fail, the Steps chip shows it, and a
     message names the step.
     *   Today: the failure stands only in the step row, which can be scrolled
-        away.
+        away. (Checked in a trace: a box of 40 x 30 x 20 with a round of 5,
+        then Height 4: step 2 shows "The size is too large for this edge", and
+        no message comes.)
     *   Measure: a trace script that makes a round fail by making its box
         smaller, then reads the chip and the message.
 9.  **The three small wins work.**
@@ -300,12 +312,12 @@ in a second column in the same fly-out.
 | Project |       |          |/       |        [Cancel]  [OK]        |     |
 |         |       +----------+        +------------------------------+     |
 +---------+----------------------------------------------------------------+
-| [<] [>] | round > Drag in to round, out to chamfer.          [Fit] [Iso] |
+| [<] [>] | > Drag in to round, out to chamfer.                [Fit] [Iso] |
 +--------------------------------------------------------------------------+
 ```
 
 The panel sits beside the body, 24 points away, and does not follow it. Its
-title is the drag handle. The prompt shows the name of the open tool.
+title is the drag handle.
 
 ### Sketch mode
 
@@ -320,7 +332,7 @@ title is the drag handle. The prompt shows the name of the open tool.
 |         |        . . . . . . . . . . .     +--------------------------+  |
 | Project |           [Offset][Mirror][Row]                                |
 +---------+----------------------------------------------------------------+
-| [<] [>] | rectangle > Click a corner, then the opposite one. [Fit] [Top] |
+| [<] [>] | > Click a corner, then the opposite one.           [Fit] [Top] |
 +--------------------------------------------------------------------------+
 ```
 
@@ -333,9 +345,9 @@ Project stays. The bar beside the selected shape stays, as today.
 |         |                                                                |
 |         +------------------------------------------+                     |
 |         | Hole             diameter depth        H |                     |
-|         | Shell            wall                N S |                     |
-|         | Row pattern      count step          M R |                     |
-|         | ...                          8 rows at most |                  |
+|         | Threaded hole                        A T |                     |
+|         | Resize hole or boss                  N B |                     |
+|         | Move hole                            N D |                     |
 +---------+------------------------------------------+---------------------+
 | [<] [>] | > hole 5 12|                                       [Fit] [Iso] |
 +--------------------------------------------------------------------------+
@@ -379,9 +391,10 @@ The view is 944x582 points. The hint line has room for 115 characters.
 | Right column: Bodies, Steps, Values | Chips; a click opens the list (290 wide) under them. Rename, the eye, the colour, dragging steps and the "drag up to go back" line work as today |
 | Right column: print check with its two pickers | A fourth chip while the check is on; its list has the pickers |
 | Right column: tool panel, sketch panel, photo panel | The floating panel |
-| "More tools for this" | Row "More for this" at the bottom of the floating panel |
+| "More tools for this" | With a tool open: a row at the bottom of the floating panel. With only a selection: a last button "More" on the quick bar opens the same list |
 | OK and Cancel | Bottom of the floating panel, always visible |
-| Drawn into the picture: corner brackets, view name, triangles, replay time, hint | Gone from the picture. Triangles and replay time stand at the foot of the Steps list |
+| Drawn into the picture: corner brackets, view name, ORTHO, triangles, replay time, hint | Gone from the picture. The View button says "Top, flat". Triangles and replay time stand at the foot of the Steps list |
+| Drawn into the picture: the passes of photo mode | On the photo panel |
 | Drawn into the picture: axis gizmo, scale bar | Stay. A click on a ball of the gizmo sets that view |
 | Quick bar beside a selection, messages, dialogs, offer of unsaved work, geometry progress, recent projects | Stay as overlays. Recent projects move into the start card |
 
@@ -422,14 +435,20 @@ Sketch mode (Project stays as above):
 | Edit | I | 8 | Pick `P`, Trim `T`, Round corner `R`, Offset `O`, Mirror shapes `M`, Row of shapes `S`, Circle of shapes `C`, Finish sketch `F` | none |
 | Rules | L | 13 | Coincident `C`, Horizontal `H`, Vertical `V`, Parallel `P`, Perpendicular `E`, Equal `Q`, Distance `D`, Angle `A`, Radius `R`, Fix `F`, Tangent `T`, Midpoint `M`, Concentric `O` | none |
 
-The task and `docs/click-through.md` count 137 commands. That is the command
-table of `ses_cmds.blood`. The 13 constraint commands (Coincident to
-Concentric) are made from a list of kinds and are not in the table, so the full
-count is 150. The "rarely used" commands are the rows under "More": 64 of the
-146.
+`docs/click-through.md` counts 137 commands. That is the command table of
+`ses_cmds.blood`. The 13 constraint commands (Coincident to Concentric) are made
+from a list of kinds and are not in the table, so the full count is 150. The
+"rarely used" commands are the rows under "More": 64 of the 146.
 
-Two titles are too long for a row and get a short form there: "SVG or DXF" and
+The tables use short names. A row in the program shows the full title ("Import
+STEP, STL, 3MF..."), except two titles too long for a row: "SVG or DXF into the
+sketch" shows "SVG or DXF", and "Airfoil file (.dat) into the sketch" shows
 "Airfoil file (.dat)". The command line and the tooltips keep the full title.
+
+Buttons that exist only on a panel, such as "Add section" of a loft, "Draw
+pockets" of a bin or "Raise degree" of a curve, stay on their panel and are not
+in the count. While the old layout still exists (stages 2 to 5), one more
+command, "Quiet layout on/off", sits under "More" in View with the letter `Q`.
 
 ### Rail rules
 
@@ -512,6 +531,16 @@ Cancel and OK stays at the bottom.
 *   OK on a failed step keeps today's text ("Not kept: ... Change the step, or
     press Cancel.").
 
+**With an open list or fly-out.** The panel stands above the lists, so a list
+never hides it. When you open a list that would lie under an automatic panel,
+the panel moves once, to the left of the lists. A panel that you moved keeps
+its place. A fly-out opens over everything and closes after the pick, so
+nothing moves for it.
+
+Order of the overlays, from the bottom: the view, readout, chips and lists, the
+tool panel, the quick bar, the fly-out and the list of the command line, the
+messages, the dialogs, the tooltip.
+
 ## Chips, lists and a failed step
 
 *   A chip is a label with a count: "Bodies 2", "Steps 7", "Values 1". While
@@ -554,11 +583,13 @@ value   = [ label ":" ] formula   h:20
 formula = as in every field today: 2in + 5mm, wall*2, sqrt(2)*10
 ```
 
-1.  **Command** is any word of the command's title or a word from the table of
-    other words. Examples of that table: fillet (Round edge), rotate (Turn),
-    torus (Ring), copy (Duplicate), array (Row pattern), union, subtract and
-    intersect (Combine), slice (Split), hollow (Shell), offset face
-    (Push/Pull), grid plate (Gridfinity baseplate).
+1.  **Command** is the longest run of words at the start of the line that is a
+    title, a word of a title or an other word: `row pattern 5 20` is Row pattern
+    with 5 and 20, `3d curve` is 3D curve. If no run fits, the first word finds
+    commands and the rest are values. Examples of the other words: fillet (Round
+    edge), rotate (Turn), torus (Ring), copy (Duplicate), array (Row pattern),
+    union, subtract and intersect (Combine), slice (Split), hollow (Shell),
+    offset face (Push/Pull), grid plate (Gridfinity baseplate).
 2.  **Values** go to the fields of the tool in the order of its panel. A label
     sets one field: `box h:20`. The first letters of a label are enough; if
     they fit two labels, the line says which ones and does nothing.
@@ -596,7 +627,7 @@ So a box of 40 x 30 x 20 is: Space, `box 40 30 20`, Enter, Enter.
 | | Cmd+K today | The command line |
 |---|---|---|
 | Place | A panel in the middle; the window goes dark | At the bottom; the view stays bright and takes clicks |
-| Search | Any part of the title, in table order | Ranked: a whole word first, then the start of the title, then the start of a word, then any part; plus the other words |
+| Search | Any part of the title, in table order | Ranked: the whole title first ("circle" is Circle, not Circle pattern), then a whole word, the start of the title, the start of a word, any part; plus the other words. Commands that work in the mode of now come first |
 | Values | None | Yes, with units and labels |
 | Rows | A list of 336 points, last row cut (fault 9) | At most 8 whole rows |
 | After Enter | Always closes | Stays while a tool is open |
@@ -626,7 +657,7 @@ chosen to fit the site values and the contrast rules of `theme_tests.blood`.
 | line | 3B1219 | 23211E | site (card border) |
 | text | F3E9E6 | F2F2F2 | site |
 | dim | B49C99 | A2A2A2 | site |
-| faint | 8F7572 | 7A7A7A | derived (the site's 686868 is too dark on the panel) |
+| faint | 8F7572 | 7A7A7A | derived: the site's 686868 passes the rule (3.36, limit 3) with little room, and faint is used for small texts |
 | accent | E1162C | DC1F3A | site |
 | accent_text | FFFFFF | FFFFFF | site |
 | glow | FF2F45 | FF4258 | site |
@@ -695,12 +726,13 @@ stand-in for old hardware, that is what happens to every move at full size in a
 
 **The pace rule.** While the view moves (a camera move, an orbit, a pan, a
 wheel), the picture may be drawn smaller and stretched. The size starts at 1.
-One frame over 16.7 ms, or three frames over 14 ms, makes it one step smaller:
-0.75, then 0.5. Ten frames under 6 ms make it one step larger. One step larger
-means 1.78 times the points, so 6 ms becomes about 11 ms, which is under 14: the
-size does not swing back and forth. The first picture of the window counts too,
-so a slow machine is known before the first orbit. The still picture 200 ms
-after the last move is always full size, as today.
+Two frames in a row over 16.7 ms, or three frames over 14 ms, make it one step
+smaller: 0.75, then 0.5. It becomes one step larger when ten frames in a row
+would stay under 12 ms at the larger size (frame time times the growth in
+points: 2.25 from 0.5 to 0.75, 1.78 from 0.75 to 1). So a single slow frame
+changes nothing, and the size does not swing back and forth. The first picture
+of the window counts too. The still picture 200 ms after the last move is
+always full size, as today.
 
 Measured time to draw one frame of an orbit, in ms (best of 6 runs on an Apple
 M4 while other work ran, demo part, 1 pixel per point):
@@ -716,10 +748,11 @@ The Quiet sizes were measured with today's window made larger (1444x676 and
 stands in for old hardware; it is not an old machine.
 
 At 0.75 the moving picture of the Quiet view at 1280x800 has 510,867 points,
-less than today's view (550,680). So a machine that keeps 60 frames today
-should keep them with Quiet at 0.75. The time for the upload to the screen and
-the `ui` step is not in the measured frame. The 14 ms limit leaves 2.7 ms for
-them; stage 1 measures them.
+less than today's view (550,680). At 1000x640 it has 309,042 points, 13 % more
+than today's 273,000; there a slow machine may go to 0.5 (137,352 points). So a
+machine that keeps 60 frames today should keep them with Quiet, at 0.75 or 0.5.
+The time for the upload to the screen and the `ui` step is not in the measured
+frame. The 14 ms limit leaves 2.7 ms for them; stage 1 measures them.
 
 In a smaller picture the bitmap texts (size labels, the scale bar) are drawn
 larger than normal. So during a camera move at 0.5 the labels are left out.
@@ -801,7 +834,8 @@ Finish).
 **Given** a box with a round of 5 mm and all lists closed,
 **When** the user changes the box height to 4 in the panel of the box,
 **Then** the chip says "Steps 2, 1 failed", a message names step 2, and a click
-on it opens the list at that step.
+on it opens the list at that step. (Today the same change gives the error only
+in the step row.)
 
 ### CUJ 4: A small window
 **Given** a window of 1000x640,
@@ -811,9 +845,9 @@ on it opens the list at that step.
 ### CUJ 5: A slow machine
 **Given** a machine that draws the full view in 20 ms,
 **When** the user presses F,
-**Then** the first picture makes the pace 0.75, and Fit runs as a move of about
-280 ms at the smaller size. If 0.75 is still over 16.7 ms, the move ends after
-its first frame.
+**Then** the first move ends after its first frame, as a jump, and the pace goes
+to 0.75. The next press of F runs as a move of 280 ms at the smaller size. If
+0.75 is still over 16.7 ms, that move ends early too, and the pace goes to 0.5.
 
 ### CUJ 6: An assistive tool
 **Given** VoiceOver,
@@ -1025,11 +1059,24 @@ macOS top bar, and (if the cause is right) the accessibility press.
     first `set_viewport(780, 730)` of `shell_live` take their places from
     `lay_of`. The 17 rows with `on_click` become `btn_*` calls. The tooltip
     finds a button by the id that the button returns, so the extra level of the
-    macOS top bar no longer matters. `shell_shot_args` learns `--layout
-    old|quiet` (default: the setting).
-*   **Tests**: "layout: the viewport takes the space between the panels" stays
-    unchanged and passes. New: with `--mac`, a hover on Undo gives "Undo
-    (Cmd+Z)".
+    macOS top bar no longer matters.
+
+    The rows of Bodies and Steps, and the "drag up to go back" line, take raw
+    pointer events today (`on_input`) and hold small buttons (eye, colour,
+    on/off, delete) or a rename field. A row becomes a stack: at the back one
+    `btn_*` node with the name of the row ("Step 2, Round edge, failed"), whose
+    press does what a click on the row does; `on_drag` on that node does the
+    dragging; the texts are decorative; in front, each small button is a
+    `btn_icon` of its own. A second click on the row within 400 ms starts the
+    rename, because a click message carries no click count.
+
+    `shell_shot_args` learns `--layout old|quiet`. Without it, `--shot` and
+    `--trace` use the old layout until stage 5 and Quiet after it, never the
+    user's setting, so a script gives the same result on every machine.
+*   **Tests**: "layout: the viewport takes the space between the panels", the
+    tests of the lists and of dragging a step stay unchanged and pass. New: with
+    `--mac`, a hover on Undo gives "Undo (Cmd+Z)"; a second click on a step
+    starts the rename.
 
 #### 4. `src/app/shell_files.blood`, `src/app/geo_ui.blood` (Modify)
 *   **Type / Scope**: Places from `lay_of`; the recent rows become `btn_row`.
@@ -1056,8 +1103,9 @@ macOS top bar, and (if the cause is right) the accessibility press.
 
 #### Live check of stage 0
 In the test copy: an accessibility press on one toolbar button, one top bar
-icon, one row of Steps and one row of the quick bar; each must do what a click
-does. A hover on each top bar icon shows its tip.
+icon, one row of Steps, its on/off button and one button of the quick bar; each
+must do what a click does. Dragging a step still moves it, and a double click
+still renames it. A hover on each top bar icon shows its tip.
 
 ### Stage 1: small wins, in both layouts
 
@@ -1110,7 +1158,10 @@ does. A hover on each top bar icon shows its tip.
     points at the eye and cannot be dragged.
 *   **Tests**: a sketch on each of the 6 faces of a box faces its plane; after
     Finish the camera is the one from before; after an orbit in the sketch it
-    is not changed.
+    is not changed. The tests of today click at points of the model through the
+    camera of the moment (`ses_t_click`, `ses_w3_sk`, `ses_sk_at`), so they
+    follow the turn. A script over all tests found none that compares the
+    camera before and after the start of a sketch.
 
 #### 12. `src/app/ses_live.blood`, `src/app/ses_grab.blood`, `src/app/ses_make.blood`, `src/app/ses_input.blood` (Modify)
 *   **Type / Scope**: Typing a number while dragging.
@@ -1119,7 +1170,7 @@ does. A hover on each top bar icon shows its tip.
     edge pull or a face pull clears `s.typed`, as a press on the arrow does
     today. `ses_entering` is true while a pull is held, so digits count before
     the step exists. A typed number sets `s.live.fit_on = false`.
-*   **Tests**: unit tests for the four paths; trace script `drag_type.txt`:
+*   **Tests**: unit tests for the four paths; the trace script of file 14:
     `down` on an edge, `to`, `type:3`, `to` further, `up` gives a round of 3
     mm, the same for a chamfer, a face pull and the arrow of Extrude.
 
@@ -1132,7 +1183,17 @@ does. A hover on each top bar icon shows its tip.
 *   **Tests**: `sht_turn_one` in `shell_trace.blood` (Modify) keeps the same
     order of work, with moves that end at once.
 
-#### 14. `docs/app-spec.md` (Modify)
+#### 14. `tools/check/quiet/small_wins.txt` (Create)
+*   **Type / Scope**: Trace scripts for goal 9, in the form of
+    `tools/check/pass/*.txt`.
+*   **Proposed Changes**: a number typed in the middle of an edge pull, a face
+    pull and an arrow drag; a sketch on the bed and on two faces of a box, with
+    the `view` of the trace line before, during and after; Fit and Front with a
+    look before and after.
+*   **Tests**: this is the test. It runs with the old layout, because stage 1
+    is for both.
+
+#### 15. `docs/app-spec.md` (Modify)
 *   **Type / Scope**: The behaviour changes.
 *   **Proposed Changes**: "Camera keeps its angle" becomes "The view turns to
     the plane, and back after Finish". New lines for camera moves, the gizmo
@@ -1148,7 +1209,7 @@ slow cores forced feels no worse than today.
 The tool panel stands at the upper right, under the chips, until stage 3. The
 command list still opens from the prompt, as Cmd+K does today, until stage 4.
 
-#### 15. `src/app/rail.blood` (Create)
+#### 16. `src/app/rail.blood` (Create)
 *   **Type / Scope**: The groups as data, the fly-out, press-slide-release.
     Prefix `rail_`.
 *   **Proposed Changes**: `RailRow { cmd, letter, more }`,
@@ -1160,7 +1221,7 @@ command list still opens from the prompt, as Cmd+K does today, until stage 4.
     no rail letter is a hotkey; every command has a path of at most 2 keys or
     its Cmd chord; the short titles are at most 26 characters.
 
-#### 16. `src/app/chips.blood` (Create)
+#### 17. `src/app/chips.blood` (Create)
 *   **Type / Scope**: The chips and the column of lists. Prefix `chip_`.
 *   **Proposed Changes**: `chip_texts(view: ShellView) -> Vec<Chip>` (pure:
     counts, "1 failed", the print check result), `chip_draw`, and the lists,
@@ -1170,7 +1231,7 @@ command list still opens from the prompt, as Cmd+K does today, until stage 4.
 *   **Tests**: a view-model with one failed step gives the chip text and the
     message of goal 8; no failed step gives "Steps 7".
 
-#### 17. `src/app/quiet.blood` (Create)
+#### 18. `src/app/quiet.blood` (Create)
 *   **Type / Scope**: The Quiet window. Prefix `quiet_`.
 *   **Proposed Changes**: `quiet_draw` assembles strip, rail, view, bottom line
     and overlays; the readout as text at the top left; the hint in the bottom
@@ -1180,7 +1241,7 @@ command list still opens from the prompt, as Cmd+K does today, until stage 4.
     goal 4 (no cut text), each of the 150 commands pressed through its fly-out,
     each key path, a hint of 110 characters, a second row for a longer one.
 
-#### 18. `src/app/shell.blood`, `src/app/ses_cmds.blood` (Modify)
+#### 19. `src/app/shell.blood`, `src/app/ses_cmds.blood` (Modify)
 *   **Type / Scope**: State and messages of Quiet.
 *   **Proposed Changes**: `shell_draw` calls `quiet_draw` when the layout is
     Quiet. A command "Quiet layout on/off" (`CMD_LAYOUT` in `ses_cmds.blood`,
@@ -1191,7 +1252,7 @@ command list still opens from the prompt, as Cmd+K does today, until stage 4.
     first. `shell_hover_tip` covers rail, chips and rows.
 *   **Tests**: keys go to the right place in the order of the rail rules.
 
-#### 19. `src/app/shell_files.blood`, `src/app/geo_ui.blood` (Modify)
+#### 20. `src/app/shell_files.blood`, `src/app/geo_ui.blood` (Modify)
 *   **Type / Scope**: Start card and progress line in Quiet.
 *   **Proposed Changes**: `shell_draw_recent` draws the start card in Quiet
     (Sketch, Box, Open, Example, recent projects). `geo_draw_line` becomes an
@@ -1199,14 +1260,24 @@ command list still opens from the prompt, as Cmd+K does today, until stage 4.
     the geometry process works.
 *   **Tests**: the card is there on an empty project and gone after a sketch.
 
-#### 20. `src/app/ses_scene.blood`, `src/app/ses_overlay.blood` (Modify)
+#### 21. `src/app/session.blood`, `src/app/ses_scene.blood`, `src/app/ses_overlay.blood` (Modify)
 *   **Type / Scope**: What is drawn into the picture.
-*   **Proposed Changes**: `ses_hud` takes a flag: in Quiet it draws only the
-    scale bar and the axis gizmo; the brackets, the view chip and the hint chip
-    stay for the old layout.
+*   **Proposed Changes**: a new field `Session.quiet`, set by the window from
+    the layout. In Quiet, `ses_hud` draws only the scale bar and the axis
+    gizmo; the brackets, the view chip, the photo passes and the hint chip stay
+    for the old layout.
 *   **Tests**: a Quiet picture has no text at the top left.
 
-#### 21. `src/app/shell_trace.blood` (Modify)
+#### 22. `src/app/ses_core.blood`, `src/app/ses_make.blood`, `src/app/ses_sketch.blood`, `src/app/ses_place.blood` (Modify)
+*   **Type / Scope**: The hints.
+*   **Proposed Changes**: The three hints over 110 characters get shorter: the
+    bent sheet (`ses_make_hint`, 128), the first point of a path
+    (`ses_sketch_hint`, 123) and Place (`ses_place.blood`, 117). "Start with Box
+    or Sketch on the left" (`ses_core.blood`) loses "on the left".
+*   **Tests**: a test calls the hint functions for every tool, stage and mode it
+    can reach and fails at 111 characters.
+
+#### 23. `src/app/shell_trace.blood` (Modify)
 *   **Type / Scope**: Trace scripts work in Quiet.
 *   **Proposed Changes**: `press:CMD` opens the fly-out of the command (and
     "More" when needed) before the press, and counts the clicks. The line says
@@ -1214,16 +1285,16 @@ command list still opens from the prompt, as Cmd+K does today, until stage 4.
     fly-outs the same way.
 *   **Tests**: `press:10` in Quiet makes a box with 2 clicks.
 
-#### 22. `src/app/shell_tests.blood`, `src/app/shell_w3_tests.blood`, `src/app/ses_curve_tests.blood` (Modify)
+#### 24. `src/app/shell_tests.blood`, `src/app/shell_w3_tests.blood`, `src/app/ses_curve_tests.blood` (Modify)
 *   **Type / Scope**: Tests that pin today's places.
 *   **Proposed Changes**: they name the old layout explicitly.
 *   **Tests**: all pass unchanged in their numbers.
 
-#### 23. `tools/check/pass/pass.py` (Modify), `tools/check/quiet/*.txt` (Create)
+#### 25. `tools/check/pass/pass.py` (Modify), `tools/check/quiet/*.txt` (Create)
 *   **Type / Scope**: The trace scripts in both layouts.
 *   **Proposed Changes**: an option that adds `--layout quiet` to each run.
-    New scripts: `twenty.txt` (goal 3), `fail.txt` (goal 8), `small.txt` (goal
-    4 at 1000x640), plus `drag_type.txt` and `sketch_turn.txt` of stage 1.
+    New scripts: `twenty.txt` (goal 3), `fail.txt` (goal 8). Goal 4 is a check
+    over all trace lines of the pass scripts at 1000x640 (`SIZE=1000x640`).
 *   **Tests**: this is the test.
 
 #### Live check of stage 2
@@ -1233,7 +1304,7 @@ a real screen; goal 7 with `--bench` at 1224x742 and 944x582.
 
 ### Stage 3: the floating tool panel
 
-#### 24. `src/app/tool_panel.blood` (Create)
+#### 26. `src/app/tool_panel.blood` (Create)
 *   **Type / Scope**: Placement, drag, drawing. Prefix `tpan_`.
 *   **Proposed Changes**:
     `tpan_place(view, size, body, handles, taken) -> TpanAt` (the six places and
@@ -1245,7 +1316,7 @@ a real screen; goal 7 with `--bench` at 1224x742 and 944x582.
     outside the view; no handle covered when a free place exists; a drag stays
     inside; a double click goes back to automatic.
 
-#### 25. `src/app/ses_panel.blood`, `src/app/session.blood` (Modify)
+#### 27. `src/app/ses_panel.blood`, `src/app/session.blood` (Modify)
 *   **Type / Scope**: The session says where the work is.
 *   **Proposed Changes**: `ses_tool_box(s) -> Option<SesRect>` (the projected
     box of the bodies the open step touches) and `ses_tool_handles(s)`. The
@@ -1253,7 +1324,7 @@ a real screen; goal 7 with `--bench` at 1224x742 and 944x582.
 *   **Tests**: the box of a round is the box of its body; a tool without a body
     gives none.
 
-#### 26. `src/app/shell.blood`, `src/app/quiet.blood` (Modify)
+#### 28. `src/app/shell.blood`, `src/app/quiet.blood` (Modify)
 *   **Type / Scope**: The panel replaces the fixed place of stage 2.
 *   **Proposed Changes**: state for the place and "moved by the user"; messages
     for the drag of the title and its double click.
@@ -1267,7 +1338,7 @@ parts of the owner; check that the panel never covers the arrow.
 
 ### Stage 4: the command line
 
-#### 27. `src/app/ses_line.blood` (Create)
+#### 29. `src/app/ses_line.blood` (Create)
 *   **Type / Scope**: Grammar, ranking, other words, waiting values. Prefix
     `sesl_`.
 *   **Proposed Changes**: `sesl_parse(text) -> LineCmd` (command, values with
@@ -1279,14 +1350,14 @@ parts of the owner; check that the panel never covers the arrow.
     lines never stop the program and always give a command, a value or a
     message.
 
-#### 28. `src/app/line.blood` (Create)
+#### 30. `src/app/line.blood` (Create)
 *   **Type / Scope**: The field and its list. Prefix `cline_`.
 *   **Proposed Changes**: draws the field over the prompt, the grey text, the
     list of at most 8 whole rows above it, and the keys of this document.
 *   **Tests**: window tests: Enter, Tab, Up, Down and Esc; the last row is whole
     at 1000x640; a click in the view keeps the text.
 
-#### 29. `src/app/ses_live.blood`, `src/app/ses_panel.blood`, `src/app/session.blood` (Modify)
+#### 31. `src/app/ses_live.blood`, `src/app/ses_panel.blood`, `src/app/session.blood` (Modify)
 *   **Type / Scope**: Values that wait for the step.
 *   **Proposed Changes**: `Session.line_wait: Vec<SeslValue>`; when a tool step
     gets its first fields, the waiting values go in by `ses_set_field` in the
@@ -1294,7 +1365,7 @@ parts of the owner; check that the panel never covers the arrow.
     gives a message and the tool stays open.
 *   **Tests**: Round edge with and without an edge selected gives the same step.
 
-#### 30. `src/app/shell.blood`, `src/app/shell_trace.blood` (Modify)
+#### 32. `src/app/shell.blood`, `src/app/shell_trace.blood` (Modify)
 *   **Type / Scope**: Space, Cmd+K and a click on the prompt open the line in
     Quiet; the old layout keeps its list.
 *   **Proposed Changes**: a trace action `line:TEXT` types a line and presses
@@ -1307,7 +1378,7 @@ keyboard for `^` and `*`.
 
 ### Stage 5: colours, and Quiet becomes the default
 
-#### 31. `src/app/theme.blood`, `src/app/theme_tests.blood` (Modify)
+#### 33. `src/app/theme.blood`, `src/app/theme_tests.blood` (Modify)
 *   **Type / Scope**: The Blood theme values of this document, and the default
     layout.
 *   **Proposed Changes**: the values of the table; `ThmSettings.layout` defaults
@@ -1315,7 +1386,7 @@ keyboard for `^` and `*`.
 *   **Tests**: all contrast rules; new: the grid of Blood has no red cast (its
     channels differ by at most 8); red text never uses `accent`.
 
-#### 32. `docs/app-spec.md`, `docs/ui-cookbook.md`, `AGENTS.md`, `README.md` (Modify)
+#### 34. `docs/app-spec.md`, `docs/ui-cookbook.md`, `AGENTS.md`, `README.md` (Modify)
 *   **Type / Scope**: What the program looks like now; the kernel map rows of
     the new files; the prefixes.
 
@@ -1327,7 +1398,7 @@ themes; a first start with an old settings file.
 
 Starts when the owner says that Quiet works for real parts.
 
-#### 33. `src/app/shell.blood`, `src/app/lay.blood`, `src/app/shell_files.blood`, `src/app/geo_ui.blood`, `src/app/ses_scene.blood` (Modify)
+#### 35. `src/app/shell.blood`, `src/app/lay.blood`, `src/app/shell_files.blood`, `src/app/geo_ui.blood`, `src/app/ses_scene.blood` (Modify)
 *   **Type / Scope**: Removal.
 *   **Proposed Changes**: `shell_draw_top`, `shell_draw_toolbar`,
     `shell_draw_right`, `shell_draw_status`, `shell_draw_frame`,
@@ -1337,12 +1408,12 @@ Starts when the owner says that Quiet works for real parts.
 *   **Tests**: the program has no name that only the old layout used (a script
     over the names).
 
-#### 34. `src/app/theme.blood`, `src/app/shell_trace.blood`, `src/app/shell_tests.blood`, `src/app/shell_w3_tests.blood`, `tools/check/pass/pass.py` (Modify)
+#### 36. `src/app/theme.blood`, `src/app/shell_trace.blood`, `src/app/shell_tests.blood`, `src/app/shell_w3_tests.blood`, `tools/check/pass/pass.py` (Modify)
 *   **Type / Scope**: The setting, `--layout` and the old tests go. A settings
     file that still says "old" reads, and the field is ignored.
 *   **Tests**: every trace script passes with the one layout.
 
-#### 35. `AGENTS.md`, `docs/app-spec.md`, `docs/ui-cookbook.md` (Modify)
+#### 37. `AGENTS.md`, `docs/app-spec.md`, `docs/ui-cookbook.md` (Modify)
 *   **Type / Scope**: The old layout leaves the documents.
 
 ### Order of work
@@ -1350,12 +1421,12 @@ Starts when the owner says that Quiet works for real parts.
 | Stage | Files | Leaves the program | Ends with |
 |---|---|---|---|
 | 0 | 1 to 6 | the same window; tooltips and accessibility press fixed | live press check |
-| 1 | 7 to 14 | the same window; typing in a drag, sketch turns, camera moves | feel check |
-| 2 | 15 to 23 | Quiet behind the setting, tool panel at a fixed place | owner looks |
-| 3 | 24 to 26 | Quiet with the floating panel | owner looks |
-| 4 | 27 to 30 | Quiet with the command line | keyboard check |
-| 5 | 31 to 32 | Quiet as the default, new Blood colours | owner uses it |
-| 6 | 33 to 35 | one layout | done |
+| 1 | 7 to 15 | the same window; typing in a drag, sketch turns, camera moves | feel check |
+| 2 | 16 to 25 | Quiet behind the setting, tool panel at a fixed place | owner looks |
+| 3 | 26 to 28 | Quiet with the floating panel | owner looks |
+| 4 | 29 to 32 | Quiet with the command line | keyboard check |
+| 5 | 33 to 34 | Quiet as the default, new Blood colours | owner uses it |
+| 6 | 35 to 37 | one layout | done |
 
 Stage 1 can also come before stage 0 if the owner wants the small wins first.
 Only its trace scripts need the split drag of file 6.
@@ -1398,20 +1469,27 @@ feel. Its rules passed a simulation, not a person.
 
 ## Open questions for the owner
 
-1.  **A mockup first?** (Carried from the kernel design.) Recommendation: no
+1.  **Are these the right five groups?** Draw, Add, Change, Move and Project,
+    with View outside the rail. Which command goes where is a guess of this
+    document (weakest point 1). Recommendation: read the table "The rail and its
+    groups" now, move what you would look for elsewhere, and then decide again
+    after stage 2, when you have used it. Moving a command later is a change of
+    one table.
+
+2.  **A mockup first?** (Carried from the kernel design.) Recommendation: no
     separate mockup. Stage 2 behind the setting is the mockup: real tools, real
     parts, and pictures from `--shot --layout quiet` before anyone uses it. A
     drawing in another tool would answer less and cost its own time.
-2.  **Should the red leave the 3D view?** Today the grid, the bed and the sky
+3.  **Should the red leave the 3D view?** Today the grid, the bed and the sky
     of the Blood theme are red. This design makes them neutral, as the site is,
     and keeps red for what is active or selected. Recommendation: yes. The
     picture gets quieter, and a red selection stands out. It is a visible
     change of the program's character, so it is yours to decide.
-3.  **The font of the site?** It is a web font of its own, not on the Mac, and
+4.  **The font of the site?** It is a web font of its own, not on the Mac, and
     its licence was not checked. Recommendation: no. Use SF Mono from the
     system: the site names it as a fallback, no file goes into the program, and
     no licence question comes up.
-4.  **When does the old layout go?** Recommendation: stage 6 starts when you
+5.  **When does the old layout go?** Recommendation: stage 6 starts when you
     have made some real parts with Quiet as the default and found no reason to
     go back. The setting goes with it; keeping both means that every later
     change is done twice.
