@@ -1,0 +1,872 @@
+/// The boundary model that the STEP, IGES and BREP writers share, and the STEP writer.
+///
+/// A flat face of the kernel becomes one planar face with its real outline. A cylinder face
+/// whose outline is two circles becomes a true cylinder. Every other triangle is one planar face.
+namespace bw
+
+pub const STPO_LINE: u8 = 0u8
+pub const STPO_CIRCLE: u8 = 1u8
+/// Farthest a point may lie from the plane of its flat face (mm).
+pub const STPO_FLAT: f64 = 0.000002
+/// Farthest a point may lie from its cylinder (mm).
+pub const STPO_ROUND: f64 = 0.00001
+
+/// One edge. A line runs from vertex `a` to vertex `b`. A circle has `a == b`, centre `c`, axis
+/// `n` and radius `r`; it starts at vertex `a` and turns counter-clockwise about `n`.
+@derive(Copy)
+pub struct StpoEdge { pub kind: u8, pub a: u64, pub b: u64, pub c: V3, pub n: V3, pub r: f64 }
+
+/// An edge in a loop. `fwd` is false when the loop walks the edge backwards.
+@derive(Copy)
+pub struct StpoUse { pub edge: u64, pub fwd: bool }
+
+/// A loop is `uses[from..to]`.
+@derive(Copy)
+pub struct StpoLoop { pub from: u64, pub to: u64 }
+
+/// One face. `kind` is `PLANE` (point `o`, normal `n`) or `CYL` (centre `o` of the low circle,
+/// axis `n`, radius `r`). `x` is the reference direction at a right angle to `n`; for a cylinder
+/// it points at the seam. The loops are `loops[from..to]`, the outer one first. They turn
+/// counter-clockwise seen against the surface normal (`n` for a plane, away from the axis for a
+/// cylinder). `rev` is true when the solid is on that side, as in a hole.
+@derive(Copy)
+pub struct StpoFace { pub kind: u8, pub o: V3, pub n: V3, pub x: V3, pub r: f64, pub rev: bool, pub from: u64, pub to: u64, pub shell: u64 }
+
+/// The faces, loops, edges and vertices of one solid. Every edge is used twice: once forwards
+/// and once backwards. `shell_parent[i]` is `NONE` for an outer shell and the outer shell's
+/// index for a cavity. `tol` is the largest distance between a vertex and its surface.
+/// When `ok` is false, `why` says what is wrong with the solid and the rest is empty.
+pub struct StpoBrep {
+    pub ok: bool
+    pub why: str
+    pub verts: Vec<V3>
+    pub edges: Vec<StpoEdge>
+    pub uses: Vec<StpoUse>
+    pub loops: Vec<StpoLoop>
+    pub faces: Vec<StpoFace>
+    pub shell_vol: Vec<f64>
+    pub shell_parent: Vec<u64>
+    pub tol: f64
+    /// Triangles with no area that had to become a face of their own.
+    pub slivers: u64
+}
+
+priv fn stpo_bad(why: str) -> StpoBrep {
+    StpoBrep { ok: false, why: why.clone(), verts: [], edges: [], uses: [], loops: [], faces: [], shell_vol: [], shell_parent: [], tol: 0.0, slivers: 0 }
+}
+
+/// Working data. A half-edge `h` is side `h % 3` of triangle `h / 3`.
+priv struct StpoWork {
+    pub mate: Vec<u64>
+    /// Group per triangle. A group becomes one face.
+    pub gid: Vec<u64>
+    pub gn: Vec<V3>
+    pub go: Vec<V3>
+    /// 0 = flat group or triangle, 1 = cylinder, 2 = dropped.
+    pub gkind: Vec<u8>
+    pub gflat: Vec<bool>
+    /// Loop per boundary half-edge.
+    pub hloop: Vec<u64>
+    pub wl_from: Vec<u64>
+    pub wl_to: Vec<u64>
+    pub wl_group: Vec<u64>
+    /// The circle edge that replaces the loop, or `NONE`.
+    pub wl_circle: Vec<u64>
+    pub wl_cfwd: Vec<bool>
+    pub wh: Vec<u64>
+    pub dev: f64
+    pub slivers: u64
+}
+
+priv fn stpo_next(h: u64) -> u64 { if h % 3 == 2 { h - 2 } else { h + 1 } }
+priv fn stpo_from(s: Solid, h: u64) -> u64 { s.tri[h] }
+priv fn stpo_to(s: Solid, h: u64) -> u64 { s.tri[stpo_next(h)] }
+
+/// The part of `d` at a right angle to the unit vector `e`.
+priv fn stpo_perp(d: V3, e: V3) -> V3 { d.sub(e.scale(d.dot(e))) }
+
+/// The other side of each half-edge, or an empty list when the surface is not closed. Where more
+/// than two triangles meet at an edge, a triangle is paired with the first one found by turning
+/// about the edge through the solid.
+priv fn stpo_mates(s: Solid) -> Vec<u64> {
+    let n = s.pos.len()
+    let nh = s.tri.len()
+    let first: Map<u64, u64> = Map.new()
+    let chain: Vec<u64> = Vec.filled<u64>(nh, NONE)
+    for t in 0..s.ntri() {
+        let a = s.tri[t * 3]
+        let b = s.tri[t * 3 + 1]
+        let c = s.tri[t * 3 + 2]
+        if a >= n || b >= n || c >= n || a == b || b == c || a == c { return [] }
+        for k in 0..3u64 {
+            let h = t * 3 + k
+            let key = stpo_from(s, h) * n + stpo_to(s, h)
+            chain[h] = first.lookup(key) ?? NONE
+            first.insert(key, h)
+        }
+    }
+    let mate: Vec<u64> = Vec.filled<u64>(nh, NONE)
+    for h in 0..nh {
+        if mate[h] != NONE { continue }
+        let a = stpo_from(s, h)
+        let b = stpo_to(s, h)
+        let c0 = first.lookup(b * n + a) ?? NONE
+        if c0 == NONE { return [] }
+        let own = first.lookup(a * n + b) ?? NONE
+        let pick = NONE
+        if chain[c0] == NONE && own != NONE && chain[own] == NONE {
+            pick = c0
+        } else {
+            let e = s.pos[b].sub(s.pos[a]).norm()
+            let dt = stpo_perp(s.pos[s.tri[stpo_next(stpo_next(h))]].sub(s.pos[a]), e).norm()
+            let inward = dt.cross(e)
+            let best: f64 = 100.0
+            let c = c0
+            while c != NONE {
+                if mate[c] == NONE {
+                    let dq = stpo_perp(s.pos[s.tri[stpo_next(stpo_next(c))]].sub(s.pos[a]), e).norm()
+                    let ang = std.f64.atan2(dq.dot(inward), dq.dot(dt))
+                    if ang <= 0.000000000001 { ang = ang + TAU }
+                    if ang < best {
+                        best = ang
+                        pick = c
+                    }
+                }
+                c = chain[c]
+            }
+        }
+        if pick == NONE || mate[pick] != NONE { return [] }
+        mate[h] = pick
+        mate[pick] = h
+    }
+    mate
+}
+
+priv fn stpo_cross(s: Solid, t: u64) -> V3 {
+    let a = s.pos[s.tri[t * 3]]
+    s.pos[s.tri[t * 3 + 1]].sub(a).cross(s.pos[s.tri[t * 3 + 2]].sub(a))
+}
+
+priv fn stpo_single(s: Solid, mut w: StpoWork, t: u64) {
+    let cr = stpo_cross(s, t)
+    if cr.len() < 0.000000000001 { w.slivers += 1 }
+    w.gid[t] = w.gn.len()
+    w.gn.push(cr.norm())
+    w.go.push(s.pos[s.tri[t * 3]])
+    w.gkind.push(0u8)
+    w.gflat.push(false)
+}
+
+/// Puts every triangle in a group: the connected flat parts of each `PLANE` face, and one group
+/// per triangle for the rest.
+priv fn stpo_groups(s: Solid, mut w: StpoWork) {
+    let nt = s.ntri()
+    let comp: Vec<u64> = []
+    let mark: Vec<bool> = Vec.filled<bool>(nt, false)
+    for t0 in 0..nt {
+        if w.gid[t0] != NONE { continue }
+        let f = s.tface[t0]
+        if f >= s.faces.len() || s.faces[f].kind != PLANE {
+            stpo_single(s, mut w, t0)
+            continue
+        }
+        comp.clear()
+        comp.push(t0)
+        mark[t0] = true
+        let at: u64 = 0
+        let sum = zero3()
+        let mid = zero3()
+        while at < comp.len() {
+            let t = comp[at]
+            at += 1
+            sum = sum.add(stpo_cross(s, t))
+            for k in 0..3u64 {
+                mid = mid.add(s.pos[s.tri[t * 3 + k]])
+                let u = w.mate[t * 3 + k] / 3
+                if !mark[u] && w.gid[u] == NONE && s.tface[u] == f {
+                    mark[u] = true
+                    comp.push(u)
+                }
+            }
+        }
+        let nrm = sum.norm()
+        let o = mid.scale(1.0 / (3.0 * comp.len().to_f64()))
+        let flat = sum.len() > 0.000000000001
+        let dev: f64 = 0.0
+        if flat {
+            for t in comp {
+                let cr = stpo_cross(s, t)
+                if cr.len() > 0.000000001 && cr.dot(nrm) < 0.5 * cr.len() { flat = false }
+                for k in 0..3u64 { dev = maxf(dev, absf(s.pos[s.tri[t * 3 + k]].sub(o).dot(nrm))) }
+            }
+        }
+        if flat && dev <= STPO_FLAT {
+            let g = w.gn.len()
+            w.gn.push(nrm)
+            w.go.push(o)
+            w.gkind.push(0u8)
+            w.gflat.push(true)
+            for t in comp { w.gid[t] = g }
+            w.dev = maxf(w.dev, dev)
+        } else {
+            for t in comp { stpo_single(s, mut w, t) }
+        }
+    }
+}
+
+/// Walks the outline loops of every group. False when a walk does not close.
+priv fn stpo_trace(mut w: StpoWork) -> bool {
+    let nh = w.mate.len()
+    for h0 in 0..nh {
+        let g = w.gid[h0 / 3]
+        if w.gid[w.mate[h0] / 3] == g || w.hloop[h0] != NONE { continue }
+        let id = w.wl_from.len()
+        w.wl_from.push(w.wh.len())
+        let cur = h0
+        let steps: u64 = 0
+        loop {
+            w.wh.push(cur)
+            w.hloop[cur] = id
+            let nx = stpo_next(cur)
+            while w.gid[w.mate[nx] / 3] == g {
+                nx = stpo_next(w.mate[nx])
+                steps += 1
+                if steps > nh { return false }
+            }
+            cur = nx
+            if cur == h0 { break }
+            if w.hloop[cur] != NONE { return false }
+        }
+        w.wl_to.push(w.wh.len())
+        w.wl_group.push(g)
+        w.wl_circle.push(NONE)
+        w.wl_cfwd.push(true)
+    }
+    true
+}
+
+/// One outline loop of a cylinder face: its half-edges are `ring[from..to]`.
+@derive(Copy)
+priv struct StpoRing { pub from: u64, pub to: u64, pub h: f64, pub turn: f64, pub cap: u64 }
+
+/// Turns the `CYL` face `f` into a true cylinder when its outline is two circles and each of
+/// them is a whole loop of a flat face. `tris` are the triangles of the face.
+priv fn stpo_cylinder(s: Solid, mut w: StpoWork, mut out: StpoBrep, f: u64, tris: [u64]) {
+    let face = s.faces[f]
+    let axis = face.n.norm()
+    let r = face.r
+    if tris.len() < 3 || !(r > 0.0001) || axis.len() < 0.5 { return }
+    let tol = STPO_ROUND * maxf(1.0, r)
+    // Every corner lies on the cylinder; the outline half-edges start at different corners.
+    let start: Map<u64, u64> = Map.new()
+    let corners: Map<u64, u64> = Map.new()
+    let dev: f64 = 0.0
+    let edge_count: u64 = 0
+    for t in tris {
+        if w.gflat[w.gid[t]] || w.gkind[w.gid[t]] != 0u8 { return }
+        for k in 0..3u64 {
+            let h = t * 3 + k
+            let v = stpo_from(s, h)
+            corners.insert(v, 0)
+            dev = maxf(dev, absf(stpo_perp(s.pos[v].sub(face.o), axis).len() - r))
+            if s.tface[w.mate[h] / 3] != f {
+                if start.contains(v) { return }
+                start.insert(v, h)
+                edge_count += 1
+            }
+        }
+    }
+    if dev > tol || edge_count < 6 { return }
+    // A band has as many corners as edges: V - E + F = 0 with E = (3 F + outline) / 2.
+    if (3 * tris.len() + edge_count) % 2 != 0 { return }
+    if corners.len() + tris.len() != (3 * tris.len() + edge_count) / 2 { return }
+    // One connected piece.
+    let seen: Map<u64, u64> = Map.new()
+    let stack: Vec<u64> = [tris[0]]
+    seen.insert(tris[0], 0)
+    while stack.len() > 0 {
+        let t = stack.pop() ?? 0
+        for k in 0..3u64 {
+            let u = w.mate[t * 3 + k] / 3
+            if s.tface[u] == f && !seen.contains(u) {
+                seen.insert(u, 0)
+                stack.push(u)
+            }
+        }
+    }
+    if seen.len() != tris.len() { return }
+    // Two rings, each at one height, each once around the axis, each a whole loop of a flat face.
+    let ring: Vec<u64> = []
+    let rings: Vec<StpoRing> = []
+    let done: Map<u64, u64> = Map.new()
+    for t in tris {
+        for k in 0..3u64 {
+            let h0 = t * 3 + k
+            if s.tface[w.mate[h0] / 3] == f || done.contains(h0) { continue }
+            if rings.len() == 2 { return }
+            let from = ring.len()
+            let cap = w.hloop[w.mate[h0]]
+            if cap == NONE || w.wl_circle[cap] != NONE || !w.gflat[w.wl_group[cap]] { return }
+            let h_lo: f64 = 1.0e300
+            let h_hi: f64 = -1.0e300
+            let turn: f64 = 0.0
+            let cur = h0
+            loop {
+                if done.contains(cur) || w.hloop[w.mate[cur]] != cap { return }
+                done.insert(cur, 0)
+                ring.push(cur)
+                let pa = s.pos[stpo_from(s, cur)].sub(face.o)
+                let pb = s.pos[stpo_to(s, cur)].sub(face.o)
+                h_lo = minf(h_lo, pa.dot(axis))
+                h_hi = maxf(h_hi, pa.dot(axis))
+                let ra = stpo_perp(pa, axis)
+                let rb = stpo_perp(pb, axis)
+                turn = turn + std.f64.atan2(ra.cross(rb).dot(axis), ra.dot(rb))
+                let nx = start.lookup(stpo_to(s, cur)) ?? NONE
+                if nx == NONE { return }
+                cur = nx
+                if cur == h0 { break }
+            }
+            if h_hi - h_lo > tol || absf(absf(turn) - TAU) > 0.01 { return }
+            if w.wl_to[cap] - w.wl_from[cap] != ring.len() - from { return }
+            rings.push(StpoRing { from, to: ring.len(), h: (h_lo + h_hi) * 0.5, turn, cap })
+        }
+    }
+    if rings.len() != 2 || ring.len() != edge_count || rings[0].cap == rings[1].cap { return }
+    let lo = if rings[0].h < rings[1].h { rings[0] } else { rings[1] }
+    let hi = if rings[0].h < rings[1].h { rings[1] } else { rings[0] }
+    if hi.h - lo.h < 0.0001 || (lo.turn > 0.0) == (hi.turn > 0.0) { return }
+    // The low ring turns counter-clockwise about the axis on an outer cylinder, clockwise in a hole.
+    let hole = lo.turn < 0.0
+    let x = stpo_perp(s.pos[stpo_from(s, ring[lo.from])].sub(face.o), axis).norm()
+    if x.len() < 0.5 { return }
+    let c_lo = face.o.madd(axis, lo.h)
+    let c_hi = face.o.madd(axis, hi.h)
+    let va = out.verts.len()
+    out.verts.push(c_lo.madd(x, r))
+    out.verts.push(c_hi.madd(x, r))
+    let e_lo = out.edges.len()
+    out.edges.push(StpoEdge { kind: STPO_CIRCLE, a: va, b: va, c: c_lo, n: axis, r })
+    out.edges.push(StpoEdge { kind: STPO_CIRCLE, a: va + 1, b: va + 1, c: c_hi, n: axis, r })
+    out.edges.push(StpoEdge { kind: STPO_LINE, a: va, b: va + 1, c: zero3(), n: zero3(), r: 0.0 })
+    let u0 = out.uses.len()
+    out.uses.push(StpoUse { edge: e_lo, fwd: true })
+    out.uses.push(StpoUse { edge: e_lo + 2, fwd: true })
+    out.uses.push(StpoUse { edge: e_lo + 1, fwd: false })
+    out.uses.push(StpoUse { edge: e_lo + 2, fwd: false })
+    out.loops.push(StpoLoop { from: u0, to: u0 + 4 })
+    out.faces.push(StpoFace { kind: CYL, o: c_lo, n: axis, x, r, rev: hole, from: out.loops.len() - 1, to: out.loops.len(), shell: 0 })
+    // The flat faces walk the circles the other way.
+    w.wl_circle[lo.cap] = e_lo
+    w.wl_cfwd[lo.cap] = hole
+    w.wl_circle[hi.cap] = e_lo + 1
+    w.wl_cfwd[hi.cap] = !hole
+    let g = w.gn.len()
+    w.gn.push(axis)
+    w.go.push(c_lo)
+    w.gkind.push(1u8)
+    w.gflat.push(false)
+    for t in tris {
+        w.gkind[w.gid[t]] = 2u8
+        w.gid[t] = g
+    }
+    w.dev = maxf(w.dev, dev)
+}
+
+/// Twice the area of a loop of half-edges, seen against `n`.
+priv fn stpo_loop_area(s: Solid, w: StpoWork, id: u64, n: V3) -> f64 {
+    let o = s.pos[stpo_from(s, w.wh[w.wl_from[id]])]
+    let sum = zero3()
+    for i in w.wl_from[id]..w.wl_to[id] {
+        let h = w.wh[i]
+        sum = sum.add(s.pos[stpo_from(s, h)].sub(o).cross(s.pos[stpo_to(s, h)].sub(o)))
+    }
+    sum.dot(n)
+}
+
+priv fn stpo_find(mut p: Vec<u64>, i: u64) -> u64 {
+    let r = i
+    while p[r] != r { r = p[r] }
+    let c = i
+    while p[c] != r {
+        let nx = p[c]
+        p[c] = r
+        c = nx
+    }
+    r
+}
+
+/// Sorts the faces into shells, and finds the outer shell of each cavity.
+priv fn stpo_shells(s: Solid, w: StpoWork, gface: [u64], mut out: StpoBrep) {
+    let nf = out.faces.len()
+    let par: Vec<u64> = Vec.with_capacity<u64>(nf)
+    for i in 0..nf { par.push(i) }
+    let owner: Vec<u64> = Vec.filled<u64>(out.edges.len(), NONE)
+    for f in 0..nf {
+        for l in out.faces[f].from..out.faces[f].to {
+            for u in out.loops[l].from..out.loops[l].to {
+                let e = out.uses[u].edge
+                if owner[e] == NONE {
+                    owner[e] = f
+                } else {
+                    let a = stpo_find(mut par, owner[e])
+                    let b = stpo_find(mut par, f)
+                    if a != b { par[a] = b }
+                }
+            }
+        }
+    }
+    let id: Vec<u64> = Vec.filled<u64>(nf, NONE)
+    let count: u64 = 0
+    for f in 0..nf {
+        let root = stpo_find(mut par, f)
+        if id[root] == NONE {
+            id[root] = count
+            count += 1
+        }
+        out.faces[f] = StpoFace { shell: id[root], ..out.faces[f] }
+    }
+    let vol: Vec<f64> = Vec.filled<f64>(count, 0.0)
+    let box: Vec<Aabb> = Vec.filled<Aabb>(count, Aabb.empty())
+    for t in 0..s.ntri() {
+        let sh = out.faces[gface[w.gid[t]]].shell
+        let a = s.pos[s.tri[t * 3]]
+        let b = s.pos[s.tri[t * 3 + 1]]
+        let c = s.pos[s.tri[t * 3 + 2]]
+        vol[sh] = vol[sh] + a.dot(b.cross(c)) / 6.0
+        box[sh] = box[sh].add(a).add(b).add(c)
+    }
+    for i in 0..count {
+        let parent = NONE
+        if vol[i] < 0.0 {
+            for k in 0..count {
+                if vol[k] <= 0.0 - vol[i] { continue }
+                let inside = box[k].lo.x <= box[i].lo.x && box[k].lo.y <= box[i].lo.y && box[k].lo.z <= box[i].lo.z && box[k].hi.x >= box[i].hi.x && box[k].hi.y >= box[i].hi.y && box[k].hi.z >= box[i].hi.z
+                if inside && (parent == NONE || vol[k] < vol[parent]) { parent = k }
+            }
+            if parent == NONE {
+                out.ok = false
+                out.why = "a cavity has no body around it"
+            }
+        }
+        out.shell_parent.push(parent)
+    }
+    out.shell_vol = move vol
+}
+
+/// The boundary model of a closed solid. A body that only passes `is_closed()` is taken too: where
+/// more than two faces meet at an edge, each pair gets its own edge.
+/// Limit: a triangle with no area that is not inside a flat face becomes a face with no area
+/// (`slivers` counts them), and such a file can fail a validity check in another program.
+pub fn stpo_brep(s: Solid) -> StpoBrep {
+    let nt = s.ntri()
+    if nt == 0 { return stpo_bad("the body is empty") }
+    if s.tface.len() * 3 != s.tri.len() { return stpo_bad("the body is damaged") }
+    let mate = stpo_mates(s)
+    if mate.len() == 0 { return stpo_bad("the body is not closed") }
+    let nh = mate.len()
+    let w = StpoWork {
+        mate: move mate, gid: Vec.filled<u64>(nt, NONE), gn: [], go: [], gkind: [], gflat: [],
+        hloop: Vec.filled<u64>(nh, NONE), wl_from: [], wl_to: [], wl_group: [], wl_circle: [], wl_cfwd: [], wh: [],
+        dev: 0.0, slivers: 0,
+    }
+    stpo_groups(s, mut w)
+    if !stpo_trace(mut w) { return stpo_bad("the body is not closed") }
+    let out = StpoBrep { ok: true, why: "", verts: [], edges: [], uses: [], loops: [], faces: [], shell_vol: [], shell_parent: [], tol: 0.0, slivers: 0 }
+
+    // Cylinders. The triangles are sorted by face first.
+    let nfaces = s.faces.len()
+    let at: Vec<u64> = Vec.filled<u64>(nfaces + 1, 0)
+    for t in 0..nt { if s.tface[t] < nfaces { at[s.tface[t] + 1] += 1 } }
+    for f in 0..nfaces { at[f + 1] += at[f] }
+    let order: Vec<u64> = Vec.filled<u64>(nt, 0)
+    let fill = at.clone()
+    for t in 0..nt {
+        if s.tface[t] < nfaces {
+            order[fill[s.tface[t]]] = t
+            fill[s.tface[t]] += 1
+        }
+    }
+    for f in 0..nfaces {
+        if s.faces[f].kind == CYL && at[f + 1] > at[f] { stpo_cylinder(s, mut w, mut out, f, order.view_of()[at[f]..at[f + 1]]) }
+    }
+    let ng = w.gn.len()
+    let gface: Vec<u64> = Vec.filled<u64>(ng, NONE)
+    let cyl: u64 = 0
+    for g in 0..ng {
+        if w.gkind[g] == 1u8 {
+            gface[g] = cyl
+            cyl += 1
+        }
+    }
+
+    // One line edge per pair of half-edges between two different faces.
+    let vmap: Vec<u64> = Vec.filled<u64>(s.pos.len(), NONE)
+    let hedge: Vec<u64> = Vec.filled<u64>(nh, NONE)
+    for h in 0..nh {
+        let m = w.mate[h]
+        let g1 = w.gid[h / 3]
+        let g2 = w.gid[m / 3]
+        if h > m || g1 == g2 || w.gkind[g1] == 1u8 || w.gkind[g2] == 1u8 { continue }
+        let a = stpo_from(s, h)
+        let b = stpo_to(s, h)
+        if vmap[a] == NONE {
+            vmap[a] = out.verts.len()
+            out.verts.push(s.pos[a])
+        }
+        if vmap[b] == NONE {
+            vmap[b] = out.verts.len()
+            out.verts.push(s.pos[b])
+        }
+        hedge[h] = out.edges.len()
+        hedge[m] = out.edges.len()
+        out.edges.push(StpoEdge { kind: STPO_LINE, a: vmap[a], b: vmap[b], c: zero3(), n: zero3(), r: 0.0 })
+    }
+
+    // Flat faces. The loops are sorted by group; the largest loop of a group is its outline.
+    let nl = w.wl_from.len()
+    let lat: Vec<u64> = Vec.filled<u64>(ng + 1, 0)
+    for l in 0..nl { lat[w.wl_group[l] + 1] += 1 }
+    for g in 0..ng { lat[g + 1] += lat[g] }
+    let lorder: Vec<u64> = Vec.filled<u64>(nl, 0)
+    let lfill = lat.clone()
+    for l in 0..nl {
+        lorder[lfill[w.wl_group[l]]] = l
+        lfill[w.wl_group[l]] += 1
+    }
+    for g in 0..ng {
+        if w.gkind[g] != 0u8 || lat[g + 1] == lat[g] { continue }
+        let n = w.gn[g]
+        let outer = lorder[lat[g]]
+        let best = stpo_loop_area(s, w, outer, n)
+        for i in lat[g] + 1..lat[g + 1] {
+            let a = stpo_loop_area(s, w, lorder[i], n)
+            if a > best {
+                best = a
+                outer = lorder[i]
+            }
+        }
+        let l0 = out.loops.len()
+        for pass in 0..2u64 {
+            for i in lat[g]..lat[g + 1] {
+                let l = lorder[i]
+                if (pass == 0) != (l == outer) { continue }
+                let u0 = out.uses.len()
+                if w.wl_circle[l] != NONE {
+                    out.uses.push(StpoUse { edge: w.wl_circle[l], fwd: w.wl_cfwd[l] })
+                } else {
+                    for k in w.wl_from[l]..w.wl_to[l] {
+                        let h = w.wh[k]
+                        out.uses.push(StpoUse { edge: hedge[h], fwd: h < w.mate[h] })
+                    }
+                }
+                out.loops.push(StpoLoop { from: u0, to: out.uses.len() })
+            }
+        }
+        gface[g] = out.faces.len()
+        let x = if n.len() > 0.5 { n.any_perp() } else { V3.axis(0) }
+        out.faces.push(StpoFace { kind: PLANE, o: w.go[g], n, x, r: 0.0, rev: false, from: l0, to: out.loops.len(), shell: 0 })
+    }
+    out.tol = w.dev
+    out.slivers = w.slivers
+    stpo_shells(s, w, gface, mut out)
+    out
+}
+
+/// Where edge `e` starts when a loop walks it as `u` says.
+pub fn StpoBrep.use_start(b: StpoBrep, u: StpoUse) -> V3 {
+    let e = b.edges[u.edge]
+    b.verts[if u.fwd { e.a } else { e.b }]
+}
+
+/// The area of the model, with true circles and cylinders.
+pub fn StpoBrep.area(b: StpoBrep) -> f64 {
+    let total: f64 = 0.0
+    for f in b.faces {
+        if f.kind == CYL {
+            let lp = b.loops[f.from]
+            let seam = b.edges[b.uses[lp.from + 1].edge]
+            total = total + TAU * f.r * b.verts[seam.a].dist(b.verts[seam.b])
+            continue
+        }
+        for l in f.from..f.to {
+            let lp = b.loops[l]
+            let first = b.uses[lp.from]
+            if b.edges[first.edge].kind == STPO_CIRCLE {
+                let e = b.edges[first.edge]
+                let sign = if (e.n.dot(f.n) > 0.0) == first.fwd { 1.0 } else { -1.0 }
+                total = total + sign * PI * e.r * e.r
+                continue
+            }
+            let o = b.use_start(first)
+            let sum = zero3()
+            for u in lp.from..lp.to {
+                let p = b.use_start(b.uses[u])
+                let q = b.use_start(b.uses[if u + 1 == lp.to { lp.from } else { u + 1 }])
+                sum = sum.add(p.sub(o).cross(q.sub(o)))
+            }
+            total = total + 0.5 * sum.dot(f.n)
+        }
+    }
+    total
+}
+
+/// The volume of the model, with true circles and cylinders.
+pub fn StpoBrep.volume(b: StpoBrep) -> f64 {
+    let total: f64 = 0.0
+    for f in b.faces {
+        if f.kind == CYL {
+            // Around the axis the normal sums to zero, so the flux of the position through the side
+            // is the radius times the side area.
+            let lp = b.loops[f.from]
+            let seam = b.edges[b.uses[lp.from + 1].edge]
+            let h = b.verts[seam.a].dist(b.verts[seam.b])
+            let sign = if f.rev { -1.0 } else { 1.0 }
+            total = total + sign * f.r * TAU * f.r * h / 3.0
+            continue
+        }
+        let area: f64 = 0.0
+        for l in f.from..f.to {
+            let lp = b.loops[l]
+            let first = b.uses[lp.from]
+            if b.edges[first.edge].kind == STPO_CIRCLE {
+                let e = b.edges[first.edge]
+                let sign = if (e.n.dot(f.n) > 0.0) == first.fwd { 1.0 } else { -1.0 }
+                area = area + sign * PI * e.r * e.r
+                continue
+            }
+            let o = b.use_start(first)
+            let sum = zero3()
+            for u in lp.from..lp.to {
+                let p = b.use_start(b.uses[u])
+                let q = b.use_start(b.uses[if u + 1 == lp.to { lp.from } else { u + 1 }])
+                sum = sum.add(p.sub(o).cross(q.sub(o)))
+            }
+            area = area + 0.5 * sum.dot(f.n)
+        }
+        total = total + area * f.o.dot(f.n) / 3.0
+    }
+    total
+}
+
+/// Appends a real number in the form STEP and IGES need: always with a decimal point ("40.", "0.5").
+pub fn stpo_num(mut out: str, x: f64) {
+    if !(x.abs() <= 1.0e15) || x.abs() < 0.00000000000001 {
+        out.push("0.")
+        return
+    }
+    let t: str = ""
+    std.text.push_f64_trimmed(mut t, x, 14)
+    out.push(t)
+    if !t.contains(".") { out.push(".") }
+}
+
+/// "(x,y,z)".
+priv fn stpo_xyz(p: V3) -> str {
+    let t: str = "("
+    stpo_num(mut t, p.x)
+    t.push(",")
+    stpo_num(mut t, p.y)
+    t.push(",")
+    stpo_num(mut t, p.z)
+    t.push(")")
+    t
+}
+
+/// The inside of a STEP string: an apostrophe is doubled, and a character outside printable ASCII
+/// is written as its code.
+priv fn stpo_text(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.new()
+    for c in s.chars() {
+        if c == 39u32 {
+            out.push_str("''")
+        } else if c == 92u32 {
+            out.push_str("\\\\")
+        } else if c >= 32u32 && c <= 126u32 {
+            out.push_byte(c.to_u8())
+        } else {
+            let wide = c > 0xFFFFu32
+            out.push_str(if wide { "\\X4\\" } else { "\\X2\\" })
+            let digits: u32 = if wide { 8u32 } else { 4u32 }
+            for i in 0..digits {
+                let shift = (digits - 1u32 - i) * 4u32
+                out.push_byte(hex.byte(((c >> shift) & 15u32).to_u64()))
+            }
+            out.push_str("\\X0\\")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv struct StpoFile { pub out: std.bytes.Bytes, pub id: u64 }
+
+/// Adds one entity and gives its number.
+priv fn StpoFile.add(mut f: StpoFile, body: str) -> u64 {
+    f.id += 1
+    f.out.push_str("#")
+    f.out.push_u64(f.id)
+    f.out.push_str("=")
+    f.out.push_str(body)
+    f.out.push_str(";\n")
+    f.id
+}
+
+priv fn StpoFile.point(mut f: StpoFile, p: V3) -> u64 { f.add("CARTESIAN_POINT('',${stpo_xyz(p)})") }
+priv fn StpoFile.dir(mut f: StpoFile, d: V3) -> u64 { f.add("DIRECTION('',${stpo_xyz(d)})") }
+priv fn StpoFile.axis(mut f: StpoFile, o: V3, z: V3, x: V3) -> u64 {
+    let a = f.point(o)
+    let b = f.dir(z)
+    let c = f.dir(x)
+    f.add("AXIS2_PLACEMENT_3D('',#$a,#$b,#$c)")
+}
+
+/// "(#1,#2,#3)".
+priv fn stpo_refs(ids: [u64]) -> str {
+    let t: str = "("
+    for i in 0..ids.len() {
+        if i > 0 { t.push(",") }
+        t.push("#")
+        std.text.push_u64(mut t, ids[i])
+    }
+    t.push(")")
+    t
+}
+
+/// Writes the solids of one part and gives their entity numbers. A part that is not a closed
+/// body gives none.
+priv fn stpo_part(mut f: StpoFile, part: XPart) -> Vec<u64> {
+    let b = stpo_brep(part.solid)
+    if !b.ok { return [] }
+    let vid: Vec<u64> = Vec.with_capacity<u64>(b.verts.len())
+    for p in b.verts {
+        let at = f.point(p)
+        vid.push(f.add("VERTEX_POINT('',#$at)"))
+    }
+    let eid: Vec<u64> = Vec.with_capacity<u64>(b.edges.len())
+    for e in b.edges {
+        let pa = b.verts[e.a]
+        if e.kind == STPO_CIRCLE {
+            let ax = f.axis(e.c, e.n, pa.sub(e.c).norm())
+            let r: str = ""
+            stpo_num(mut r, e.r)
+            let c = f.add("CIRCLE('',#$ax,$r)")
+            eid.push(f.add("EDGE_CURVE('',#${vid[e.a]},#${vid[e.a]},#$c,.T.)"))
+        } else {
+            let d = b.verts[e.b].sub(pa).norm()
+            let at = f.point(pa)
+            let dir = f.dir(if d.len() > 0.5 { d } else { V3.axis(0) })
+            let vec = f.add("VECTOR('',#$dir,1.)")
+            let line = f.add("LINE('',#$at,#$vec)")
+            eid.push(f.add("EDGE_CURVE('',#${vid[e.a]},#${vid[e.b]},#$line,.T.)"))
+        }
+    }
+    // The faces, sorted by shell. A cavity is written turned over, so that each shell faces away
+    // from the space it closes.
+    let ns = b.shell_vol.len()
+    let at: Vec<u64> = Vec.filled<u64>(ns + 1, 0)
+    for face in b.faces { at[face.shell + 1] += 1 }
+    for i in 0..ns { at[i + 1] += at[i] }
+    let fids: Vec<u64> = Vec.filled<u64>(b.faces.len(), 0)
+    let fill = at.clone()
+    for face in b.faces {
+        let bounds: Vec<u64> = []
+        for l in face.from..face.to {
+            let uses: Vec<u64> = []
+            for u in b.loops[l].from..b.loops[l].to {
+                let dir = if b.uses[u].fwd { ".T." } else { ".F." }
+                uses.push(f.add("ORIENTED_EDGE('',*,*,#${eid[b.uses[u].edge]},$dir)"))
+            }
+            let lp = f.add("EDGE_LOOP('',${stpo_refs(uses)})")
+            bounds.push(f.add("FACE_BOUND('',#$lp,.T.)"))
+        }
+        let ax = f.axis(face.o, face.n, face.x)
+        let surf: u64 = 0
+        if face.kind == CYL {
+            let r: str = ""
+            stpo_num(mut r, face.r)
+            surf = f.add("CYLINDRICAL_SURFACE('',#$ax,$r)")
+        } else {
+            surf = f.add("PLANE('',#$ax)")
+        }
+        let cavity = b.shell_parent[face.shell] != NONE
+        let same = if face.rev != cavity { ".F." } else { ".T." }
+        fids[fill[face.shell]] = f.add("ADVANCED_FACE('',${stpo_refs(bounds)},#$surf,$same)")
+        fill[face.shell] += 1
+    }
+    let shells: Vec<u64> = Vec.with_capacity<u64>(ns)
+    for i in 0..ns { shells.push(f.add("CLOSED_SHELL('',${stpo_refs(fids.view_of()[at[i]..at[i + 1]])})")) }
+    let name = stpo_text(part.name)
+    let out: Vec<u64> = []
+    for i in 0..ns {
+        if b.shell_parent[i] != NONE { continue }
+        let voids: Vec<u64> = []
+        for k in 0..ns {
+            if b.shell_parent[k] == i { voids.push(f.add("ORIENTED_CLOSED_SHELL('',*,#${shells[k]},.F.)")) }
+        }
+        if voids.len() == 0 {
+            out.push(f.add("MANIFOLD_SOLID_BREP('$name',#${shells[i]})"))
+        } else {
+            out.push(f.add("BREP_WITH_VOIDS('$name',#${shells[i]},${stpo_refs(voids)})"))
+        }
+    }
+    out
+}
+
+/// One colour channel (0..255) as a STEP real from 0 to 1.
+priv fn stpo_channel(c: u32) -> str {
+    let t: str = ""
+    stpo_num(mut t, (c & 255u32).to_f64() / 255.0)
+    t
+}
+
+/// ISO 10303-21 text, schema AP214, in millimetres. Each part is one product with its name. Its
+/// shape is one `MANIFOLD_SOLID_BREP` with the part's colour (one per piece when the part is in
+/// several pieces, and a `BREP_WITH_VOIDS` when it has a cavity). A part that is not a closed body
+/// is left out.
+pub fn stpo_encode(parts: [XPart]) -> str {
+    let f = StpoFile { out: std.bytes.Bytes.new(), id: 0 }
+    f.out.push_str("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('Bendwright model'),'2;1');\n")
+    f.out.push_str("FILE_NAME('model.step','1970-01-01T00:00:00',(''),(''),'Bendwright','Bendwright','');\n")
+    f.out.push_str("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n")
+    let app = f.add("APPLICATION_CONTEXT('core data for automotive mechanical design processes')")
+    let _ = f.add("APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#$app)")
+    let pctx = f.add("PRODUCT_CONTEXT('',#$app,'mechanical')")
+    let dctx = f.add("PRODUCT_DEFINITION_CONTEXT('part definition',#$app,'design')")
+    let mm = f.add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))")
+    let rad = f.add("(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($$,.RADIAN.))")
+    let sr = f.add("(NAMED_UNIT(*) SI_UNIT($$,.STERADIAN.) SOLID_ANGLE_UNIT())")
+    let unc = f.add("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-07),#$mm,'distance_accuracy_value','confusion accuracy')")
+    let ctx = f.add("(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#$unc)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#$mm,#$rad,#$sr)) REPRESENTATION_CONTEXT('Context #1','3D Context with UNIT and UNCERTAINTY'))")
+    let styles: Vec<u64> = []
+    for i in 0..parts.len() {
+        let solids = stpo_part(mut f, parts[i])
+        if solids.len() == 0 { continue }
+        let name = if parts[i].name.is_empty() { "Part ${i + 1}" } else { stpo_text(parts[i].name) }
+        let product = f.add("PRODUCT('Part ${i + 1}','$name','',(#$pctx))")
+        let formation = f.add("PRODUCT_DEFINITION_FORMATION('','',#$product)")
+        let def = f.add("PRODUCT_DEFINITION('design','',#$formation,#$dctx)")
+        let shape = f.add("PRODUCT_DEFINITION_SHAPE('','',#$def)")
+        let _ = f.add("PRODUCT_RELATED_PRODUCT_CATEGORY('part',$$,(#$product))")
+        let col = parts[i].color
+        let rgb = f.add("COLOUR_RGB('',${stpo_channel(col >> 16u32)},${stpo_channel(col >> 8u32)},${stpo_channel(col)})")
+        let fill_colour = f.add("FILL_AREA_STYLE_COLOUR('',#$rgb)")
+        let fill = f.add("FILL_AREA_STYLE('',(#$fill_colour))")
+        let area = f.add("SURFACE_STYLE_FILL_AREA(#$fill)")
+        let side = f.add("SURFACE_SIDE_STYLE('',(#$area))")
+        let usage = f.add("SURFACE_STYLE_USAGE(.BOTH.,#$side)")
+        let assign = f.add("PRESENTATION_STYLE_ASSIGNMENT((#$usage))")
+        let items: Vec<u64> = [f.axis(zero3(), V3.axis(2), V3.axis(0))]
+        for id in solids {
+            items.push(id)
+            styles.push(f.add("STYLED_ITEM('color',(#$assign),#$id)"))
+        }
+        let rep = f.add("ADVANCED_BREP_SHAPE_REPRESENTATION('',${stpo_refs(items)},#$ctx)")
+        let _ = f.add("SHAPE_DEFINITION_REPRESENTATION(#$shape,#$rep)")
+    }
+    if styles.len() > 0 {
+        let _ = f.add("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION('',${stpo_refs(styles)},#$ctx)")
+    }
+    f.out.push_str("ENDSEC;\nEND-ISO-10303-21;\n")
+    f.out.to_str() ?? ""
+}
