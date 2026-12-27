@@ -122,6 +122,9 @@ out/bloodcad --shot out/app.png --demo     # a picture of the app without a pers
 | `src/render/*.blood` | `Camera`, `Canvas` (software rasterizer), `RenderMesh`, `RsTint` |
 | `src/io/*.blood` | `stl_encode/decode`, `obj_encode`, `tmf_encode/decode` (3MF), `png_encode_rgba`, `infer_faces`, `IoError` |
 | `src/doc/expr.blood` | `expr_eval`, `Env`, `expr_fmt`, `expr_eval_params`, `ExprError` |
+| `src/kernel/brl.blood` | The boundary model of the exact kernel and of the STEP, BREP and IGES readers: `BrlModel`, `BrlCurve` (`BRL_LINE/ELLIPSE/BSPLINE/POLYLINE`), `BrlSurf`, `brl_curve_at`, `brl_surf_at`, `brl_bspline`, `brl_bsurf`, `brl_model_check`, `brl_spend` |
+| `src/kernel/brl_tess.blood` | `brl_mesh`: a `BrlModel` as closed meshes within a tolerance |
+| `src/kernel/nurbs.blood` | `nb_*` on `BrlCurve` and `BrlSurf`: `nb_curve_d`, `nb_surf_d`, curvature, `nb_insert_knot/split/raise_degree/rebuild`, `nb_through`, `nb_catmull` (the sketch spline, exact), `nb_from_arc`, `nb_offset`, `nb_cross`, `nb_nearest_curve/surf`, `nb_bridge`, `nb_end`, `nb_comb`. Searches take `mut left` (work budget, `NB_MAX_WORK`) |
 | `src/kernel/csg.blood` | `csg_union/subtract/intersect/boolean(a, b, op)`, `CSG_UNION/SUBTRACT/INTERSECT`, `CsgError`; results pass `is_closed()` |
 | `src/kernel/ops.blood` | `ops_curves` (`OPS_LINE/CIRCLE/ARC/OTHER`), `ops_fillet/chamfer`, `ops_push_pull`, `ops_shell`, `ops_offset`, `ops_hole`, `ops_mirror`, `ops_pattern_linear/circular`, `ops_split`, `ops_face_shape`, `OpsError` |
 | `src/doc/sketch.blood` | `Sketch`, `SkShape`, `sk_rect/circle/polygon/slot/rrect/path`, `sk_profiles`, `sk_snap`, `sk_pick`, `sk_dims`, `sk_set_dim`, `sk_from_drag`, `sk_segments` |
