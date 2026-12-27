@@ -183,6 +183,7 @@ window, `LAYOUT=` the top bar without the room for the macOS buttons.
 Each script of `tools/check/pass/faults.txt` has two expressions. The first one is true while the program has the fault.
 `fixed` is true only when the program does what the column "What should happen" says. So a fault can be gone and not
 fixed; the gate refuses that. {len(asks)} faults have a question there, because no trace can show them: {', '.join(asks)}.
+Look at these by hand: `--expect-gone` cannot hold when it names one of them.
 
 A script changes files only in the folder of its trace and below, whatever way it takes. It never changes `.bloodcad` or
 `.bendwright`, the folders where the program keeps its unsaved work. An action that is refused says so in `miss`.
@@ -196,10 +197,10 @@ the long file names of the test, one question for the owner (below).
 
 ## Faults found
 
-The worst fault is first. "Steps" is the script for `--trace FILE --mac --run "STEPS"`; the head of
-`src/app/shell_trace.blood` explains the actions. A script that saves a file needs a FILE in `out/pass`. All {proofs} scripts
-that prove a fault are in `tools/check/pass/faults.txt`, under the same number. "Seen" says where: in the live window, in
-the trace, or in a picture (`--shot`).
+The worst fault is first. Only {k('ref-steps')} stands at the end: it was found when the numbers were in use. "Steps" is the script
+for `--trace FILE --mac --run "STEPS"`; the head of `src/app/shell_trace.blood` explains the actions. A script that saves
+a file needs a FILE in `out/pass`. All {proofs} scripts that prove a fault are in `tools/check/pass/faults.txt`, under the same
+number. "Seen" says where: in the live window, in the trace, or in a picture (`--shot`).
 
 | # | Weight | Where | Steps | What happens | What should happen | Cause | Fix | Seen |
 |---|---|---|---|---|---|---|---|---|

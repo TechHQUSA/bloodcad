@@ -66,6 +66,7 @@ the trace: see `names`.
 """
 import argparse
 import concurrent.futures
+import fcntl
 import glob
 import json
 import math
@@ -996,6 +997,16 @@ def shoot(picture):
     return path, "; ".join(f"{d['act']}: {d['miss']}" for d in map(json.loads, read(trace).splitlines()) if d["miss"])
 
 
+def take_folder():
+    """The lock of OUT until this program ends: a second run would check traces that the first one wrote."""
+    f = open(os.path.join(OUT, "lock"), "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        stop(f"another run uses {OUT}: wait for it, or give this one its own folder with OUT=FOLDER")
+    return f
+
+
 def options(argv):
     p = argparse.ArgumentParser(prog="tools/check/pass/run.sh", allow_abbrev=False, description="Runs the scripts of the groups and checks what a person would see. The head of pass.py has the details.",
                                 epilog="exit code: 0, 1 when --strict or --expect-gone does not hold, 2 when nothing ran or a script could not run")
@@ -1070,6 +1081,7 @@ def main(argv):
         stop("no script ran: " + (", ".join(o.groups) or "the group files are empty"))
     for d in (FILES, WRITES, WORK, os.path.join(OUT, "shots")):
         os.makedirs(d, exist_ok=True)
+    held = take_folder()  # until main ends
     for f in glob.glob(os.path.join(WORK, "bloodcad-photo-*.png")) + glob.glob(os.path.join(OUT, "make.jsonl")):
         os.remove(f)
 

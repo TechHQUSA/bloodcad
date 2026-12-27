@@ -4,6 +4,7 @@
 The stand-in knows the actions of the group files below and writes the lines of a trace. The program itself has its own
 tests in src/app/shell_trace.blood."""
 import contextlib
+import fcntl
 import importlib.util
 import io
 import math
@@ -112,10 +113,13 @@ STILL = "== 1 there\nkind = fault\nfixed = L[-1].dialog != ''\n-- it | 940 | len
 
 
 class Pass(unittest.TestCase):
-    def go(self, groups, *args):
-        """The exit code and what the runner prints."""
-        with tempfile.TemporaryDirectory() as folder:
+    def go(self, groups, *args, busy=False):
+        """The exit code and what the runner prints. `busy`: another run has the folder."""
+        with tempfile.TemporaryDirectory() as folder, contextlib.ExitStack() as held:
             self.module = runner(groups, folder)
+            if busy:
+                os.makedirs(self.module.OUT)
+                fcntl.flock(held.enter_context(open(os.path.join(self.module.OUT, "lock"), "w")), fcntl.LOCK_EX)
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
                 try:
@@ -144,6 +148,12 @@ class Pass(unittest.TestCase):
             code, out = self.go({"one": ONE + GOOD, "faults": FAULTS}, *args)
             self.assertEqual(code, 2, (args, out))
         self.assertEqual(self.go({"one": "# empty\n"}, "one")[0], 2)
+
+    def test_two_runs_do_not_share_a_folder(self):
+        """Each would check traces that the other one wrote."""
+        code, out = self.go({"one": ONE + GOOD}, "one", busy=True)
+        self.assertEqual(code, 2, out)
+        self.assertIn("another run uses", out)
 
     def test_a_script_that_cannot_run_is_2(self):
         for extra, what in (("-- stops | 940,942,940 |\n", "TRAP"), ("-- misses | 943 |\n", "MISS")):

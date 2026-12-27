@@ -157,7 +157,7 @@ f("again", "Major", "A second press on the button of the open tool",
   "The step is kept and the tool starts again on its result: a second Box, a second Mirror, the copies of a pattern again. Round edge, Chamfer, Shell, Separate and Magnet pocket end with an error. 37 tools do it.",
   "The tool stays open as it is. Extrude, Revolve, Move, Turn, Scale and Place do so, and the app spec says that another tool accepts the open one.",
   "`src/app/ses_live.blood:669-681` (`ses_start_tool`) calls `ses_accept` and does not test for the tool that is open",
-  "Return at the top of `ses_start_tool` when a step is live and `s.tool == cmd`",
+  "Return at the top of `ses_start_tool` when a step is live and `s.tool == cmd`. Three starts are in other places: Duplicate (`ses_duplicate`, it opens Move), Plane and Axis (`ses_start_frame`), and the Top, Front and Side plane, which open the tool Plane",
   list(_again), "len(L[4].doc.steps) == 2 and len(L[5].doc.steps) == 3 and L[5].doc.steps[2].state == 'error'",
   "L[-1].doc.data == L[-3].doc.data and L[-1].tool == L[-3].tool and L[-1].live == L[-3].live and 'not kept' not in said(-2)",
   more=[(str(c), ",".join(x for x in (b, str(c), str(c), "look") if x), "len(L[-1].doc.steps) > len(L[-3].doc.steps) or L[-2].toast.startswith('Separate 1 was not kept')") for c, b in _again.items()],
@@ -286,9 +286,9 @@ f("scale-lock", "Major", "Scale: Lock X, Lock Y, Lock Z",
   "Scale along one axis, or no lock buttons in Scale.",
   "`src/app/ses_grab.blood:304-324` (`ses_lock_axis`) keeps the axis, but a Move step has one number for the scale",
   "Leave the three buttons out of Scale and say \"Scale works on all axes\"",
-  [33, 70, 71, 72], "near(L[-1].doc.bodies[0].volume, 192000, 1)",
+  [33, 70, 71, 72], "near(L[-1].doc.bodies[0].volume, 192000, 1) and said(4) == ''",
   _along.format(k="x", size=80),
-  more=[(n, f"10,113,33,{c},key:2,key:enter", "near(L[-1].doc.bodies[0].volume, 192000, 1)", _along.format(k=k, size=size)) for n, c, k, size in (("Lock Y", 71, "y", 60), ("Lock Z", 72, "z", 40))])
+  more=[(n, f"10,113,33,{c},key:2,key:enter", "near(L[-1].doc.bodies[0].volume, 192000, 1) and said(4) == ''", _along.format(k=k, size=size)) for n, c, k, size in (("Lock Y", 71, "y", 60), ("Lock Z", 72, "z", 40))])
 
 f("sew-files", "Major", "Sew surfaces: two open surfaces of two files",
   "i:{in}/left.stl,i:{in}/right.stl,175,set:Move X:-10,113,114,163,look",
@@ -361,11 +361,11 @@ f("hint-long", "Minor", "The hint in the view is cut",
   "At 1280 wide 85 characters fit. Six hints are longer: Unfold (128), Open line and Spline (123), Loft guide (104), a selected edge (92), Photo mode (88). At 1000 wide 38 fit, so most hints are cut. The status line there cuts the long hints too, and the end of the size of a body with a long name.",
   "Each hint is whole, on two lines when it must be.",
   "`src/app/ses_scene.blood:500-509` (`ses_hud`) cuts the hint to one line (`ses_cut`); the status line: `src/app/shell.blood:1862, 1873` (`shell_draw_status`)",
-  "Break the hint into two lines, and keep each hint under 85 characters",
-  [], "L[-1].hint_len == 128 and L[-1].hint_room[0] == 85",
+  "Break the hint into two lines and keep each hint under 76 characters: two lines of 38 in the smallest window. `sht_hint_room` (`src/app/shell_trace.blood`) has the same sum for the trace: change it too",
+  [], "L[-1].hint_len > L[-1].hint_room[0]",
   "L[-1].hint_len <= min(L[-1].hint_room)",
-  more=[("Open line", SK + ",200,look", "L[-1].hint_len == 123"), ("Spline", SK + ",201,look", "L[-1].hint_len == 123"),
-        ("Loft guide", "150," + R20 + ",67,60,pull:-:-5:-5:20:5:5:20,67,181,look", "L[-1].hint_len == 104"), ("an edge", "10,113,114,at:-:0:-15:20,look", "L[-1].hint_len == 92"), ("Photo mode", "10,113,141,look", "L[-1].hint_len == 88")],
+  more=[(n, s + ",look", "L[-1].hint_len > L[-1].hint_room[0]") for n, s in (("Open line", SK + ",200"), ("Spline", SK + ",201"),
+        ("Loft guide", "150," + R20 + ",67,60,pull:-:-5:-5:20:5:5:20,67,181"), ("an edge", "10,113,114,at:-:0:-15:20"), ("Photo mode", "10,113,141"))],
   explains=[r"CUT | * |  at \d+ 62[01], "])
 
 f("no-steps", "Minor", "\"Unsaved work found\" for an empty document",
@@ -430,20 +430,21 @@ f("letters", "Minor", "Text in a sketch: letters outside of ASCII",
 
 f("no-change", "Minor", "OK for a step that changes nothing",
   FACE + ",160,look,113",
-  "The step is kept without a message: Remove feature on a plain face, Split outside of the body, Mirror of a body in the middle, a counterbore smaller than its hole, Move face on a round wall, Row pattern with Count 1. Lay flat on a flat body says \"Turned for printing\". Ungroup without a group makes an undo point. Merge faces with one face closes.",
+  "The step is kept without a message: Remove feature on a plain face, Split outside of the body, Mirror of a body in the middle, a counterbore smaller than its hole, Move face on a round wall, Row pattern with Count 1. Lay flat says \"Turned for printing\" for a body that lies flat already, and for a reference body, where its step has an error. Ungroup without a group makes an undo point. Merge faces with one face closes.",
   "A message says that nothing changed.",
   "`src/app/ses_accept.blood:86-102` (`ses_ok`) does not compare the bodies before and after",
   "At OK compare the bodies with those before the step and say \"This step changes nothing\"",
-  [37, 34, 26, 155, 160, 35, 46, 178, 159], "len(L[-1].doc.steps) == 2 and near(L[-1].doc.bodies[0].volume, 24000) and L[-1].toast == ''",
+  [37, 34, 26, 155, 160, 35, 46, 178, 159], "len(L[-1].doc.steps) == 2 and near(L[-1].doc.bodies[0].volume, 24000) and said(4, -1) == ''",
   "said(4, -1) != ''",
-  more=[("Split", "10,113,37,set:Offset:100,113", "len(L[-1].doc.steps) == 2 and near(L[-1].doc.bodies[0].volume, 24000) and L[-1].toast == ''", "said(3, -1) != ''"),
-        ("Mirror", "10,113,34,113", "len(L[-1].doc.steps) == 2 and near(L[-1].doc.bodies[0].volume, 24000) and len(L[-1].doc.bodies) == 1 and L[-1].toast == ''", "said(3, -1) != ''"),
-        ("Hole", FACE + ",26,set:Diameter:8,look,set:Counterbore width:5,set:Counterbore depth:4,look,113", "near(L[-1].doc.bodies[0].volume, L[6].doc.bodies[0].volume, 0.001) and L[-1].toast == ''", "said(7, -1) != ''"),
-        ("Move face", BOSS + ",at:-:-4.52:-6.6:25,155,look,113", "near(L[-1].doc.bodies[0].volume, L[-5].doc.bodies[0].volume, 0.001) and len(L[-1].doc.steps) == 3 and L[-1].toast == ''", "said(-3, -1) != ''"),
-        ("Row pattern", "10,113,35,set:Count:1,113", "len(L[-1].doc.steps) == 2 and near(L[-1].doc.bodies[0].volume, 24000) and L[-1].toast == ''", "said(3, -1) != ''"),
+  more=[("Split", "10,113,37,set:Offset:100,113", "len(L[-1].doc.steps) == 2 and near(L[-1].doc.bodies[0].volume, 24000) and said(3, -1) == ''", "said(3, -1) != ''"),
+        ("Mirror", "10,113,34,113", "len(L[-1].doc.steps) == 2 and near(L[-1].doc.bodies[0].volume, 24000) and len(L[-1].doc.bodies) == 1 and said(3, -1) == ''", "said(3, -1) != ''"),
+        ("Hole", FACE + ",26,set:Diameter:8,look,set:Counterbore width:5,set:Counterbore depth:4,look,113", "near(L[-1].doc.bodies[0].volume, L[6].doc.bodies[0].volume, 0.001) and said(7, -1) == ''", "said(7, -1) != ''"),
+        ("Move face", BOSS + ",at:-:-4.52:-6.6:25,155,look,113", "near(L[-1].doc.bodies[0].volume, L[-5].doc.bodies[0].volume, 0.001) and len(L[-1].doc.steps) == 3 and said(-3, -1) == ''", "said(-3, -1) != ''"),
+        ("Row pattern", "10,113,35,set:Count:1,113", "len(L[-1].doc.steps) == 2 and near(L[-1].doc.bodies[0].volume, 24000) and said(3, -1) == ''", "said(3, -1) != ''"),
         ("Lay flat", "10,113,46", "L[-1].toast == 'Turned for printing' and len(L[-1].doc.steps) == 2 and L[-1].doc.bodies[0].lo.x == L[-2].doc.bodies[0].lo.x and L[-1].doc.bodies[0].hi.z == L[-2].doc.bodies[0].hi.z", "said(-1) not in ('', 'Turned for printing')"),
+        ("Lay flat, a reference body", "10,113,180,46", "said(-1) == 'Turned for printing' and L[-1].doc.steps[-1].error != ''", "said(-1) not in ('', 'Turned for printing')"),
         ("Ungroup", "10,113,178", "L[-1].toast == '' and L[-1].undo == L[-2].undo + 1", "said(-1) != '' and L[-1].undo == L[-2].undo"),
-        ("Merge faces", FACE + ",159,113", "len(L[-1].doc.steps) == 1 and L[-1].toast == '' and L[-1].panel.title == ''")])
+        ("Merge faces", FACE + ",159,113", "len(L[-1].doc.steps) == 1 and said(4, -1) == '' and L[-1].panel.title == ''")])
 
 _whole = "any(x.label == '{k}' and (x.value in ('2', '3') or x.error != '') for x in L[-1].panel.fields)"
 
@@ -510,22 +511,22 @@ f("move-first", "Minor", "Move, Turn, Scale, Place with nothing selected and two
   more=[(n, f"{TWO},{c},at:-:0:0:20,look", "L[7].toast.startswith('Click a body') and L[8].tool == 1", f"L[8].tool == {c} and {good} and len(L[8].sel) == 1") for n, c, good in (("Turn", 32, "L[8].live != 0"), ("Scale", 33, "L[8].live != 0"), ("Place", 175, "L[8].panel.title == 'Place'"))])
 
 f("texts", "Minor", "Messages that do not say what to do",
-  "10,113,180,31,look",
+  "10,113,180,27,look",
   "\"This is a reference body. A step cannot change it.\", \"Needs a step that was deleted\", \"This tool cannot use what was selected.\", \"That size does not work\", \"The size is too large for this edge\", \"Could not open: Could not read ...\". An import error has the whole path (up to 154 characters) and does not say \"Use Open\" for a project. Export says \"there is no visible body\" while a reference body shows, and \"the outline of all bodies, from above has no lines\" for an empty bed. Bake of one step says \"1 steps became one\".",
   "Each message names the next action, for example \"Set Use as to Solid first\". An import error has the file name once.",
   "`src/doc/doc.blood:1875, 2051`, `src/app/ses_steps.blood:128`, `src/app/ses_make.blood:371`, `src/app/ses_sketch.blood:969`, `src/app/shell.blood:2457`, `src/app/ses_export.blood:77, 86`, `src/app/ses_place.blood:353`",
   "Write these texts again with the next action",
-  [31, 32, 33, 101, 102, 103, 104, 23, 112, 157, 202, 179, 105, 106, 107, 187, 188, 189, 190, 191, 192], "'reference body' in L[4].doc.steps[1].error",
+  [31, 32, 33, 101, 102, 103, 104, 23, 112, 157, 202, 179, 105, 106, 107, 187, 188, 189, 190, 191, 192], "'reference body' in L[4].doc.steps[1].error and 'Use as' not in said(4)",
   "'Use as' in said(4)",
-  more=[("deleted step", FACE + ",26,113,e:0,112", "any('Needs a step that was deleted' == s.error for s in L[-1].doc.steps)", "any(tells(s.error) for s in L[-1].doc.steps)"),
-        ("not for this tool", "10,113,114,at:-:0:-15:20,155", "'cannot use what was selected' in said(-1)", "tells(said(-1))"),
-        ("size", SK + ",202,at:-:0:0:0,set:Height:0", "'size does not work' in L[-1].toast", "tells(said(-1))"),
-        ("edge", "10,113,at:-:0:-15:20,23,set:Radius:50", "'too large for this edge' in L[-1].doc.steps[-1].error", "tells(said(-1))"),
+  more=[("deleted step", FACE + ",26,113,e:0,112", "any('Needs a step that was deleted' in s.error and not tells(s.error) for s in L[-1].doc.steps)", "any(tells(s.error) for s in L[-1].doc.steps)"),
+        ("not for this tool", "10,113,114,at:-:0:-15:20,155", "'cannot use what was selected' in said(-1) and not tells(said(-1))", "tells(said(-1))"),
+        ("size", SK + ",202,at:-:0:0:0,set:Height:0", "'size does not work' in said(-1) and not tells(said(-1))", "tells(said(-1))"),
+        ("edge", "10,113,at:-:0:-15:20,23,set:Radius:50", "'too large for this edge' in L[-1].doc.steps[-1].error and not tells(said(-1))", "tells(said(-1))"),
         ("open", "reply:open:{in}/nothing.bloodcad,do:101", "L[-1].toast.startswith('Could not open: Could not read')", "tells(said(-1)) and said(-1).count('Could not') < 2"),
         ("save", "10,113,reply:save:{out}/no/such/folder/a.bloodcad,do:102", "L[-1].toast.startswith('Could not save: Could not write')", "tells(said(-1)) and said(-1).count('Could not') < 2"),
         ("import of a project", "reply:open:{in}/part.bloodcad,do:104", "'is not a .stl' in L[-1].toast and 'Open' not in L[-1].toast", "'Open' in said(-1) and said(-1).count('part.bloodcad') == 1 and '/' not in said(-1)"),
-        ("export of a reference", "10,113,180,do:105", "L[-1].doc.bodies[0].shown and 'there is no visible body' in L[-1].toast", "tells(said(-1))"),
-        ("flat export of an empty bed", "do:191", "'has no lines' in L[-1].toast", "tells(said(-1))"),
+        ("export of a reference", "10,113,180,do:105", "L[-1].doc.bodies[0].shown and 'there is no visible body' in L[-1].toast and not tells(said(-1))", "tells(said(-1))"),
+        ("flat export of an empty bed", "do:191", "'has no lines' in L[-1].toast and not tells(said(-1))", "tells(said(-1))"),
         ("bake of one step", "10,113,179", "'1 steps became one' in L[-1].toast", "said(-1) != '' and '1 steps' not in said(-1)")],
   explains=["CUT | 104 | Could not import"])
 
@@ -562,7 +563,7 @@ f("wrong-words", "Minor", "Hints and titles of another tool",
         ("Scale", "10,113,33,look", "L[-1].panel.title == 'Move'", "L[-1].panel.title == 'Scale' and L[-1].doc.steps[-1].title.startswith('Scale')")])
 
 f("size-label", "Minor", "Sketch: the size labels in the view",
-  SK + ",61,pull:-:0:0:0:20:0:0,pull:-:0:0:0:5:0:0,look",
+  SK + ",60,pull:-:-20:-15:0:20:15:0,61,pull:-:0:0:0:5:0:0,look",
   "The label hides a small shape while it is drawn. Labels of shapes with one centre lie on each other: a plate with a hole reads \"4⌀10 0\".",
   "The label stands beside the shape, and two labels do not touch.",
   "`src/app/ses_overlay.blood:389-402` (`ses_draw_sketch`): each label stands in the middle of its shape",
@@ -570,7 +571,7 @@ f("size-label", "Minor", "Sketch: the size labels in the view",
   [60, 61, 62, 63, 64], "",
   "? Only a picture shows it: does each label stand beside its shape, and does no label touch another one?",
   src="picture",
-  shot=("a plate with a hole", SK + ",61,pull:-:0:0:0:20:0:0,pull:-:0:0:0:5:0:0"))
+  shot=("a plate with a hole", SK + ",60,pull:-:-20:-15:0:20:15:0,61,pull:-:0:0:0:5:0:0"))
 
 f("quick-bar", "Minor", "The bar beside the selection (Move, Turn, Scale ...)",
   "10,113,125,look",
@@ -621,7 +622,7 @@ f("ref-hint", "Minor", "A reference body is selected",
   "The hint names Place and \"Use as: Solid\".",
   "`src/app/ses_core.blood:431` (`ses_hint`): one text for each body",
   "Ask `is_reference` in `ses_hint`",
-  [180], "L[-1].hint.startswith('G moves') and L[-1].doc.bodies[0].reference",
+  [180], "L[-1].hint.startswith('G moves') and 'Solid' not in L[-1].hint and L[-1].doc.bodies[0].reference",
   "'Place' in L[-1].hint and 'Solid' in L[-1].hint")
 
 f("file-hint", "Minor", "Sketch: the hint after SVG/DXF or Airfoil file",
@@ -750,13 +751,25 @@ f("looks", "Minor", "Small faults of the picture",
   "The last text of the Export menu stands 8 pt left of its rows. The title line has the name two times (\"BLOODCAD BloodCAD - not saved\"). After Undo back to the saved state the title keeps its star. The button Lock X does not show that it is on. After Fit the green axis crosses the scale bar (only a picture shows that).",
   "One left edge, one name, no star, a lit button, a free scale bar.",
   "`src/app/shell.blood:2039` (menu text) and `:1132-1138` (title); `Doc.undo` sets `dirty` (`src/doc/doc.blood:606`); `src/app/ses_scene.blood:485-497` (scale bar)",
-  "One small change for each",
+  "One small change for each. Draw a lock that is on with `thm_lit`, as the top bar draws its button: the trace asks for that colour",
   [], "[t.x for t in L[-1].seen.texts if t.text == 'STL'][0] - [t.x for t in L[-1].seen.texts if t.text.startswith('A flat drawing')][0] > 7",
   "near(*[t.x for t in L[-1].seen.texts if t.text == 'STL' or t.text.startswith('A flat drawing')], 1)",
   more=[("star", "10,113,reply:save:{out}/star.bloodcad,do:102,11,113,110", "not L[4].dirty and L[-1].dirty and L[-1].doc.data == L[4].doc.data", "not L[-1].dirty and L[-1].doc.data == L[4].doc.data"),
         ("name", "10,113,look", "words(L[-1], 'BLOODCAD') != [] and words(L[-1], 'BloodCAD -') != []", "sum('bloodcad' in t.text.lower() for t in L[-1].seen.texts) == 1"),
         ("lock", "10,113,31,70,look", "not any(b.cmd == 70 and b.lit for b in L[-1].seen.buttons) and any(b.cmd == 70 for b in L[-1].seen.buttons)", "any(b.cmd == 70 and b.lit for b in L[-1].seen.buttons)")],
   src="trace, picture", shot=("the scale bar after Fit", "10,113,120"))
+
+# Found after the numbers were in use, so it is not in its place by weight.
+f("ref-steps", "Major", "Reference on a body that a step changed",
+  "10,113,31,set:Move X:30,113,180,look",
+  "The body goes back to what its first step made: the box jumps back 30 mm, a hole is gone. These steps get the error \"This is a reference body. A step cannot change it.\" The message says only \"Reference body: shown, but not printed, checked or exported\". The same command again brings the steps back.",
+  "The body stays as it is, or the program refuses and says why.",
+  "`src/doc/doc.blood:1873-1877, 2051`: the replay refuses every step on a reference body, also one that is older than the choice",
+  "Refuse only new steps, where a tool starts, and let the replay make the old ones",
+  [180], "near(L[-1].doc.bodies[0].lo.x, -20) and L[-1].doc.bodies[0].reference and L[-1].doc.steps[1].error != ''",
+  "near(L[-1].doc.bodies[0].lo.x, 10) and L[-1].doc.steps[1].error == '' and said(6) != ''",
+  more=[("Hole", FACE + ",26,113,180,look", "near(L[-1].doc.bodies[0].volume, 24000) and L[-1].doc.bodies[0].reference and L[-1].doc.steps[1].error != ''",
+         "near(L[-1].doc.bodies[0].volume, L[5].doc.bodies[0].volume, 0.001) and L[-1].doc.steps[1].error == '' and said(6) != ''")])
 
 
 NUM = {x["key"]: i + 1 for i, x in enumerate(F)}
