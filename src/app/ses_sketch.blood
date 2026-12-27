@@ -59,6 +59,8 @@ pub struct SesSketchState {
     pub op: u64
     pub op_x: Vec<f64>
     pub op_way: u64
+    /// The edit of `edit_step` (or `loft_step`) that this sketch is a part of.
+    pub held: SesHeld
 }
 
 pub fn ses_sketch_none() -> SesSketchState {
@@ -68,7 +70,7 @@ pub fn ses_sketch_none() -> SesSketchState {
         undo: [], redo: [], pick: 0, sides: 6, slot_w: 8.0, revolve: false, grab: v2(0.0, 0.0), moved_once: false,
         lofting: false, loft: [], loft_step: 0, loft_body: 0, up_from: Frame.world(), up: 0.0, pockets: false,
         stage: SES_STAGE_NONE, side: 0, edit_part: 0, marks: [],
-        sel: [], hov: skr_none(), con: 0, solve: SesSolve { free: 0, failed: [] }, op: 0, op_x: [], op_way: 0,
+        sel: [], hov: skr_none(), con: 0, solve: SesSolve { free: 0, failed: [] }, op: 0, op_x: [], op_way: 0, held: ses_held_none(),
     }
 }
 
@@ -137,7 +139,7 @@ pub fn ses_sketch_on_bed(mut s: Session) {
 
 /// The Sketch button: on the selected flat face at once, else waits for a click.
 pub fn ses_sketch_start(mut s: Session, tool: u64, revolve: bool) {
-    if s.sketching { return }
+    if s.sketching || ses_drawing_in_the_way(mut s) { return }
     ses_accept(mut s)
     s.sk = ses_sketch_none()
     s.sk.tool = tool
@@ -176,7 +178,7 @@ pub fn ses_sketch_pick_plane(mut s: Session, x: f64, y: f64) {
 
 /// Reopens a sketch of a step: part 0 is its own, part k the sketch `parts[k - 1]`.
 pub fn ses_sketch_edit(mut s: Session, id: u64, part: u64) {
-    ses_accept(mut s)
+    let held = ses_close_held(mut s)
     if s.doc.index_of(id) is .Some(i) {
         let f = s.doc.d.features[i].clone()
         s.sk = ses_sketch_none()
@@ -187,6 +189,7 @@ pub fn ses_sketch_edit(mut s: Session, id: u64, part: u64) {
         if ses_find_body(s.doc.bodies, owner) is .Some(bi) { at = s.doc.bodies[bi].place }
         s.sk.frame = doc_frame_in(at, ses_live_frame(s, f))
         s.sk.edit_step = id
+        s.sk.held = move held
         if part > 0 && f.parts is .Some(ps) {
             if part <= ps.len() {
                 s.sk.sk = ps[part - 1].sketch.clone()
@@ -245,20 +248,16 @@ pub fn ses_sketch_finish(mut s: Session, revolve: bool) {
     let has_face = s.sk.has_face
     let face = s.sk.face
     let body = s.sk.body
+    let held = std.mem.replace(mut s.sk.held, ses_held_none())
     ses_sketch_leave(mut s)
     if edit != 0 {
         if s.doc.index_of(edit) is .Some(i) {
-            let dirty = s.doc.dirty
-            let keep = s.doc.redo_stack.clone()
-            s.doc.checkpoint()
+            let one = ses_held_begin(mut s, move held)
             // Pockets need material: a bin that gets its first pocket becomes a solid block.
             if pockets && s.doc.d.features[i].sketch.is_empty() && !sk.is_empty() && s.doc.d.features[i].flag.len() > 2 { s.doc.d.features[i].flag[2] = true }
             s.doc.d.features[i].sketch = move sk
             s.doc.regen()
-            ses_open_step(mut s, edit)
-            s.live.redo_keep = move keep
-            s.live.checkpointed = true
-            s.live.was_dirty = dirty
+            ses_held_open(mut s, edit, move one)
         }
         return
     }
@@ -302,10 +301,9 @@ priv fn ses_open_finish(mut s: Session) {
     }
     let shown = s.sk.frame
     let sk = s.sk.sk.clone()
+    let held = std.mem.replace(mut s.sk.held, ses_held_none())
     ses_sketch_leave(mut s)
     if s.doc.index_of(edit) is .Some(i) {
-        let dirty = s.doc.dirty
-        let keep = s.doc.redo_stack.clone()
         let at = ses_step_place(s, i)
         let next: Vec<FeatPart> = []
         let done = false
@@ -321,13 +319,10 @@ priv fn ses_open_finish(mut s: Session) {
             }
         }
         if !done && !drop { next.push(move one) }
-        s.doc.checkpoint()
+        let edited = ses_held_begin(mut s, move held)
         s.doc.d.features[i].parts = .Some(move next)
         s.doc.regen()
-        ses_open_step(mut s, edit)
-        s.live.redo_keep = move keep
-        s.live.checkpointed = true
-        s.live.was_dirty = dirty
+        ses_held_open(mut s, edit, move edited)
     }
 }
 
@@ -448,7 +443,11 @@ pub fn ses_sketch_cancel(mut s: Session) {
         s.view_dirty = true
         return
     }
+    let step = if s.sk.edit_step != 0 { s.sk.edit_step } else { s.sk.loft_step }
+    let held = std.mem.replace(mut s.sk.held, ses_held_none())
     ses_sketch_leave(mut s)
+    // The step did not work when its sketch opened: it is open again, not left in the list.
+    if held.on && s.doc.index_of(step) is .Some(_) { ses_held_open(mut s, step, move held) }
 }
 
 priv fn ses_add_shape(mut s: Session, move sh: SkShape) {
