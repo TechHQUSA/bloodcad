@@ -50,6 +50,23 @@ priv fn x3d_groove() -> Solid fails { CsgError, OpsError } {
     csg_subtract(x3d_box_round()?, prim_box(v3(-5.0, -5.0, 8.0), v3(45.0, 35.0, 12.0)))?
 }
 
+/// Half of a rod: an arc of 180 degrees.
+priv fn x3d_half() -> Solid fails { CsgError } {
+    csg_intersect(prim_cylinder(Frame.world(), 10.0, 15.0), prim_box(v3(-12.0, 0.0, -1.0), v3(12.0, 12.0, 16.0)))?
+}
+
+/// A rod without a quarter: an arc of 270 degrees.
+priv fn x3d_pie() -> Solid fails { CsgError } {
+    csg_subtract(prim_cylinder(Frame.world(), 10.0, 15.0), prim_box(v3(0.0, 0.0, -1.0), v3(12.0, 12.0, 16.0)))?
+}
+
+/// The box with one round, turned so that no axis is a world axis.
+priv fn x3d_tilted() -> Solid fails { OpsError } {
+    let s = x3d_box_round()?
+    s.transform(M4.rotate_about(v3(3.0, -7.0, 2.0), v3(0.3, 0.5, 0.8).norm(), 1.1))
+    s
+}
+
 /// The box with a closed cavity inside.
 priv fn x3d_hollow() -> Solid {
     let s = x3d_box()
@@ -80,6 +97,10 @@ priv fn x3d_samples() -> Vec<X3dSample> fails { CsgError, OpsError } {
     out.push(x3d_one("box_fillet", true, 0xE06030u32, x3d_box_fillet()?))
     out.push(x3d_one("box_round", true, 0xE0A030u32, x3d_box_round()?))
     out.push(x3d_one("pocket", true, 0x30A0E0u32, x3d_pocket()?))
+    out.push(x3d_one("groove", true, 0xA0E030u32, x3d_groove()?))
+    out.push(x3d_one("half", true, 0xE030A0u32, x3d_half()?))
+    out.push(x3d_one("pie", true, 0xA030E0u32, x3d_pie()?))
+    out.push(x3d_one("tilted", true, 0x30E0A0u32, x3d_tilted()?))
     out.push(x3d_one("cylinder", true, 0x40A060u32, prim_cylinder(Frame.world(), 10.0, 25.0)))
     out.push(x3d_one("bin", true, 0x808890u32, gf_bin(gf_bin_default())))
     let two: Vec<XPart> = [
@@ -97,7 +118,7 @@ priv fn x3d_samples() -> Vec<X3dSample> fails { CsgError, OpsError } {
 
 test "x3d samples are valid solids" {
     let all = x3d_samples()?
-    assert all.len() == 13
+    assert all.len() == 17
     for i in 0..all.len() {
         for k in 0..all[i].parts.len() { assert all[i].parts[k].solid.is_closed() }
     }
@@ -251,6 +272,61 @@ test "hollow rounds, turned rounds and a round in two pieces become true cylinde
         assert was.faces.len() == faces[i] && now.faces.len() == faces[i] && x3d_cyls(was) == cyls[i] && x3d_cyls(now) == cyls[i]
         assert absf(was.volume() - now.volume()) < 0.0001 && absf(was.area() - now.area()) < 0.0001
     }
+}
+
+test "a part of a cylinder can turn more than half way" {
+    let half = stpo_brep(x3d_half()?)
+    assert x3d_model_problem(half) == "" && half.faces.len() == 4 && x3d_cyls(half) == 1
+    assert absf(half.volume() - PI * 50.0 * 15.0) < 0.0001
+    let pie = stpo_brep(x3d_pie()?)
+    assert x3d_model_problem(pie) == "" && pie.faces.len() == 5 && x3d_cyls(pie) == 1
+    assert absf(pie.volume() - PI * 75.0 * 15.0) < 0.0001
+    assert absf(pie.area() - (PI * 150.0 + 1.5 * PI * 10.0 * 15.0 + 2.0 * 150.0)) < 0.0001
+}
+
+test "the tolerance of a round covers a point that is off along the axis or around it" {
+    let base = x3d_box_round()?
+    let axis = V3.axis(2)
+    // The corners of the round, which stands along z.
+    let on: Map<u64, bool> = Map.new()
+    let o = zero3()
+    for t in 0..base.ntri() {
+        if base.faces[base.tface[t]].kind != CYL { continue }
+        o = base.faces[base.tface[t]].o
+        for k in 0..3u64 { on.insert(base.tri[t * 3 + k], true) }
+    }
+    assert on.len() > 4
+    let kept: u64 = 0
+    for v in 0..base.pos.len() {
+        if !on.contains(v) { continue }
+        let around = axis.cross(base.pos[v].sub(o)).norm()
+        for d in [axis.scale(0.000008), axis.scale(0.0000015), around.scale(0.000008), around.scale(0.0000015)] {
+            let s = base.clone()
+            s.pos[v] = s.pos[v].add(d)
+            let b = stpo_brep(s)
+            assert x3d_model_problem(b) == ""
+            for f in b.faces {
+                if f.kind != CYL { continue }
+                kept += 1
+                // Every model corner of the round lies on both of its curves within the tolerance.
+                for u in b.loops[f.from].from..b.loops[f.from].to {
+                    let e = b.edges[b.uses[u].edge]
+                    if e.kind == STPO_ARC {
+                        for q in [e.a, e.b] {
+                            let p = b.verts[q].sub(e.c)
+                            assert absf(p.dot(e.n)) <= b.tol + 0.000000001
+                        }
+                    } else {
+                        let p = b.verts[e.b].sub(b.verts[e.a])
+                        assert p.sub(f.n.scale(p.dot(f.n))).len() <= b.tol + 0.000000001
+                    }
+                }
+                // A point that moved along the axis is off its arc, also when it is inside the arc.
+                if absf(d.z) > 0.0 { assert b.tol >= absf(d.z) - 0.000000001 }
+            }
+        }
+    }
+    assert kept > 0
 }
 
 test "a round that does not end at flat faces stays in triangles" {
