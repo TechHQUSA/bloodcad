@@ -1,0 +1,734 @@
+/// Sketch curves: the arcs of a path (DXF bulge), splines, three-point arcs, corner fillets and
+/// offsets. Curves are flattened to `CHORD_TOL`.
+namespace bw
+
+/// An arc: centre, radius, start angle and signed sweep in radians (positive = counter-clockwise).
+@derive(Copy)
+pub struct SkcArc { pub c: V2, pub r: f64, pub a0: f64, pub sweep: f64 }
+
+/// The largest bulge that is used (an arc of 355 degrees).
+pub const SKC_MAX_BULGE: f64 = 50.0
+/// The most straight pieces of one flattened spline (each piece has its own edge id).
+pub const SKC_MAX_FLAT: u64 = 1000
+/// The most outline pieces `skc_offset` accepts.
+pub const SKC_MAX_OFFSET: u64 = 6000
+
+priv fn skc_finite(x: f64) -> bool { x - x == 0.0 }
+
+/// The bulge of the side that starts at point `k`: 0 when the path has none there.
+pub fn skc_bulge(sh: SkShape, k: u64) -> f64 {
+    if sh.bulge is .Some(b) {
+        if k < b.len() && skc_finite(b[k]) { return clampf(b[k], 0.0 - SKC_MAX_BULGE, SKC_MAX_BULGE) }
+    }
+    0.0
+}
+
+/// The arc from `a` to `b` with this bulge, or nothing when the side is straight.
+pub fn skc_bulge_arc(a: V2, b: V2, bulge: f64) -> Option<SkcArc> {
+    let d = b.sub(a)
+    let len = d.len()
+    if !skc_finite(bulge) || absf(bulge) < 0.0000001 || !(len > 0.000000001) || !skc_finite(len) { return .None }
+    let bu = clampf(bulge, 0.0 - SKC_MAX_BULGE, SKC_MAX_BULGE)
+    let r = len * (1.0 + bu * bu) / (4.0 * absf(bu))
+    let h = len * (1.0 - bu * bu) / (4.0 * bu)
+    let mid = a.add(b).scale(0.5)
+    let c = mid.add(d.perp().scale(h / len))
+    let a0 = std.f64.atan2(a.y - c.y, a.x - c.x)
+    .Some(SkcArc { c, r, a0, sweep: 4.0 * std.f64.atan(bu) })
+}
+
+pub fn SkcArc.at(arc: SkcArc, t: f64) -> V2 {
+    let ang = arc.a0 + arc.sweep * t
+    v2(arc.c.x + arc.r * ang.cos(), arc.c.y + arc.r * ang.sin())
+}
+
+/// How many straight pieces an arc of this radius and sweep gets.
+pub fn skc_arc_segments(r: f64, sweep: f64) -> u64 {
+    let full = circle_segments(r, CHORD_TOL).to_f64()
+    let n = (absf(sweep) / TAU * full).ceil()
+    if !(n >= 1.0) { return 1 }
+    if n > 128.0 { return 128 }
+    n.to_u64()
+}
+
+/// The points of a path in drawing order with its arcs flattened. Edge `id0 + k` is side k; the
+/// pieces of an arc share the id and are arc edges. An open path ends with its last point.
+pub fn skc_path_flat(sh: SkShape, id0: u64) -> Loop2 {
+    let n = sh.pts.len()
+    let l = Loop2.new()
+    if n == 0 { return l }
+    let sides = if sh.open ?? false { n - 1 } else { n }
+    for k in 0..n {
+        let a = sh.pts[k]
+        if k >= sides {
+            l.push(a, pedge_line(id0 + k))
+            continue
+        }
+        let b = sh.pts[(k + 1) % n]
+        if skc_bulge_arc(a, b, skc_bulge(sh, k)) is .Some(arc) {
+            let m = skc_arc_segments(arc.r, arc.sweep)
+            for i in 0..m {
+                let p = if i == 0 { a } else { arc.at(i.to_f64() / m.to_f64()) }
+                l.push(p, pedge_arc(id0 + k, arc.c, arc.r))
+            }
+        } else {
+            l.push(a, pedge_line(id0 + k))
+        }
+    }
+    l
+}
+
+/// A closed path with arcs as a counter-clockwise loop.
+pub fn skc_path_loop(sh: SkShape, id0: u64) -> Loop2 {
+    let l = skc_path_flat(sh, id0)
+    if l.area() < 0.0 { return l.reversed() }
+    l
+}
+
+priv fn skc_gap(a: V2, b: V2) -> f64 { maxf(a.dist(b).sqrt(), 0.000001) }
+
+/// A smooth curve through the points (centripetal Catmull-Rom), flattened to `CHORD_TOL` with at
+/// most `SKC_MAX_FLAT` pieces. The given points are in the result. A closed curve does not repeat
+/// its first point.
+pub fn skc_spline_points(pts: [V2], closed: bool) -> Vec<V2> {
+    let n = pts.len()
+    let out: Vec<V2> = []
+    if n < 3 || n > SKC_MAX_FLAT {
+        for p in pts { out.push(p) }
+        return out
+    }
+    let spans = if closed { n } else { n - 1 }
+    let budget = maxf(1.0, (SKC_MAX_FLAT / spans).to_f64())
+    for i in 0..spans {
+        let p1 = pts[i]
+        let p2 = pts[(i + 1) % n]
+        let p0 = if i > 0 { pts[i - 1] } else if closed { pts[n - 1] } else { p1.scale(2.0).sub(p2) }
+        let p3 = if closed { pts[(i + 2) % n] } else if i + 2 < n { pts[i + 2] } else { p2.scale(2.0).sub(p1) }
+        let d1 = skc_gap(p0, p1)
+        let d2 = skc_gap(p1, p2)
+        let d3 = skc_gap(p2, p3)
+        // Tangents at p1 and p2 for the parameter 0..1 on this span.
+        let m1 = p1.sub(p0).scale(1.0 / d1).sub(p2.sub(p0).scale(1.0 / (d1 + d2))).add(p2.sub(p1).scale(1.0 / d2)).scale(d2)
+        let m2 = p2.sub(p1).scale(1.0 / d2).sub(p3.sub(p1).scale(1.0 / (d2 + d3))).add(p3.sub(p2).scale(1.0 / d3)).scale(d2)
+        let chord = p2.sub(p1)
+        let c0 = chord.scale(6.0).sub(m1.scale(4.0)).sub(m2.scale(2.0))
+        let c1 = chord.scale(0.0 - 6.0).add(m1.scale(2.0)).add(m2.scale(4.0))
+        let bend = maxf(c0.len(), c1.len())
+        let want = (bend / (8.0 * CHORD_TOL)).sqrt().ceil()
+        let k = if !(want >= 1.0) { 1.0 } else if want > budget { budget } else if want > 64.0 { 64.0 } else { want }
+        let m = k.to_u64()
+        out.push(p1)
+        for j in 1..m {
+            let t = j.to_f64() / k
+            let t2 = t * t
+            let t3 = t2 * t
+            let h1 = 2.0 * t3 - 3.0 * t2 + 1.0
+            let h2 = t3 - 2.0 * t2 + t
+            let h3 = 3.0 * t2 - 2.0 * t3
+            let h4 = t3 - t2
+            out.push(p1.scale(h1).add(m1.scale(h2)).add(p2.scale(h3)).add(m2.scale(h4)))
+        }
+    }
+    if !closed { out.push(pts[n - 1]) }
+    out
+}
+
+/// A closed spline as a counter-clockwise loop. Every straight piece has its own edge id.
+pub fn skc_spline_loop(sh: SkShape, id0: u64) -> Loop2 {
+    let pts = skc_spline_points(sh.pts, true)
+    loop_points(pts, id0)
+}
+
+/// The arc from `a` through `m` to `b` as an open path of two points with one bulge.
+/// Points on one line give a straight path.
+pub fn skc_arc3(a: V2, m: V2, b: V2) -> SkShape {
+    let ends: Vec<V2> = [a, b]
+    let sh = sk_open_path(ends)
+    let side = b.sub(a).cross(m.sub(a))
+    let u = a.sub(m)
+    let w = b.sub(m)
+    let phi = std.f64.atan2(absf(u.cross(w)), u.dot(w))
+    let bulge: f64 = 0.0
+    if skc_finite(phi) && absf(side) > 0.000000000001 && phi > 0.0000001 {
+        let t = std.f64.tan((PI - phi) * 0.5)
+        bulge = clampf(if side < 0.0 { t } else { 0.0 - t }, 0.0 - SKC_MAX_BULGE, SKC_MAX_BULGE)
+    }
+    let bl: Vec<f64> = [bulge, 0.0]
+    sh.bulge = .Some(move bl)
+    sh
+}
+
+/// Rounds corner `corner` of a path, rectangle or polygon with radius `r`: the corner point
+/// becomes two points with an arc between them. A rectangle or polygon becomes a path. Both sides
+/// at the corner must be straight and long enough. Returns false and changes nothing otherwise.
+/// The edge ids of the sides after the corner go up by one.
+pub fn skc_fillet(mut sh: SkShape, corner: u64, r: f64) -> bool {
+    if !skc_finite(r) || !(r > 0.000001) || !sk_valid(sh) { return false }
+    let pts: Vec<V2> = []
+    let old: Vec<f64> = []
+    let open = false
+    if sh.kind == SK_RECT || sh.kind == SK_POLYGON {
+        let l = sk_loop(sh)
+        for p in l.pts {
+            pts.push(p)
+            old.push(0.0)
+        }
+    } else if sh.kind == SK_PATH {
+        open = sk_is_open(sh)
+        for k in 0..sh.pts.len() {
+            pts.push(sh.pts[k])
+            old.push(skc_bulge(sh, k))
+        }
+    } else {
+        return false
+    }
+    let n = pts.len()
+    if n < 3 || n + 1 > SK_MAX_POINTS || corner >= n { return false }
+    if open && (corner == 0 || corner + 1 == n) { return false }
+    let prev = (corner + n - 1) % n
+    let next = (corner + 1) % n
+    if old[prev] != 0.0 || old[corner] != 0.0 { return false }
+    let p = pts[corner]
+    let la = pts[prev].dist(p)
+    let lb = pts[next].dist(p)
+    if !(la > 0.000000001) || !(lb > 0.000000001) { return false }
+    let u = pts[prev].sub(p).scale(1.0 / la)
+    let w = pts[next].sub(p).scale(1.0 / lb)
+    let theta = std.f64.atan2(absf(u.cross(w)), u.dot(w))
+    if !(theta > 0.001) || !(theta < PI - 0.001) { return false }
+    let t = r / std.f64.tan(theta * 0.5)
+    if !(t <= la + 0.000000001) || !(t <= lb + 0.000000001) { return false }
+    let turn = pts[corner].sub(pts[prev]).cross(pts[next].sub(pts[corner]))
+    let mag = std.f64.tan((PI - theta) * 0.25)
+    let bulge = if turn > 0.0 { mag } else { 0.0 - mag }
+    let t1 = p.add(u.scale(t))
+    let t2 = p.add(w.scale(t))
+    let at_prev = t1.dist(pts[prev]) < 0.000000001
+    let at_next = t2.dist(pts[next]) < 0.000000001
+    let np: Vec<V2> = []
+    let nb: Vec<f64> = []
+    for k in 0..n {
+        if k == corner {
+            if !at_prev {
+                np.push(t1)
+                nb.push(bulge)
+            }
+            if !at_next {
+                np.push(t2)
+                nb.push(0.0)
+            }
+            continue
+        }
+        np.push(pts[k])
+        nb.push(if k == prev && at_prev { bulge } else { old[k] })
+    }
+    if np.len() < 2 { return false }
+    sh.kind = SK_PATH
+    sh.a = v2(0.0, 0.0)
+    sh.b = v2(0.0, 0.0)
+    sh.r = 0.0
+    sh.n = 0
+    sh.rot = 0.0
+    sh.pts = move np
+    sh.bulge = .Some(move nb)
+    true
+}
+
+// ---- thinning ----
+
+priv fn skc_seg_dist(p: V2, a: V2, b: V2) -> f64 {
+    let d = b.sub(a)
+    let l2 = d.dot(d)
+    if l2 <= 0.000000000000000001 { return p.dist(a) }
+    let t = clampf(p.sub(a).dot(d) / l2, 0.0, 1.0)
+    p.dist(a.add(d.scale(t)))
+}
+
+/// Leaves out points of a closed outline that are within `tol` of the line between the points
+/// kept around them (at most 64 in a row), and points that repeat.
+pub fn skc_thin(pts: [V2], tol: f64) -> Vec<V2> {
+    let n = pts.len()
+    let out: Vec<V2> = []
+    if n == 0 { return out }
+    let anchor: u64 = 0
+    out.push(pts[0])
+    let i: u64 = 1
+    while i < n {
+        // Try to reach as far as possible from the anchor.
+        let far = i
+        let j = i
+        while j < n && j - anchor <= 64 {
+            let ok = true
+            for k in (anchor + 1)..j {
+                if skc_seg_dist(pts[k], pts[anchor], pts[j]) > tol {
+                    ok = false
+                    break
+                }
+            }
+            if !ok { break }
+            far = j
+            j += 1
+        }
+        if pts[far].dist(pts[anchor]) > 0.000000001 { out.push(pts[far]) }
+        anchor = far
+        i = far + 1
+    }
+    let m = out.len()
+    if m > 1 && out[m - 1].dist(out[0]) <= 0.000000001 {
+        let _ = out.pop() ?? v2(0.0, 0.0)
+    }
+    out
+}
+
+/// Thins a closed outline with a growing tolerance (from 0.001 mm) until it has at most `max`
+/// points.
+pub fn skc_thin_to(pts: [V2], max: u64) -> Vec<V2> {
+    let out = skc_thin(pts, 0.0)
+    let tol: f64 = 0.001
+    let round: u64 = 0
+    while out.len() > max && round < 40 {
+        out = skc_thin(out, tol)
+        tol = tol * 2.0
+        round += 1
+    }
+    if out.len() > max && max > 0 {
+        // Still too many (a tolerance of kilometres did not help): keep every k-th point.
+        let step = out.len() / max + 1
+        let few: Vec<V2> = []
+        for i in 0..out.len() {
+            if i % step == 0 { few.push(out[i]) }
+        }
+        return few
+    }
+    out
+}
+
+// ---- offset ----
+
+/// One piece of an outline: a line from `a` to `b`, or an arc about `c` (`sw` > 0 = counter-clockwise).
+@derive(Copy)
+priv struct SkcPrim { a: V2, b: V2, arc: bool, c: V2, r: f64, a0: f64, sw: f64 }
+
+/// A straight piece of the raw offset curve; `tag` is its place in the raw list.
+@derive(Copy)
+priv struct SkcPiece { a: V2, b: V2, tag: u64 }
+
+priv fn skc_line_prim(a: V2, b: V2) -> SkcPrim { SkcPrim { a, b, arc: false, c: v2(0.0, 0.0), r: 0.0, a0: 0.0, sw: 0.0 } }
+
+priv fn skc_arc_prim(c: V2, r: f64, a0: f64, sw: f64) -> SkcPrim {
+    let a1 = a0 + sw
+    SkcPrim { a: v2(c.x + r * a0.cos(), c.y + r * a0.sin()), b: v2(c.x + r * a1.cos(), c.y + r * a1.sin()), arc: true, c, r, a0, sw }
+}
+
+priv fn skc_in_sweep(ang: f64, a0: f64, sw: f64) -> bool {
+    let d = if sw >= 0.0 { std.f64.rem_euclid(ang - a0, TAU) } else { std.f64.rem_euclid(a0 - ang, TAU) }
+    d <= absf(sw) + 0.000000001 || d >= TAU - 0.000000001
+}
+
+priv fn skc_prim_dist(p: V2, q: SkcPrim) -> f64 {
+    if q.arc {
+        let d = p.sub(q.c)
+        if skc_in_sweep(std.f64.atan2(d.y, d.x), q.a0, q.sw) { return absf(d.len() - q.r) }
+        return minf(p.dist(q.a), p.dist(q.b))
+    }
+    skc_seg_dist(p, q.a, q.b)
+}
+
+/// The direction of travel at the start (`t` = 0) or the end (`t` = 1) of a piece.
+priv fn skc_prim_dir(q: SkcPrim, t: f64) -> V2 {
+    if !q.arc { return q.b.sub(q.a).norm() }
+    let ang = q.a0 + q.sw * t
+    let s = if q.sw >= 0.0 { 1.0 } else { 0.0 - 1.0 }
+    v2(0.0 - ang.sin() * s, ang.cos() * s)
+}
+
+priv fn skc_reverse_prims(l: [SkcPrim]) -> Vec<SkcPrim> {
+    let out: Vec<SkcPrim> = []
+    let n = l.len()
+    for i in 0..n {
+        let q = l[n - 1 - i]
+        out.push(SkcPrim { a: q.b, b: q.a, a0: q.a0 + q.sw, sw: 0.0 - q.sw, ..q })
+    }
+    out
+}
+
+priv fn skc_lines_of(pts: [V2]) -> Vec<SkcPrim> {
+    let out: Vec<SkcPrim> = []
+    let n = pts.len()
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        if a.dist(b) > 0.000000001 { out.push(skc_line_prim(a, b)) }
+    }
+    out
+}
+
+/// The outlines of a closed shape as lines and arcs: outlines counter-clockwise, holes clockwise.
+priv fn skc_shape_prims(sh: SkShape) -> Vec<Vec<SkcPrim>> {
+    let out: Vec<Vec<SkcPrim>> = []
+    if sh.kind == SK_TEXT {
+        let loops = sk_text_loops(sh)
+        for i in 0..loops.len() { out.push(skc_lines_of(loops[i])) }
+        return out
+    }
+    if sh.kind == SK_PATH {
+        let l: Vec<SkcPrim> = []
+        let n = sh.pts.len()
+        for k in 0..n {
+            let a = sh.pts[k]
+            let b = sh.pts[(k + 1) % n]
+            if skc_bulge_arc(a, b, skc_bulge(sh, k)) is .Some(arc) {
+                l.push(SkcPrim { a, b, arc: true, c: arc.c, r: arc.r, a0: arc.a0, sw: arc.sweep })
+            } else if a.dist(b) > 0.000000001 {
+                l.push(skc_line_prim(a, b))
+            }
+        }
+        let flat = skc_path_flat(sh, 0)
+        if flat.area() < 0.0 { out.push(skc_reverse_prims(l)) } else { out.push(move l) }
+        return out
+    }
+    let l = sk_loop(sh)
+    out.push(skc_lines_of(l.pts))
+    out
+}
+
+priv fn skc_push_arc_pieces(mut pieces: Vec<SkcPiece>, q: SkcPrim, tag: u64) {
+    let m = skc_arc_segments(q.r, q.sw)
+    let last = q.a
+    for i in 1..(m + 1) {
+        let ang = q.a0 + q.sw * i.to_f64() / m.to_f64()
+        let p = if i == m { q.b } else { v2(q.c.x + q.r * ang.cos(), q.c.y + q.r * ang.sin()) }
+        if p.dist(last) > 0.000000000001 { pieces.push(SkcPiece { a: last, b: p, tag }) }
+        last = p
+    }
+}
+
+/// The raw offset of one outline: every piece moved `d` to its right, with an arc where the moved
+/// pieces come apart and a straight link where they cross. `raws` gets the exact pieces, `pieces`
+/// their flattened form.
+priv fn skc_raw_offset(l: [SkcPrim], d: f64, mut raws: Vec<SkcPrim>, mut pieces: Vec<SkcPiece>) {
+    let m = l.len()
+    if m == 0 { return }
+    let off: Vec<SkcPrim> = []
+    let gone: Vec<bool> = []
+    for i in 0..m {
+        let q = l[i]
+        if q.arc {
+            let r2 = q.r + (if q.sw >= 0.0 { d } else { 0.0 - d })
+            if absf(r2) < 0.000000001 {
+                off.push(skc_line_prim(q.c, q.c))
+                gone.push(true)
+            } else if r2 > 0.0 {
+                off.push(skc_arc_prim(q.c, r2, q.a0, q.sw))
+                gone.push(false)
+            } else {
+                // The arc turns inside out: it is on the far side of its centre.
+                off.push(skc_arc_prim(q.c, 0.0 - r2, q.a0 + PI, q.sw))
+                gone.push(false)
+            }
+        } else {
+            let t = q.b.sub(q.a).norm()
+            let nr = v2(t.y * d, 0.0 - t.x * d)
+            off.push(skc_line_prim(q.a.add(nr), q.b.add(nr)))
+            gone.push(false)
+        }
+    }
+    // A small turn between two lines gets one shared corner point instead of a link.
+    let mitre: Vec<bool> = Vec.filled<bool>(m, false)
+    for i in 0..m {
+        let j = (i + 1) % m
+        if l[i].arc || l[j].arc || m < 2 { continue }
+        let t1 = skc_prim_dir(l[i], 1.0)
+        let t2 = skc_prim_dir(l[j], 0.0)
+        let ang = absf(std.f64.atan2(t1.cross(t2), t1.dot(t2)))
+        if ang > 0.35 { continue }
+        let half = (ang * 0.5).cos()
+        if absf(d) * (1.0 / half - 1.0) > CHORD_TOL * 0.25 { continue }
+        let n1 = v2(t1.y, 0.0 - t1.x)
+        let n2 = v2(t2.y, 0.0 - t2.x)
+        let x = l[i].b.add(n1.add(n2).scale(d / (1.0 + n1.dot(n2))))
+        off[i] = SkcPrim { b: x, ..off[i] }
+        off[j] = SkcPrim { a: x, ..off[j] }
+        mitre[i] = true
+    }
+    for i in 0..m {
+        let j = (i + 1) % m
+        if !gone[i] {
+            let tag = raws.len()
+            raws.push(off[i])
+            if off[i].arc {
+                skc_push_arc_pieces(mut pieces, off[i], tag)
+            } else if off[i].a.dist(off[i].b) > 0.000000000001 {
+                pieces.push(SkcPiece { a: off[i].a, b: off[i].b, tag })
+            }
+        }
+        if mitre[i] { continue }
+        let e = off[i].b
+        let s = off[j].a
+        if e.dist(s) < 0.000000001 { continue }
+        let v = l[i].b
+        let t1 = skc_prim_dir(l[i], 1.0)
+        let t2 = skc_prim_dir(l[j], 0.0)
+        let turn = t1.cross(t2)
+        let apart = turn * d > 0.000000000001 || (absf(turn) <= 0.000000000001 && t1.dot(t2) < 0.0)
+        let tag = raws.len()
+        if apart && !gone[i] && !gone[j] {
+            let ev = e.sub(v)
+            let sv = s.sub(v)
+            let sw = std.f64.atan2(ev.cross(sv), ev.dot(sv))
+            if absf(absf(sw) - PI) < 0.000001 { sw = if d > 0.0 { PI } else { 0.0 - PI } }
+            let q = SkcPrim { a: e, b: s, arc: true, c: v, r: absf(d), a0: std.f64.atan2(ev.y, ev.x), sw }
+            raws.push(q)
+            skc_push_arc_pieces(mut pieces, q, tag)
+        } else {
+            raws.push(skc_line_prim(e, s))
+            pieces.push(SkcPiece { a: e, b: s, tag })
+        }
+    }
+}
+
+priv fn skc_sort(mut v: Vec<f64>) {
+    for i in 1..v.len() {
+        let x = v[i]
+        let j = i
+        while j > 0 && v[j - 1] > x {
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = x
+    }
+}
+
+/// Cuts every piece where another piece crosses it and keeps the parts that are `dist` away from
+/// the whole original outline.
+priv fn skc_trim(pieces: [SkcPiece], raws: [SkcPrim], orig: [SkcPrim], dist: f64) -> Vec<SkcPiece> {
+    let n = pieces.len()
+    let cuts: Vec<Vec<f64>> = []
+    for i in 0..n {
+        let c: Vec<f64> = []
+        cuts.push(move c)
+    }
+    let e: f64 = 0.000000001
+    for i in 0..n {
+        let p = pieces[i].a
+        let r = pieces[i].b.sub(p)
+        let lox = minf(p.x, pieces[i].b.x) - e
+        let hix = maxf(p.x, pieces[i].b.x) + e
+        let loy = minf(p.y, pieces[i].b.y) - e
+        let hiy = maxf(p.y, pieces[i].b.y) + e
+        for j in (i + 1)..n {
+            let q = pieces[j].a
+            let qb = pieces[j].b
+            if maxf(q.x, qb.x) < lox || minf(q.x, qb.x) > hix || maxf(q.y, qb.y) < loy || minf(q.y, qb.y) > hiy { continue }
+            let s = qb.sub(q)
+            let den = r.cross(s)
+            if absf(den) <= 0.000000000001 * r.len() * s.len() { continue }
+            let t = q.sub(p).cross(s) / den
+            let u = q.sub(p).cross(r) / den
+            if t < 0.0 - e || t > 1.0 + e || u < 0.0 - e || u > 1.0 + e { continue }
+            if t > e && t < 1.0 - e { cuts[i].push(t) }
+            if u > e && u < 1.0 - e { cuts[j].push(u) }
+        }
+    }
+    let out: Vec<SkcPiece> = []
+    let slack = 0.000001 + dist * 0.000000001
+    for i in 0..n {
+        skc_sort(mut cuts[i])
+        cuts[i].push(1.0)
+        let t0: f64 = 0.0
+        let a = pieces[i].a
+        let b = pieces[i].b
+        for k in 0..cuts[i].len() {
+            let t1 = cuts[i][k]
+            if t1 - t0 <= 0.000000000001 { continue }
+            let pa = a.add(b.sub(a).scale(t0))
+            let pb = a.add(b.sub(a).scale(t1))
+            t0 = t1
+            if pa.dist(pb) <= 0.000000000001 { continue }
+            let mid = pa.add(pb).scale(0.5)
+            let raw = raws[pieces[i].tag]
+            if raw.arc {
+                let v = mid.sub(raw.c)
+                let len = v.len()
+                if len > 0.000000000001 { mid = raw.c.add(v.scale(raw.r / len)) }
+            }
+            let keep = true
+            for o in 0..orig.len() {
+                if skc_prim_dist(mid, orig[o]) < dist - slack {
+                    keep = false
+                    break
+                }
+            }
+            if keep { out.push(SkcPiece { a: pa, b: pb, tag: pieces[i].tag }) }
+        }
+    }
+    out
+}
+
+/// The next unused piece that starts nearest to `at` within `tol`, or `NONE`.
+priv fn skc_next_piece(kept: [SkcPiece], used: [bool], at: V2, tol: f64) -> u64 {
+    let best: u64 = NONE
+    let best_d: f64 = tol
+    for k in 0..kept.len() {
+        if used[k] { continue }
+        let d = absf(kept[k].a.x - at.x) + absf(kept[k].a.y - at.y)
+        if d <= best_d {
+            best = k
+            best_d = d
+        }
+    }
+    best
+}
+
+/// Joins the kept pieces into closed chains (lists of places in `kept`).
+priv fn skc_chain(kept: [SkcPiece]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let used: Vec<bool> = Vec.filled<bool>(kept.len(), false)
+    for s in 0..kept.len() {
+        if used[s] { continue }
+        used[s] = true
+        let chain: Vec<u64> = [s]
+        let cur = s
+        let closed = false
+        let start = kept[s].a
+        while chain.len() <= kept.len() {
+            let end = kept[cur].b
+            let home = absf(end.x - start.x) + absf(end.y - start.y)
+            let k = skc_next_piece(kept, used, end, 0.000001)
+            if home <= 0.000001 && (k == NONE || chain.len() > 1) {
+                closed = true
+                break
+            }
+            if k == NONE {
+                // Arcs are cut where their straight pieces cross, so allow a small gap.
+                k = skc_next_piece(kept, used, end, CHORD_TOL * 3.0)
+                if home <= CHORD_TOL * 3.0 && (k == NONE || home <= absf(kept[k].a.x - end.x) + absf(kept[k].a.y - end.y)) {
+                    closed = true
+                    break
+                }
+            }
+            if k == NONE { break }
+            used[k] = true
+            chain.push(k)
+            cur = k
+        }
+        if closed { out.push(move chain) }
+    }
+    out
+}
+
+/// A closed chain as a path: one side per run of pieces of the same raw piece, an arc side with
+/// its bulge.
+priv fn skc_chain_shape(kept: [SkcPiece], raws: [SkcPrim], chain: [u64]) -> Option<SkShape> {
+    let n = chain.len()
+    if n == 0 { return .None }
+    // Start where a run starts.
+    let first: u64 = NONE
+    for i in 0..n {
+        if kept[chain[i]].tag != kept[chain[(i + n - 1) % n]].tag {
+            first = i
+            break
+        }
+    }
+    let pts: Vec<V2> = []
+    let bl: Vec<f64> = []
+    let any = false
+    let i: u64 = 0
+    let begin = if first == NONE { 0u64 } else { first }
+    while i < n {
+        let tag = kept[chain[(begin + i) % n]].tag
+        let j = i
+        while j + 1 < n && kept[chain[(begin + j + 1) % n]].tag == tag { j += 1 }
+        let a = kept[chain[(begin + i) % n]].a
+        let raw = raws[tag]
+        if raw.arc {
+            let sweep: f64 = 0.0
+            for k in i..(j + 1) {
+                let pc = kept[chain[(begin + k) % n]]
+                let u = pc.a.sub(raw.c)
+                let w = pc.b.sub(raw.c)
+                sweep = sweep + std.f64.atan2(u.cross(w), u.dot(w))
+            }
+            let a0 = std.f64.atan2(a.y - raw.c.y, a.x - raw.c.x)
+            // A long arc becomes two sides so that no bulge is extreme.
+            let parts = if absf(sweep) > PI * 1.2 { 2u64 } else { 1u64 }
+            for h in 0..parts {
+                let ang = a0 + sweep * h.to_f64() / parts.to_f64()
+                pts.push(if h == 0 { a } else { v2(raw.c.x + raw.r * ang.cos(), raw.c.y + raw.r * ang.sin()) })
+                bl.push(std.f64.tan(sweep / parts.to_f64() * 0.25))
+            }
+            any = true
+        } else {
+            pts.push(a)
+            bl.push(0.0)
+        }
+        i = j + 1
+    }
+    if pts.len() > SK_MAX_POINTS {
+        // Too many sides for a path: flatten and thin.
+        let flat: Vec<V2> = []
+        for k in 0..n { flat.push(kept[chain[k]].a) }
+        let sh = sk_path(skc_thin_to(flat, SK_MAX_POINTS))
+        if sk_valid(sh) { return .Some(move sh) }
+        return .None
+    }
+    let sh = sk_path(pts)
+    if any { sh.bulge = .Some(move bl) }
+    if !sk_valid(sh) { return .None }
+    .Some(move sh)
+}
+
+/// The outline of the shape moved outward by `d` mm (inward when `d` is negative), as new shapes
+/// with id 0. A circle, slot, rectangle or rounded rectangle stays one; other shapes become paths
+/// with arcs at their corners. Inward offsets can give several shapes or none. An open shape, or a
+/// shape with more than `SKC_MAX_OFFSET` outline pieces, gives none.
+pub fn skc_offset(sh: SkShape, d: f64) -> Vec<SkShape> {
+    let out: Vec<SkShape> = []
+    if !skc_finite(d) || absf(d) > 1000000.0 || !sk_valid(sh) || sk_is_open(sh) { return out }
+    if absf(d) < 0.000001 {
+        let same = sh.clone()
+        same.id = 0
+        out.push(move same)
+        return out
+    }
+    if sh.kind == SK_CIRCLE {
+        if sh.r + d > 0.000001 { out.push(sk_circle(sh.a, sh.r + d)) }
+        return out
+    }
+    if sh.kind == SK_SLOT {
+        if sh.r + d > 0.000001 { out.push(sk_slot(sh.a, sh.b, sh.r + d)) }
+        return out
+    }
+    if sh.kind == SK_RECT || sh.kind == SK_RRECT {
+        let (lo, hi) = sk_shape_bbox(sh)
+        let grow = v2(d, d)
+        let a = lo.sub(grow)
+        let b = hi.add(grow)
+        if !(b.x - a.x > 0.000001) || !(b.y - a.y > 0.000001) { return out }
+        let r = (if sh.kind == SK_RRECT { sk_rr_radius(sh) } else { 0.0 }) + d
+        if r > 0.000001 { out.push(sk_rrect(a, b, r)) } else { out.push(sk_rect(a, b)) }
+        return out
+    }
+    if sh.kind == SK_POLYGON && d < 0.0 {
+        let r = sh.r + d / (PI / sh.n.to_f64()).cos()
+        if r > 0.000001 { out.push(sk_polygon(sh.a, r, sh.n, sh.rot)) }
+        return out
+    }
+    let loops = skc_shape_prims(sh)
+    let orig: Vec<SkcPrim> = []
+    for i in 0..loops.len() {
+        for k in 0..loops[i].len() { orig.push(loops[i][k]) }
+    }
+    if orig.len() == 0 || orig.len() > SKC_MAX_OFFSET { return out }
+    let raws: Vec<SkcPrim> = []
+    let pieces: Vec<SkcPiece> = []
+    for i in 0..loops.len() { skc_raw_offset(loops[i], d, mut raws, mut pieces) }
+    if pieces.len() > SKC_MAX_OFFSET * 4 { return out }
+    let kept = skc_trim(pieces, raws, orig, absf(d))
+    let chains = skc_chain(kept)
+    for i in 0..chains.len() {
+        if out.len() >= SK_MAX_SHAPES { break }
+        if skc_chain_shape(kept, raws, chains[i]) is .Some(s) { out.push(s.clone()) }
+    }
+    out
+}

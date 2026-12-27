@@ -1,0 +1,386 @@
+/// Text for sketches: a stroke font for ASCII 32..126 and its outlines.
+///
+/// Each glyph is a few strokes on a grid 5 wide (x 0..4) and 10 high (y 0..9; the baseline is
+/// y 2, small letters reach y 6, capitals y 8). A stroke is a list of points, two digits each
+/// (x then y). A stroke that starts with `~` is a smooth curve through its points; it is closed
+/// when it ends where it starts. The strokes are thickened through a distance field and the edge
+/// of the field is traced, so a glyph gives clean loops (outlines and holes) without a 2D boolean.
+namespace bw
+
+/// The most characters of one text; the rest is left out.
+pub const SKT_MAX_CHARS: u64 = 200
+
+/// One line per character from 32 (space) to 126 (~).
+priv const SKT_FONT: str = """
+-
+0804 0202
+0806 2826
+1218 3238 0444 0646
+~473818070615354443321203 2921
+0248 ~0718271607 ~2334433223
+~4216172837360403122244
+0806
+~19070311
+~09171301
+2428 0547 0745
+2327 0545
+1201
+0535
+0202
+0248
+~182837332212030718
+062822
+~0718283736 360232
+~071828373625 ~253433221203
+32380444
+380805 ~05263433221203
+~372818070312223334251504
+083812
+~283736251506071828 ~253433221203041525
+~031222333728180706152536
+0202 0505
+1201 1515
+370533
+0434 0636
+073503
+~071828373625 2524 2222
+~2635241526 3634 ~344447381807031232
+022842 1535
+0208 ~082837362505 ~053544433202
+~4738180703123243
+0208 ~082847432202
+42020848 0535
+020848 0535
+~4738180703123243 434525
+0208 4248 0545
+1218 0222 0828
+~383433221203
+0208 480542
+080242
+0208244842
+02084248
+~183847433212030718
+0208 ~083847463505
+~183847433212030718 3341
+0208 ~083847463505 2542
+~473818070615354443321203
+0848 2822
+~080312324348
+082248
+0812263248
+0248 0842
+082548 2522
+08480242
+19090111
+0842
+09191101
+162836
+0141
+0817
+3632 ~3526160503122233
+0802 ~0516263533221203
+~361605031232
+3832 ~3526160503122233
+0434 ~3435261605031232
+~3828171512 0626
+~3631201001 ~3526160503122233
+0802 ~0516263532
+0602 0808
+~161100 1818
+0802 360432
+0802
+0602 ~05162522 ~25364542
+0602 ~0516263532
+~162635332212030516
+0600 ~0516263533221203
+3630 ~3526160503122233
+0602 ~051626
+~35261605142433221203
+~18132232 0626
+~0603122233 3632
+062246
+0612253246
+0236 0632
+0622 4610
+06360232
+28171605141322
+0900
+08171625141302
+~0516253445
+"""
+
+priv fn skt_finite(x: f64) -> bool { x - x == 0.0 }
+
+/// The stroke weight that is used: `weight` kept between 1/40 and 1/4 of the height; a weight of
+/// 0 or less means 1/8 of the height.
+pub fn skt_weight(height: f64, weight: f64) -> f64 {
+    if !skt_finite(weight) || !(weight > 0.0) { return height * 0.125 }
+    clampf(weight, height * 0.025, height * 0.25)
+}
+
+/// The strokes of one glyph as pairs of points in mm (a dot has two equal points), and the glyph
+/// width in grid units.
+priv fn skt_strokes(def: str, u: f64) -> (Vec<V2>, f64) {
+    let segs: Vec<V2> = []
+    let width: f64 = 0.0
+    let n = def.len()
+    let i: u64 = 0
+    while i < n {
+        if def.byte(i) == ' ' {
+            i += 1
+            continue
+        }
+        let smooth = def.byte(i) == '~'
+        if smooth { i += 1 }
+        let pts: Vec<V2> = []
+        while i + 1 < n && def.byte(i) >= '0' && def.byte(i) <= '9' && def.byte(i + 1) >= '0' && def.byte(i + 1) <= '9' {
+            let x = (def.byte(i) - '0').to_f64()
+            let y = (def.byte(i + 1) - '0').to_f64() - 2.0
+            width = maxf(width, x)
+            pts.push(v2(x * u, y * u))
+            i += 2
+        }
+        let m = pts.len()
+        if m == 0 {
+            // Not a stroke (the "-" of the space): skip one byte.
+            i += 1
+            continue
+        }
+        let line = pts.clone()
+        if smooth && m >= 3 {
+            let closed = pts[0].dist(pts[m - 1]) < 0.000000001
+            if closed {
+                let _ = pts.pop() ?? v2(0.0, 0.0)
+                line = skc_spline_points(pts, true)
+                line.push(pts[0])
+            } else {
+                line = skc_spline_points(pts, false)
+            }
+        }
+        if line.len() == 1 { line.push(line[0]) }
+        for k in 1..line.len() {
+            segs.push(line[k - 1])
+            segs.push(line[k])
+        }
+    }
+    (segs, width)
+}
+
+priv fn skt_nearest(segs: [V2], p: V2) -> V2 {
+    let best = p
+    let best_d: f64 = 1000000000000000000.0
+    for k in 0..(segs.len() / 2) {
+        let a = segs[k * 2]
+        let d = segs[k * 2 + 1].sub(a)
+        let l2 = d.dot(d)
+        let q = if l2 <= 0.000000000000000001 { a } else { a.add(d.scale(clampf(p.sub(a).dot(d) / l2, 0.0, 1.0))) }
+        let dx = p.x - q.x
+        let dy = p.y - q.y
+        let dd = dx * dx + dy * dy
+        if dd < best_d {
+            best_d = dd
+            best = q
+        }
+    }
+    best
+}
+
+/// The edge links of one grid cell. `c` has one bit per corner that is inside (bottom-left,
+/// bottom-right, top-right, top-left). The result holds up to two links, each `from + 4 * to`
+/// in 4 bits, with the count in bits 8 and up. Edges: 0 bottom, 1 right, 2 top, 3 left. The
+/// inside is on the left of the walk.
+priv fn skt_links(c: u64, middle_in: bool) -> u64 {
+    if c == 1 { return 256 + 0 + 4 * 3 }
+    if c == 2 { return 256 + 1 + 4 * 0 }
+    if c == 3 { return 256 + 1 + 4 * 3 }
+    if c == 4 { return 256 + 2 + 4 * 1 }
+    if c == 5 {
+        if middle_in { return 512 + (0 + 4 * 1) + 16 * (2 + 4 * 3) }
+        return 512 + (0 + 4 * 3) + 16 * (2 + 4 * 1)
+    }
+    if c == 6 { return 256 + 2 + 4 * 0 }
+    if c == 7 { return 256 + 2 + 4 * 3 }
+    if c == 8 { return 256 + 3 + 4 * 2 }
+    if c == 9 { return 256 + 0 + 4 * 2 }
+    if c == 10 {
+        if middle_in { return 512 + (3 + 4 * 0) + 16 * (1 + 4 * 2) }
+        return 512 + (1 + 4 * 0) + 16 * (3 + 4 * 2)
+    }
+    if c == 11 { return 256 + 1 + 4 * 2 }
+    if c == 12 { return 256 + 3 + 4 * 1 }
+    if c == 13 { return 256 + 0 + 4 * 1 }
+    if c == 14 { return 256 + 3 + 4 * 0 }
+    0
+}
+
+/// The outline of everything within `w / 2` of the strokes: outlines counter-clockwise, holes
+/// clockwise.
+priv fn skt_trace(segs: [V2], w: f64) -> Vec<Vec<V2>> {
+    let out: Vec<Vec<V2>> = []
+    if segs.len() < 2 { return out }
+    let half = w * 0.5
+    let lo = segs[0]
+    let hi = segs[0]
+    for p in segs {
+        lo = v2(minf(lo.x, p.x), minf(lo.y, p.y))
+        hi = v2(maxf(hi.x, p.x), maxf(hi.y, p.y))
+    }
+    let h = minf(w / 3.0, (4.0 * CHORD_TOL * w).sqrt())
+    // At most about 60,000 grid points for one glyph.
+    let span = (hi.x - lo.x + w) * (hi.y - lo.y + w)
+    if span / (h * h) > 60000.0 { h = (span / 60000.0).sqrt() }
+    if !(h > 0.0) || !skt_finite(h) { return out }
+    let pad = half + 2.0 * h
+    let ox = lo.x - pad
+    let oy = lo.y - pad
+    let nx = ((hi.x - lo.x + 2.0 * pad) / h).ceil().to_u64() + 2
+    let ny = ((hi.y - lo.y + 2.0 * pad) / h).ceil().to_u64() + 2
+    if nx > 2000 || ny > 2000 { return out }
+    let f: Vec<f64> = Vec.with_capacity<f64>(nx * ny)
+    for j in 0..ny {
+        for i in 0..nx {
+            let p = v2(ox + i.to_f64() * h, oy + j.to_f64() * h)
+            f.push(p.dist(skt_nearest(segs, p)) - half)
+        }
+    }
+    let next: Vec<u64> = Vec.filled<u64>(2 * nx * ny, NONE)
+    let at: Vec<V2> = Vec.filled<V2>(2 * nx * ny, v2(0.0, 0.0))
+    for j in 0..(ny - 1) {
+        for i in 0..(nx - 1) {
+            let n0 = j * nx + i
+            let f0 = f[n0]
+            let f1 = f[n0 + 1]
+            let f2 = f[n0 + nx + 1]
+            let f3 = f[n0 + nx]
+            let c: u64 = 0
+            if f0 < 0.0 { c += 1 }
+            if f1 < 0.0 { c += 2 }
+            if f2 < 0.0 { c += 4 }
+            if f3 < 0.0 { c += 8 }
+            if c == 0 || c == 15 { continue }
+            let x0 = ox + i.to_f64() * h
+            let y0 = oy + j.to_f64() * h
+            let e: [u64; 4] = [2 * n0, 2 * (n0 + 1) + 1, 2 * (n0 + nx), 2 * n0 + 1]
+            if (f0 < 0.0) != (f1 < 0.0) { at[e[0]] = v2(x0 + h * f0 / (f0 - f1), y0) }
+            if (f1 < 0.0) != (f2 < 0.0) { at[e[1]] = v2(x0 + h, y0 + h * f1 / (f1 - f2)) }
+            if (f3 < 0.0) != (f2 < 0.0) { at[e[2]] = v2(x0 + h * f3 / (f3 - f2), y0 + h) }
+            if (f0 < 0.0) != (f3 < 0.0) { at[e[3]] = v2(x0, y0 + h * f0 / (f0 - f3)) }
+            let links = skt_links(c, f0 + f1 + f2 + f3 < 0.0)
+            let count = links / 256
+            for k in 0..count {
+                let l = (links / (if k == 0 { 1u64 } else { 16u64 })) % 16
+                next[e[l % 4]] = e[l / 4]
+            }
+        }
+    }
+    for start in 0..next.len() {
+        if next[start] == NONE { continue }
+        let pts: Vec<V2> = []
+        let e = start
+        let closed = false
+        while pts.len() <= next.len() {
+            let t = next[e]
+            if t == NONE {
+                closed = e == start
+                break
+            }
+            // Put the point exactly at the stroke weight.
+            let q = skt_nearest(segs, at[e])
+            let d = at[e].sub(q)
+            let len = d.len()
+            pts.push(if len > 0.000000001 { q.add(d.scale(half / len)) } else { at[e] })
+            next[e] = NONE
+            e = t
+        }
+        if !closed { continue }
+        let thin = skc_thin(pts, 0.002)
+        if thin.len() >= 3 && absf(poly_area(thin)) > 0.000001 { out.push(move thin) }
+    }
+    out
+}
+
+/// The character code that is drawn: 32..126, a line feed (10), or `?` for anything else.
+priv fn skt_code(c: u32) -> u64 {
+    let k = c.to_u64()
+    if k == 10 || (k >= 32 && k <= 126) { return k }
+    63
+}
+
+/// How far the pen moves after a glyph of this width (grid units), in mm.
+priv fn skt_advance(code: u64, width: f64, u: f64, w: f64) -> f64 {
+    if code == 32 { return 2.4 * u }
+    width * u + 1.0 * u + w
+}
+
+/// The outlines of the text: letters counter-clockwise, their holes clockwise. Capitals are
+/// `height` mm high; the baseline starts at (0, 0) and runs along +x; a line feed starts a new
+/// line below. `weight` is the stroke width in mm (see `skt_weight`). Characters outside ASCII
+/// 32..126 are drawn as `?`. At most `SKT_MAX_CHARS` characters are drawn.
+pub fn skt_loops(text: str, height: f64, weight: f64) -> Vec<Vec<V2>> {
+    let out: Vec<Vec<V2>> = []
+    if !skt_finite(height) || !(height > 0.000001) || height > 10000.0 { return out }
+    let w = skt_weight(height, weight)
+    let u = height / 6.0
+    let defs = SKT_FONT.lines()
+    let seen: Map<u64, u64> = Map.new()
+    let glyphs: Vec<Vec<Vec<V2>>> = []
+    let widths: Vec<f64> = []
+    let pen = v2(0.0, 0.0)
+    let count: u64 = 0
+    for ch in text.chars() {
+        if count >= SKT_MAX_CHARS { break }
+        count += 1
+        let code = skt_code(ch)
+        if code == 10 {
+            pen = v2(0.0, pen.y - 10.0 * u)
+            continue
+        }
+        let gi = seen.lookup(code) ?? NONE
+        if gi == NONE {
+            gi = glyphs.len()
+            let row = code - 32
+            let def = if row < defs.len() { defs[row].clone() } else { "" }
+            let (segs, width) = skt_strokes(def, u)
+            glyphs.push(skt_trace(segs, w))
+            widths.push(width)
+            seen.insert(code, gi)
+        }
+        for i in 0..glyphs[gi].len() {
+            let pts: Vec<V2> = Vec.with_capacity<V2>(glyphs[gi][i].len())
+            for k in 0..glyphs[gi][i].len() { pts.push(glyphs[gi][i][k].add(pen)) }
+            out.push(move pts)
+        }
+        pen = v2(pen.x + skt_advance(code, widths[gi], u, w), pen.y)
+    }
+    out
+}
+
+/// The box around the text of `skt_loops` as (lo, hi), without tracing it.
+pub fn skt_extent(text: str, height: f64, weight: f64) -> (V2, V2) {
+    if !skt_finite(height) || !(height > 0.000001) || height > 10000.0 { return (v2(0.0, 0.0), v2(0.0, 0.0)) }
+    let w = skt_weight(height, weight)
+    let u = height / 6.0
+    let defs = SKT_FONT.lines()
+    let x: f64 = 0.0
+    let widest: f64 = 0.0
+    let lines: f64 = 0.0
+    let count: u64 = 0
+    for ch in text.chars() {
+        if count >= SKT_MAX_CHARS { break }
+        count += 1
+        let code = skt_code(ch)
+        if code == 10 {
+            x = 0.0
+            lines = lines + 1.0
+            continue
+        }
+        let row = code - 32
+        let def = if row < defs.len() { defs[row].clone() } else { "" }
+        let (segs, width) = skt_strokes(def, u)
+        if segs.len() > 0 { widest = maxf(widest, x + width * u) }
+        x = x + skt_advance(code, width, u, w)
+    }
+    // A smooth stroke can swing a little past its grid points.
+    let pad = w * 0.5 + 0.3 * u
+    (v2(0.0 - pad, 0.0 - lines * 10.0 * u - 2.0 * u - pad), v2(widest + pad, 7.0 * u + pad))
+}

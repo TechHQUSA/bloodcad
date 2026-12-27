@@ -1,0 +1,282 @@
+/// IGES 5.3 export, from the boundary model of `step_out.blood`.
+///
+/// Each part is a solid (entity 186) with one closed shell (514) of faces (510) on plane surfaces
+/// (190) and cylinder surfaces (192). The outlines are loops (508) of an edge list (504) and a
+/// vertex list (502); the curves are lines (110) and circles (100 with a matrix, 124).
+namespace bw
+
+priv struct IgsoFile {
+    pub de: std.bytes.Bytes
+    pub pd: std.bytes.Bytes
+    /// Lines written to the directory and to the parameter section.
+    pub nde: u64
+    pub npd: u64
+}
+
+/// `text` right-aligned in `width` columns.
+priv fn igso_right(mut out: std.bytes.Bytes, text: str, width: u64) {
+    for i in text.len()..width { out.push_byte(' ') }
+    out.push_str(text)
+}
+
+priv fn igso_int(mut out: std.bytes.Bytes, x: u64, width: u64) { igso_right(mut out, "$x", width) }
+
+/// The section letter and the line number that end each line.
+priv fn igso_seq(mut out: std.bytes.Bytes, section: u8, n: u64) {
+    out.push_byte(section)
+    let t = "$n"
+    for i in t.len()..7u64 { out.push_byte('0') }
+    out.push_str(t)
+    out.push_str("\n")
+}
+
+/// A cell of the last line: the section letter and its number of lines.
+priv fn igso_cell(mut out: std.bytes.Bytes, section: u8, n: u64) {
+    out.push_byte(section)
+    let t = "$n"
+    for i in t.len()..7u64 { out.push_byte('0') }
+    out.push_str(t)
+}
+
+priv fn igso_real(x: f64) -> str {
+    let t: str = ""
+    stpo_num(mut t, x)
+    t
+}
+
+priv fn igso_push_v3(mut tokens: Vec<str>, p: V3) {
+    tokens.push(igso_real(p.x))
+    tokens.push(igso_real(p.y))
+    tokens.push(igso_real(p.z))
+}
+
+/// A text as an IGES string ("5HHello"). It keeps printable ASCII without `,` and `;`, at most 40 characters.
+priv fn igso_text(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        if out.len() >= 40 { break }
+        let c = s.byte(i)
+        out.push_byte(if c < 32u8 || c > 126u8 || c == ',' || c == ';' { '_' } else { c })
+    }
+    let body = out.to_str() ?? ""
+    "${body.len()}H$body"
+}
+
+/// Adds one entity: two directory lines and its parameter lines. `tokens` are the parameters after
+/// the entity type. `matrix` is the directory line of a matrix (124) or 0; `colour` is the directory
+/// line of a colour (314) or 0. Gives the entity's directory line, which is how others point to it.
+priv fn IgsoFile.add(mut f: IgsoFile, kind: u64, form: u64, status: str, matrix: u64, colour: u64, tokens: [str]) -> u64 {
+    let me = f.nde + 1
+    let first = f.npd + 1
+    // Each parameter is followed by its comma, or by the semicolon; a line breaks between parameters.
+    let line: str = "$kind"
+    line.push(if tokens.len() == 0 { ";" } else { "," })
+    for i in 0..tokens.len() {
+        if line.len() + tokens[i].len() + 1 > 64 {
+            f.pd_line(line, me)
+            line = ""
+        }
+        line.push(tokens[i])
+        line.push(if i + 1 == tokens.len() { ";" } else { "," })
+    }
+    f.pd_line(line, me)
+    let count = f.npd + 1 - first
+
+    igso_int(mut f.de, kind, 8)
+    igso_int(mut f.de, first, 8)
+    for i in 0..4u64 { igso_int(mut f.de, 0, 8) }
+    igso_int(mut f.de, matrix, 8)
+    igso_int(mut f.de, 0, 8)
+    igso_right(mut f.de, status, 8)
+    igso_seq(mut f.de, 'D', me)
+    igso_int(mut f.de, kind, 8)
+    igso_int(mut f.de, 0, 8)
+    igso_right(mut f.de, if colour > 0 { "-$colour" } else { "0" }, 8)
+    igso_int(mut f.de, count, 8)
+    igso_int(mut f.de, form, 8)
+    igso_right(mut f.de, "", 24)
+    igso_int(mut f.de, 0, 8)
+    igso_seq(mut f.de, 'D', me + 1)
+    f.nde += 2
+    me
+}
+
+priv fn IgsoFile.pd_line(mut f: IgsoFile, text: str, de: u64) {
+    f.npd += 1
+    f.pd.push_str(text)
+    for i in text.len()..64u64 { f.pd.push_byte(' ') }
+    igso_int(mut f.pd, de, 8)
+    igso_seq(mut f.pd, 'P', f.npd)
+}
+
+priv const IGSO_CHILD: str = "00010000"
+
+/// Writes one part as a solid, one per piece.
+priv fn igso_part(mut f: IgsoFile, part: XPart, at: u64) {
+    let b = stpo_brep(part.solid)
+    if !b.ok { return }
+    let col = part.color
+    let rgb: Vec<str> = [
+        igso_real(((col >> 16u32) & 255u32).to_f64() / 2.55),
+        igso_real(((col >> 8u32) & 255u32).to_f64() / 2.55),
+        igso_real((col & 255u32).to_f64() / 2.55),
+    ]
+    let colour = f.add(314, 0, "00000200", 0, 0, rgb)
+    let name: Vec<str> = ["1", igso_text(if part.name.is_empty() { "Part ${at + 1}" } else { part.name.clone() })]
+    let label = f.add(406, 15, IGSO_CHILD, 0, 0, name)
+
+    let vt: Vec<str> = ["${b.verts.len()}"]
+    for p in b.verts { igso_push_v3(mut vt, p) }
+    let verts = f.add(502, 1, IGSO_CHILD, 0, 0, vt)
+
+    let et: Vec<str> = ["${b.edges.len()}"]
+    for e in b.edges {
+        let pa = b.verts[e.a]
+        let curve: u64 = 0
+        if e.kind == STPO_CIRCLE {
+            // A full circle in its own plane, moved into place by a matrix whose columns are the
+            // direction to the start point, the direction a quarter turn on, and the axis.
+            let x = pa.sub(e.c).norm()
+            let y = e.n.cross(x)
+            let mt: Vec<str> = [
+                igso_real(x.x), igso_real(y.x), igso_real(e.n.x), igso_real(e.c.x),
+                igso_real(x.y), igso_real(y.y), igso_real(e.n.y), igso_real(e.c.y),
+                igso_real(x.z), igso_real(y.z), igso_real(e.n.z), igso_real(e.c.z),
+            ]
+            let matrix = f.add(124, 0, IGSO_CHILD, 0, 0, mt)
+            let r = igso_real(e.r)
+            let ct: Vec<str> = ["0.", "0.", "0.", r.clone(), "0.", r.clone(), "0."]
+            curve = f.add(100, 0, IGSO_CHILD, matrix, 0, ct)
+        } else {
+            let lt: Vec<str> = []
+            igso_push_v3(mut lt, pa)
+            igso_push_v3(mut lt, b.verts[e.b])
+            curve = f.add(110, 0, IGSO_CHILD, 0, 0, lt)
+        }
+        et.push("$curve")
+        et.push("$verts")
+        et.push("${e.a + 1}")
+        et.push("$verts")
+        et.push("${e.b + 1}")
+    }
+    let edges = f.add(504, 1, IGSO_CHILD, 0, 0, et)
+
+    let fid: Vec<u64> = Vec.with_capacity<u64>(b.faces.len())
+    for face in b.faces {
+        let pt: Vec<str> = []
+        igso_push_v3(mut pt, face.o)
+        pt.push("0")
+        let o = f.add(116, 0, IGSO_CHILD, 0, 0, pt)
+        let nt: Vec<str> = []
+        igso_push_v3(mut nt, face.n)
+        let n = f.add(123, 0, IGSO_CHILD, 0, 0, nt)
+        let xt: Vec<str> = []
+        igso_push_v3(mut xt, face.x)
+        let x = f.add(123, 0, IGSO_CHILD, 0, 0, xt)
+        let surf: u64 = 0
+        if face.kind == CYL {
+            let st: Vec<str> = ["$o", "$n", igso_real(face.r), "$x"]
+            surf = f.add(192, 1, IGSO_CHILD, 0, 0, st)
+        } else {
+            let st: Vec<str> = ["$o", "$n", "$x"]
+            surf = f.add(190, 1, IGSO_CHILD, 0, 0, st)
+        }
+        let ft: Vec<str> = ["$surf", "${face.to - face.from}", "1"]
+        for l in face.from..face.to {
+            let lp = b.loops[l]
+            let lt: Vec<str> = ["${lp.to - lp.from}"]
+            for u in lp.from..lp.to {
+                lt.push("0")
+                lt.push("$edges")
+                lt.push("${b.uses[u].edge + 1}")
+                lt.push(if b.uses[u].fwd { "1" } else { "0" })
+                lt.push("0")
+            }
+            ft.push("${f.add(508, 1, IGSO_CHILD, 0, 0, lt)}")
+        }
+        fid.push(f.add(510, 1, IGSO_CHILD, 0, colour, ft))
+    }
+    // A cavity is written turned over, so that each shell faces away from the space it closes.
+    let ns = b.shell_vol.len()
+    let sid: Vec<u64> = Vec.with_capacity<u64>(ns)
+    for s in 0..ns {
+        let cavity = b.shell_parent[s] != NONE
+        let st: Vec<str> = ["0"]
+        let count: u64 = 0
+        for i in 0..b.faces.len() {
+            if b.faces[i].shell != s { continue }
+            st.push("${fid[i]}")
+            st.push(if b.faces[i].rev != cavity { "0" } else { "1" })
+            count += 1
+        }
+        st[0] = "$count"
+        sid.push(f.add(514, 1, IGSO_CHILD, 0, 0, st))
+    }
+    for s in 0..ns {
+        if b.shell_parent[s] != NONE { continue }
+        let voids: Vec<str> = []
+        for k in 0..ns {
+            if b.shell_parent[k] == s {
+                voids.push("${sid[k]}")
+                voids.push("0")
+            }
+        }
+        let mt: Vec<str> = ["${sid[s]}", "1", "${voids.len() / 2}"]
+        for v in voids { mt.push(v.clone()) }
+        mt.push("0")
+        mt.push("1")
+        mt.push("$label")
+        let _ = f.add(186, 0, "00000000", 0, colour, mt)
+    }
+}
+
+/// IGES 5.3 text in millimetres. Each part is one solid (entity 186) with its name and colour: plane
+/// faces with their real outline, and true cylinders. A part that is not a closed body is left out.
+pub fn igso_encode(parts: [XPart]) -> str {
+    let f = IgsoFile { de: std.bytes.Bytes.new(), pd: std.bytes.Bytes.new(), nde: 0, npd: 0 }
+    let box = Aabb.empty()
+    for i in 0..parts.len() {
+        igso_part(mut f, parts[i], i)
+        box = box.join(parts[i].solid.bbox())
+    }
+    let far: f64 = 1.0
+    if !box.is_empty() {
+        for k in 0..3u64 { far = maxf(far, maxf(absf(box.lo.get(k)), absf(box.hi.get(k)))) }
+    }
+    let global = ",,10HBendwright,9Hmodel.igs,10HBendwright,10HBendwright,32,308,15,308,15,,1.,2,2HMM,1,0.01,15H19700101.000000,1.E-07,${igso_real(far)},,,11,0,15H19700101.000000;"
+    let out = std.bytes.Bytes.new()
+    let start = "Bendwright model"
+    out.push_str(start)
+    for i in start.len()..72u64 { out.push_byte(' ') }
+    igso_seq(mut out, 'S', 1)
+    // The global section has no number longer than a line; break it after commas.
+    let ng: u64 = 0
+    let line: str = ""
+    for piece in global.split(",") {
+        let last = piece.ends_with(";")
+        let add = if last { piece.clone() } else { "$piece," }
+        if line.len() + add.len() > 72 {
+            ng += 1
+            out.push_str(line)
+            for i in line.len()..72u64 { out.push_byte(' ') }
+            igso_seq(mut out, 'G', ng)
+            line = ""
+        }
+        line.push(add)
+    }
+    ng += 1
+    out.push_str(line)
+    for i in line.len()..72u64 { out.push_byte(' ') }
+    igso_seq(mut out, 'G', ng)
+    out.push_bytes(f.de.view_of())
+    out.push_bytes(f.pd.view_of())
+    let t = std.bytes.Bytes.new()
+    igso_cell(mut t, 'S', 1)
+    igso_cell(mut t, 'G', ng)
+    igso_cell(mut t, 'D', f.nde)
+    igso_cell(mut t, 'P', f.npd)
+    out.push_bytes(t.view_of())
+    for i in t.len()..72u64 { out.push_byte(' ') }
+    igso_seq(mut out, 'T', 1)
+    out.to_str() ?? ""
+}

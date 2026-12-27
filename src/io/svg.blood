@@ -1,0 +1,624 @@
+/// SVG import and export of flat outlines.
+///
+/// Import reads `path`, `rect`, `circle`, `ellipse`, `polygon`, `polyline` and `line`, with
+/// `transform`, `viewBox` and the units of `width` and `height`. The result is in millimetres with
+/// y up: the origin of the SVG user space stays the origin, and y changes sign. Open pieces whose
+/// ends meet within 0.01 mm are joined to loops; other open pieces are left out.
+namespace bw
+
+/// `x' = a x + c y + e`, `y' = b x + d y + f`.
+@derive(Copy)
+priv struct SvgMat { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64 }
+
+priv fn svg_mat(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> SvgMat { SvgMat { a, b, c, d, e, f } }
+priv fn svg_ident() -> SvgMat { svg_mat(1.0, 0.0, 0.0, 1.0, 0.0, 0.0) }
+/// The map that applies `n` first, then `m`.
+priv fn svg_mul(m: SvgMat, n: SvgMat) -> SvgMat {
+    svg_mat(
+        m.a * n.a + m.c * n.b, m.b * n.a + m.d * n.b,
+        m.a * n.c + m.c * n.d, m.b * n.c + m.d * n.d,
+        m.a * n.e + m.c * n.f + m.e, m.b * n.e + m.d * n.f + m.f,
+    )
+}
+priv fn svg_at(m: SvgMat, p: V2) -> V2 { v2(m.a * p.x + m.c * p.y + m.e, m.b * p.x + m.d * p.y + m.f) }
+priv fn svg_dir(m: SvgMat, p: V2) -> V2 { v2(m.a * p.x + m.c * p.y, m.b * p.x + m.d * p.y) }
+
+@derive(Copy)
+priv struct SvgSpan { from: u64, to: u64 }
+
+@derive(Copy)
+priv struct SvgLevel { m: SvgMat, skip: bool }
+
+priv fn svg_space(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 12u8 }
+
+priv fn svg_is(data: [u8], from: u64, to: u64, word: str) -> bool {
+    if to < from || to - from != word.len() { return false }
+    for i in 0..word.len() { if data[from + i] != word.byte(i) { return false } }
+    true
+}
+
+priv fn svg_starts(data: [u8], at: u64, word: str) -> bool {
+    at + word.len() <= data.len() && svg_is(data, at, at + word.len(), word)
+}
+
+/// The index just after the first `end` at or after `from`, or the length of `data`.
+priv fn svg_after(data: [u8], from: u64, end: str) -> u64 {
+    let i = from
+    while i + end.len() <= data.len() {
+        if svg_is(data, i, i + end.len(), end) { return i + end.len() }
+        i += 1
+    }
+    data.len()
+}
+
+/// The value of attribute `name` among the attributes in `data[from..to]`.
+priv fn svg_attr(data: [u8], from: u64, to: u64, name: str) -> Option<SvgSpan> {
+    let i = from
+    loop {
+        while i < to && (svg_space(data[i]) || data[i] == '/') { i += 1 }
+        let key = i
+        while i < to && data[i] != '=' && !svg_space(data[i]) { i += 1 }
+        let key_end = i
+        while i < to && svg_space(data[i]) { i += 1 }
+        if i >= to || data[i] != '=' { return .None }
+        i += 1
+        while i < to && svg_space(data[i]) { i += 1 }
+        if i >= to || (data[i] != '"' && data[i] != '\'') { return .None }
+        let quote = data[i]
+        i += 1
+        let value = i
+        while i < to && data[i] != quote { i += 1 }
+        if i >= to { return .None }
+        if svg_is(data, key, key_end, name) { return .Some(SvgSpan { from: value, to: i }) }
+        i += 1
+    }
+    .None
+}
+
+priv fn svg_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Reads the next number in `data[at..to]` after spaces and commas, and moves `at` past it.
+/// `.None` when the next thing is not a number (`at` then stands on it).
+priv fn svg_num(data: [u8], mut at: u64, to: u64) -> Option<f64> {
+    while at < to && (svg_space(data[at]) || data[at] == ',') { at += 1 }
+    let i = at
+    if i < to && (data[i] == '+' || data[i] == '-') { i += 1 }
+    let digits: u64 = 0
+    while i < to && svg_digit(data[i]) {
+        i += 1
+        digits += 1
+    }
+    if i < to && data[i] == '.' {
+        i += 1
+        while i < to && svg_digit(data[i]) {
+            i += 1
+            digits += 1
+        }
+    }
+    if digits == 0 { return .None }
+    if i < to && (data[i] == 'e' || data[i] == 'E') {
+        let j = i + 1
+        if j < to && (data[j] == '+' || data[j] == '-') { j += 1 }
+        if j < to && svg_digit(data[j]) {
+            while j < to && svg_digit(data[j]) { j += 1 }
+            i = j
+        }
+    }
+    let x = std.num.parse_f64_bytes(data[at..i]) catch { std.Malformed { .. } => return .None }
+    at = i
+    .Some(x)
+}
+
+/// A length in user units (px): a number and an optional unit. `.None` for a missing value or a percentage.
+priv fn svg_len(data: [u8], span: Option<SvgSpan>) -> Option<f64> {
+    let .Some(sp) = span else { return .None }
+    let at = sp.from
+    let .Some(x) = svg_num(data, mut at, sp.to) else { return .None }
+    while at < sp.to && svg_space(data[at]) { at += 1 }
+    let k: f64 = 1.0
+    if svg_is(data, at, sp.to, "mm") {
+        k = 96.0 / 25.4
+    } else if svg_is(data, at, sp.to, "cm") {
+        k = 960.0 / 25.4
+    } else if svg_is(data, at, sp.to, "in") {
+        k = 96.0
+    } else if svg_is(data, at, sp.to, "pt") {
+        k = 96.0 / 72.0
+    } else if svg_is(data, at, sp.to, "pc") {
+        k = 16.0
+    } else if svg_is(data, at, sp.to, "%") {
+        return .None
+    }
+    .Some(x * k)
+}
+
+/// A length attribute of a shape, or 0 when it is missing.
+priv fn svg_get(data: [u8], from: u64, to: u64, name: str) -> f64 {
+    svg_len(data, svg_attr(data, from, to, name)) ?? 0.0
+}
+
+/// True when the element is switched off with `display`.
+priv fn svg_hidden(data: [u8], from: u64, to: u64) -> bool {
+    if svg_attr(data, from, to, "display") is .Some(d) {
+        if svg_is(data, d.from, d.to, "none") { return true }
+    }
+    if svg_attr(data, from, to, "style") is .Some(st) {
+        let tight = std.bytes.Bytes.new()
+        for i in st.from..st.to { if !svg_space(data[i]) { tight.push_byte(data[i]) } }
+        let text = tight.view_of()
+        let i: u64 = 0
+        while i + 12 <= text.len() {
+            if svg_is(text, i, i + 12, "display:none") && (i == 0 || text[i - 1] == ';') { return true }
+            i += 1
+        }
+    }
+    false
+}
+
+/// The `transform` attribute as one map.
+priv fn svg_transform(data: [u8], span: SvgSpan) -> SvgMat fails { IoError } {
+    let m = svg_ident()
+    let at = span.from
+    loop {
+        while at < span.to && (svg_space(data[at]) || data[at] == ',') { at += 1 }
+        if at >= span.to { break }
+        let name = at
+        while at < span.to && data[at] != '(' && !svg_space(data[at]) { at += 1 }
+        let name_end = at
+        while at < span.to && svg_space(data[at]) { at += 1 }
+        if at >= span.to || data[at] != '(' { fail IoError { msg: "SVG: a transform has no bracket" } }
+        at += 1
+        let v: [f64; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let n: u64 = 0
+        while n < 6 {
+            let .Some(x) = svg_num(data, mut at, span.to) else { break }
+            v[n] = x
+            n += 1
+        }
+        while at < span.to && svg_space(data[at]) { at += 1 }
+        if at >= span.to || data[at] != ')' { fail IoError { msg: "SVG: a transform is not closed or has too many numbers" } }
+        at += 1
+        let t = svg_ident()
+        if svg_is(data, name, name_end, "matrix") && n == 6 {
+            t = svg_mat(v[0], v[1], v[2], v[3], v[4], v[5])
+        } else if svg_is(data, name, name_end, "translate") && (n == 1 || n == 2) {
+            t = svg_mat(1.0, 0.0, 0.0, 1.0, v[0], v[1])
+        } else if svg_is(data, name, name_end, "scale") && (n == 1 || n == 2) {
+            t = svg_mat(v[0], 0.0, 0.0, if n == 2 { v[1] } else { v[0] }, 0.0, 0.0)
+        } else if svg_is(data, name, name_end, "rotate") && (n == 1 || n == 3) {
+            let c = deg(v[0]).cos()
+            let s = deg(v[0]).sin()
+            let turn = svg_mat(c, s, 0.0 - s, c, 0.0, 0.0)
+            t = svg_mul(svg_mat(1.0, 0.0, 0.0, 1.0, v[1], v[2]), svg_mul(turn, svg_mat(1.0, 0.0, 0.0, 1.0, 0.0 - v[1], 0.0 - v[2])))
+        } else if svg_is(data, name, name_end, "skewX") && n == 1 {
+            t = svg_mat(1.0, 0.0, deg(v[0]).tan(), 1.0, 0.0, 0.0)
+        } else if svg_is(data, name, name_end, "skewY") && n == 1 {
+            t = svg_mat(1.0, deg(v[0]).tan(), 0.0, 1.0, 0.0, 0.0)
+        } else {
+            fail IoError { msg: "SVG: a transform is not one of matrix, translate, scale, rotate, skewX, skewY" }
+        }
+        m = svg_mul(m, t)
+    }
+    m
+}
+
+/// An arc of an ellipse through the map `m`: centre `c`, radii `rx` and `ry`, turned by `phi`.
+priv fn svg_arc(mut k: SecSink, m: SvgMat, c: V2, rx: f64, ry: f64, phi: f64, a0: f64, sweep: f64, skip_first: bool, skip_last: bool) fails { IoError } {
+    let u = v2(rx * phi.cos(), rx * phi.sin())
+    let v = v2(0.0 - ry * phi.sin(), ry * phi.cos())
+    k.arc(svg_at(m, c), svg_dir(m, u), svg_dir(m, v), a0, sweep, skip_first, skip_last)?
+}
+
+/// The `A` command: an arc from `p0` to `p1` (SVG implementation notes, F.6.5).
+priv fn svg_path_arc(mut k: SecSink, m: SvgMat, p0: V2, rx0: f64, ry0: f64, rot: f64, large: bool, sweep: bool, p1: V2) fails { IoError } {
+    let rx = absf(rx0)
+    let ry = absf(ry0)
+    if p0.dist(p1) == 0.0 { return }
+    if !(rx > 0.0 && ry > 0.0) {
+        k.pt(svg_at(m, p1))?
+        return
+    }
+    let phi = deg(rot)
+    let cp = phi.cos()
+    let sp = phi.sin()
+    let dx = (p0.x - p1.x) / 2.0
+    let dy = (p0.y - p1.y) / 2.0
+    let x1 = cp * dx + sp * dy
+    let y1 = cp * dy - sp * dx
+    let lam = x1 * x1 / (rx * rx) + y1 * y1 / (ry * ry)
+    if lam > 1.0 {
+        rx = rx * lam.sqrt()
+        ry = ry * lam.sqrt()
+    }
+    let num = rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1
+    let den = rx * rx * y1 * y1 + ry * ry * x1 * x1
+    let co = if den > 0.0 && num > 0.0 { (num / den).sqrt() } else { 0.0 }
+    if large == sweep { co = 0.0 - co }
+    let cx1 = co * rx * y1 / ry
+    let cy1 = 0.0 - co * ry * x1 / rx
+    let c = v2(cp * cx1 - sp * cy1 + (p0.x + p1.x) / 2.0, sp * cx1 + cp * cy1 + (p0.y + p1.y) / 2.0)
+    let a0 = std.f64.atan2((y1 - cy1) / ry, (x1 - cx1) / rx)
+    let a1 = std.f64.atan2((0.0 - y1 - cy1) / ry, (0.0 - x1 - cx1) / rx)
+    let da = a1 - a0
+    if !sweep && da > 0.0 { da = da - TAU }
+    if sweep && da < 0.0 { da = da + TAU }
+    svg_arc(mut k, m, c, rx, ry, phi, a0, da, true, true)?
+    k.pt(svg_at(m, p1))?
+}
+
+priv fn svg_need(data: [u8], mut at: u64, to: u64) -> f64 fails { IoError } {
+    let .Some(x) = svg_num(data, mut at, to) else { fail IoError { msg: "SVG: path data is cut off or has a bad number" } }
+    x
+}
+
+priv fn svg_flag(data: [u8], mut at: u64, to: u64) -> bool fails { IoError } {
+    while at < to && (svg_space(data[at]) || data[at] == ',') { at += 1 }
+    if at >= to || (data[at] != '0' && data[at] != '1') { fail IoError { msg: "SVG: an arc flag in path data is not 0 or 1" } }
+    at += 1
+    data[at - 1] == '1'
+}
+
+priv fn svg_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// The `d` attribute of a path.
+priv fn svg_path(data: [u8], span: SvgSpan, m: SvgMat, mut k: SecSink) fails { IoError } {
+    let at = span.from
+    let to = span.to
+    let cmd: u8 = 0u8
+    let prev: u8 = 0u8
+    let cur = v2(0.0, 0.0)
+    let start = v2(0.0, 0.0)
+    let ctrl = v2(0.0, 0.0)
+    // False until the first piece after a move or a close: the start point is added then.
+    let began = false
+    loop {
+        while at < to && (svg_space(data[at]) || data[at] == ',') { at += 1 }
+        if at >= to { break }
+        if svg_letter(data[at]) {
+            cmd = data[at]
+            at += 1
+        } else if cmd == 0u8 || cmd == 'Z' || cmd == 'z' {
+            fail IoError { msg: "SVG: path data has a number where a command letter must be" }
+        } else if cmd == 'M' {
+            cmd = 'L'
+        } else if cmd == 'm' {
+            cmd = 'l'
+        }
+        let rel = cmd >= 'a'
+        let up: u8 = if rel { cmd - 32u8 } else { cmd }
+        if prev == 0u8 && up != 'M' { fail IoError { msg: "SVG: path data does not start with M" } }
+        let base = if rel { cur } else { v2(0.0, 0.0) }
+        if up == 'Z' {
+            k.end(true)?
+            cur = start
+            began = false
+            prev = up
+            continue
+        }
+        if up == 'M' {
+            k.end(false)?
+            let x = svg_need(data, mut at, to)?
+            let y = svg_need(data, mut at, to)?
+            cur = base.add(v2(x, y))
+            start = cur
+            began = false
+            prev = up
+            continue
+        }
+        if !began {
+            k.pt(svg_at(m, cur))?
+            began = true
+        }
+        if up == 'L' {
+            let x = svg_need(data, mut at, to)?
+            let y = svg_need(data, mut at, to)?
+            cur = base.add(v2(x, y))
+            k.pt(svg_at(m, cur))?
+        } else if up == 'H' {
+            let x = svg_need(data, mut at, to)?
+            cur = v2(base.x + x, cur.y)
+            k.pt(svg_at(m, cur))?
+        } else if up == 'V' {
+            let y = svg_need(data, mut at, to)?
+            cur = v2(cur.x, base.y + y)
+            k.pt(svg_at(m, cur))?
+        } else if up == 'C' || up == 'S' {
+            let c1 = if prev == 'C' || prev == 'S' { cur.scale(2.0).sub(ctrl) } else { cur }
+            if up == 'C' {
+                let x = svg_need(data, mut at, to)?
+                let y = svg_need(data, mut at, to)?
+                c1 = base.add(v2(x, y))
+            }
+            let x2 = svg_need(data, mut at, to)?
+            let y2 = svg_need(data, mut at, to)?
+            let x3 = svg_need(data, mut at, to)?
+            let y3 = svg_need(data, mut at, to)?
+            let c2 = base.add(v2(x2, y2))
+            let p = base.add(v2(x3, y3))
+            k.bezier(svg_at(m, cur), svg_at(m, c1), svg_at(m, c2), svg_at(m, p))?
+            ctrl = c2
+            cur = p
+        } else if up == 'Q' || up == 'T' {
+            let q = if prev == 'Q' || prev == 'T' { cur.scale(2.0).sub(ctrl) } else { cur }
+            if up == 'Q' {
+                let x = svg_need(data, mut at, to)?
+                let y = svg_need(data, mut at, to)?
+                q = base.add(v2(x, y))
+            }
+            let x3 = svg_need(data, mut at, to)?
+            let y3 = svg_need(data, mut at, to)?
+            let p = base.add(v2(x3, y3))
+            let c1 = cur.add(q.sub(cur).scale(2.0 / 3.0))
+            let c2 = p.add(q.sub(p).scale(2.0 / 3.0))
+            k.bezier(svg_at(m, cur), svg_at(m, c1), svg_at(m, c2), svg_at(m, p))?
+            ctrl = q
+            cur = p
+        } else if up == 'A' {
+            let rx = svg_need(data, mut at, to)?
+            let ry = svg_need(data, mut at, to)?
+            let rot = svg_need(data, mut at, to)?
+            let large = svg_flag(data, mut at, to)?
+            let sweep = svg_flag(data, mut at, to)?
+            let x = svg_need(data, mut at, to)?
+            let y = svg_need(data, mut at, to)?
+            let p = base.add(v2(x, y))
+            svg_path_arc(mut k, m, cur, rx, ry, rot, large, sweep, p)?
+            cur = p
+        } else {
+            fail IoError { msg: "SVG: path data has an unknown command letter" }
+        }
+        prev = up
+    }
+    k.end(false)?
+}
+
+/// The `points` attribute of a polygon or polyline.
+priv fn svg_points(data: [u8], span: SvgSpan, m: SvgMat, mut k: SecSink, closed: bool) fails { IoError } {
+    let at = span.from
+    loop {
+        let .Some(x) = svg_num(data, mut at, span.to) else { break }
+        let .Some(y) = svg_num(data, mut at, span.to) else { break }
+        k.pt(svg_at(m, v2(x, y)))?
+    }
+    while at < span.to && (svg_space(data[at]) || data[at] == ',') { at += 1 }
+    if at < span.to { fail IoError { msg: "SVG: a points list has something that is not a number" } }
+    k.end(closed)?
+}
+
+priv fn svg_rect(data: [u8], from: u64, to: u64, m: SvgMat, mut k: SecSink) fails { IoError } {
+    let x = svg_get(data, from, to, "x")
+    let y = svg_get(data, from, to, "y")
+    let w = svg_get(data, from, to, "width")
+    let h = svg_get(data, from, to, "height")
+    if !(w > 0.0 && h > 0.0) { return }
+    let rxo = svg_len(data, svg_attr(data, from, to, "rx"))
+    let ryo = svg_len(data, svg_attr(data, from, to, "ry"))
+    let rx = clampf(rxo ?? (ryo ?? 0.0), 0.0, w / 2.0)
+    let ry = clampf(ryo ?? (rxo ?? 0.0), 0.0, h / 2.0)
+    if !(rx > 0.0 && ry > 0.0) {
+        k.pt(svg_at(m, v2(x, y)))?
+        k.pt(svg_at(m, v2(x + w, y)))?
+        k.pt(svg_at(m, v2(x + w, y + h)))?
+        k.pt(svg_at(m, v2(x, y + h)))?
+    } else {
+        let q = PI / 2.0
+        svg_arc(mut k, m, v2(x + w - rx, y + ry), rx, ry, 0.0, 0.0 - q, q, false, false)?
+        svg_arc(mut k, m, v2(x + w - rx, y + h - ry), rx, ry, 0.0, 0.0, q, false, false)?
+        svg_arc(mut k, m, v2(x + rx, y + h - ry), rx, ry, 0.0, q, q, false, false)?
+        svg_arc(mut k, m, v2(x + rx, y + ry), rx, ry, 0.0, PI, q, false, false)?
+    }
+    k.end(true)?
+}
+
+/// The map from user units to millimetres with y up, from `width`, `height` and `viewBox` of the root.
+priv fn svg_root(data: [u8], from: u64, to: u64) -> SvgMat {
+    let px = 25.4 / 96.0
+    let s = px
+    if svg_attr(data, from, to, "viewBox") is .Some(vb) {
+        let at = vb.from
+        let _ = svg_num(data, mut at, vb.to)
+        let _ = svg_num(data, mut at, vb.to)
+        let vw = svg_num(data, mut at, vb.to) ?? 0.0
+        let vh = svg_num(data, mut at, vb.to) ?? 0.0
+        if svg_len(data, svg_attr(data, from, to, "width")) is .Some(w) {
+            if vw > 0.0 && w > 0.0 { s = px * w / vw }
+        } else if svg_len(data, svg_attr(data, from, to, "height")) is .Some(h) {
+            if vh > 0.0 && h > 0.0 { s = px * h / vh }
+        }
+    }
+    svg_mat(s, 0.0, 0.0, 0.0 - s, 0.0, 0.0)
+}
+
+/// True for an element whose content is not drawn where it stands.
+priv fn svg_unseen(data: [u8], from: u64, to: u64) -> bool {
+    svg_is(data, from, to, "defs") || svg_is(data, from, to, "clipPath") || svg_is(data, from, to, "mask") || svg_is(data, from, to, "symbol") || svg_is(data, from, to, "pattern") || svg_is(data, from, to, "marker")
+}
+
+/// Reads the outlines of an SVG file as closed loops in millimetres, y up. Outlines are
+/// counter-clockwise and holes clockwise.
+pub fn svg_import(text: str) -> Vec<Vec<V2>> fails { IoError } {
+    if text.len() > SEC_MAX_BYTES { fail IoError { msg: "the SVG file is larger than 8 MB" } }
+    let bytes = std.bytes.of_str(text)
+    let data = bytes.view_of()
+    let k = SecSink.new()
+    let stack: Vec<SvgLevel> = []
+    let root = false
+    let i: u64 = 0
+    loop {
+        while i < data.len() && data[i] != '<' { i += 1 }
+        if i >= data.len() { break }
+        if svg_starts(data, i, "<!--") {
+            i = svg_after(data, i, "-->")
+            continue
+        }
+        if svg_starts(data, i, "<![CDATA[") {
+            i = svg_after(data, i, "]]>")
+            continue
+        }
+        if svg_starts(data, i, "<?") {
+            i = svg_after(data, i, "?>")
+            continue
+        }
+        if svg_starts(data, i, "<!") {
+            // A DOCTYPE, which can hold a bracketed list of its own.
+            let depth: u64 = 0
+            while i < data.len() && !(data[i] == '>' && depth == 0) {
+                if data[i] == '[' { depth += 1 }
+                if data[i] == ']' && depth > 0 { depth -= 1 }
+                i += 1
+            }
+            continue
+        }
+        // The end of the tag, outside quotes.
+        let end = i + 1
+        let quote: u8 = 0u8
+        while end < data.len() && !(data[end] == '>' && quote == 0u8) {
+            if quote == 0u8 && (data[end] == '"' || data[end] == '\'') {
+                quote = data[end]
+            } else if data[end] == quote {
+                quote = 0u8
+            }
+            end += 1
+        }
+        if end >= data.len() { fail IoError { msg: "the SVG file is cut off inside a tag" } }
+        let closing = i + 1 < end && data[i + 1] == '/'
+        let name = if closing { i + 2 } else { i + 1 }
+        let name_end = name
+        while name_end < end && !svg_space(data[name_end]) && data[name_end] != '/' {
+            if data[name_end] == ':' { name = name_end + 1 }
+            name_end += 1
+        }
+        let single = !closing && data[end - 1] == '/'
+        i = end + 1
+        if closing {
+            if stack.len() > 0 { stack.truncate(stack.len() - 1) }
+            continue
+        }
+        let top = if stack.len() > 0 { stack[stack.len() - 1] } else { SvgLevel { m: svg_ident(), skip: false } }
+        let m = top.m
+        let skip = top.skip || svg_unseen(data, name, name_end) || svg_hidden(data, name_end, end)
+        if svg_is(data, name, name_end, "svg") && !root {
+            root = true
+            m = svg_root(data, name_end, end)
+        }
+        if !root { fail IoError { msg: "this is not an SVG file: the first element is not svg" } }
+        if !skip {
+            if svg_attr(data, name_end, end, "transform") is .Some(tr) { m = svg_mul(m, svg_transform(data, tr)?) }
+            if svg_is(data, name, name_end, "path") {
+                if svg_attr(data, name_end, end, "d") is .Some(d) { svg_path(data, d, m, mut k)? }
+            } else if svg_is(data, name, name_end, "rect") {
+                svg_rect(data, name_end, end, m, mut k)?
+            } else if svg_is(data, name, name_end, "circle") || svg_is(data, name, name_end, "ellipse") {
+                let c = v2(svg_get(data, name_end, end, "cx"), svg_get(data, name_end, end, "cy"))
+                let r = svg_get(data, name_end, end, "r")
+                let rx = if svg_is(data, name, name_end, "circle") { r } else { svg_get(data, name_end, end, "rx") }
+                let ry = if svg_is(data, name, name_end, "circle") { r } else { svg_get(data, name_end, end, "ry") }
+                if rx > 0.0 && ry > 0.0 {
+                    svg_arc(mut k, m, c, rx, ry, 0.0, 0.0, TAU, false, true)?
+                    k.end(true)?
+                }
+            } else if svg_is(data, name, name_end, "polygon") || svg_is(data, name, name_end, "polyline") {
+                if svg_attr(data, name_end, end, "points") is .Some(pts) {
+                    svg_points(data, pts, m, mut k, svg_is(data, name, name_end, "polygon"))?
+                }
+            } else if svg_is(data, name, name_end, "line") {
+                k.pt(svg_at(m, v2(svg_get(data, name_end, end, "x1"), svg_get(data, name_end, end, "y1"))))?
+                k.pt(svg_at(m, v2(svg_get(data, name_end, end, "x2"), svg_get(data, name_end, end, "y2"))))?
+                k.end(false)?
+            }
+        }
+        if !single {
+            if stack.len() >= 256 { fail IoError { msg: "the SVG file nests elements more than 256 deep" } }
+            stack.push(SvgLevel { m, skip })
+        }
+    }
+    if !root { fail IoError { msg: "this is not an SVG file: there is no svg element" } }
+    k.finish("SVG file")?
+}
+
+priv fn svg_put_path(mut out: std.bytes.Bytes, pts: [V2], closed: bool, colour: str) {
+    if pts.len() < 2 { return }
+    out.push_str("<path d=\"")
+    for i in 0..pts.len() {
+        out.push_str(if i == 0 { "M" } else { " L" })
+        io_push_num(mut out, pts[i].x)
+        out.push_str(" ")
+        io_push_num(mut out, 0.0 - pts[i].y)
+    }
+    if closed { out.push_str(" Z") }
+    out.push_str("\" fill=\"none\" stroke=\"")
+    out.push_str(colour)
+    out.push_str("\" stroke-width=\"0.1\"/>\n")
+}
+
+/// An SVG file of closed `loops` in black and open `marks` (bend lines) in red. One unit is one
+/// millimetre. y is up in the input and down in the file, so `svg_import` gives the same points back.
+pub fn svg_export(loops: [Vec<V2>], marks: [Vec<V2>]) -> str {
+    let lo = v2(0.0, 0.0)
+    let hi = v2(0.0, 0.0)
+    let any = false
+    for pass in 0..2u64 {
+        let set = if pass == 0 { loops } else { marks }
+        for i in 0..set.len() {
+            for j in 0..set[i].len() {
+                let p = set[i][j]
+                if !(absf(p.x) <= IO_MAX_COORD && absf(p.y) <= IO_MAX_COORD) { continue }
+                if !any {
+                    lo = p
+                    hi = p
+                    any = true
+                }
+                lo = v2(minf(lo.x, p.x), minf(lo.y, p.y))
+                hi = v2(maxf(hi.x, p.x), maxf(hi.y, p.y))
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"")
+    io_push_num(mut out, hi.x - lo.x + 2.0)
+    out.push_str("mm\" height=\"")
+    io_push_num(mut out, hi.y - lo.y + 2.0)
+    out.push_str("mm\" viewBox=\"")
+    io_push_num(mut out, lo.x - 1.0)
+    out.push_str(" ")
+    io_push_num(mut out, 0.0 - hi.y - 1.0)
+    out.push_str(" ")
+    io_push_num(mut out, hi.x - lo.x + 2.0)
+    out.push_str(" ")
+    io_push_num(mut out, hi.y - lo.y + 2.0)
+    out.push_str("\">\n")
+    for i in 0..loops.len() { svg_put_path(mut out, loops[i], true, "#000000") }
+    for i in 0..marks.len() { svg_put_path(mut out, marks[i], false, "#ff0000") }
+    out.push_str("</svg>\n")
+    out.into_str_lossy()
+}
+
+test "an SVG number scanner reads the packed forms of path data" {
+    let data = std.bytes.of_str("10-20.5.5e-1,+3e2 1em")
+    let at: u64 = 0
+    let n = data.len()
+    assert absf((svg_num(data, mut at, n) ?? 0.0) - 10.0) < EPS
+    assert absf((svg_num(data, mut at, n) ?? 0.0) + 20.5) < EPS
+    assert absf((svg_num(data, mut at, n) ?? 0.0) - 0.05) < EPS
+    assert absf((svg_num(data, mut at, n) ?? 0.0) - 300.0) < EPS
+    assert absf((svg_num(data, mut at, n) ?? 0.0) - 1.0) < EPS
+    assert svg_num(data, mut at, n).is_none()
+    assert data[at] == 'e'
+}
+
+test "an SVG transform list composes left to right" {
+    let data = std.bytes.of_str("translate(10,20) rotate(90) scale(2)")
+    let m = svg_transform(data, SvgSpan { from: 0, to: data.len() })?
+    let p = svg_at(m, v2(1.0, 0.0))
+    assert absf(p.x - 10.0) < EPS && absf(p.y - 22.0) < EPS
+    let about = std.bytes.of_str("rotate(180 5 5)")
+    let q = svg_at(svg_transform(about, SvgSpan { from: 0, to: about.len() })?, v2(0.0, 0.0))
+    assert absf(q.x - 10.0) < EPS && absf(q.y - 10.0) < EPS
+}
+
+test "an SVG length knows the units" {
+    let data = std.bytes.of_str("25.4mm")
+    assert absf((svg_len(data, .Some(SvgSpan { from: 0, to: data.len() })) ?? 0.0) - 96.0) < EPS
+    let pc = std.bytes.of_str("50%")
+    assert svg_len(pc, .Some(SvgSpan { from: 0, to: pc.len() })).is_none()
+}

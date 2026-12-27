@@ -1,0 +1,503 @@
+/// DXF import and export of flat outlines.
+///
+/// Import reads LINE, LWPOLYLINE (with bulges), POLYLINE, CIRCLE, ARC, ELLIPSE and SPLINE from the
+/// ENTITIES section of an ASCII DXF, and scales by `$INSUNITS` to millimetres. Loose ends within
+/// 0.01 mm are joined to loops; pieces that do not close are left out. Blocks (INSERT) are not read.
+namespace bw
+
+priv const DXF_LINE: u8 = 1u8
+priv const DXF_LWPOLYLINE: u8 = 2u8
+priv const DXF_POLYLINE: u8 = 3u8
+priv const DXF_VERTEX: u8 = 4u8
+priv const DXF_SEQEND: u8 = 5u8
+priv const DXF_CIRCLE: u8 = 6u8
+priv const DXF_ARC: u8 = 7u8
+priv const DXF_ELLIPSE: u8 = 8u8
+priv const DXF_SPLINE: u8 = 9u8
+priv const DXF_OTHER: u8 = 10u8
+
+/// The place in the text, and the group that was read last: its code and the span of its value.
+@derive(Copy)
+priv struct DxfRd { at: u64, line: u64, code: u64, from: u64, to: u64 }
+
+priv fn dxf_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+
+/// Reads one line into `r.from..r.to`, without the spaces round it.
+priv fn dxf_read_line(data: [u8], mut r: DxfRd) {
+    let from = r.at
+    let end = from
+    while end < data.len() && data[end] != '\n' { end += 1 }
+    r.at = if end < data.len() { end + 1 } else { end }
+    r.line += 1
+    let to = end
+    while from < to && dxf_blank(data[from]) { from += 1 }
+    while to > from && dxf_blank(data[to - 1]) { to -= 1 }
+    r.from = from
+    r.to = to
+}
+
+/// Reads the next group: a line with the code and a line with the value. False at the end of the text.
+priv fn dxf_next(data: [u8], mut r: DxfRd) -> bool fails { IoError } {
+    dxf_read_line(data, mut r)
+    while r.from == r.to && r.at < data.len() { dxf_read_line(data, mut r) }
+    if r.from == r.to { return false }
+    let code: u64 = 0
+    if r.to - r.from > 5 { fail IoError { msg: "DXF: line ${r.line} is not a group code" } }
+    for i in r.from..r.to {
+        let c = data[i]
+        if c < '0' || c > '9' { fail IoError { msg: "DXF: line ${r.line} is not a group code" } }
+        code = code * 10 + (c - '0').to_u64()
+    }
+    r.code = code
+    dxf_read_line(data, mut r)
+    true
+}
+
+priv fn dxf_is(data: [u8], r: DxfRd, word: str) -> bool {
+    if r.to - r.from != word.len() { return false }
+    for i in 0..word.len() {
+        let c = data[r.from + i]
+        let uc = if c >= 'a' && c <= 'z' { c - 32u8 } else { c }
+        if uc != word.byte(i) { return false }
+    }
+    true
+}
+
+priv fn dxf_num(data: [u8], r: DxfRd) -> f64 fails { IoError } {
+    std.num.parse_f64_bytes(data[r.from..r.to]) catch { _ => fail IoError { msg: "DXF: line ${r.line} is not a number" } }
+}
+
+/// A count or a flag word: a whole number from 0 to 1,000,000.
+priv fn dxf_int(data: [u8], r: DxfRd) -> u64 fails { IoError } {
+    let x = dxf_num(data, r)?
+    if !(x >= 0.0 && x <= 1000000.0) { fail IoError { msg: "DXF: line ${r.line} is not a usable whole number" } }
+    x.to_u64()
+}
+
+/// Millimetres in one drawing unit for a `$INSUNITS` value. Unknown values and 0 (no unit) count as millimetres.
+priv fn dxf_unit(code: u64) -> f64 {
+    if code == 1 { return 25.4 }
+    if code == 2 { return 304.8 }
+    if code == 3 { return 1609344.0 }
+    if code == 5 { return 10.0 }
+    if code == 6 { return 1000.0 }
+    if code == 7 { return 1000000.0 }
+    if code == 8 { return 0.0000254 }
+    if code == 9 { return 0.0254 }
+    if code == 10 { return 914.4 }
+    if code == 13 { return 0.001 }
+    if code == 14 { return 100.0 }
+    1.0
+}
+
+/// The values of one entity, by group code.
+priv struct DxfEnt {
+    kind: u8
+    /// Codes 10 and 20, and for each point the bulge (code 42) that follows it.
+    x: Vec<f64>
+    y: Vec<f64>
+    bulge: Vec<f64>
+    /// Codes 11 and 21.
+    x1: Vec<f64>
+    y1: Vec<f64>
+    k40: Vec<f64>
+    k41: Vec<f64>
+    f42: f64
+    has42: bool
+    f50: f64
+    f51: f64
+    flags: u64
+    degree: u64
+    nz: f64
+}
+
+priv fn dxf_ent() -> DxfEnt {
+    DxfEnt { kind: 0u8, x: [], y: [], bulge: [], x1: [], y1: [], k40: [], k41: [], f42: 0.0, has42: false, f50: 0.0, f51: 0.0, flags: 0, degree: 0, nz: 1.0 }
+}
+
+priv fn dxf_kind(data: [u8], r: DxfRd) -> u8 {
+    if dxf_is(data, r, "LINE") { return DXF_LINE }
+    if dxf_is(data, r, "LWPOLYLINE") { return DXF_LWPOLYLINE }
+    if dxf_is(data, r, "POLYLINE") { return DXF_POLYLINE }
+    if dxf_is(data, r, "VERTEX") { return DXF_VERTEX }
+    if dxf_is(data, r, "SEQEND") { return DXF_SEQEND }
+    if dxf_is(data, r, "CIRCLE") { return DXF_CIRCLE }
+    if dxf_is(data, r, "ARC") { return DXF_ARC }
+    if dxf_is(data, r, "ELLIPSE") { return DXF_ELLIPSE }
+    if dxf_is(data, r, "SPLINE") { return DXF_SPLINE }
+    DXF_OTHER
+}
+
+priv fn dxf_keep(mut v: Vec<f64>, x: f64) fails { IoError } {
+    if v.len() >= SEC_MAX_POINTS { fail IoError { msg: "DXF: one entity has more than 200,000 values" } }
+    v.push(x)
+}
+
+/// Stores one group of the entity.
+priv fn dxf_feed(data: [u8], r: DxfRd, mut e: DxfEnt) fails { IoError } {
+    let c = r.code
+    if e.kind == DXF_OTHER { return }
+    if c == 10 {
+        dxf_keep(mut e.x, dxf_num(data, r)?)?
+        e.bulge.push(0.0)
+    } else if c == 20 {
+        dxf_keep(mut e.y, dxf_num(data, r)?)?
+    } else if c == 11 {
+        dxf_keep(mut e.x1, dxf_num(data, r)?)?
+    } else if c == 21 {
+        dxf_keep(mut e.y1, dxf_num(data, r)?)?
+    } else if c == 40 {
+        dxf_keep(mut e.k40, dxf_num(data, r)?)?
+    } else if c == 41 {
+        dxf_keep(mut e.k41, dxf_num(data, r)?)?
+    } else if c == 42 {
+        e.f42 = dxf_num(data, r)?
+        e.has42 = true
+        if e.bulge.len() > 0 { e.bulge[e.bulge.len() - 1] = e.f42 }
+    } else if c == 50 {
+        e.f50 = dxf_num(data, r)?
+    } else if c == 51 {
+        e.f51 = dxf_num(data, r)?
+    } else if c == 70 {
+        e.flags = dxf_int(data, r)?
+    } else if c == 71 && e.kind == DXF_SPLINE {
+        // Only a SPLINE has a degree. In a VERTEX of a mesh, code 71 is a corner number that can be negative.
+        e.degree = dxf_int(data, r)?
+    } else if c == 230 {
+        e.nz = dxf_num(data, r)?
+    }
+}
+
+priv fn dxf_count(e: DxfEnt) -> u64 { if e.x.len() < e.y.len() { e.x.len() } else { e.y.len() } }
+
+/// An arc from `p` to `q` (already scaled) with the DXF bulge `b`: the tangent of a quarter of its angle.
+priv fn dxf_bulge(mut k: SecSink, p: V2, q: V2, b: f64) fails { IoError } {
+    let d = q.sub(p)
+    if d.len() == 0.0 { return }
+    if b == 0.0 || !(absf(b) < 1.0e6) {
+        k.pt(q)?
+        return
+    }
+    let c = p.add(q).scale(0.5).add(d.perp().scale((1.0 - b * b) / (4.0 * b)))
+    let r = p.dist(c)
+    let a0 = std.f64.atan2(p.y - c.y, p.x - c.x)
+    k.arc(c, v2(r, 0.0), v2(0.0, r), a0, 4.0 * std.f64.atan(b), true, true)?
+    k.pt(q)?
+}
+
+/// A polyline with bulges. An extrusion direction of -z mirrors x.
+priv fn dxf_poly(mut k: SecSink, e: DxfEnt, sc: f64) fails { IoError } {
+    let n = dxf_count(e)
+    if n < 2 { return }
+    // Bit 16 and bit 64 mark a mesh, which has no outline.
+    if e.flags / 16 % 2 == 1 || e.flags / 64 % 2 == 1 { return }
+    let mirror = e.nz < 0.0
+    let sx = if mirror { 0.0 - sc } else { sc }
+    let closed = e.flags % 2 == 1
+    k.pt(v2(e.x[0] * sx, e.y[0] * sc))?
+    let last = if closed { n } else { n - 1 }
+    for i in 0..last {
+        let j = (i + 1) % n
+        let b = if mirror { 0.0 - e.bulge[i] } else { e.bulge[i] }
+        dxf_bulge(mut k, v2(e.x[i] * sx, e.y[i] * sc), v2(e.x[j] * sx, e.y[j] * sc), b)?
+    }
+    k.end(closed)?
+}
+
+/// A NURBS curve by de Boor's rule, or the fit points when there are no control points.
+priv fn dxf_spline(mut k: SecSink, e: DxfEnt, sc: f64) fails { IoError } {
+    let n = dxf_count(e)
+    let p = e.degree
+    let closed = e.flags % 2 == 1
+    if n >= 2 && p >= 1 && p <= 16 && n > p && e.k40.len() == n + p + 1 {
+        let spans: u64 = 0
+        for i in 0..(n + p) {
+            if !(e.k40[i + 1] >= e.k40[i]) { fail IoError { msg: "DXF: the knots of a SPLINE do not go up" } }
+            if i >= p && i < n && e.k40[i + 1] > e.k40[i] { spans += 1 }
+        }
+        if spans == 0 { fail IoError { msg: "DXF: a SPLINE has no length" } }
+        let length: f64 = 0.0
+        for i in 1..n { length = length + v2(e.x[i] - e.x[i - 1], e.y[i] - e.y[i - 1]).len() * absf(sc) }
+        let mf = (0.5 * length / spans.to_f64() / CHORD_TOL).sqrt().ceil()
+        let m: u64 = if p == 1 { 1u64 } else if !(mf >= 2.0) { 2u64 } else if mf > 256.0 { 256u64 } else { mf.to_u64() }
+        let weighted = e.k41.len() == n
+        let dx: Vec<f64> = Vec.filled<f64>(p + 1, 0.0)
+        let dy: Vec<f64> = Vec.filled<f64>(p + 1, 0.0)
+        let dw: Vec<f64> = Vec.filled<f64>(p + 1, 0.0)
+        let first = true
+        for i in p..n {
+            let u0 = e.k40[i]
+            let u1 = e.k40[i + 1]
+            if !(u1 > u0) { continue }
+            let from: u64 = if first { 0u64 } else { 1u64 }
+            first = false
+            for j in from..(m + 1) {
+                let u = u0 + (u1 - u0) * j.to_f64() / m.to_f64()
+                for r in 0..(p + 1) {
+                    let at = i - p + r
+                    let w = if weighted { e.k41[at] } else { 1.0 }
+                    dx[r] = e.x[at] * w
+                    dy[r] = e.y[at] * w
+                    dw[r] = w
+                }
+                for lev in 1..(p + 1) {
+                    let r = p
+                    while r >= lev {
+                        let at = i - p + r
+                        let den = e.k40[at + p + 1 - lev] - e.k40[at]
+                        let a = if den > 0.0 { (u - e.k40[at]) / den } else { 0.0 }
+                        dx[r] = (1.0 - a) * dx[r - 1] + a * dx[r]
+                        dy[r] = (1.0 - a) * dy[r - 1] + a * dy[r]
+                        dw[r] = (1.0 - a) * dw[r - 1] + a * dw[r]
+                        r -= 1
+                    }
+                }
+                if !(absf(dw[p]) > 0.000000000001) { fail IoError { msg: "DXF: a SPLINE has a weight of zero" } }
+                k.pt(v2(dx[p] / dw[p] * sc, dy[p] / dw[p] * sc))?
+            }
+        }
+        k.end(closed)?
+        return
+    }
+    let nf = if e.x1.len() < e.y1.len() { e.x1.len() } else { e.y1.len() }
+    if nf < 2 { fail IoError { msg: "DXF: a SPLINE has no usable control points" } }
+    for i in 0..nf { k.pt(v2(e.x1[i] * sc, e.y1[i] * sc))? }
+    k.end(closed)?
+}
+
+/// Turns the finished entity `e` into points. `poly` is the POLYLINE whose VERTEX entities are still coming.
+priv fn dxf_flush(mut e: DxfEnt, mut poly: DxfEnt, mut k: SecSink, sc: f64) fails { IoError } {
+    let kind = e.kind
+    if kind == 0u8 { return }
+    let n = dxf_count(e)
+    if poly.kind == DXF_POLYLINE && kind == DXF_VERTEX {
+        if n >= 1 {
+            dxf_keep(mut poly.x, e.x[0])?
+            dxf_keep(mut poly.y, e.y[0])?
+            poly.bulge.push(e.bulge[0])
+        }
+        e = dxf_ent()
+        return
+    }
+    if poly.kind == DXF_POLYLINE {
+        dxf_poly(mut k, poly, sc)?
+        poly = dxf_ent()
+    }
+    let sx = if e.nz < 0.0 { 0.0 - sc } else { sc }
+    if kind == DXF_POLYLINE {
+        poly = std.mem.replace(mut e, dxf_ent())
+        // The header of a POLYLINE has a point of its own that is not a corner.
+        poly.x.clear()
+        poly.y.clear()
+        poly.bulge.clear()
+        return
+    } else if kind == DXF_LINE {
+        if n < 1 || e.x1.len() < 1 || e.y1.len() < 1 { fail IoError { msg: "DXF: a LINE has no start or no end" } }
+        k.pt(v2(e.x[0] * sc, e.y[0] * sc))?
+        k.pt(v2(e.x1[0] * sc, e.y1[0] * sc))?
+        k.end(false)?
+    } else if kind == DXF_LWPOLYLINE {
+        dxf_poly(mut k, e, sc)?
+    } else if kind == DXF_CIRCLE || kind == DXF_ARC {
+        if n < 1 || e.k40.len() < 1 { fail IoError { msg: "DXF: a CIRCLE or ARC has no centre or no radius" } }
+        let r = e.k40[0]
+        if r > 0.0 {
+            let c = v2(e.x[0] * sx, e.y[0] * sc)
+            if kind == DXF_CIRCLE {
+                k.arc(c, v2(r * sx, 0.0), v2(0.0, r * sc), 0.0, TAU, false, true)?
+                k.end(true)?
+            } else {
+                let sweep = std.f64.rem_euclid(deg(e.f51 - e.f50), TAU)
+                k.arc(c, v2(r * sx, 0.0), v2(0.0, r * sc), deg(e.f50), if sweep == 0.0 { TAU } else { sweep }, false, false)?
+                k.end(false)?
+            }
+        }
+    } else if kind == DXF_ELLIPSE {
+        if n < 1 || e.x1.len() < 1 || e.y1.len() < 1 || e.k40.len() < 1 { fail IoError { msg: "DXF: an ELLIPSE has no centre, no axis or no ratio" } }
+        let major = v2(e.x1[0] * sc, e.y1[0] * sc)
+        let minor = major.perp().scale(if e.nz < 0.0 { 0.0 - e.k40[0] } else { e.k40[0] })
+        let a0 = if e.k41.len() > 0 { e.k41[0] } else { 0.0 }
+        let sweep = (if e.has42 { e.f42 } else { TAU }) - a0
+        if !(sweep > 0.0) { sweep = sweep + TAU }
+        let c = v2(e.x[0] * sc, e.y[0] * sc)
+        if !(sweep < TAU - 0.000000001) {
+            k.arc(c, major, minor, a0, TAU, false, true)?
+            k.end(true)?
+        } else {
+            k.arc(c, major, minor, a0, sweep, false, false)?
+            k.end(false)?
+        }
+    } else if kind == DXF_SPLINE {
+        dxf_spline(mut k, e, sc)?
+    }
+    e = dxf_ent()
+}
+
+/// Reads the outlines of an ASCII DXF file as closed loops in millimetres. Outlines are
+/// counter-clockwise and holes clockwise.
+pub fn dxf_import(text: str) -> Vec<Vec<V2>> fails { IoError } {
+    if text.len() > SEC_MAX_BYTES { fail IoError { msg: "the DXF file is larger than 8 MB" } }
+    let bytes = std.bytes.of_str(text)
+    let data = bytes.view_of()
+    if text.starts_with("AutoCAD Binary DXF") { fail IoError { msg: "this is a binary DXF file: save it as ASCII DXF" } }
+    let r = DxfRd { at: 0, line: 0, code: 0, from: 0, to: 0 }
+    let k = SecSink.new()
+    let e = dxf_ent()
+    let poly = dxf_ent()
+    // 1 in HEADER, 2 in ENTITIES, 0 elsewhere.
+    let section: u8 = 0u8
+    let naming = false
+    let units = false
+    let sc: f64 = 1.0
+    while dxf_next(data, mut r)? {
+        if r.code == 0 {
+            dxf_flush(mut e, mut poly, mut k, sc)?
+            if dxf_is(data, r, "EOF") { break }
+            if dxf_is(data, r, "SECTION") {
+                naming = true
+                section = 0u8
+            } else if dxf_is(data, r, "ENDSEC") {
+                section = 0u8
+            } else if section == 2u8 {
+                e.kind = dxf_kind(data, r)
+            }
+            continue
+        }
+        if naming && r.code == 2 {
+            naming = false
+            section = if dxf_is(data, r, "HEADER") { 1u8 } else if dxf_is(data, r, "ENTITIES") { 2u8 } else { 0u8 }
+            continue
+        }
+        if section == 1u8 {
+            if r.code == 9 {
+                units = dxf_is(data, r, "$$INSUNITS")
+            } else if units && r.code == 70 {
+                sc = dxf_unit(dxf_int(data, r)?)
+            }
+        } else if section == 2u8 && e.kind != 0u8 {
+            dxf_feed(data, r, mut e)?
+        }
+    }
+    dxf_flush(mut e, mut poly, mut k, sc)?
+    if poly.kind == DXF_POLYLINE { dxf_poly(mut k, poly, sc)? }
+    k.finish("DXF file")?
+}
+
+priv fn dxf_pair(mut out: std.bytes.Bytes, code: str, value: str) {
+    out.push_str(code)
+    out.push_str("\n")
+    out.push_str(value)
+    out.push_str("\n")
+}
+
+priv fn dxf_pair_num(mut out: std.bytes.Bytes, code: str, x: f64) {
+    out.push_str(code)
+    out.push_str("\n")
+    io_push_num(mut out, if absf(x) <= IO_MAX_COORD { x } else { 0.0 })
+    // A real number in a DXF has a decimal point.
+    let whole = true
+    let i = out.len()
+    let text = out.view_of()
+    while i > 0 && text[i - 1] != '\n' {
+        if text[i - 1] == '.' { whole = false }
+        i -= 1
+    }
+    out.push_str(if whole { ".0\n" } else { "\n" })
+}
+
+priv fn dxf_put_poly(mut out: std.bytes.Bytes, pts: [V2], closed: bool, layer: str) {
+    if pts.len() < 2 { return }
+    dxf_pair(mut out, "0", "POLYLINE")
+    dxf_pair(mut out, "8", layer)
+    dxf_pair(mut out, "66", "1")
+    dxf_pair(mut out, "70", if closed { "1" } else { "0" })
+    for i in 0..pts.len() {
+        dxf_pair(mut out, "0", "VERTEX")
+        dxf_pair(mut out, "8", layer)
+        dxf_pair_num(mut out, "10", pts[i].x)
+        dxf_pair_num(mut out, "20", pts[i].y)
+        dxf_pair_num(mut out, "30", 0.0)
+    }
+    dxf_pair(mut out, "0", "SEQEND")
+    dxf_pair(mut out, "8", layer)
+}
+
+priv fn dxf_put_layer(mut out: std.bytes.Bytes, name: str, colour: str) {
+    dxf_pair(mut out, "0", "LAYER")
+    dxf_pair(mut out, "2", name)
+    dxf_pair(mut out, "70", "0")
+    dxf_pair(mut out, "62", colour)
+    dxf_pair(mut out, "6", "CONTINUOUS")
+}
+
+/// An R12 ASCII DXF in millimetres: closed `loops` on layer CUT (white) and open `marks` (bend
+/// lines) on layer BEND (red).
+pub fn dxf_export(loops: [Vec<V2>], marks: [Vec<V2>]) -> str {
+    let out = std.bytes.Bytes.new()
+    dxf_pair(mut out, "0", "SECTION")
+    dxf_pair(mut out, "2", "HEADER")
+    dxf_pair(mut out, "9", "$$ACADVER")
+    dxf_pair(mut out, "1", "AC1009")
+    dxf_pair(mut out, "9", "$$INSUNITS")
+    dxf_pair(mut out, "70", "4")
+    dxf_pair(mut out, "0", "ENDSEC")
+    dxf_pair(mut out, "0", "SECTION")
+    dxf_pair(mut out, "2", "TABLES")
+    dxf_pair(mut out, "0", "TABLE")
+    dxf_pair(mut out, "2", "LTYPE")
+    dxf_pair(mut out, "70", "1")
+    dxf_pair(mut out, "0", "LTYPE")
+    dxf_pair(mut out, "2", "CONTINUOUS")
+    dxf_pair(mut out, "70", "0")
+    dxf_pair(mut out, "3", "Solid line")
+    dxf_pair(mut out, "72", "65")
+    dxf_pair(mut out, "73", "0")
+    dxf_pair(mut out, "40", "0.0")
+    dxf_pair(mut out, "0", "ENDTAB")
+    dxf_pair(mut out, "0", "TABLE")
+    dxf_pair(mut out, "2", "LAYER")
+    dxf_pair(mut out, "70", "2")
+    dxf_put_layer(mut out, "CUT", "7")
+    dxf_put_layer(mut out, "BEND", "1")
+    dxf_pair(mut out, "0", "ENDTAB")
+    dxf_pair(mut out, "0", "ENDSEC")
+    dxf_pair(mut out, "0", "SECTION")
+    dxf_pair(mut out, "2", "ENTITIES")
+    for i in 0..loops.len() { dxf_put_poly(mut out, loops[i], true, "CUT") }
+    for i in 0..marks.len() { dxf_put_poly(mut out, marks[i], false, "BEND") }
+    dxf_pair(mut out, "0", "ENDSEC")
+    dxf_pair(mut out, "0", "EOF")
+    out.into_str_lossy()
+}
+
+test "a DXF group reader takes spaces, blank lines and both line ends" {
+    let data = std.bytes.of_str("  0\r\nSECTION\r\n\n  2\nENTITIES\n 10\n 1.5 \n")
+    let r = DxfRd { at: 0, line: 0, code: 0, from: 0, to: 0 }
+    assert dxf_next(data, mut r)?
+    assert r.code == 0 && dxf_is(data, r, "SECTION")
+    assert dxf_next(data, mut r)?
+    assert r.code == 2 && dxf_is(data, r, "ENTITIES")
+    assert dxf_next(data, mut r)?
+    assert r.code == 10 && absf(dxf_num(data, r)? - 1.5) < EPS
+    assert !(dxf_next(data, mut r)?)
+}
+
+test "a DXF bulge of 1 is a counter-clockwise half circle" {
+    let k = SecSink.new()
+    k.pt(v2(0.0, 0.0))?
+    dxf_bulge(mut k, v2(0.0, 0.0), v2(10.0, 0.0), 1.0)?
+    let lowest: f64 = 0.0
+    for i in 0..k.cur.len() {
+        lowest = minf(lowest, k.cur[i].y)
+        assert absf(k.cur[i].dist(v2(5.0, 0.0)) - 5.0) < 0.000001
+    }
+    assert absf(lowest + 5.0) < 0.01
+    assert k.cur.len() > 15
+}
+
+test "a real number in a DXF we write has a decimal point" {
+    let out = std.bytes.Bytes.new()
+    dxf_pair_num(mut out, "10", 5.0)
+    dxf_pair_num(mut out, "20", 0.25)
+    assert (out.to_str() ?? "") == "10\n5.0\n20\n0.25\n"
+}

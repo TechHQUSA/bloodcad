@@ -1,0 +1,263 @@
+/// OpenCascade BREP text export ("CASCADE Topology V1"), from the boundary model of `step_out.blood`.
+namespace bw
+
+priv struct BrpoFile {
+    pub c2d: std.bytes.Bytes
+    pub n2d: u64
+    pub c3d: std.bytes.Bytes
+    pub n3d: u64
+    pub surf: std.bytes.Bytes
+    pub nsurf: u64
+    pub shapes: std.bytes.Bytes
+    /// Shapes in the file, and shapes written so far. A shape is named by its place counted from the end.
+    pub total: u64
+    pub written: u64
+}
+
+/// The number of the shape that is written next.
+priv fn BrpoFile.begin(mut f: BrpoFile) -> u64 {
+    f.written += 1
+    f.total - f.written + 1
+}
+
+priv fn brpo_num(mut out: std.bytes.Bytes, x: f64) {
+    if !(x.abs() <= 1.0e300) {
+        out.push_str("0 ")
+        return
+    }
+    let t: str = ""
+    std.text.push_f64_shortest(mut t, x)
+    out.push_str(t)
+    out.push_str(" ")
+}
+
+priv fn brpo_v3(mut out: std.bytes.Bytes, p: V3) {
+    brpo_num(mut out, p.x)
+    brpo_num(mut out, p.y)
+    brpo_num(mut out, p.z)
+}
+
+/// A reference to shape `id`: "+7 0 " or "-7 0 ".
+priv fn brpo_ref(mut out: std.bytes.Bytes, id: u64, fwd: bool) {
+    out.push_str(if fwd { "+" } else { "-" })
+    out.push_u64(id)
+    out.push_str(" 0 ")
+}
+
+/// A 2D line through the point (u, v) with the direction (du, dv). Gives its number.
+priv fn BrpoFile.line2(mut f: BrpoFile, u: f64, v: f64, du: f64, dv: f64) -> u64 {
+    let l = (du * du + dv * dv).sqrt()
+    let k = if l > 0.000000000001 { 1.0 / l } else { 0.0 }
+    f.c2d.push_str("1 ")
+    brpo_num(mut f.c2d, u)
+    brpo_num(mut f.c2d, v)
+    brpo_num(mut f.c2d, if k > 0.0 { du * k } else { 1.0 })
+    brpo_num(mut f.c2d, dv * k)
+    f.c2d.push_str("\n")
+    f.n2d += 1
+    f.n2d
+}
+
+/// The curve of edge `e` on face `face`, as one line of the edge record.
+priv fn brpo_on_face(mut f: BrpoFile, b: StpoBrep, e: StpoEdge, face: StpoFace, surf: u64, last: f64) {
+    let pa = b.verts[e.a]
+    let y = face.n.cross(face.x)
+    let pc: u64 = 0
+    if face.kind == CYL {
+        // Only a circle comes here: a line at one height.
+        pc = f.line2(0.0, e.c.sub(face.o).dot(face.n), 1.0, 0.0)
+    } else if e.kind == STPO_CIRCLE {
+        let ex = pa.sub(e.c).norm()
+        let ey = e.n.cross(ex)
+        f.c2d.push_str("2 ")
+        brpo_num(mut f.c2d, e.c.sub(face.o).dot(face.x))
+        brpo_num(mut f.c2d, e.c.sub(face.o).dot(y))
+        brpo_num(mut f.c2d, ex.dot(face.x))
+        brpo_num(mut f.c2d, ex.dot(y))
+        brpo_num(mut f.c2d, ey.dot(face.x))
+        brpo_num(mut f.c2d, ey.dot(y))
+        brpo_num(mut f.c2d, e.r)
+        f.c2d.push_str("\n")
+        f.n2d += 1
+        pc = f.n2d
+    } else {
+        let d = b.verts[e.b].sub(pa)
+        pc = f.line2(pa.sub(face.o).dot(face.x), pa.sub(face.o).dot(y), d.dot(face.x), d.dot(y))
+    }
+    f.shapes.push_str("2  ")
+    f.shapes.push_u64(pc)
+    f.shapes.push_str(" ")
+    f.shapes.push_u64(surf)
+    f.shapes.push_str(" 0 0 ")
+    brpo_num(mut f.shapes, last)
+    f.shapes.push_str("\n")
+}
+
+/// Writes the shapes of one part. Adds the numbers of its solids to `solids`.
+priv fn brpo_part(mut f: BrpoFile, b: StpoBrep, mut solids: Vec<u64>) {
+    let tol: str = ""
+    std.text.push_f64_shortest(mut tol, maxf(0.0000001, b.tol * 4.0))
+    let surf0 = f.nsurf
+    for face in b.faces {
+        f.surf.push_str(if face.kind == CYL { "2 " } else { "1 " })
+        brpo_v3(mut f.surf, face.o)
+        brpo_v3(mut f.surf, face.n)
+        brpo_v3(mut f.surf, face.x)
+        brpo_v3(mut f.surf, face.n.cross(face.x))
+        if face.kind == CYL { brpo_num(mut f.surf, face.r) }
+        f.surf.push_str("\n")
+        f.nsurf += 1
+    }
+    let vid: Vec<u64> = Vec.with_capacity<u64>(b.verts.len())
+    for p in b.verts {
+        vid.push(f.begin())
+        f.shapes.push_str("Ve\n$tol\n")
+        brpo_v3(mut f.shapes, p)
+        f.shapes.push_str("\n0 0\n\n0101101\n*\n")
+    }
+    // The two faces of each edge.
+    let fa: Vec<u64> = Vec.filled<u64>(b.edges.len(), NONE)
+    let fb: Vec<u64> = Vec.filled<u64>(b.edges.len(), NONE)
+    for i in 0..b.faces.len() {
+        for l in b.faces[i].from..b.faces[i].to {
+            for u in b.loops[l].from..b.loops[l].to {
+                let e = b.uses[u].edge
+                if fa[e] == NONE { fa[e] = i } else { fb[e] = i }
+            }
+        }
+    }
+    let eid: Vec<u64> = Vec.with_capacity<u64>(b.edges.len())
+    for i in 0..b.edges.len() {
+        let e = b.edges[i]
+        let pa = b.verts[e.a]
+        eid.push(f.begin())
+        f.shapes.push_str("Ed\n $tol 1 1 0\n")
+        let last: f64 = TAU
+        if e.kind == STPO_CIRCLE {
+            let ex = pa.sub(e.c).norm()
+            f.c3d.push_str("2 ")
+            brpo_v3(mut f.c3d, e.c)
+            brpo_v3(mut f.c3d, e.n)
+            brpo_v3(mut f.c3d, ex)
+            brpo_v3(mut f.c3d, e.n.cross(ex))
+            brpo_num(mut f.c3d, e.r)
+        } else {
+            let d = b.verts[e.b].sub(pa)
+            last = d.len()
+            f.c3d.push_str("1 ")
+            brpo_v3(mut f.c3d, pa)
+            brpo_v3(mut f.c3d, if last > 0.000000000001 { d.scale(1.0 / last) } else { V3.axis(0) })
+        }
+        f.c3d.push_str("\n")
+        f.n3d += 1
+        f.shapes.push_str("1  ")
+        f.shapes.push_u64(f.n3d)
+        f.shapes.push_str(" 0 0 ")
+        brpo_num(mut f.shapes, last)
+        f.shapes.push_str("\n")
+        if fa[i] != NONE && fa[i] == fb[i] {
+            // The seam of a cylinder: at the angle 2 pi when the loop walks it forwards, at 0 backwards.
+            let pc = f.line2(TAU, 0.0, 0.0, 1.0)
+            let _ = f.line2(0.0, 0.0, 0.0, 1.0)
+            f.shapes.push_str("3  ")
+            f.shapes.push_u64(pc)
+            f.shapes.push_str(" ")
+            f.shapes.push_u64(pc + 1)
+            f.shapes.push_str("CN ")
+            f.shapes.push_u64(surf0 + fa[i] + 1)
+            f.shapes.push_str(" 0 0 ")
+            brpo_num(mut f.shapes, last)
+            f.shapes.push_str("\n")
+        } else {
+            if fa[i] != NONE { brpo_on_face(mut f, b, e, b.faces[fa[i]], surf0 + fa[i] + 1, last) }
+            if fb[i] != NONE { brpo_on_face(mut f, b, e, b.faces[fb[i]], surf0 + fb[i] + 1, last) }
+        }
+        f.shapes.push_str("0\n\n0101000\n")
+        if e.a == e.b {
+            brpo_ref(mut f.shapes, vid[e.a], true)
+            brpo_ref(mut f.shapes, vid[e.a], false)
+        } else {
+            brpo_ref(mut f.shapes, vid[e.b], false)
+            brpo_ref(mut f.shapes, vid[e.a], true)
+        }
+        f.shapes.push_str("*\n")
+    }
+    let fid: Vec<u64> = Vec.with_capacity<u64>(b.faces.len())
+    for i in 0..b.faces.len() {
+        let face = b.faces[i]
+        let wires: Vec<u64> = []
+        for l in face.from..face.to {
+            wires.push(f.begin())
+            f.shapes.push_str("Wi\n\n0101100\n")
+            for u in b.loops[l].from..b.loops[l].to { brpo_ref(mut f.shapes, eid[b.uses[u].edge], b.uses[u].fwd) }
+            f.shapes.push_str("*\n")
+        }
+        fid.push(f.begin())
+        f.shapes.push_str("Fa\n0  $tol ")
+        f.shapes.push_u64(surf0 + i + 1)
+        f.shapes.push_str(" 0\n\n0101000\n")
+        for w in wires { brpo_ref(mut f.shapes, w, true) }
+        f.shapes.push_str("*\n")
+    }
+    let ns = b.shell_vol.len()
+    let sid: Vec<u64> = Vec.with_capacity<u64>(ns)
+    for s in 0..ns {
+        sid.push(f.begin())
+        f.shapes.push_str("Sh\n\n0101100\n")
+        for i in 0..b.faces.len() { if b.faces[i].shell == s { brpo_ref(mut f.shapes, fid[i], !b.faces[i].rev) } }
+        f.shapes.push_str("*\n")
+    }
+    for s in 0..ns {
+        if b.shell_parent[s] != NONE { continue }
+        solids.push(f.begin())
+        f.shapes.push_str("So\n\n1100000\n")
+        brpo_ref(mut f.shapes, sid[s], true)
+        for k in 0..ns { if b.shell_parent[k] == s { brpo_ref(mut f.shapes, sid[k], true) } }
+        f.shapes.push_str("*\n")
+    }
+}
+
+/// OpenCascade BREP text: one compound that holds one solid per part (one per piece when a part
+/// is in several pieces). The format has no names and no colours. A part that is not a closed
+/// body is left out.
+pub fn brpo_encode(parts: [XPart]) -> str {
+    let models: Vec<StpoBrep> = []
+    let total: u64 = 1
+    for i in 0..parts.len() {
+        let b = stpo_brep(parts[i].solid)
+        if !b.ok { continue }
+        total += b.verts.len() + b.edges.len() + b.loops.len() + b.faces.len() + b.shell_vol.len()
+        for k in 0..b.shell_parent.len() { if b.shell_parent[k] == NONE { total += 1 } }
+        models.push(move b)
+    }
+    let f = BrpoFile {
+        c2d: std.bytes.Bytes.new(), n2d: 0, c3d: std.bytes.Bytes.new(), n3d: 0, surf: std.bytes.Bytes.new(), nsurf: 0,
+        shapes: std.bytes.Bytes.new(), total, written: 0,
+    }
+    let solids: Vec<u64> = []
+    for i in 0..models.len() { brpo_part(mut f, models[i], mut solids) }
+    let _ = f.begin()
+    f.shapes.push_str("Co\n\n1100000\n")
+    for id in solids { brpo_ref(mut f.shapes, id, true) }
+    f.shapes.push_str("*\n")
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("DBRep_DrawableShape\n\nCASCADE Topology V1, (c) Matra-Datavision\nLocations 0\nCurve2ds ")
+    out.push_u64(f.n2d)
+    out.push_str("\n")
+    out.push_bytes(f.c2d.view_of())
+    out.push_str("Curves ")
+    out.push_u64(f.n3d)
+    out.push_str("\n")
+    out.push_bytes(f.c3d.view_of())
+    out.push_str("Polygon3D 0\nPolygonOnTriangulations 0\nSurfaces ")
+    out.push_u64(f.nsurf)
+    out.push_str("\n")
+    out.push_bytes(f.surf.view_of())
+    out.push_str("Triangulations 0\n\nTShapes ")
+    out.push_u64(f.total)
+    out.push_str("\n")
+    out.push_bytes(f.shapes.view_of())
+    out.push_str("\n+1 0 \n")
+    out.to_str() ?? ""
+}

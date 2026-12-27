@@ -1,5 +1,6 @@
-/// The 2D sketch model: simple closed shapes on a plane (mm), no constraint solver. The 3D side
+/// The 2D sketch model: shapes on a plane (mm) and the constraints between them. The 3D side
 /// extrudes `sk_profiles`; the editor uses the picking, snapping, drag and dimension helpers.
+/// Curves are in `sk_curve.blood`, text in `sk_text.blood`, the constraint solver in `sk_solve.blood`.
 namespace bw
 
 pub const SK_RECT: u8 = 0u8
@@ -8,6 +9,31 @@ pub const SK_POLYGON: u8 = 2u8
 pub const SK_SLOT: u8 = 3u8
 pub const SK_RRECT: u8 = 4u8
 pub const SK_PATH: u8 = 5u8
+/// A smooth curve through `pts`; closed unless `open` is true.
+pub const SK_SPLINE: u8 = 6u8
+/// Text: `a` is the left end of the baseline, `r` the height of a capital, `rot` the angle.
+pub const SK_TEXT: u8 = 7u8
+
+/// What a `SkRef` names in its shape.
+pub const SKR_POINT: u8 = 1u8
+pub const SKR_SIDE: u8 = 2u8
+pub const SKR_CENTRE: u8 = 3u8
+pub const SKR_RADIUS: u8 = 4u8
+
+pub const SKC_COINCIDENT: u8 = 1u8
+pub const SKC_HORIZONTAL: u8 = 2u8
+pub const SKC_VERTICAL: u8 = 3u8
+pub const SKC_PARALLEL: u8 = 4u8
+pub const SKC_PERPENDICULAR: u8 = 5u8
+pub const SKC_EQUAL: u8 = 6u8
+pub const SKC_DISTANCE: u8 = 7u8
+pub const SKC_ANGLE: u8 = 8u8
+pub const SKC_RADIUS: u8 = 9u8
+pub const SKC_FIX: u8 = 10u8
+pub const SKC_TANGENT: u8 = 11u8
+pub const SKC_MIDPOINT: u8 = 12u8
+pub const SKC_CONCENTRIC: u8 = 13u8
+pub const SKC_ON_LINE: u8 = 14u8
 
 pub const SK_SNAP_NONE: u8 = 0u8
 pub const SK_SNAP_GRID: u8 = 1u8
@@ -25,15 +51,40 @@ priv const SK_MIN: f64 = 0.000001
 /// One shape. Which fields matter depends on `kind`:
 /// rect and rounded rect use the corners `a`, `b` (any order; `r` = corner radius);
 /// circle uses centre `a` and `r`; polygon uses centre `a`, corner radius `r`, `n` sides and the
-/// first corner angle `rot`; slot uses the end centres `a`, `b` and half width `r`; path uses `pts`.
+/// first corner angle `rot`; slot uses the end centres `a`, `b` and half width `r`; path and spline
+/// use `pts`; text uses `a`, `r` (height), `rot`, `text` and `n` (stroke weight in thousandths of
+/// the height, 0 = 125).
+/// `bulge[k]` is the arc from point k of a path to the next point (DXF meaning: the tangent of a
+/// quarter of the turned angle, positive = counter-clockwise, 0 = straight). An `open` path or
+/// spline is not closed: it makes no profile (a sweep path, a guide or an axis).
 @derive(std.Json)
-pub struct SkShape { pub id: u64, pub kind: u8, pub a: V2, pub b: V2, pub r: f64, pub n: u64, pub rot: f64, pub pts: Vec<V2> }
+pub struct SkShape {
+    pub id: u64, pub kind: u8, pub a: V2, pub b: V2, pub r: f64, pub n: u64, pub rot: f64, pub pts: Vec<V2>
+    pub bulge: Option<Vec<f64>>
+    pub open: Option<bool>
+    pub text: Option<str>
+}
 
-/// Shape ids are unique and never reused.
+/// A place in a shape. `shape` is the place of the shape in `Sketch.shapes` plus 1 (0 = none).
+/// `kind` is `SKR_*`; `index` is the point or side number (for a path arc: the point it starts at).
+@derive(Copy, std.Json)
+pub struct SkRef { pub shape: u64, pub kind: u8, pub index: u64 }
+
+/// One constraint. `kind` is `SKC_*`; `value` is an expression ("" when the kind has no value).
 @derive(std.Json)
-pub struct Sketch { pub shapes: Vec<SkShape>, pub next_id: u64 }
+pub struct SkCon { pub id: u64, pub kind: u8, pub a: SkRef, pub b: SkRef, pub value: str }
 
-pub fn Sketch.new() -> Sketch { Sketch { shapes: [], next_id: 1 } }
+/// Shape ids are unique and never reused. Constraint ids come from the same counter.
+@derive(std.Json)
+pub struct Sketch { pub shapes: Vec<SkShape>, pub next_id: u64, pub cons: Option<Vec<SkCon>> }
+
+/// The most constraints in one sketch.
+pub const SK_MAX_CONS: u64 = 800
+
+pub fn skr(shape: u64, kind: u8, index: u64) -> SkRef { SkRef { shape, kind, index } }
+pub fn skr_none() -> SkRef { SkRef { shape: 0, kind: 0u8, index: 0 } }
+
+pub fn Sketch.new() -> Sketch { Sketch { shapes: [], next_id: 1, cons: .None } }
 pub fn Sketch.is_empty(s: Sketch) -> bool { s.shapes.len() == 0 }
 
 /// Adds the shape under a fresh id (`sh.id` is ignored) and returns the id.
@@ -53,18 +104,65 @@ pub fn Sketch.index_of(s: Sketch, id: u64) -> Option<u64> {
     .None
 }
 
+/// Removes the shape, the constraints that name it, and renumbers the other constraints.
 pub fn Sketch.remove(mut s: Sketch, id: u64) -> bool {
     if s.index_of(id) is .Some(i) {
         let _ = s.shapes.remove(i) ?? sk_blank(SK_PATH)
+        let old = sk_cons(s)
+        if old.len() > 0 {
+            let kept: Vec<SkCon> = []
+            for k in 0..old.len() {
+                if old[k].a.shape == i + 1 || old[k].b.shape == i + 1 { continue }
+                let c = old[k].clone()
+                if c.a.shape > i + 1 { c.a = SkRef { shape: c.a.shape - 1, ..c.a } }
+                if c.b.shape > i + 1 { c.b = SkRef { shape: c.b.shape - 1, ..c.b } }
+                kept.push(move c)
+            }
+            s.cons = .Some(move kept)
+        }
         return true
     }
     false
 }
 
+/// A copy of the constraints (empty when there are none).
+pub fn sk_cons(s: Sketch) -> Vec<SkCon> {
+    if s.cons is .Some(c) { return c.clone() }
+    []
+}
+
+/// The reference to a part of the shape with this id (`skr_none()` when the id is not there).
+pub fn Sketch.ref_of(s: Sketch, id: u64, kind: u8, index: u64) -> SkRef {
+    if s.index_of(id) is .Some(i) { return SkRef { shape: i + 1, kind, index } }
+    skr_none()
+}
+
+/// Adds a constraint and returns its id, or 0 when the sketch is full or a value is too long.
+pub fn Sketch.add_con(mut s: Sketch, kind: u8, a: SkRef, b: SkRef, value: str) -> u64 {
+    let list = sk_cons(s)
+    if list.len() >= SK_MAX_CONS || value.len() > 512 || kind < SKC_COINCIDENT || kind > SKC_ON_LINE { return 0 }
+    let id = s.next_id
+    list.push(SkCon { id, kind, a, b, value: value.clone() })
+    s.cons = .Some(move list)
+    s.next_id = id + 1
+    id
+}
+
+pub fn Sketch.remove_con(mut s: Sketch, id: u64) -> bool {
+    let old = sk_cons(s)
+    let kept: Vec<SkCon> = []
+    for k in 0..old.len() {
+        if old[k].id != id { kept.push(old[k].clone()) }
+    }
+    if kept.len() == old.len() { return false }
+    s.cons = .Some(move kept)
+    true
+}
+
 // ---- constructors and geometry ----
 
-priv fn sk_blank(kind: u8) -> SkShape {
-    SkShape { id: 0, kind, a: v2(0.0, 0.0), b: v2(0.0, 0.0), r: 0.0, n: 0, rot: 0.0, pts: [] }
+pub fn sk_blank(kind: u8) -> SkShape {
+    SkShape { id: 0, kind, a: v2(0.0, 0.0), b: v2(0.0, 0.0), r: 0.0, n: 0, rot: 0.0, pts: [], bulge: .None, open: .None, text: .None }
 }
 
 pub fn sk_rect(a: V2, b: V2) -> SkShape { SkShape { a, b, ..sk_blank(SK_RECT) } }
@@ -77,6 +175,54 @@ pub fn sk_path(pts: [V2]) -> SkShape {
     for p in pts { sh.pts.push(p) }
     sh
 }
+/// A path that is not closed: no profile, but a sweep path, a guide or an axis.
+pub fn sk_open_path(pts: [V2]) -> SkShape {
+    let sh = sk_path(pts)
+    sh.open = .Some(true)
+    sh
+}
+/// A smooth curve through the points, closed or open.
+pub fn sk_spline(pts: [V2], closed: bool) -> SkShape {
+    let sh = sk_blank(SK_SPLINE)
+    for p in pts { sh.pts.push(p) }
+    if !closed { sh.open = .Some(true) }
+    sh
+}
+/// Text with capitals `height` high; `at` is the left end of the baseline.
+pub fn sk_text(at: V2, height: f64, rot: f64, text: str) -> SkShape {
+    let sh = sk_blank(SK_TEXT)
+    sh.a = at
+    sh.r = height
+    sh.rot = rot
+    sh.text = .Some(text.clone())
+    sh
+}
+
+pub fn sk_is_open(sh: SkShape) -> bool { (sh.kind == SK_PATH || sh.kind == SK_SPLINE) && (sh.open ?? false) }
+/// The text of a text shape ("" for other shapes).
+pub fn sk_text_of(sh: SkShape) -> str {
+    if sh.text is .Some(t) { return t.clone() }
+    ""
+}
+/// The stroke weight of a text shape in mm.
+pub fn sk_text_weight(sh: SkShape) -> f64 {
+    let k = if sh.n == 0 { 125u64 } else if sh.n < 25 { 25u64 } else if sh.n > 250 { 250u64 } else { sh.n }
+    sh.r * k.to_f64() / 1000.0
+}
+priv fn sk_finite(x: f64) -> bool { x - x == 0.0 }
+priv fn sk_has_bulge(sh: SkShape) -> bool {
+    if sh.bulge is .Some(b) {
+        for i in 0..b.len() {
+            if b[i] != 0.0 { return true }
+        }
+    }
+    false
+}
+priv fn sk_polyline_len(pts: [V2]) -> f64 {
+    let l = 0.0
+    for i in 1..pts.len() { l = l + pts[i].dist(pts[i - 1]) }
+    l
+}
 
 /// The corners `a`, `b` as (lo, hi).
 priv fn sk_lo_hi(sh: SkShape) -> (V2, V2) {
@@ -84,21 +230,38 @@ priv fn sk_lo_hi(sh: SkShape) -> (V2, V2) {
 }
 
 /// The corner radius of a rounded rectangle as drawn: at most half the short side.
-priv fn sk_rr_radius(sh: SkShape) -> f64 {
+pub fn sk_rr_radius(sh: SkShape) -> f64 {
     let (lo, hi) = sk_lo_hi(sh)
     maxf(0.0, minf(sh.r, minf(hi.x - lo.x, hi.y - lo.y) * 0.5))
 }
 
 /// True when the shape has usable size.
 pub fn sk_valid(sh: SkShape) -> bool {
+    if !(sk_finite(sh.a.x) && sk_finite(sh.a.y) && sk_finite(sh.b.x) && sk_finite(sh.b.y) && sk_finite(sh.r) && sk_finite(sh.rot)) { return false }
     if sh.kind == SK_RECT || sh.kind == SK_RRECT {
         let (lo, hi) = sk_lo_hi(sh)
         return hi.x - lo.x > SK_MIN && hi.y - lo.y > SK_MIN
     }
     if sh.kind == SK_CIRCLE || sh.kind == SK_SLOT { return sh.r > SK_MIN }
     if sh.kind == SK_POLYGON { return sh.r > SK_MIN && sh.n >= 3 && sh.n <= 64 }
-    if sh.kind == SK_PATH {
-        return sh.pts.len() >= 3 && sh.pts.len() <= SK_MAX_POINTS && absf(poly_area(sh.pts)) > 0.000000001
+    if sh.kind == SK_PATH || sh.kind == SK_SPLINE {
+        let n = sh.pts.len()
+        if n > SK_MAX_POINTS { return false }
+        if sk_is_open(sh) { return n >= 2 && sk_polyline_len(sh.pts) > SK_MIN }
+        if sh.kind == SK_SPLINE {
+            if n < 3 { return false }
+            return absf(poly_area(skc_spline_points(sh.pts, true))) > 0.000000001
+        }
+        if sk_has_bulge(sh) {
+            if n < 2 { return false }
+            let l = skc_path_flat(sh, 0)
+            return l.pts.len() >= 3 && absf(l.area()) > 0.000000001
+        }
+        return n >= 3 && absf(poly_area(sh.pts)) > 0.000000001
+    }
+    if sh.kind == SK_TEXT {
+        let t = sk_text_of(sh)
+        return sh.r > SK_MIN && sh.r <= 10000.0 && t.len() > 0 && t.len() <= SKT_MAX_CHARS * 4
     }
     false
 }
@@ -111,7 +274,8 @@ pub const SK_MAX_POINTS: u64 = 1000
 @overflow(wrap)
 pub fn sk_edge_id(id: u64, k: u64) -> u64 { 2 + id * 1024 + k }
 
-/// The shape as a counter-clockwise loop.
+/// The shape as a counter-clockwise loop. Empty for an open path or spline and for text
+/// (text has many loops: see `sk_loops`).
 pub fn sk_loop(sh: SkShape) -> Loop2 {
     let id0 = sk_edge_id(sh.id, 0)
     let (lo, hi) = sk_lo_hi(sh)
@@ -120,8 +284,85 @@ pub fn sk_loop(sh: SkShape) -> Loop2 {
     if sh.kind == SK_POLYGON { return loop_polygon(sh.a, sh.r, sh.n, sh.rot, id0) }
     if sh.kind == SK_SLOT { return loop_slot(sh.a, sh.b, sh.r, id0) }
     if sh.kind == SK_RRECT { return loop_rounded_rect(lo, hi, sh.r, id0) }
-    if sh.kind == SK_PATH { return loop_points(sh.pts, id0) }
+    if sk_is_open(sh) { return Loop2.new() }
+    if sh.kind == SK_PATH {
+        if sk_has_bulge(sh) { return skc_path_loop(sh, id0) }
+        return loop_points(sh.pts, id0)
+    }
+    if sh.kind == SK_SPLINE { return skc_spline_loop(sh, id0) }
     Loop2.new()
+}
+
+/// The outlines of a text shape in the sketch: letters counter-clockwise, their holes clockwise.
+pub fn sk_text_loops(sh: SkShape) -> Vec<Vec<V2>> {
+    let out: Vec<Vec<V2>> = []
+    if sh.kind != SK_TEXT || !sk_valid(sh) { return out }
+    let raw = skt_loops(sk_text_of(sh), sh.r, sk_text_weight(sh))
+    let co = sh.rot.cos()
+    let si = sh.rot.sin()
+    for i in 0..raw.len() {
+        let pts: Vec<V2> = Vec.with_capacity<V2>(raw[i].len())
+        for k in 0..raw[i].len() {
+            let p = raw[i][k]
+            pts.push(v2(sh.a.x + p.x * co - p.y * si, sh.a.y + p.x * si + p.y * co))
+        }
+        out.push(move pts)
+    }
+    out
+}
+
+/// The four corners of the box around a text shape, counter-clockwise.
+pub fn sk_text_box(sh: SkShape) -> Vec<V2> {
+    let (lo, hi) = skt_extent(sk_text_of(sh), sh.r, sk_text_weight(sh))
+    let co = sh.rot.cos()
+    let si = sh.rot.sin()
+    let c: Vec<V2> = [v2(lo.x, lo.y), v2(hi.x, lo.y), v2(hi.x, hi.y), v2(lo.x, hi.y)]
+    let out: Vec<V2> = []
+    for p in c { out.push(v2(sh.a.x + p.x * co - p.y * si, sh.a.y + p.x * si + p.y * co)) }
+    out
+}
+
+/// Every closed loop of the shape, each counter-clockwise (`sk_profiles` finds which are holes).
+/// One loop for most shapes, many for text, none for an open or invalid shape.
+/// A text loop has one edge id for the whole loop: `sk_edge_id(id, k % 1000)` for loop k.
+pub fn sk_loops(sh: SkShape) -> Vec<Loop2> {
+    let out: Vec<Loop2> = []
+    if !sk_valid(sh) || sk_is_open(sh) { return out }
+    if sh.kind != SK_TEXT {
+        out.push(sk_loop(sh))
+        return out
+    }
+    let loops = sk_text_loops(sh)
+    for i in 0..loops.len() {
+        let e = pedge_line(sk_edge_id(sh.id, i % 1000))
+        let l = Loop2.new()
+        let n = loops[i].len()
+        let ccw = poly_area(loops[i]) > 0.0
+        for k in 0..n { l.push(if ccw { loops[i][k] } else { loops[i][n - 1 - k] }, e) }
+        out.push(move l)
+    }
+    out
+}
+
+/// The flattened open paths and open splines (sweep paths, guides, axes), in sketch order.
+pub fn sk_open_paths(s: Sketch) -> Vec<Vec<V2>> {
+    let out: Vec<Vec<V2>> = []
+    for i in 0..s.shapes.len() {
+        if !sk_is_open(s.shapes[i]) || !sk_valid(s.shapes[i]) { continue }
+        out.push(sk_open_points(s.shapes[i]))
+    }
+    out
+}
+
+/// The flattened points of one open path or spline.
+pub fn sk_open_points(sh: SkShape) -> Vec<V2> {
+    if sh.kind == SK_SPLINE { return skc_spline_points(sh.pts, false) }
+    let l = skc_path_flat(sh, 0)
+    l.pts.clone()
+}
+
+priv fn sk_box_inside(alo: V2, ahi: V2, blo: V2, bhi: V2) -> bool {
+    alo.x >= blo.x && alo.y >= blo.y && ahi.x <= bhi.x && ahi.y <= bhi.y
 }
 
 priv fn sk_inside(x: Loop2, y: Loop2) -> bool {
@@ -131,25 +372,33 @@ priv fn sk_inside(x: Loop2, y: Loop2) -> bool {
     true
 }
 
-/// One profile per outline with its direct holes, in sketch order. Containment only: a shape at
-/// even depth is an outline, at odd depth a hole in its deepest container. Invalid shapes are
-/// skipped; partly overlapping shapes stay separate outlines.
+/// One profile per outline with its direct holes, in sketch order. Containment only: a loop at
+/// even depth is an outline, at odd depth a hole in its deepest container. Invalid and open shapes
+/// are skipped; partly overlapping shapes stay separate outlines. A text gives one outline per
+/// letter part, with its holes.
 pub fn sk_profiles(s: Sketch) -> Vec<Profile> {
     let loops: Vec<Loop2> = []
     let areas: Vec<f64> = []
+    let los: Vec<V2> = []
+    let his: Vec<V2> = []
     for i in 0..s.shapes.len() {
-        if !sk_valid(s.shapes[i]) { continue }
-        let l = sk_loop(s.shapes[i])
-        areas.push(absf(l.area()))
-        loops.push(move l)
+        let ls = sk_loops(s.shapes[i])
+        for k in 0..ls.len() {
+            if ls[k].pts.len() < 3 { continue }
+            let (lo, hi) = sk_pts_bbox(ls[k].pts)
+            los.push(lo)
+            his.push(hi)
+            areas.push(absf(ls[k].area()))
+            loops.push(ls[k].clone())
+        }
     }
     let n = loops.len()
-    // containers[x] lists the shapes x is inside.
+    // containers[x] lists the loops x is inside.
     let containers: Vec<Vec<u64>> = []
     for x in 0..n {
         let c: Vec<u64> = []
         for y in 0..n {
-            if x != y && areas[x] < areas[y] && sk_inside(loops[x], loops[y]) { c.push(y) }
+            if x != y && areas[x] < areas[y] && sk_box_inside(los[x], his[x], los[y], his[y]) && sk_inside(loops[x], loops[y]) { c.push(y) }
         }
         containers.push(move c)
     }
@@ -205,6 +454,12 @@ pub fn sk_shape_bbox(sh: SkShape) -> (V2, V2) {
         let l = sk_loop(sh)
         return sk_pts_bbox(l.pts)
     }
+    if sh.kind == SK_TEXT { return sk_pts_bbox(sk_text_box(sh)) }
+    if sh.kind == SK_SPLINE && sh.pts.len() <= SK_MAX_POINTS { return sk_pts_bbox(skc_spline_points(sh.pts, !sk_is_open(sh))) }
+    if sh.kind == SK_PATH && sk_has_bulge(sh) && sh.pts.len() <= SK_MAX_POINTS {
+        let l = skc_path_flat(sh, 0)
+        return sk_pts_bbox(l.pts)
+    }
     sk_pts_bbox(sh.pts)
 }
 
@@ -237,7 +492,7 @@ priv fn sk_seg_dist(p: V2, a: V2, b: V2) -> f64 {
 }
 
 /// The id of the shape whose outline passes nearest within `tol`; else the smallest shape that
-/// contains `p`.
+/// contains `p`. An open path is picked by its line only; a text by the box around it.
 pub fn sk_pick(s: Sketch, p: V2, tol: f64) -> Option<u64> {
     let edge_id: u64 = NONE
     let edge_d: f64 = 0.0
@@ -246,16 +501,24 @@ pub fn sk_pick(s: Sketch, p: V2, tol: f64) -> Option<u64> {
     for i in 0..s.shapes.len() {
         if !sk_valid(s.shapes[i]) { continue }
         let id = s.shapes[i].id
-        let l = sk_loop(s.shapes[i])
+        let open = sk_is_open(s.shapes[i])
+        let l = if open {
+            Loop2 { pts: sk_open_points(s.shapes[i]), edges: [] }
+        } else if s.shapes[i].kind == SK_TEXT {
+            Loop2 { pts: sk_text_box(s.shapes[i]), edges: [] }
+        } else {
+            sk_loop(s.shapes[i])
+        }
         let n = l.pts.len()
-        for k in 0..n {
+        let segs = if s.shapes[i].kind == SK_TEXT { 0u64 } else if open && n > 0 { n - 1 } else { n }
+        for k in 0..segs {
             let d = sk_seg_dist(p, l.pts[k], l.pts[(k + 1) % n])
             if d <= tol && (edge_id == NONE || d < edge_d) {
                 edge_id = id
                 edge_d = d
             }
         }
-        if poly_contains(l.pts, p) {
+        if !open && poly_contains(l.pts, p) {
             let area = absf(l.area())
             if in_id == NONE || area < in_area {
                 in_id = id
@@ -296,6 +559,27 @@ pub fn sk_snap(s: Sketch, p: V2, grid: f64, tol: f64, skip: u64) -> (V2, u8) {
     for i in 0..s.shapes.len() {
         let kind = s.shapes[i].kind
         if s.shapes[i].id == skip || !sk_valid(s.shapes[i]) { continue }
+        if kind == SK_TEXT {
+            points.push(s.shapes[i].a)
+            continue
+        }
+        if kind == SK_SPLINE || (kind == SK_PATH && (sk_is_open(s.shapes[i]) || sk_has_bulge(s.shapes[i]))) {
+            // The drawn points, the middles of straight sides and the centres of arcs.
+            let np = s.shapes[i].pts.len()
+            let open = sk_is_open(s.shapes[i])
+            if !open { centres.push(sk_center(s.shapes[i])) }
+            for k in 0..np {
+                points.push(s.shapes[i].pts[k])
+                if kind == SK_SPLINE || (open && k + 1 == np) { continue }
+                let q = s.shapes[i].pts[(k + 1) % np]
+                if skc_bulge_arc(s.shapes[i].pts[k], q, skc_bulge(s.shapes[i], k)) is .Some(arc) {
+                    centres.push(arc.c)
+                } else {
+                    mids.push(s.shapes[i].pts[k].add(q).scale(0.5))
+                }
+            }
+            continue
+        }
         centres.push(sk_center(s.shapes[i]))
         if kind == SK_CIRCLE { continue }
         if kind == SK_SLOT {
@@ -373,7 +657,7 @@ pub fn sk_rotate(mut sh: SkShape, c: V2, ang: f64) {
     sh.a = sk_turn(sh.a, c, co, si)
     sh.b = sk_turn(sh.b, c, co, si)
     for p in mut sh.pts { p = sk_turn(p, c, co, si) }
-    if sh.kind == SK_POLYGON { sh.rot = sh.rot + ang }
+    if sh.kind == SK_POLYGON || sh.kind == SK_TEXT { sh.rot = sh.rot + ang }
 }
 
 /// Scales uniformly about `c` by `k`; does nothing when `k` is not positive.
@@ -391,7 +675,8 @@ priv fn sk_reflect(p: V2, c: V2, u: V2) -> V2 {
 }
 
 /// Mirrors across the line through `c` with direction `dir`. A rect or rounded rect stays one only
-/// for a line at a multiple of 45 degrees, else it becomes a path.
+/// for a line at a multiple of 45 degrees, else it becomes a path. Arcs of a path turn the other
+/// way. A text moves and turns with the mirror, but its letters stay readable.
 pub fn sk_mirror(mut sh: SkShape, c: V2, dir: V2) {
     let u = dir.norm()
     if u.len() < 0.5 { return }
@@ -400,7 +685,12 @@ pub fn sk_mirror(mut sh: SkShape, c: V2, dir: V2) {
     sh.a = sk_reflect(sh.a, c, u)
     sh.b = sk_reflect(sh.b, c, u)
     for p in mut sh.pts { p = sk_reflect(p, c, u) }
-    if sh.kind == SK_POLYGON { sh.rot = 2.0 * std.f64.atan2(u.y, u.x) - sh.rot }
+    if sh.kind == SK_POLYGON || sh.kind == SK_TEXT { sh.rot = 2.0 * std.f64.atan2(u.y, u.x) - sh.rot }
+    if sh.bulge is .Some(old) {
+        let b: Vec<f64> = []
+        for i in 0..old.len() { b.push(0.0 - old[i]) }
+        sh.bulge = .Some(move b)
+    }
 }
 
 // ---- drawing and editing ----
@@ -443,6 +733,9 @@ pub fn sk_dims(sh: SkShape) -> Vec<SkDim> {
     } else if sh.kind == SK_SLOT {
         out.push(sk_dim("Length", sh.a.dist(sh.b)))
         out.push(sk_dim("Width", sh.r * 2.0))
+    } else if sh.kind == SK_TEXT {
+        out.push(sk_dim("Height", sh.r))
+        out.push(sk_dim("Angle", to_deg(sh.rot)))
     }
     let c = sk_center(sh)
     out.push(sk_dim("X", c.x))
@@ -466,11 +759,17 @@ pub fn sk_set_dim(mut sh: SkShape, k: u64, value: f64) -> bool {
         sk_move(mut sh, v2(0.0, value - c.y))
         return true
     }
-    if sh.kind == SK_POLYGON && k == 2 {
+    if (sh.kind == SK_POLYGON && k == 2) || (sh.kind == SK_TEXT && k == 1) {
         sh.rot = deg(value)
         return true
     }
     if !(value > SK_MIN) { return false }
+    if sh.kind == SK_TEXT {
+        if value > 10000.0 { return false }
+        sh.r = value
+        return true
+    }
+    if sh.kind != SK_RECT && sh.kind != SK_RRECT && sh.kind != SK_CIRCLE && sh.kind != SK_POLYGON && sh.kind != SK_SLOT { return false }
     if sh.kind == SK_RECT || sh.kind == SK_RRECT {
         let (lo, hi) = sk_lo_hi(sh)
         if k == 2 {
@@ -532,24 +831,60 @@ pub fn sk_describe(sh: SkShape) -> str {
         return "Polygon ${sh.n} sides r $r"
     }
     if sh.kind == SK_SLOT { return "Slot ${sk_num(sh.a.dist(sh.b))} x ${sk_num(sh.r * 2.0)}" }
+    if sh.kind == SK_TEXT { return "Text \"${sk_text_of(sh)}\"" }
+    if sh.kind == SK_SPLINE { return if sk_is_open(sh) { "Open spline ${sh.pts.len()} points" } else { "Spline ${sh.pts.len()} points" } }
+    if sk_is_open(sh) { return "Open path ${sh.pts.len()} points" }
     "Path ${sh.pts.len()} points"
 }
 
-/// Outlines for drawing: two points per segment, and each segment's shape id.
+/// Outlines for drawing: two points per segment, and each segment's shape id. Open paths and
+/// every loop of a text are included.
 pub fn sk_segments(s: Sketch) -> (Vec<V2>, Vec<u64>) {
     let pts: Vec<V2> = []
     let ids: Vec<u64> = []
     for i in 0..s.shapes.len() {
         if !sk_valid(s.shapes[i]) { continue }
-        let l = sk_loop(s.shapes[i])
-        let n = l.pts.len()
-        for k in 0..n {
-            pts.push(l.pts[k])
-            pts.push(l.pts[(k + 1) % n])
-            ids.push(s.shapes[i].id)
+        if sk_is_open(s.shapes[i]) {
+            let o = sk_open_points(s.shapes[i])
+            for k in 1..o.len() {
+                pts.push(o[k - 1])
+                pts.push(o[k])
+                ids.push(s.shapes[i].id)
+            }
+            continue
+        }
+        let ls = sk_loops(s.shapes[i])
+        for j in 0..ls.len() {
+            let n = ls[j].pts.len()
+            for k in 0..n {
+                pts.push(ls[j].pts[k])
+                pts.push(ls[j].pts[(k + 1) % n])
+                ids.push(s.shapes[i].id)
+            }
         }
     }
     (pts, ids)
+}
+
+/// Turns imported outlines into closed path shapes inside the sketch limits. A loop with more than
+/// `SK_MAX_POINTS` points is thinned by a growing tolerance; a loop without area is left out.
+pub fn sk_from_loops(loops: [Vec<V2>]) -> Vec<SkShape> fails { IoError } {
+    let out: Vec<SkShape> = []
+    for i in 0..loops.len() {
+        if loops[i].len() > 2000000 { fail IoError { msg: "An outline has more than 2,000,000 points" } }
+        for k in 0..loops[i].len() {
+            let p = loops[i][k]
+            if !(sk_finite(p.x) && sk_finite(p.y)) || absf(p.x) > 1000000.0 || absf(p.y) > 1000000.0 {
+                fail IoError { msg: "An outline has a point that is not a number or is more than 1 km away" }
+            }
+        }
+        let pts = skc_thin_to(loops[i], SK_MAX_POINTS)
+        let sh = sk_path(pts)
+        if !sk_valid(sh) { continue }
+        if out.len() >= SK_MAX_SHAPES { fail IoError { msg: "The drawing has more than 400 outlines; a sketch holds 400" } }
+        out.push(move sh)
+    }
+    out
 }
 
 // ---- tests ----

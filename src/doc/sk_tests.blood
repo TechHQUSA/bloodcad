@@ -1,0 +1,731 @@
+/// Tests of the sketch curves, text and constraints.
+namespace bw
+
+priv fn skx_near(a: f64, b: f64, tol: f64) -> bool { absf(a - b) <= tol }
+
+priv fn skx_holes(loops: [Vec<V2>]) -> (u64, u64) {
+    let outer: u64 = 0
+    let holes: u64 = 0
+    for i in 0..loops.len() {
+        if poly_area(loops[i]) > 0.0 { outer += 1 } else { holes += 1 }
+    }
+    (outer, holes)
+}
+
+test "sk text: A8 gives 2 outer loops and 3 holes" {
+    let loops = skt_loops("A8", 10.0, 0.0)
+    let (outer, holes) = skx_holes(loops)
+    assert outer == 2
+    assert holes == 3
+}
+
+/// Extrudes every profile of the sketch 1.5 mm and checks each part.
+priv fn skx_extrude(s: Sketch) -> Vec<Solid> {
+    let parts: Vec<Solid> = []
+    let profs = sk_profiles(s)
+    for i in 0..profs.len() {
+        let part = prim_extrude(profs[i], Frame.world(), 0.0, 1.5)
+        assert part.problem() == ""
+        parts.push(move part)
+    }
+    parts
+}
+
+test "sk text: every line of the font sample extrudes to valid solids" {
+    let s = Sketch.new()
+    let _ = s.add(sk_text(v2(0.0, 0.0), 10.0, 0.0, "The quick brown fox 0123456789\n{}[]@#& jumps over the lazy dog\nABCDEFGHIJKLMNOPQRSTUVWXYZ\nabcdefghijklmnopqrstuvwxyz\n!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"))
+    let parts = skx_extrude(s)
+    assert parts.len() > 100
+}
+
+test "sk text: every character gives clean loops inside the box, and bad input is safe" {
+    let all: str = ""
+    for c in 32..127u64 { all.push(std.text.from_utf8([c.to_u8()])?) }
+    let loops = skt_loops(all, 8.0, 0.0)
+    // Every character but the space draws something.
+    assert loops.len() >= 94
+    let (lo, hi) = skt_extent(all, 8.0, 0.0)
+    for i in 0..loops.len() {
+        assert loops[i].len() >= 3
+        for p in loops[i] { assert p.x >= lo.x - 0.01 && p.x <= hi.x + 0.01 && p.y >= lo.y - 0.01 && p.y <= hi.y + 0.01 }
+    }
+    assert skt_loops("", 10.0, 0.0).len() == 0
+    assert skt_loops("A", 0.0, 0.0).len() == 0
+    assert skt_loops("A", 0.0 - 5.0, 0.0).len() == 0
+    assert skt_loops("A", 1000000.0, 0.0).len() == 0
+    let nan = 0.0 / (all.len().to_f64() - 95.0)
+    assert skt_loops("A", nan, 0.0).len() == 0
+    assert skt_loops("A", 10.0, nan).len() == 1 + 1
+    // Not ASCII: drawn as "?" (two parts), never a trap.
+    assert skt_loops("é", 10.0, 0.0).len() == 2
+    // Only the first 200 characters are drawn.
+    let long: str = ""
+    for i in 0..300u64 { long.push("I") }
+    assert skt_loops(long, 5.0, 0.0).len() == SKT_MAX_CHARS
+    // A heavier stroke gives more area.
+    let thin = skt_loops("H", 10.0, 0.5)
+    let bold = skt_loops("H", 10.0, 2.0)
+    assert thin.len() == 1 && bold.len() == 1 && poly_area(bold[0]) > 2.0 * poly_area(thin[0])
+    // The stroke is as wide as the weight: "l" at height 12 is a bar 12 long with round ends.
+    let bar = skt_loops("l", 12.0, 1.0)
+    assert bar.len() == 1
+    assert skx_near(poly_area(bar[0]), 12.0 * 1.0 + PI * 0.25, 0.08)
+}
+
+test "sk text: a text shape extrudes to valid letters with holes and follows its transforms" {
+    let s = Sketch.new()
+    let id = s.add(sk_text(v2(5.0, 5.0), 10.0, 0.0, "A8"))
+    assert sk_valid(s.shapes[0])
+    assert sk_loop(s.shapes[0]).pts.len() == 0
+    let profs = sk_profiles(s)
+    assert profs.len() == 2
+    assert profs[0].loops.len() == 2 && profs[1].loops.len() == 3
+    let parts = skx_extrude(s)
+    assert parts.len() == 2
+    let area = sk_area(s)
+    assert area > 40.0 && area < 90.0
+    let (lo, hi) = sk_bbox(s)
+    assert lo.x < 5.0 && lo.x > 3.0 && hi.y > 15.0 && hi.y < 18.0
+    assert (sk_pick(s, v2(8.0, 9.0), 0.5) ?? NONE) == id
+    assert (sk_pick(s, v2(8.0, 40.0), 0.5) ?? NONE) == NONE
+    let (q, kind) = sk_snap(s, v2(5.2, 5.1), 0.0, 0.5, 0)
+    assert kind == SK_SNAP_POINT && skx_near(q.x, 5.0, 0.000001)
+    let d = sk_dims(s.shapes[0])
+    assert d.len() == 4 && d[0].label == "Height" && d[1].label == "Angle"
+    assert sk_set_dim(mut s.shapes[0], 0, 20.0) && sk_set_dim(mut s.shapes[0], 1, 90.0)
+    assert !sk_set_dim(mut s.shapes[0], 0, 0.0)
+    assert skx_near(sk_area(s), area * 4.0, area * 0.05)
+    let (lo2, hi2) = sk_bbox(s)
+    assert skx_near(hi2.y - lo2.y, 2.0 * (hi.x - lo.x), 0.05) && skx_near(hi2.x - lo2.x, 2.0 * (hi.y - lo.y), 0.05)
+    sk_scale(mut s.shapes[0], v2(0.0, 0.0), 0.5)
+    sk_rotate(mut s.shapes[0], v2(0.0, 0.0), 0.0 - PI / 2.0)
+    sk_move(mut s.shapes[0], v2(3.0, 0.0))
+    assert skx_near(sk_area(s), area, area * 0.05)
+    assert sk_describe(s.shapes[0]) == "Text \"A8\""
+    let (seg, ids) = sk_segments(s)
+    assert ids.len() > 50 && seg.len() == ids.len() * 2
+    assert !sk_valid(sk_text(v2(0.0, 0.0), 10.0, 0.0, ""))
+    // A heavier weight through `n` (thousandths of the height).
+    let bold = sk_text(v2(0.0, 0.0), 10.0, 0.0, "l")
+    bold.n = 200
+    assert skx_near(sk_text_weight(bold), 2.0, 0.000001)
+}
+
+test "sk curve: a spline passes through its points, closed and open" {
+    let pts: Vec<V2> = [v2(0.0, 0.0), v2(30.0, 5.0), v2(35.0, 30.0), v2(5.0, 25.0)]
+    let closed = skc_spline_points(pts, true)
+    let open = skc_spline_points(pts, false)
+    for p in pts {
+        let hit_c = false
+        let hit_o = false
+        for q in closed {
+            if p.dist(q) < 0.000000001 { hit_c = true }
+        }
+        for q in open {
+            if p.dist(q) < 0.000000001 { hit_o = true }
+        }
+        assert hit_c && hit_o
+    }
+    assert closed.len() > 40 && open.len() > 30
+    assert open[0].dist(pts[0]) == 0.0 && open[open.len() - 1].dist(pts[3]) == 0.0
+    // Smooth: no piece turns more than a few degrees from the one before.
+    for i in 0..closed.len() {
+        let n = closed.len()
+        let u = closed[(i + 1) % n].sub(closed[i])
+        let w = closed[(i + 2) % n].sub(closed[(i + 1) % n])
+        assert absf(std.f64.atan2(u.cross(w), u.dot(w))) < 0.3
+    }
+    let s = Sketch.new()
+    let _ = s.add(sk_spline(pts, true))
+    let _ = s.add(sk_spline(pts, false))
+    assert sk_valid(s.shapes[0]) && sk_valid(s.shapes[1])
+    let profs = sk_profiles(s)
+    assert profs.len() == 1
+    // Rounder than the polygon through the same points.
+    assert profs[0].area() > poly_area(pts)
+    let parts = skx_extrude(s)
+    assert parts.len() == 1
+    let paths = sk_open_paths(s)
+    assert paths.len() == 1 && paths[0].len() == open.len()
+    assert sk_describe(s.shapes[1]) == "Open spline 4 points"
+    // The edge ids stay inside the block of the shape.
+    let l = sk_loop(s.shapes[0])
+    assert l.pts.len() <= SKC_MAX_FLAT
+    for e in l.edges { assert e.id >= sk_edge_id(1, 0) && e.id < sk_edge_id(2, 0) }
+    // Many points: still at most 1000 pieces. Two points or repeated points: no trap.
+    let many: Vec<V2> = []
+    for i in 0..900u64 {
+        let t = TAU * i.to_f64() / 900.0
+        many.push(v2(50.0 * t.cos(), 30.0 * t.sin()))
+    }
+    assert skc_spline_points(many, true).len() <= SKC_MAX_FLAT
+    let same: Vec<V2> = [v2(1.0, 1.0), v2(1.0, 1.0), v2(1.0, 1.0), v2(2.0, 1.0)]
+    assert skc_spline_points(same, true).len() >= 4
+    assert !sk_valid(sk_spline(same, true))
+}
+
+test "sk curve: a path with bulges gives arcs, and its extrude has cylinder faces" {
+    // A 20 x 10 stadium: two straight sides and two half circles.
+    let pts: Vec<V2> = [v2(0.0, 0.0), v2(20.0, 0.0), v2(20.0, 10.0), v2(0.0, 10.0)]
+    let sh = sk_path(pts)
+    sh.bulge = .Some([0.0, 1.0, 0.0, 1.0])
+    assert sk_valid(sh)
+    let want = 200.0 + PI * 25.0
+    let l = sk_loop(sh)
+    assert skx_near(l.area(), want, want * 0.002)
+    let arcs: u64 = 0
+    for e in l.edges {
+        if e.arc {
+            arcs += 1
+            assert skx_near(e.r, 5.0, 0.000000001)
+        }
+    }
+    assert arcs > 16
+    let (lo, hi) = sk_shape_bbox(sh)
+    assert skx_near(lo.x, 0.0 - 5.0, 0.01) && skx_near(hi.x, 25.0, 0.01)
+    let s = Sketch.new()
+    let _ = s.add(sh.clone())
+    let parts = skx_extrude(s)
+    assert parts.len() == 1
+    let cyl: u64 = 0
+    for f in parts[0].faces {
+        if f.kind == CYL {
+            cyl += 1
+            assert skx_near(f.r, 5.0, 0.000000001)
+        }
+    }
+    assert cyl == 2
+    // The same outline drawn clockwise, and mirrored: the same area.
+    let back: Vec<V2> = [v2(0.0, 10.0), v2(20.0, 10.0), v2(20.0, 0.0), v2(0.0, 0.0)]
+    let cw = sk_path(back)
+    cw.bulge = .Some([0.0, 0.0 - 1.0, 0.0, 0.0 - 1.0])
+    assert skx_near(sk_loop(cw).area(), want, want * 0.002)
+    sk_mirror(mut sh, v2(3.0, 1.0), v2(1.0, 2.0))
+    assert skx_near(sk_loop(sh).area(), want, want * 0.002)
+    sk_rotate(mut sh, v2(0.0, 0.0), 0.7)
+    sk_scale(mut sh, v2(0.0, 0.0), 2.0)
+    assert skx_near(sk_loop(sh).area(), want * 4.0, want * 0.01)
+    // Two points and two half circles are a full circle.
+    let two: Vec<V2> = [v2(0.0, 0.0), v2(10.0, 0.0)]
+    let ring = sk_path(two)
+    assert !sk_valid(ring)
+    ring.bulge = .Some([1.0, 1.0])
+    assert sk_valid(ring)
+    assert skx_near(sk_loop(ring).area(), PI * 25.0, 0.5)
+    // Bad bulges are safe: not a number, far too large, a list that is too short.
+    let odd = sk_path(pts)
+    let nan = 0.0 / (pts.len().to_f64() - 4.0)
+    odd.bulge = .Some([nan, 1000000000.0])
+    assert sk_loop(odd).pts.len() > 4
+    assert skc_bulge_arc(v2(0.0, 0.0), v2(0.0, 0.0), 1.0).is_none()
+    assert skc_bulge_arc(v2(0.0, 0.0), v2(1.0, 0.0), 0.0).is_none()
+}
+
+test "sk curve: an arc through three points, open paths, pick and snap" {
+    let sh = skc_arc3(v2(0.0 - 10.0, 0.0), v2(0.0, 0.0 - 10.0), v2(10.0, 0.0))
+    assert sk_is_open(sh) && sk_valid(sh) && sh.pts.len() == 2
+    assert skx_near(skc_bulge(sh, 0), 1.0, 0.000000001)
+    let flat = sk_open_points(sh)
+    assert flat.len() > 10
+    for p in flat { assert skx_near(p.len(), 10.0, 0.000001) }
+    // Through the middle point, also for a flat arc and the other side.
+    let low = skc_arc3(v2(0.0, 0.0), v2(5.0, 1.0), v2(10.0, 0.0))
+    assert skc_bulge(low, 0) < 0.0
+    let best: f64 = 100.0
+    for p in sk_open_points(low) { best = minf(best, p.dist(v2(5.0, 1.0))) }
+    assert best < 0.01
+    let line = skc_arc3(v2(0.0, 0.0), v2(5.0, 0.0), v2(10.0, 0.0))
+    assert skc_bulge(line, 0) == 0.0 && sk_valid(line)
+    let s = Sketch.new()
+    let id = s.add(sh.clone())
+    assert sk_profiles(s).len() == 0
+    assert sk_loop(s.shapes[0]).pts.len() == 0
+    assert sk_open_paths(s).len() == 1
+    let (seg, ids) = sk_segments(s)
+    assert ids.len() == flat.len() - 1 && seg.len() == 2 * ids.len()
+    assert (sk_pick(s, v2(0.0, 0.0 - 10.1), 0.5) ?? NONE) == id
+    // Inside the bow is not a hit: an open path has no inside.
+    assert (sk_pick(s, v2(0.0, 0.0 - 5.0), 0.5) ?? NONE) == NONE
+    let (q, kind) = sk_snap(s, v2(9.8, 0.1), 0.0, 0.5, 0)
+    assert kind == SK_SNAP_POINT && skx_near(q.x, 10.0, 0.000001)
+    assert sk_describe(s.shapes[0]) == "Open path 2 points"
+    let pts: Vec<V2> = [v2(0.0, 0.0), v2(10.0, 0.0), v2(10.0, 10.0)]
+    let open = sk_open_path(pts)
+    assert sk_valid(open) && sk_open_points(open).len() == 3
+    let (lo, hi) = sk_shape_bbox(sh)
+    assert skx_near(lo.y, 0.0 - 10.0, 0.01) && skx_near(hi.y, 0.0, 0.01)
+}
+
+test "sk curve: fillet rounds a corner of a rectangle and of a path" {
+    let r = sk_rect(v2(0.0, 0.0), v2(20.0, 10.0))
+    r.id = 3
+    assert skc_fillet(mut r, 1, 4.0)
+    assert r.kind == SK_PATH && r.id == 3 && r.pts.len() == 5
+    let want = 200.0 - (1.0 - PI / 4.0) * 16.0
+    assert skx_near(sk_loop(r).area(), want, 0.1)
+    // All four corners with half the short side: a stadium, and no point twice.
+    let all = sk_rect(v2(0.0, 0.0), v2(20.0, 10.0))
+    assert skc_fillet(mut all, 0, 5.0)
+    assert skc_fillet(mut all, 2, 5.0)
+    assert !skc_fillet(mut all, 3, 5.0)
+    assert skc_fillet(mut all, 4, 5.0)
+    assert skc_fillet(mut all, 5, 5.0)
+    assert all.pts.len() == 6
+    assert skx_near(sk_loop(all).area(), 100.0 + PI * 25.0, 0.5)
+    for i in 0..all.pts.len() { assert all.pts[i].dist(all.pts[(i + 1) % all.pts.len()]) > 0.001 }
+    let s = Sketch.new()
+    let _ = s.add(r.clone())
+    let parts = skx_extrude(s)
+    let cyl: u64 = 0
+    for f in parts[0].faces {
+        if f.kind == CYL && skx_near(f.r, 4.0, 0.000001) { cyl += 1 }
+    }
+    assert cyl == 1
+    // A clockwise path and an inside corner.
+    let pts: Vec<V2> = [v2(0.0, 0.0), v2(0.0, 20.0), v2(10.0, 20.0), v2(10.0, 10.0), v2(20.0, 10.0), v2(20.0, 0.0)]
+    let ell = sk_path(pts)
+    assert skc_fillet(mut ell, 3, 2.0)
+    assert skx_near(sk_loop(ell).area(), 300.0 + (1.0 - PI / 4.0) * 4.0, 0.05)
+    // Refused: too large, a corner that is not there, a second time on the arc, other shapes.
+    let before = ell.pts.len()
+    assert !skc_fillet(mut ell, 0, 50.0)
+    assert !skc_fillet(mut ell, 99, 1.0)
+    assert !skc_fillet(mut ell, 3, 1.0)
+    assert !skc_fillet(mut ell, 0, 0.0)
+    assert ell.pts.len() == before
+    let c = sk_circle(v2(0.0, 0.0), 5.0)
+    assert !skc_fillet(mut c, 0, 1.0)
+    let open = sk_open_path(pts)
+    assert !skc_fillet(mut open, 0, 1.0) && !skc_fillet(mut open, 5, 1.0)
+    assert skc_fillet(mut open, 1, 1.0) && sk_is_open(open) && open.pts.len() == 7
+    let hex = sk_polygon(v2(0.0, 0.0), 10.0, 6, 0.0)
+    assert skc_fillet(mut hex, 0, 1.0) && hex.kind == SK_PATH && hex.pts.len() == 7
+}
+
+priv fn skx_offset_area(sh: SkShape, d: f64) -> f64 {
+    let s = Sketch.new()
+    let out = skc_offset(sh, d)
+    for i in 0..out.len() {
+        assert sk_valid(out[i])
+        let _ = s.add(out[i].clone())
+    }
+    sk_area(s)
+}
+
+test "sk curve: offset of a square by 2 has the area of the grown square less the corner rounding" {
+    let w: f64 = 10.0
+    let want = (w + 4.0) * (w + 4.0) - (4.0 - PI) * 4.0
+    // As a rectangle it becomes a rounded rectangle.
+    let r = skc_offset(sk_rect(v2(0.0, 0.0), v2(w, w)), 2.0)
+    assert r.len() == 1 && r[0].kind == SK_RRECT && skx_near(r[0].r, 2.0, 0.000000001)
+    assert skx_near(skx_offset_area(sk_rect(v2(0.0, 0.0), v2(w, w)), 2.0), want, 0.2)
+    // As a path the general method gives four sides and four arcs.
+    let pts: Vec<V2> = [v2(0.0, 0.0), v2(w, 0.0), v2(w, w), v2(0.0, w)]
+    let p = skc_offset(sk_path(pts), 2.0)
+    assert p.len() == 1 && p[0].kind == SK_PATH && p[0].pts.len() == 8
+    assert skx_near(skx_offset_area(sk_path(pts), 2.0), want, 0.2)
+    let s = Sketch.new()
+    let _ = s.add(p[0].clone())
+    let parts = skx_extrude(s)
+    let cyl: u64 = 0
+    for f in parts[0].faces {
+        if f.kind == CYL && skx_near(f.r, 2.0, 0.000001) { cyl += 1 }
+    }
+    assert cyl == 4
+    // Inward: a smaller square with sharp corners; too far inward: nothing.
+    assert skx_near(skx_offset_area(sk_path(pts), 0.0 - 2.0), 36.0, 0.000001)
+    assert skc_offset(sk_path(pts), 0.0 - 5.5).len() == 0
+    assert skc_offset(sk_rect(v2(0.0, 0.0), v2(w, w)), 0.0 - 5.0).len() == 0
+    // The same outline drawn clockwise.
+    let back: Vec<V2> = [v2(0.0, w), v2(w, w), v2(w, 0.0), v2(0.0, 0.0)]
+    assert skx_near(skx_offset_area(sk_path(back), 2.0), want, 0.2)
+}
+
+test "sk curve: offset of the other shapes, of notches and of arcs" {
+    let c = skc_offset(sk_circle(v2(1.0, 2.0), 5.0), 1.5)
+    assert c.len() == 1 && c[0].kind == SK_CIRCLE && skx_near(c[0].r, 6.5, 0.000000001)
+    assert skc_offset(sk_circle(v2(1.0, 2.0), 5.0), 0.0 - 5.0).len() == 0
+    let sl = skc_offset(sk_slot(v2(0.0, 0.0), v2(10.0, 0.0), 2.0), 1.0)
+    assert sl.len() == 1 && sl[0].kind == SK_SLOT && skx_near(sl[0].r, 3.0, 0.000000001)
+    let rr = skc_offset(sk_rrect(v2(0.0, 0.0), v2(20.0, 10.0), 2.0), 0.0 - 3.0)
+    assert rr.len() == 1 && rr[0].kind == SK_RECT
+    assert skx_near(sk_loop(rr[0]).area(), 14.0 * 4.0, 0.000001)
+    // A hexagon: inward stays a hexagon; outward gets round corners (area + edge * d + pi d^2).
+    let hex = sk_polygon(v2(0.0, 0.0), 10.0, 6, 0.0)
+    let inner = skc_offset(hex, 0.0 - 1.0)
+    assert inner.len() == 1 && inner[0].kind == SK_POLYGON
+    let a0 = sk_loop(hex).area()
+    let root3 = 3.0f64.sqrt()
+    assert skx_near(sk_loop(inner[0]).area(), a0 - 60.0 + 2.0 * root3, 0.001)
+    assert skx_near(skx_offset_area(hex, 1.5), a0 + 60.0 * 1.5 + PI * 2.25, 0.2)
+    // An L shape (area 500, edge 120): outward, the five outside corners get round and the inside
+    // corner stays sharp; inward, the inside corner gets round.
+    let lp: Vec<V2> = [v2(0.0, 0.0), v2(30.0, 0.0), v2(30.0, 10.0), v2(10.0, 10.0), v2(10.0, 30.0), v2(0.0, 30.0)]
+    let ell = sk_path(lp)
+    assert skx_near(skx_offset_area(ell, 2.0), 500.0 + 240.0 + 5.0 * PI - 4.0, 0.25)
+    assert skx_near(skx_offset_area(ell, 0.0 - 2.0), 500.0 - 240.0 + 5.0 * 4.0 - PI, 0.1)
+    // A U shape whose slot is 4 wide: an outward offset of 3 closes the slot.
+    let up: Vec<V2> = [v2(0.0, 0.0), v2(24.0, 0.0), v2(24.0, 30.0), v2(14.0, 30.0), v2(14.0, 10.0), v2(10.0, 10.0), v2(10.0, 30.0), v2(0.0, 30.0)]
+    let u = sk_path(up)
+    let closed = skc_offset(u, 3.0)
+    assert closed.len() == 1
+    let (lo, hi) = sk_shape_bbox(closed[0])
+    assert skx_near(lo.x, 0.0 - 3.0, 0.001) && skx_near(hi.x, 27.0, 0.001) && skx_near(hi.y, 33.0, 0.001)
+    // A dumbbell (two 10 x 10 squares joined by a bar 2 high): inward 2 gives two squares.
+    let db: Vec<V2> = [v2(0.0, 0.0), v2(10.0, 0.0), v2(10.0, 4.0), v2(20.0, 4.0), v2(20.0, 0.0), v2(30.0, 0.0), v2(30.0, 10.0), v2(20.0, 10.0), v2(20.0, 6.0), v2(10.0, 6.0), v2(10.0, 10.0), v2(0.0, 10.0)]
+    let two = skc_offset(sk_path(db), 0.0 - 2.0)
+    assert two.len() == 2
+    // Each square keeps a small bump towards the bar, between the arcs around the two inside corners.
+    let bump = 2.0 * (2.0 - 3.0f64.sqrt() / 2.0 - PI / 3.0)
+    // (The arcs are flattened to measure the area, which adds a little.)
+    assert skx_near(skx_offset_area(sk_path(db), 0.0 - 2.0), 72.0 + 2.0 * bump, 0.06)
+    // A stadium path with arcs matches the slot.
+    let sp: Vec<V2> = [v2(0.0, 0.0), v2(20.0, 0.0), v2(20.0, 10.0), v2(0.0, 10.0)]
+    let st = sk_path(sp)
+    st.bulge = .Some([0.0, 1.0, 0.0, 1.0])
+    let grown = skc_offset(st, 2.0)
+    assert grown.len() == 1 && grown[0].pts.len() == 4
+    assert skx_near(sk_loop(grown[0]).area(), 20.0 * 14.0 + PI * 49.0, 0.7)
+    assert skx_near(skx_offset_area(st, 0.0 - 2.0), 20.0 * 6.0 + PI * 9.0, 0.4)
+    assert skc_offset(st, 0.0 - 5.0).len() == 0
+    // Refused or empty: open shapes, a distance that is not a number, an invalid shape.
+    assert skc_offset(sk_open_path(sp), 1.0).len() == 0
+    let nan = 0.0 / (sp.len().to_f64() - 4.0)
+    assert skc_offset(st, nan).len() == 0
+    assert skc_offset(sk_circle(v2(0.0, 0.0), 0.0), 1.0).len() == 0
+    assert skc_offset(st, 0.0).len() == 1
+}
+
+test "sk curve: offset of a spline and of text" {
+    let pts: Vec<V2> = [v2(0.0, 0.0), v2(30.0, 5.0), v2(35.0, 30.0), v2(5.0, 25.0)]
+    let sp = sk_spline(pts, true)
+    let a0 = sk_loop(sp).area()
+    let l = sk_loop(sp)
+    let around: f64 = 0.0
+    for i in 0..l.pts.len() { around = around + l.pts[i].dist(l.pts[(i + 1) % l.pts.len()]) }
+    // A smooth convex outline grows by edge * d + pi d^2.
+    let out = skc_offset(sp, 2.0)
+    assert out.len() == 1 && out[0].pts.len() <= SK_MAX_POINTS
+    assert skx_near(sk_loop(out[0]).area(), a0 + around * 2.0 + PI * 4.0, 0.5)
+    assert skx_near(skx_offset_area(sp, 0.0 - 2.0), a0 - around * 2.0 + PI * 4.0, 0.5)
+    // Bolder text: every letter part grows, holes shrink.
+    let t = sk_text(v2(0.0, 0.0), 20.0, 0.0, "A8")
+    let s = Sketch.new()
+    let _ = s.add(t.clone())
+    let grown = skx_offset_area(t, 0.3)
+    assert grown > sk_area(s) * 1.1 && grown < sk_area(s) * 1.5
+    assert skc_offset(t, 0.3).len() == 5
+}
+
+priv fn skx_import_error(loops: [Vec<V2>]) -> str {
+    let _ = sk_from_loops(loops) catch { IoError { msg } => return msg.clone() }
+    ""
+}
+
+test "sk curve: imported outlines become paths inside the limits" {
+    let loops: Vec<Vec<V2>> = []
+    loops.push([v2(0.0, 0.0), v2(10.0, 0.0), v2(10.0, 10.0), v2(0.0, 10.0), v2(0.0, 0.0)])
+    // A circle of 20,000 points is thinned to at most 1000.
+    let ring: Vec<V2> = []
+    for i in 0..20000u64 {
+        let t = TAU * i.to_f64() / 20000.0
+        ring.push(v2(50.0 * t.cos(), 50.0 * t.sin()))
+    }
+    loops.push(move ring)
+    // Without area: left out.
+    loops.push([v2(0.0, 0.0), v2(5.0, 0.0)])
+    let shapes = sk_from_loops(loops)?
+    assert shapes.len() == 2
+    assert shapes[0].pts.len() == 4 && skx_near(sk_loop(shapes[0]).area(), 100.0, 0.000001)
+    assert shapes[1].pts.len() <= SK_MAX_POINTS && shapes[1].pts.len() > 100
+    assert skx_near(sk_loop(shapes[1]).area(), PI * 2500.0, PI * 2500.0 * 0.001)
+    // Damaged input fails with a reason.
+    let nan = 0.0 / (shapes.len().to_f64() - 2.0)
+    let bad: Vec<Vec<V2>> = []
+    bad.push([v2(0.0, 0.0), v2(nan, 0.0), v2(10.0, 10.0)])
+    let msg = ""
+    msg = skx_import_error(bad)
+    assert msg.contains("not a number")
+    let far: Vec<Vec<V2>> = []
+    far.push([v2(0.0, 0.0), v2(2000000.0, 0.0), v2(10.0, 10.0)])
+    msg = ""
+    msg = skx_import_error(far)
+    assert msg.contains("1 km")
+    let lots: Vec<Vec<V2>> = []
+    for i in 0..401u64 {
+        let x = i.to_f64() * 3.0
+        lots.push([v2(x, 0.0), v2(x + 2.0, 0.0), v2(x + 2.0, 2.0)])
+    }
+    msg = ""
+    msg = skx_import_error(lots)
+    assert msg.contains("400")
+}
+
+// ---- constraints ----
+
+priv fn skx_rough_rect(mut s: Sketch) -> u64 {
+    let pts: Vec<V2> = [v2(1.0, 2.0), v2(33.0, 4.0), v2(30.0, 21.0), v2(0.0 - 2.0, 18.0)]
+    let id = s.add(sk_path(pts))
+    let r = s.shapes.len()
+    assert s.add_con(SKC_HORIZONTAL, skr(r, SKR_SIDE, 0), skr_none(), "") != 0
+    assert s.add_con(SKC_VERTICAL, skr(r, SKR_SIDE, 1), skr_none(), "") != 0
+    assert s.add_con(SKC_HORIZONTAL, skr(r, SKR_SIDE, 2), skr_none(), "") != 0
+    assert s.add_con(SKC_VERTICAL, skr(r, SKR_SIDE, 3), skr_none(), "") != 0
+    assert s.add_con(SKC_DISTANCE, skr(r, SKR_SIDE, 0), skr_none(), "w") != 0
+    assert s.add_con(SKC_DISTANCE, skr(r, SKR_SIDE, 1), skr_none(), "w / 2 + 5") != 0
+    id
+}
+
+test "sk solve: a rough path with horizontal, vertical and distance constraints becomes the rectangle" {
+    let s = Sketch.new()
+    let _ = skx_rough_rect(mut s)
+    let env = Env.new()
+    env.set("w", 40.0)
+    let rep = sks_solve(mut s, env, skr_none())
+    assert rep.ok && rep.failed.len() == 0 && rep.worst <= SKS_TOL
+    // Eight numbers, six constraints: the place is free.
+    assert rep.free == 2
+    let p = s.shapes[0].pts.clone()
+    assert skx_near(p[1].x - p[0].x, 40.0, 0.00001) && skx_near(p[1].y, p[0].y, 0.00001)
+    assert skx_near(p[2].y - p[1].y, 25.0, 0.00001) && skx_near(p[2].x, p[1].x, 0.00001)
+    assert skx_near(p[3].x, p[0].x, 0.00001) && skx_near(p[3].y, p[2].y, 0.00001)
+    assert skx_near(sk_loop(s.shapes[0]).area(), 1000.0, 0.001)
+    // It moved little: the first corner is still near where it was drawn.
+    assert p[0].dist(v2(1.0, 2.0)) < 8.0
+    // A new value of the name is followed, and a fixed corner takes the last freedom.
+    assert s.add_con(SKC_FIX, skr(1, SKR_POINT, 0), skr_none(), "") != 0
+    env.set("w", 60.0)
+    let again = sks_solve(mut s, env, skr_none())
+    assert again.ok && again.free == 0
+    assert skx_near(sk_loop(s.shapes[0]).area(), 60.0 * 35.0, 0.001)
+    assert s.shapes[0].pts[0].dist(p[0]) < 0.00001
+}
+
+test "sk solve: the dragged point stays and the rest follows" {
+    let s = Sketch.new()
+    let _ = skx_rough_rect(mut s)
+    let env = Env.new()
+    env.set("w", 40.0)
+    assert sks_solve(mut s, env, skr_none()).ok
+    // Drag corner 2 far away, then solve with it held.
+    s.shapes[0].pts[2] = v2(100.0, 80.0)
+    let rep = sks_solve(mut s, env, skr(1, SKR_POINT, 2))
+    assert rep.ok
+    let p = s.shapes[0].pts.clone()
+    assert p[2].dist(v2(100.0, 80.0)) < 0.00001
+    assert skx_near(p[0].x, 60.0, 0.0001) && skx_near(p[0].y, 55.0, 0.0001)
+    assert rep.free == 2
+}
+
+test "sk solve: two circles become tangent, outside and inside" {
+    let s = Sketch.new()
+    let _ = s.add(sk_circle(v2(0.0, 0.0), 5.0))
+    let _ = s.add(sk_circle(v2(20.0, 1.0), 3.0))
+    assert s.add_con(SKC_FIX, skr(1, SKR_CENTRE, 0), skr_none(), "") != 0
+    assert s.add_con(SKC_RADIUS, skr(1, SKR_RADIUS, 0), skr_none(), "5") != 0
+    assert s.add_con(SKC_RADIUS, skr(2, SKR_RADIUS, 0), skr_none(), "3") != 0
+    let t = s.add_con(SKC_TANGENT, skr(1, SKR_RADIUS, 0), skr(2, SKR_RADIUS, 0), "")
+    let rep = sks_solve(mut s, Env.new(), skr_none())
+    assert rep.ok
+    assert skx_near(s.shapes[0].a.dist(s.shapes[1].a), 8.0, 0.00001)
+    assert s.shapes[0].a.len() < 0.00001 && skx_near(s.shapes[1].r, 3.0, 0.00001)
+    // The second circle can still roll around the first.
+    assert rep.free == 1
+    // Started inside the big circle it touches from inside.
+    s.shapes[1].a = v2(1.0, 0.5)
+    assert sks_solve(mut s, Env.new(), skr_none()).ok
+    assert skx_near(s.shapes[0].a.dist(s.shapes[1].a), 2.0, 0.00001)
+    // A line tangent to a circle: the side of a rectangle.
+    assert s.remove_con(t)
+    let _ = s.add(sk_rect(v2(10.0, 0.0 - 10.0), v2(30.0, 10.0)))
+    assert s.add_con(SKC_TANGENT, skr(3, SKR_SIDE, 3), skr(1, SKR_RADIUS, 0), "") != 0
+    assert sks_solve(mut s, Env.new(), skr_none()).ok
+    assert skx_near(s.shapes[2].a.x, 5.0, 0.00001)
+}
+
+test "sk solve: a clash is reported and the sketch stays as it was" {
+    let s = Sketch.new()
+    let _ = skx_rough_rect(mut s)
+    let extra = s.add_con(SKC_DISTANCE, skr(1, SKR_SIDE, 2), skr_none(), "55")
+    let env = Env.new()
+    env.set("w", 40.0)
+    let before = s.shapes[0].pts.clone()
+    let rep = sks_solve(mut s, env, skr_none())
+    assert !rep.ok && rep.worst > 1.0
+    // The top and the bottom cannot be 55 and 40: both are named.
+    assert rep.failed.contains(extra) && rep.failed.len() >= 2
+    for i in 0..4u64 { assert s.shapes[0].pts[i].dist(before[i]) == 0.0 }
+    // A value that cannot be read, a part that is not there, a kind that does not fit.
+    let t = Sketch.new()
+    let _ = t.add(sk_circle(v2(0.0, 0.0), 5.0))
+    let c1 = t.add_con(SKC_RADIUS, skr(1, SKR_RADIUS, 0), skr_none(), "nothing * 2")
+    let r1 = sks_solve(mut t, Env.new(), skr_none())
+    assert !r1.ok && r1.failed.len() == 1 && r1.failed[0] == c1
+    assert t.remove_con(c1) && !t.remove_con(c1)
+    let c2 = t.add_con(SKC_HORIZONTAL, skr(1, SKR_SIDE, 0), skr_none(), "")
+    let c3 = t.add_con(SKC_COINCIDENT, skr(1, SKR_CENTRE, 0), skr(9, SKR_POINT, 0), "")
+    let c4 = t.add_con(SKC_RADIUS, skr(1, SKR_RADIUS, 0), skr_none(), "0 - 4")
+    let r2 = sks_solve(mut t, Env.new(), skr_none())
+    assert !r2.ok && r2.failed.len() == 3 && r2.failed.contains(c2) && r2.failed.contains(c3) && r2.failed.contains(c4)
+    assert t.add_con(0u8, skr(1, SKR_RADIUS, 0), skr_none(), "") == 0
+    assert t.add_con(99u8, skr(1, SKR_RADIUS, 0), skr_none(), "") == 0
+    // No constraints: nothing to do.
+    let e = Sketch.new()
+    let _ = e.add(sk_circle(v2(0.0, 0.0), 5.0))
+    let r3 = sks_solve(mut e, Env.new(), skr(1, SKR_CENTRE, 0))
+    assert r3.ok && r3.free == 3
+    // A held point that is also fixed: fine while it has not moved.
+    let f = Sketch.new()
+    let _ = f.add(sk_circle(v2(0.0, 0.0), 5.0))
+    let fix = f.add_con(SKC_FIX, skr(1, SKR_CENTRE, 0), skr_none(), "")
+    assert sks_solve(mut f, Env.new(), skr(1, SKR_CENTRE, 0)).ok
+    assert fix != 0 && f.shapes[0].a.len() == 0.0
+}
+
+test "sk solve: angle, parallel, perpendicular, equal, midpoint, concentric and on line" {
+    let s = Sketch.new()
+    let tri: Vec<V2> = [v2(0.0, 0.0), v2(30.0, 2.0), v2(12.0, 22.0)]
+    let _ = s.add(sk_path(tri))
+    let _ = s.add(sk_circle(v2(40.0, 40.0), 4.0))
+    let _ = s.add(sk_circle(v2(45.0, 41.0), 9.0))
+    let seg: Vec<V2> = [v2(50.0, 0.0), v2(70.0, 9.0)]
+    let _ = s.add(sk_open_path(seg))
+    let _ = s.add(sk_slot(v2(0.0, 50.0), v2(20.0, 53.0), 3.0))
+    let _ = s.add(sk_polygon(v2(80.0, 80.0), 10.0, 6, 0.3))
+    // A triangle with a level base of 30, 120 degrees between the first two sides (60 inside)
+    // and two equal sides.
+    assert s.add_con(SKC_FIX, skr(1, SKR_POINT, 0), skr_none(), "") != 0
+    assert s.add_con(SKC_HORIZONTAL, skr(1, SKR_POINT, 0), skr(1, SKR_POINT, 1), "") != 0
+    assert s.add_con(SKC_DISTANCE, skr(1, SKR_POINT, 0), skr(1, SKR_POINT, 1), "30") != 0
+    assert s.add_con(SKC_ANGLE, skr(1, SKR_SIDE, 0), skr(1, SKR_SIDE, 1), "120") != 0
+    assert s.add_con(SKC_EQUAL, skr(1, SKR_SIDE, 0), skr(1, SKR_SIDE, 1), "") != 0
+    // Circles: same centre, the small one as large as the slot ends, its centre in the middle of the base.
+    assert s.add_con(SKC_CONCENTRIC, skr(2, SKR_RADIUS, 0), skr(3, SKR_RADIUS, 0), "") != 0
+    assert s.add_con(SKC_EQUAL, skr(2, SKR_RADIUS, 0), skr(5, SKR_RADIUS, 0), "") != 0
+    assert s.add_con(SKC_MIDPOINT, skr(2, SKR_CENTRE, 0), skr(1, SKR_SIDE, 0), "") != 0
+    // The open line is parallel to the base, 12 from it; the slot is square to it.
+    assert s.add_con(SKC_PARALLEL, skr(4, SKR_SIDE, 0), skr(1, SKR_SIDE, 0), "") != 0
+    assert s.add_con(SKC_DISTANCE, skr(4, SKR_POINT, 0), skr(1, SKR_SIDE, 0), "12") != 0
+    assert s.add_con(SKC_PERPENDICULAR, skr(5, SKR_SIDE, 0), skr(4, SKR_SIDE, 0), "") != 0
+    // A corner of the hexagon on the open line, its centre on the big circle, its edge 8 long.
+    assert s.add_con(SKC_ON_LINE, skr(6, SKR_POINT, 0), skr(4, SKR_SIDE, 0), "") != 0
+    assert s.add_con(SKC_ON_LINE, skr(6, SKR_CENTRE, 0), skr(3, SKR_RADIUS, 0), "") != 0
+    assert s.add_con(SKC_DISTANCE, skr(6, SKR_SIDE, 2), skr_none(), "8") != 0
+    assert s.add_con(SKC_VERTICAL, skr(5, SKR_POINT, 0), skr(1, SKR_POINT, 2), "") != 0
+    let rep = sks_solve(mut s, Env.new(), skr_none())
+    assert rep.ok
+    let p = s.shapes[0].pts.clone()
+    assert p[0].len() < 0.00001 && skx_near(p[1].x, 30.0, 0.00001) && skx_near(p[1].y, 0.0, 0.00001)
+    assert skx_near(p[2].dist(p[1]), 30.0, 0.00001) && skx_near(p[2].dist(p[0]), 30.0, 0.0001)
+    let root3 = 3.0f64.sqrt()
+    assert skx_near(p[2].x, 15.0, 0.0001) && skx_near(p[2].y, 15.0 * root3, 0.0001)
+    assert s.shapes[1].a.dist(v2(15.0, 0.0)) < 0.00001 && s.shapes[2].a.dist(v2(15.0, 0.0)) < 0.00001
+    assert skx_near(s.shapes[1].r, s.shapes[4].r, 0.00001)
+    assert skx_near(s.shapes[3].pts[0].y, s.shapes[3].pts[1].y, 0.00001) && skx_near(absf(s.shapes[3].pts[0].y), 12.0, 0.00001)
+    assert skx_near(s.shapes[4].a.x, s.shapes[4].b.x, 0.00001) && skx_near(s.shapes[4].a.x, 15.0, 0.0001)
+    assert skx_near(s.shapes[5].r, 8.0, 0.00001)
+    assert skx_near(s.shapes[5].a.dist(s.shapes[2].a), s.shapes[2].r, 0.00001)
+    // Solving again changes nothing.
+    let q = s.shapes[5].a
+    assert sks_solve(mut s, Env.new(), skr_none()).ok
+    assert s.shapes[5].a.dist(q) < 0.0000001
+}
+
+test "sk solve: an arc of a path stays tangent to its sides and takes a radius" {
+    // A rectangle with one rounded corner, drawn roughly: the bulge is free.
+    let pts: Vec<V2> = [v2(0.0, 0.0), v2(26.0, 0.0), v2(30.0, 5.0), v2(30.0, 20.0), v2(0.0, 20.0)]
+    let sh = sk_path(pts)
+    sh.bulge = .Some([0.0, 0.3, 0.0, 0.0, 0.0])
+    let s = Sketch.new()
+    let _ = s.add(move sh)
+    assert s.add_con(SKC_FIX, skr(1, SKR_SIDE, 4), skr_none(), "") != 0
+    assert s.add_con(SKC_HORIZONTAL, skr(1, SKR_SIDE, 0), skr_none(), "") != 0
+    assert s.add_con(SKC_VERTICAL, skr(1, SKR_SIDE, 2), skr_none(), "") != 0
+    assert s.add_con(SKC_HORIZONTAL, skr(1, SKR_SIDE, 3), skr_none(), "") != 0
+    assert s.add_con(SKC_DISTANCE, skr(1, SKR_POINT, 3), skr(1, SKR_SIDE, 4), "30") != 0
+    assert s.add_con(SKC_TANGENT, skr(1, SKR_SIDE, 0), skr(1, SKR_RADIUS, 1), "") != 0
+    assert s.add_con(SKC_TANGENT, skr(1, SKR_SIDE, 2), skr(1, SKR_RADIUS, 1), "") != 0
+    assert s.add_con(SKC_RADIUS, skr(1, SKR_RADIUS, 1), skr_none(), "6") != 0
+    let rep = sks_solve(mut s, Env.new(), skr_none())
+    assert rep.ok && rep.free == 0
+    assert skx_near(skc_bulge(s.shapes[0], 1), (PI / 8.0).tan(), 0.00001)
+    assert s.shapes[0].pts[1].dist(v2(24.0, 0.0)) < 0.0001 && s.shapes[0].pts[2].dist(v2(30.0, 6.0)) < 0.0001
+    assert skx_near(sk_loop(s.shapes[0]).area(), 600.0 - (1.0 - PI / 4.0) * 36.0, 0.15)
+}
+
+test "sk solve: removing a shape removes its constraints and renumbers the rest" {
+    let s = Sketch.new()
+    let a = s.add(sk_circle(v2(0.0, 0.0), 5.0))
+    let b = s.add(sk_circle(v2(20.0, 0.0), 5.0))
+    let c = s.add(sk_circle(v2(40.0, 3.0), 5.0))
+    let c1 = s.add_con(SKC_EQUAL, s.ref_of(a, SKR_RADIUS, 0), s.ref_of(b, SKR_RADIUS, 0), "")
+    let c2 = s.add_con(SKC_HORIZONTAL, s.ref_of(b, SKR_CENTRE, 0), s.ref_of(c, SKR_CENTRE, 0), "")
+    let c3 = s.add_con(SKC_RADIUS, s.ref_of(c, SKR_RADIUS, 0), skr_none(), "7")
+    assert c1 != 0 && c2 > c1 && c3 > c2 && s.ref_of(99, SKR_POINT, 0).shape == 0
+    assert s.remove(a)
+    let left = sk_cons(s)
+    assert left.len() == 2 && left[0].id == c2 && left[1].id == c3
+    assert left[0].a.shape == 1 && left[0].b.shape == 2 && left[1].a.shape == 2
+    assert sks_solve(mut s, Env.new(), skr_none()).ok
+    assert skx_near(s.shapes[1].r, 7.0, 0.00001) && skx_near(s.shapes[0].a.y, s.shapes[1].a.y, 0.00001)
+    // The new id does not reuse an old one.
+    assert s.add(sk_circle(v2(0.0, 0.0), 1.0)) > c3
+    // The limit of constraints.
+    let full = Sketch.new()
+    let _ = full.add(sk_circle(v2(0.0, 0.0), 5.0))
+    for i in 0..SK_MAX_CONS { assert full.add_con(SKC_RADIUS, skr(1, SKR_RADIUS, 0), skr_none(), "5") != 0 }
+    assert full.add_con(SKC_RADIUS, skr(1, SKR_RADIUS, 0), skr_none(), "5") == 0
+}
+
+test "sk: an old sketch file opens, and the new fields round trip" {
+    let old = """
+        {"shapes":[{"id":1,"kind":0,"a":{"x":0,"y":0},"b":{"x":4,"y":2},"r":0,"n":0,"rot":0,"pts":[]}],"next_id":2}
+        """
+    let s: Sketch = std.json.decode(old)?
+    assert s.shapes.len() == 1 && s.cons.is_none() && s.shapes[0].bulge.is_none() && s.shapes[0].open.is_none() && s.shapes[0].text.is_none()
+    assert skx_near(sk_area(s), 8.0, 0.000001)
+    let _ = s.add(skc_arc3(v2(0.0, 0.0), v2(5.0, 2.0), v2(10.0, 0.0)))
+    let _ = s.add(sk_text(v2(0.0, 0.0), 8.0, 0.2, "Hi \"there\""))
+    assert s.add_con(SKC_DISTANCE, skr(1, SKR_SIDE, 0), skr_none(), "wall * 2") != 0
+    let t: Sketch = std.json.decode(std.json.encode(s))?
+    assert t.shapes.len() == 3 && t.next_id == s.next_id
+    assert sk_is_open(t.shapes[1]) && skx_near(skc_bulge(t.shapes[1], 0), skc_bulge(s.shapes[1], 0), 0.000000000001)
+    assert sk_text_of(t.shapes[2]) == "Hi \"there\""
+    let cons = sk_cons(t)
+    assert cons.len() == 1 && cons[0].kind == SKC_DISTANCE && cons[0].a.shape == 1 && cons[0].a.kind == SKR_SIDE && cons[0].value == "wall * 2"
+}
+
+/// A stair of `n` points drawn roughly, with a fixed start, every step 5 long and level or upright.
+fn skx_stair(n: u64) -> Sketch {
+    let pts: Vec<V2> = []
+    for i in 0..n {
+        let k = i.to_f64()
+        pts.push(v2(((i + 1) / 2).to_f64() * 5.0 + (k * 1.7).sin() * 0.8, (i / 2).to_f64() * 5.0 + (k * 2.3).cos() * 0.8))
+    }
+    let s = Sketch.new()
+    let _ = s.add(sk_open_path(pts))
+    let _ = s.add_con(SKC_FIX, skr(1, SKR_POINT, 0), skr_none(), "")
+    for i in 0..(n - 1) {
+        let _ = s.add_con(if i % 2 == 0 { SKC_HORIZONTAL } else { SKC_VERTICAL }, skr(1, SKR_SIDE, i), skr_none(), "")
+        let _ = s.add_con(SKC_DISTANCE, skr(1, SKR_SIDE, i), skr_none(), "step")
+    }
+    s
+}
+
+test "sk solve: 400 unknowns solve, and more are refused with the sketch as it was" {
+    let env = Env.new()
+    env.set("step", 5.0)
+    let s = skx_stair(200)
+    assert sk_cons(s).len() == 399
+    let t0 = std.perf.now_ns()
+    let rep = sks_solve(mut s, env, skr_none())
+    let ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+    assert rep.ok && rep.free == 0 && rep.failed.len() == 0
+    assert s.shapes[0].pts[199].sub(s.shapes[0].pts[0]).dist(v2(500.0, 495.0)) < 0.0001
+    // Measured 1.4 s in a dev build and 0.11 s in a release build; the bound is loose because other work runs on this machine.
+    assert ms < 20000.0
+    let big = skx_stair(201)
+    let before = big.shapes[0].pts[200]
+    let rep2 = sks_solve(mut big, env, skr_none())
+    assert !rep2.ok && rep2.failed.len() == 401 && big.shapes[0].pts[200].dist(before) == 0.0
+}

@@ -1,0 +1,760 @@
+/// The constraint solver of the sketch: damped least squares on the numbers of the shapes.
+///
+/// Every shape gives its numbers through `sks_slots`, `sks_read` and `sks_write`, and its points,
+/// sides and circles through `sks_point`, `sks_line` and `sks_circle`, so each constraint is a
+/// small function of positions that works for every shape kind.
+namespace bw
+
+/// The most unknown numbers in one solve, and the most rounds.
+pub const SKS_MAX_UNKNOWNS: u64 = 400
+pub const SKS_MAX_ROUNDS: u64 = 150
+/// A constraint holds when its error is below this (mm, or radians for an angle).
+pub const SKS_TOL: f64 = 0.000001
+
+/// `ok`: every constraint holds and the sketch has the solved shapes. When `ok` is false the
+/// sketch is as it was and `failed` has the ids of the constraints that do not hold or cannot be
+/// read. `free` is the count of degrees of freedom left (the numbers of all shapes minus the
+/// rank of the constraints). `worst` is the largest error.
+pub struct SksReport { pub ok: bool, pub free: u64, pub worst: f64, pub failed: Vec<u64> }
+
+@derive(Copy)
+pub struct SksLine { pub a: V2, pub b: V2 }
+@derive(Copy)
+pub struct SksCircle { pub c: V2, pub r: f64 }
+
+priv fn sks_finite(x: f64) -> bool { x - x == 0.0 }
+
+// ---- the numbers of a shape ----
+
+/// How many number slots the shape has (not every slot is free: see `sks_slot_free`).
+pub fn sks_slots(sh: SkShape) -> u64 {
+    if sh.kind == SK_RECT || sh.kind == SK_RRECT || sh.kind == SK_POLYGON { return 4 }
+    if sh.kind == SK_CIRCLE { return 3 }
+    if sh.kind == SK_SLOT { return 5 }
+    if sh.kind == SK_TEXT { return 2 }
+    if sh.kind == SK_SPLINE { return sh.pts.len() * 2 }
+    if sh.kind == SK_PATH { return sh.pts.len() * 3 }
+    0
+}
+
+/// True when the solver may change the slot. The bulge of a straight side is not free.
+pub fn sks_slot_free(sh: SkShape, slot: u64) -> bool {
+    if slot >= sks_slots(sh) { return false }
+    if sh.kind == SK_PATH && slot >= sh.pts.len() * 2 { return skc_bulge(sh, slot - sh.pts.len() * 2) != 0.0 }
+    true
+}
+
+pub fn sks_read(sh: SkShape, slot: u64) -> f64 {
+    if sh.kind == SK_PATH || sh.kind == SK_SPLINE {
+        let n = sh.pts.len()
+        if slot < n * 2 {
+            let p = sh.pts[slot / 2]
+            return if slot % 2 == 0 { p.x } else { p.y }
+        }
+        return skc_bulge(sh, slot - n * 2)
+    }
+    if slot == 0 { return sh.a.x }
+    if slot == 1 { return sh.a.y }
+    if sh.kind == SK_CIRCLE || sh.kind == SK_POLYGON {
+        if slot == 2 { return sh.r }
+        return sh.rot
+    }
+    if slot == 2 { return sh.b.x }
+    if slot == 3 { return sh.b.y }
+    sh.r
+}
+
+pub fn sks_write(mut sh: SkShape, slot: u64, x: f64) {
+    if sh.kind == SK_PATH || sh.kind == SK_SPLINE {
+        let n = sh.pts.len()
+        if slot < n * 2 {
+            let p = sh.pts[slot / 2]
+            sh.pts[slot / 2] = if slot % 2 == 0 { v2(x, p.y) } else { v2(p.x, x) }
+            return
+        }
+        let k = slot - n * 2
+        if k >= n { return }
+        let b: Vec<f64> = []
+        for i in 0..n { b.push(if i == k { x } else { skc_bulge(sh, i) }) }
+        sh.bulge = .Some(move b)
+        return
+    }
+    if slot == 0 {
+        sh.a = v2(x, sh.a.y)
+    } else if slot == 1 {
+        sh.a = v2(sh.a.x, x)
+    } else if sh.kind == SK_CIRCLE || sh.kind == SK_POLYGON {
+        if slot == 2 { sh.r = x } else { sh.rot = x }
+    } else if slot == 2 {
+        sh.b = v2(x, sh.b.y)
+    } else if slot == 3 {
+        sh.b = v2(sh.b.x, x)
+    } else {
+        sh.r = x
+    }
+}
+
+// ---- the parts of a shape ----
+
+priv fn sks_shape(s: Sketch, r: SkRef) -> Option<u64> {
+    if r.shape == 0 || r.shape > s.shapes.len() { return .None }
+    .Some(r.shape - 1)
+}
+
+/// How many corner points the shape has for `SKR_POINT`.
+pub fn sks_points(sh: SkShape) -> u64 {
+    if sh.kind == SK_RECT || sh.kind == SK_RRECT { return 4 }
+    if sh.kind == SK_POLYGON { return if sh.n >= 3 && sh.n <= 64 { sh.n } else { 0u64 } }
+    if sh.kind == SK_SLOT { return 2 }
+    if sh.kind == SK_TEXT { return 1 }
+    if sh.kind == SK_PATH || sh.kind == SK_SPLINE { return sh.pts.len() }
+    0
+}
+
+/// Corner point `k`. A rectangle has (a.x, a.y), (b.x, a.y), (b.x, b.y), (a.x, b.y).
+priv fn sks_corner(sh: SkShape, k: u64) -> Option<V2> {
+    if k >= sks_points(sh) { return .None }
+    if sh.kind == SK_RECT || sh.kind == SK_RRECT {
+        return .Some(v2(if k == 0 || k == 3 { sh.a.x } else { sh.b.x }, if k < 2 { sh.a.y } else { sh.b.y }))
+    }
+    if sh.kind == SK_POLYGON {
+        let t = sh.rot + TAU * k.to_f64() / sh.n.to_f64()
+        return .Some(v2(sh.a.x + sh.r * t.cos(), sh.a.y + sh.r * t.sin()))
+    }
+    if sh.kind == SK_SLOT { return .Some(if k == 0 { sh.a } else { sh.b }) }
+    if sh.kind == SK_TEXT { return .Some(sh.a) }
+    .Some(sh.pts[k])
+}
+
+/// The arc of side `k` of a path, when that side is an arc.
+priv fn sks_arc(sh: SkShape, k: u64) -> Option<SkcArc> {
+    let n = sh.pts.len()
+    if sh.kind != SK_PATH || k >= n || n < 2 { return .None }
+    if (sh.open ?? false) && k + 1 >= n { return .None }
+    skc_bulge_arc(sh.pts[k], sh.pts[(k + 1) % n], skc_bulge(sh, k))
+}
+
+/// The point a reference names: a corner (`SKR_POINT`) or a centre (`SKR_CENTRE`).
+pub fn sks_point(s: Sketch, r: SkRef) -> Option<V2> {
+    let .Some(i) = sks_shape(s, r) else { return .None }
+    if r.kind == SKR_POINT { return sks_corner(s.shapes[i], r.index) }
+    if r.kind != SKR_CENTRE { return .None }
+    let k = s.shapes[i].kind
+    if k == SK_CIRCLE || k == SK_POLYGON { return .Some(s.shapes[i].a) }
+    if k == SK_RECT || k == SK_RRECT || k == SK_SLOT { return .Some(s.shapes[i].a.add(s.shapes[i].b).scale(0.5)) }
+    if sks_arc(s.shapes[i], r.index) is .Some(arc) { return .Some(arc.c) }
+    .None
+}
+
+/// The straight side a reference names (`SKR_SIDE`): from corner `index` to the next corner. The
+/// side of a slot is its centre line.
+pub fn sks_line(s: Sketch, r: SkRef) -> Option<SksLine> {
+    let .Some(i) = sks_shape(s, r) else { return .None }
+    if r.kind != SKR_SIDE { return .None }
+    let n = sks_points(s.shapes[i])
+    let k = s.shapes[i].kind
+    if n < 2 || r.index >= n || k == SK_TEXT { return .None }
+    if (k == SK_SLOT || sk_is_open(s.shapes[i])) && r.index + 1 >= n { return .None }
+    let .Some(a) = sks_corner(s.shapes[i], r.index) else { return .None }
+    let .Some(b) = sks_corner(s.shapes[i], (r.index + 1) % n) else { return .None }
+    .Some(SksLine { a, b })
+}
+
+/// The circle a reference names (`SKR_RADIUS` or `SKR_CENTRE`): a circle, the circle around a
+/// polygon, an end of a slot (index 0 or 1), or the arc of side `index` of a path.
+pub fn sks_circle(s: Sketch, r: SkRef) -> Option<SksCircle> {
+    let .Some(i) = sks_shape(s, r) else { return .None }
+    if r.kind != SKR_RADIUS && r.kind != SKR_CENTRE { return .None }
+    let k = s.shapes[i].kind
+    if k == SK_CIRCLE || k == SK_POLYGON { return .Some(SksCircle { c: s.shapes[i].a, r: s.shapes[i].r }) }
+    if k == SK_SLOT { return .Some(SksCircle { c: if r.index == 0 { s.shapes[i].a } else { s.shapes[i].b }, r: s.shapes[i].r }) }
+    if sks_arc(s.shapes[i], r.index) is .Some(arc) { return .Some(SksCircle { c: arc.c, r: arc.r }) }
+    .None
+}
+
+priv fn sks_line_len(l: SksLine) -> f64 { l.a.dist(l.b) }
+
+/// When `side` is a straight side of a path and `arc` is the arc side next to it in the same
+/// path, the point they share. There the distance from the centre to the line can never be more
+/// than the radius, so tangency needs its own error (see `sks_errors`).
+priv fn sks_shared(s: Sketch, side: SkRef, arc: SkRef) -> Option<V2> {
+    if side.shape != arc.shape || side.kind != SKR_SIDE || arc.kind != SKR_RADIUS { return .None }
+    let .Some(i) = sks_shape(s, side) else { return .None }
+    let n = s.shapes[i].pts.len()
+    if s.shapes[i].kind != SK_PATH || n < 2 || side.index >= n || arc.index >= n || side.index == arc.index { return .None }
+    let open = sk_is_open(s.shapes[i])
+    if (side.index + 1) % n == arc.index && (!open || side.index + 1 < n) { return .Some(s.shapes[i].pts[arc.index]) }
+    if (arc.index + 1) % n == side.index && (!open || arc.index + 1 < n) { return .Some(s.shapes[i].pts[side.index]) }
+    .None
+}
+
+/// The error of a line tangent to a circle. `shared` is the point of `sks_shared`, if any.
+priv fn sks_tangent_error(l: SksLine, y: SksCircle, shared: Option<V2>, sgn: f64) -> f64 {
+    if shared is .Some(p) {
+        // The centre is square to the line at the shared point.
+        let len = maxf(sks_line_len(l), 0.000000000001)
+        return y.c.sub(p).dot(l.b.sub(l.a)) / len
+    }
+    sgn * sks_side_dist(y.c, l) - y.r
+}
+
+/// The signed distance of `p` from the line (positive on its left).
+priv fn sks_side_dist(p: V2, l: SksLine) -> f64 {
+    let d = l.b.sub(l.a)
+    d.cross(p.sub(l.a)) / maxf(d.len(), 0.000000000001)
+}
+
+priv fn sks_wrap(a: f64) -> f64 {
+    let x = std.f64.rem_euclid(a + PI, TAU) - PI
+    if sks_finite(x) { x } else { a }
+}
+
+// ---- the equations ----
+
+/// What the solver knows about one constraint before it starts: its value, a choice between
+/// two forms (tangent inside or outside), and the start positions of a fix.
+@derive(Copy)
+priv struct SksPrep { value: f64, mode: u8, sgn: f64, len: f64, p0: V2, p1: V2, r0: f64, bad: bool }
+
+priv fn sks_needs_value(kind: u8) -> bool { kind == SKC_DISTANCE || kind == SKC_ANGLE || kind == SKC_RADIUS }
+
+/// Appends the errors of one constraint to `out`. Returns false when the constraint does not fit
+/// the parts it names (then nothing is appended). The count of errors depends only on the kinds
+/// of the parts, so it stays the same while the solver moves the shapes.
+priv fn sks_errors(s: Sketch, c: SkCon, prep: SksPrep, mut out: Vec<f64>) -> bool {
+    let pa = sks_point(s, c.a)
+    let pb = sks_point(s, c.b)
+    let la = sks_line(s, c.a)
+    let lb = sks_line(s, c.b)
+    let ca = sks_circle(s, c.a)
+    let cb = sks_circle(s, c.b)
+    let k = c.kind
+    if k == SKC_COINCIDENT || k == SKC_ON_LINE {
+        let .Some(p) = pa else { return false }
+        if k == SKC_COINCIDENT {
+            if pb is .Some(q) {
+                out.push(p.x - q.x)
+                out.push(p.y - q.y)
+                return true
+            }
+        }
+        if lb is .Some(l) {
+            out.push(sks_side_dist(p, l))
+            return true
+        }
+        if cb is .Some(ci) {
+            if c.b.kind == SKR_RADIUS {
+                out.push(p.dist(ci.c) - ci.r)
+                return true
+            }
+        }
+        return false
+    }
+    if k == SKC_HORIZONTAL || k == SKC_VERTICAL {
+        let u = v2(0.0, 0.0)
+        let w = v2(0.0, 0.0)
+        if la is .Some(l) {
+            u = l.a
+            w = l.b
+        } else {
+            let .Some(p) = pa else { return false }
+            let .Some(q) = pb else { return false }
+            u = p
+            w = q
+        }
+        out.push(if k == SKC_HORIZONTAL { w.y - u.y } else { w.x - u.x })
+        return true
+    }
+    if k == SKC_PARALLEL || k == SKC_PERPENDICULAR || k == SKC_ANGLE {
+        let .Some(l) = la else { return false }
+        let .Some(m) = lb else { return false }
+        let u = l.b.sub(l.a)
+        let w = m.b.sub(m.a)
+        // The errors are lengths (an angle error times the mean length of the two sides at the
+        // start), like every other error: the solver then weighs all constraints alike.
+        let scale = maxf(u.len() * w.len(), 0.000000000001)
+        if k == SKC_PARALLEL {
+            out.push(u.cross(w) / scale * prep.len)
+        } else if k == SKC_PERPENDICULAR {
+            out.push(u.dot(w) / scale * prep.len)
+        } else {
+            out.push(sks_wrap(std.f64.atan2(u.cross(w), u.dot(w)) - deg(prep.value)) * prep.len)
+        }
+        return true
+    }
+    if k == SKC_EQUAL {
+        if la is .Some(l) {
+            let .Some(m) = lb else { return false }
+            out.push(sks_line_len(l) - sks_line_len(m))
+            return true
+        }
+        if c.a.kind != SKR_RADIUS || c.b.kind != SKR_RADIUS { return false }
+        let .Some(x) = ca else { return false }
+        let .Some(y) = cb else { return false }
+        out.push(x.r - y.r)
+        return true
+    }
+    if k == SKC_DISTANCE {
+        if pa is .Some(p) {
+            if pb is .Some(q) {
+                out.push(p.dist(q) - prep.value)
+                return true
+            }
+            let .Some(l) = lb else { return false }
+            out.push(prep.sgn * sks_side_dist(p, l) - prep.value)
+            return true
+        }
+        let .Some(l) = la else { return false }
+        if lb is .Some(m) {
+            out.push(prep.sgn * sks_side_dist(l.a, m) - prep.value)
+            return true
+        }
+        if pb is .Some(q) {
+            out.push(prep.sgn * sks_side_dist(q, l) - prep.value)
+            return true
+        }
+        if c.b.shape != 0 { return false }
+        out.push(sks_line_len(l) - prep.value)
+        return true
+    }
+    if k == SKC_RADIUS {
+        if c.a.kind != SKR_RADIUS { return false }
+        let .Some(x) = ca else { return false }
+        out.push(x.r - prep.value)
+        return true
+    }
+    if k == SKC_FIX {
+        if pa is .Some(p) {
+            out.push(p.x - prep.p0.x)
+            out.push(p.y - prep.p0.y)
+            return true
+        }
+        if la is .Some(l) {
+            out.push(l.a.x - prep.p0.x)
+            out.push(l.a.y - prep.p0.y)
+            out.push(l.b.x - prep.p1.x)
+            out.push(l.b.y - prep.p1.y)
+            return true
+        }
+        let .Some(x) = ca else { return false }
+        out.push(x.r - prep.r0)
+        return true
+    }
+    if k == SKC_TANGENT {
+        if la is .Some(l) {
+            let .Some(y) = cb else { return false }
+            out.push(sks_tangent_error(l, y, sks_shared(s, c.a, c.b), prep.sgn))
+            return true
+        }
+        let .Some(x) = ca else { return false }
+        if lb is .Some(m) {
+            out.push(sks_tangent_error(m, x, sks_shared(s, c.b, c.a), prep.sgn))
+            return true
+        }
+        let .Some(y) = cb else { return false }
+        let gap = x.c.dist(y.c)
+        out.push(if prep.mode == 1u8 { gap - absf(x.r - y.r) } else { gap - (x.r + y.r) })
+        return true
+    }
+    if k == SKC_MIDPOINT {
+        let .Some(p) = pa else { return false }
+        let .Some(m) = lb else { return false }
+        out.push(p.x - (m.a.x + m.b.x) * 0.5)
+        out.push(p.y - (m.a.y + m.b.y) * 0.5)
+        return true
+    }
+    if k == SKC_CONCENTRIC {
+        let .Some(x) = ca else { return false }
+        let .Some(y) = cb else { return false }
+        out.push(x.c.x - y.c.x)
+        out.push(x.c.y - y.c.y)
+        return true
+    }
+    false
+}
+
+priv fn sks_value(src: str, env: Env) -> Option<f64> {
+    let x = expr_eval(src, env) catch { ExprError { .. } => return .None }
+    if sks_finite(x) && absf(x) <= 1000000.0 { .Some(x) } else { .None }
+}
+
+priv fn sks_prepare(s: Sketch, c: SkCon, env: Env) -> SksPrep {
+    let prep = SksPrep { value: 0.0, mode: 0u8, sgn: 1.0, len: 1.0, p0: v2(0.0, 0.0), p1: v2(0.0, 0.0), r0: 0.0, bad: false }
+    if sks_needs_value(c.kind) {
+        if sks_value(c.value, env) is .Some(x) {
+            prep.value = x
+        } else {
+            prep.bad = true
+        }
+        if (c.kind == SKC_DISTANCE || c.kind == SKC_RADIUS) && prep.value < 0.0 { prep.bad = true }
+    }
+    if c.kind == SKC_FIX {
+        if sks_point(s, c.a) is .Some(p) { prep.p0 = p }
+        if sks_line(s, c.a) is .Some(l) {
+            prep.p0 = l.a
+            prep.p1 = l.b
+        }
+        if sks_circle(s, c.a) is .Some(x) { prep.r0 = x.r }
+    }
+    if c.kind == SKC_PARALLEL || c.kind == SKC_PERPENDICULAR || c.kind == SKC_ANGLE {
+        if sks_line(s, c.a) is .Some(l) {
+            if sks_line(s, c.b) is .Some(m) { prep.len = clampf((sks_line_len(l) * sks_line_len(m)).sqrt(), 1.0, 1000.0) }
+        }
+    }
+    // A distance to a line keeps the side the part starts on, so the error has no kink.
+    if c.kind == SKC_DISTANCE || c.kind == SKC_TANGENT {
+        let d: f64 = 0.0
+        let pa = sks_point(s, c.a)
+        let pb = sks_point(s, c.b)
+        let la = sks_line(s, c.a)
+        let lb = sks_line(s, c.b)
+        if c.kind == SKC_TANGENT {
+            if la is .Some(l) {
+                if sks_circle(s, c.b) is .Some(y) { d = sks_side_dist(y.c, l) }
+            } else if lb is .Some(m) {
+                if sks_circle(s, c.a) is .Some(x) { d = sks_side_dist(x.c, m) }
+            }
+        } else if pa is .Some(p) {
+            if lb is .Some(l) { d = sks_side_dist(p, l) }
+        } else if la is .Some(l) {
+            if lb is .Some(m) {
+                d = sks_side_dist(l.a, m)
+            } else if pb is .Some(q) {
+                d = sks_side_dist(q, l)
+            }
+        }
+        if d < 0.0 { prep.sgn = 0.0 - 1.0 }
+    }
+    if c.kind == SKC_TANGENT {
+        if sks_circle(s, c.a) is .Some(x) {
+            if sks_circle(s, c.b) is .Some(y) {
+                // One circle inside the other touches from inside.
+                if x.c.dist(y.c) < maxf(x.r, y.r) { prep.mode = 1u8 }
+            }
+        }
+    }
+    prep
+}
+
+// ---- the solver ----
+
+/// One unknown: slot `slot` of shape `shape`.
+@derive(Copy)
+priv struct SksVar { shape: u64, slot: u64 }
+
+/// The working state of one solve.
+priv struct SksWork {
+    cons: Vec<SkCon>
+    preps: Vec<SksPrep>
+    /// The first row of each constraint, and one more entry for the end.
+    row0: Vec<u64>
+    vars: Vec<SksVar>
+    /// For each shape the constraints that name it (a place in `cons`; `cons.len()` = the held point).
+    touch: Vec<Vec<u64>>
+    held: SkRef
+    held_at: V2
+    has_held: bool
+    rows: u64
+}
+
+/// The errors of constraint `k` (or of the held point when `k` is `cons.len()`).
+priv fn sks_eval(s: Sketch, w: SksWork, k: u64, mut out: Vec<f64>) {
+    out.clear()
+    if k < w.cons.len() {
+        let _ = sks_errors(s, w.cons[k], w.preps[k], mut out)
+        return
+    }
+    if sks_point(s, w.held) is .Some(p) {
+        out.push(p.x - w.held_at.x)
+        out.push(p.y - w.held_at.y)
+    }
+}
+
+priv fn sks_all_errors(s: Sketch, w: SksWork) -> Vec<f64> {
+    let r: Vec<f64> = Vec.with_capacity<f64>(w.rows)
+    let tmp: Vec<f64> = []
+    let count = w.cons.len() + (if w.has_held { 1u64 } else { 0u64 })
+    for k in 0..count {
+        sks_eval(s, w, k, mut tmp)
+        for x in tmp { r.push(x) }
+    }
+    // The count of errors of a constraint never changes; pad to be safe against an index trap.
+    while r.len() < w.rows { r.push(0.0) }
+    r
+}
+
+/// The matrix of derivatives (rows x unknowns, row by row) by finite differences.
+priv fn sks_jacobian(mut s: Sketch, w: SksWork, r: [f64], central: bool) -> Vec<f64> {
+    let n = w.vars.len()
+    let jac: Vec<f64> = Vec.filled<f64>(w.rows * n, 0.0)
+    let hi: Vec<f64> = []
+    let lo: Vec<f64> = []
+    for j in 0..n {
+        let v = w.vars[j]
+        let x = sks_read(s.shapes[v.shape], v.slot)
+        let h = (if central { 0.00001 } else { 0.0000001 }) * (1.0 + absf(x))
+        for t in 0..w.touch[v.shape].len() {
+            let k = w.touch[v.shape][t]
+            let base = w.row0[k]
+            let count = w.row0[k + 1] - base
+            sks_write(mut s.shapes[v.shape], v.slot, x + h)
+            sks_eval(s, w, k, mut hi)
+            if central {
+                sks_write(mut s.shapes[v.shape], v.slot, x - h)
+                sks_eval(s, w, k, mut lo)
+            }
+            for i in 0..count {
+                if i >= hi.len() { break }
+                let d = if central && i < lo.len() { (hi[i] - lo[i]) / (2.0 * h) } else { (hi[i] - r[base + i]) / h }
+                jac[(base + i) * n + j] = d
+            }
+        }
+        sks_write(mut s.shapes[v.shape], v.slot, x)
+    }
+    jac
+}
+
+/// Solves `m x = b` for a symmetric positive matrix (n x n, row by row) in place. Returns false
+/// when the matrix is not positive.
+priv fn sks_cholesky(mut m: Vec<f64>, mut b: Vec<f64>, n: u64) -> bool {
+    for j in 0..n {
+        let d = m[j * n + j]
+        for k in 0..j { d = d - m[j * n + k] * m[j * n + k] }
+        if !(d > 0.0) || !sks_finite(d) { return false }
+        let l = d.sqrt()
+        m[j * n + j] = l
+        for i in (j + 1)..n {
+            let x = m[i * n + j]
+            for k in 0..j { x = x - m[i * n + k] * m[j * n + k] }
+            m[i * n + j] = x / l
+        }
+    }
+    for i in 0..n {
+        let x = b[i]
+        for k in 0..i { x = x - m[i * n + k] * b[k] }
+        b[i] = x / m[i * n + i]
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let x = b[i]
+        for k in (i + 1)..n { x = x - m[k * n + i] * b[k] }
+        b[i] = x / m[i * n + i]
+    }
+    true
+}
+
+/// The rank of a matrix (rows x n, row by row); the matrix is used up.
+priv fn sks_rank(mut a: Vec<f64>, rows: u64, n: u64) -> u64 {
+    // Bring every row to the same size first.
+    for i in 0..rows {
+        let big: f64 = 0.0
+        for j in 0..n { big = maxf(big, absf(a[i * n + j])) }
+        if big > 0.0 {
+            for j in 0..n { a[i * n + j] = a[i * n + j] / big }
+        }
+    }
+    let rank: u64 = 0
+    let used: Vec<bool> = Vec.filled<bool>(rows, false)
+    for j in 0..n {
+        let best: u64 = NONE
+        let best_v: f64 = 0.00001
+        for i in 0..rows {
+            if !used[i] && absf(a[i * n + j]) > best_v {
+                best = i
+                best_v = absf(a[i * n + j])
+            }
+        }
+        if best == NONE { continue }
+        used[best] = true
+        rank += 1
+        for i in 0..rows {
+            if used[i] { continue }
+            let f = a[i * n + j] / a[best * n + j]
+            if f == 0.0 { continue }
+            for c in j..n { a[i * n + c] = a[i * n + c] - f * a[best * n + c] }
+        }
+    }
+    rank
+}
+
+priv fn sks_worst(r: [f64]) -> f64 {
+    let w: f64 = 0.0
+    for x in r {
+        if !sks_finite(x) { return 1000000000000.0 }
+        w = maxf(w, absf(x))
+    }
+    w
+}
+
+priv fn sks_cost(r: [f64]) -> f64 {
+    let c: f64 = 0.0
+    for x in r { c = c + x * x }
+    if sks_finite(c) { c } else { 1000000000000000000000000.0 }
+}
+
+/// All free numbers of all shapes.
+priv fn sks_total(s: Sketch) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.shapes.len() {
+        if s.shapes[i].pts.len() > SK_MAX_POINTS { continue }
+        for k in 0..sks_slots(s.shapes[i]) {
+            if sks_slot_free(s.shapes[i], k) { n += 1 }
+        }
+    }
+    n
+}
+
+/// Moves the shapes so that every constraint of the sketch holds. `held` names a point that stays
+/// where it is (the point the user drags), or is `skr_none()`. `env` gives the values of the names
+/// in constraint values (an angle is in degrees). Only the shapes that a constraint names are
+/// moved, and they move as little as the constraints allow.
+pub fn sks_solve(mut s: Sketch, env: Env, held: SkRef) -> SksReport {
+    let cons = sk_cons(s)
+    let total = sks_total(s)
+    let report = SksReport { ok: false, free: total, worst: 0.0, failed: [] }
+    if cons.len() == 0 {
+        report.ok = true
+        return report
+    }
+    // Read every constraint; one that cannot be read fails the solve.
+    let preps: Vec<SksPrep> = []
+    let row0: Vec<u64> = []
+    let touch: Vec<Vec<u64>> = []
+    for i in 0..s.shapes.len() {
+        let t: Vec<u64> = []
+        touch.push(move t)
+    }
+    let rows: u64 = 0
+    let tmp: Vec<f64> = []
+    for k in 0..cons.len() {
+        let prep = sks_prepare(s, cons[k], env)
+        tmp.clear()
+        let fits = !prep.bad && sks_errors(s, cons[k], prep, mut tmp)
+        if !fits { report.failed.push(cons[k].id) }
+        preps.push(prep)
+        row0.push(rows)
+        rows += tmp.len()
+        let a = cons[k].a.shape
+        let b = cons[k].b.shape
+        if a >= 1 && a <= s.shapes.len() { touch[a - 1].push(k) }
+        if b >= 1 && b <= s.shapes.len() && b != a { touch[b - 1].push(k) }
+    }
+    if report.failed.len() > 0 { return report }
+    let work = SksWork { cons: move cons, preps: move preps, row0: move row0, vars: [], touch: move touch, held, held_at: v2(0.0, 0.0), has_held: false, rows }
+    let con_rows = rows
+    work.row0.push(rows)
+    if sks_point(s, held) is .Some(p) {
+        work.held_at = p
+        work.has_held = true
+        work.touch[held.shape - 1].push(work.cons.len())
+        work.rows = rows + 2
+        work.row0.push(rows + 2)
+    }
+    for i in 0..s.shapes.len() {
+        if work.touch[i].len() == 0 || s.shapes[i].pts.len() > SK_MAX_POINTS { continue }
+        for k in 0..sks_slots(s.shapes[i]) {
+            if sks_slot_free(s.shapes[i], k) { work.vars.push(SksVar { shape: i, slot: k }) }
+        }
+    }
+    let n = work.vars.len()
+    if n > SKS_MAX_UNKNOWNS {
+        for k in 0..work.cons.len() { report.failed.push(work.cons[k].id) }
+        return report
+    }
+    let saved = s.shapes.clone()
+    let r = sks_all_errors(s, work)
+    let cost = sks_cost(r)
+    let lambda: f64 = 0.001
+    let round: u64 = 0
+    let stall: u64 = 0
+    while round < SKS_MAX_ROUNDS && n > 0 && sks_worst(r) > SKS_TOL * 0.001 {
+        round += 1
+        let was = cost
+        let jac = sks_jacobian(mut s, work, r, false)
+        // The normal equations: (J^T J + lambda I) dx = -J^T r.
+        let jtj: Vec<f64> = Vec.filled<f64>(n * n, 0.0)
+        let g: Vec<f64> = Vec.filled<f64>(n, 0.0)
+        let cols: Vec<u64> = []
+        for i in 0..work.rows {
+            cols.clear()
+            for j in 0..n {
+                if jac[i * n + j] != 0.0 { cols.push(j) }
+            }
+            for a in cols {
+                let x = jac[i * n + a]
+                g[a] = g[a] - x * r[i]
+                for b in cols { jtj[a * n + b] = jtj[a * n + b] + x * jac[i * n + b] }
+            }
+        }
+        // Try steps with more damping until one makes the errors smaller.
+        let better = false
+        let tries: u64 = 0
+        while tries < 12 && !better {
+            tries += 1
+            let m = jtj.clone()
+            let dx = g.clone()
+            // The same damping for every number: the step that moves the shapes least.
+            for j in 0..n { m[j * n + j] = m[j * n + j] + lambda }
+            if !sks_cholesky(mut m, mut dx, n) {
+                lambda = lambda * 10.0
+                continue
+            }
+            let before: Vec<f64> = []
+            for j in 0..n {
+                let v = work.vars[j]
+                let x = sks_read(s.shapes[v.shape], v.slot)
+                before.push(x)
+                sks_write(mut s.shapes[v.shape], v.slot, x + dx[j])
+            }
+            let r2 = sks_all_errors(s, work)
+            let cost2 = sks_cost(r2)
+            if cost2 < cost {
+                r = move r2
+                cost = cost2
+                lambda = maxf(lambda * 0.2, 0.000000001)
+                better = true
+            } else {
+                for j in 0..n {
+                    let v = work.vars[j]
+                    sks_write(mut s.shapes[v.shape], v.slot, before[j])
+                }
+                lambda = lambda * 5.0
+            }
+        }
+        if !better { break }
+        // Stop when the errors no longer get smaller: the constraints cannot all hold.
+        stall = if cost > was * 0.999999 { stall + 1 } else { 0u64 }
+        if stall >= 4 { break }
+    }
+    report.worst = sks_worst(r)
+    for k in 0..work.cons.len() {
+        for i in work.row0[k]..work.row0[k + 1] {
+            if !(absf(r[i]) <= SKS_TOL) {
+                report.failed.push(work.cons[k].id)
+                break
+            }
+        }
+    }
+    let sound = true
+    for j in 0..n {
+        let v = work.vars[j]
+        if !sks_finite(sks_read(s.shapes[v.shape], v.slot)) { sound = false }
+    }
+    report.ok = sound && report.worst <= SKS_TOL
+    if report.ok && n > 0 && con_rows > 0 {
+        let jac = sks_jacobian(mut s, work, r, true)
+        let part: Vec<f64> = Vec.with_capacity<f64>(con_rows * n)
+        for i in 0..(con_rows * n) { part.push(jac[i]) }
+        let rank = sks_rank(mut part, con_rows, n)
+        report.free = if rank <= total { total - rank } else { 0u64 }
+    }
+    if !report.ok {
+        s.shapes = move saved
+        if report.failed.len() == 0 {
+            // The held point is what cannot be kept: name every constraint of its shape.
+            for k in 0..work.cons.len() { report.failed.push(work.cons[k].id) }
+        }
+    }
+    report
+}
