@@ -115,12 +115,15 @@ pub fn geo_slurp(path: str) -> Vec<u8> needs { std.sys.Fs } fails { GeoBad } {
     data
 }
 
-/// What waits on the input now, without waiting for more. False when the input ended.
-priv fn geo_peek(mut into: std.bytes.Bytes) -> bool needs { std.os.Libc } {
-    let got = std.sys.read_fd_within(0, "stdin", mut into, 0, false) catch {
-        std.sys.IoError { kind, .. } => { return kind is .TimedOut || kind is .WouldBlock }
+/// Reads the input for ever. When it ends, the window is gone: the process ends at once, also in the
+/// middle of a step.
+priv fn geo_reader(sink: std.sync.Sink<Vec<u8>>) needs { std.sys.Stdio, std.sys.Process } {
+    while true {
+        let part = std.bytes.Bytes.new()
+        let got = std.sys.Stdio.read_in(mut part) catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0 { std.sys.Process.exit(0u8) }
+        let _ = sink.send(part.into_vec())
     }
-    got > 0
 }
 
 /// True when the waiting messages hold a stop for replay `n`.
@@ -154,8 +157,30 @@ priv fn geo_test_hook(what: str, d: DocData, id: u64) needs { std.sys.Clock } {
     }
 }
 
-/// The main loop of the process.
-pub fn geo_worker_main(dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc } {
+/// The process: a thread reads the input, so a stop is seen between two steps.
+pub fn geo_worker_main(dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Threads } {
+    let ch: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded<Vec<u8>>()
+    let got = std.sys.Thread.spawn(ch.sink(), std.sys.Thread.Options { name: .Some("input") }) { move k =>
+        geo_reader(k)
+        k.release()
+    }
+    let code: u8 = 4u8
+    match move got {
+        .Ok(t) => {
+            code = geo_worker_loop(ch, dir)
+            std.sys.Process.exit(code)
+            std.sys.Thread.join(move t)
+        }
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            arg.release()
+        }
+    }
+    ch.release()
+    code
+}
+
+priv fn geo_worker_loop(ch: std.sync.Channel<Vec<u8>>, dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let hook = std.sys.Env.var("BENDWRIGHT_GEO_TEST") ?? ""
     let w = geo_work_new()
     let inb = std.bytes.Bytes.new()
@@ -164,8 +189,8 @@ pub fn geo_worker_main(dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     while true {
         let f = geo_frame(inb.view_of(), 0) catch { GeoBad { .. } => return 3u8 }
         let .Some(g) = f else {
-            let got = std.sys.Stdio.read_in(mut inb) catch { std.sys.IoError { .. } => return 0u8 }
-            if got == 0 { return 0u8 }
+            let part = ch.recv() catch { std.sync.ChannelClosed { .. } => return 0u8 }
+            inb.push_bytes(part)
             continue
         }
         let body = inb.view_range(g.from, g.to).to_vec()
@@ -183,16 +208,15 @@ pub fn geo_worker_main(dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             let req = geo_req_decode(body) catch { GeoBad { .. } => return 3u8 }
             let n = req.n
             let d = req.doc.clone()
-            let gone = false
             let ans = geo_work_run(mut w, move req) { id =>
-                // The input ended: the window is gone.
-                if !geo_peek(mut inb) { gone = true }
-                if gone || geo_stop_asked(inb.view_of(), n) { return false }
+                let more: Vec<Vec<u8>> = []
+                let _ = ch.drain(mut more)
+                for i in 0..more.len() { inb.push_bytes(more[i]) }
+                if geo_stop_asked(inb.view_of(), n) { return false }
                 if !geo_send(GEO_BEAT, geo_num_bytes(n, id)) { return false }
                 geo_test_hook(hook, d, id)
                 true
             }
-            if gone { return 0u8 }
             if move ans is .Some(a) {
                 // From here on no step is to blame.
                 if !geo_send(GEO_BEAT, geo_num_bytes(n, 0)) { return 0u8 }

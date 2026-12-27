@@ -93,7 +93,7 @@ priv const DOC_JOURNAL_MESH_MAX: u64 = 536870912
 
 /// Which mesh file belongs to a key: `stamp` is the hash of its content.
 @derive(std.Json)
-priv struct DocJournalMesh { pub key: str, pub stamp: u64, pub baked: bool }
+pub struct DocJournalMesh { pub key: str, pub stamp: u64, pub baked: bool }
 
 /// What `doc.json` of a journal holds.
 @derive(std.Json)
@@ -116,21 +116,39 @@ priv fn doc_journal_put(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { 
 /// name made from its key and its content. Mesh files that the document no longer uses go away.
 /// Call it after each accepted change.
 pub fn doc_journal_write(doc: Doc, dir: str) needs { std.sys.Fs } fails { DocError } {
-    std.sys.Fs.make_dir_all("$dir/assets") catch { std.sys.IoError { .. } => fail DocError { msg: "Could not make the recovery folder $dir" } }
-    let meshes: Vec<DocJournalMesh> = []
-    let live: Map<str, bool> = Map.new()
+    doc_journal_put_all(doc_journal_snap(doc, dir))?
+}
+
+/// All that a write of the journal needs, so that another thread can do it. A mesh is copied only when
+/// its file is not there yet.
+pub struct DocJournalJob { pub dir: str, pub doc: DocData, pub meshes: Vec<DocJournalMesh>, pub solids: Vec<Solid> }
+
+pub fn doc_journal_snap(doc: Doc, dir: str) -> DocJournalJob needs { std.sys.Fs } {
+    let job = DocJournalJob { dir: dir.clone(), doc: doc.d.clone(), meshes: [], solids: [] }
     for i in 0..doc.assets.len() {
         if !doc_asset_used(doc, doc.assets[i].key) { continue }
         let m = DocJournalMesh { key: doc.assets[i].key.clone(), stamp: doc.assets[i].stamp, baked: doc.assets[i].baked }
-        let name = doc_journal_name(m)
+        let there = std.sys.Fs.exists("$dir/assets/${doc_journal_name(m)}") catch { std.sys.IoError { .. } => false }
+        // An empty solid stands for a file that is there.
+        job.solids.push(if there { Solid.new() } else { doc.assets[i].solid.clone() })
+        job.meshes.push(move m)
+    }
+    job
+}
+
+pub fn doc_journal_put_all(job: DocJournalJob) needs { std.sys.Fs } fails { DocError } {
+    let dir = job.dir.clone()
+    std.sys.Fs.make_dir_all("$dir/assets") catch { std.sys.IoError { .. } => fail DocError { msg: "Could not make the recovery folder $dir" } }
+    let live: Map<str, bool> = Map.new()
+    for i in 0..job.meshes.len() {
+        let name = doc_journal_name(job.meshes[i])
         let path = "$dir/assets/$name"
         live.insert(name, true)
-        meshes.push(move m)
         let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
         if there { continue }
-        doc_journal_put(path, doc_bwm_encode(doc.assets[i].solid))?
+        doc_journal_put(path, doc_bwm_encode(job.solids[i]))?
     }
-    let text = std.json.encode(DocJournal { doc: doc.d.clone(), meshes: move meshes })
+    let text = std.json.encode(DocJournal { doc: job.doc.clone(), meshes: job.meshes.clone() })
     doc_journal_put("$dir/doc.json", std.bytes.of_str(text))?
     // Only now: until here the old `doc.json` could still need the old files.
     doc_journal_sweep(dir, live)

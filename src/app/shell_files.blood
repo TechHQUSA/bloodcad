@@ -116,6 +116,13 @@ pub fn shell_journal_write(mut s: Shell) needs { std.sys.Fs } {
 /// Call it in every turn of the loop. Writes the journal when there is a change and the hand rests.
 /// True when it wrote.
 pub fn shell_journal_tick(mut s: Shell, now_ns: u64) -> bool needs { std.sys.Fs } {
+    if !shell_journal_due(mut s, now_ns) { return false }
+    shell_journal_write(mut s)
+    true
+}
+
+/// True once when the journal must be written now.
+pub fn shell_journal_due(mut s: Shell, now_ns: u64) -> bool {
     if s.jdir.is_empty() || !s.ses.doc.dirty {
         s.j_due = false
         return false
@@ -128,8 +135,64 @@ pub fn shell_journal_tick(mut s: Shell, now_ns: u64) -> bool needs { std.sys.Fs 
     }
     if !s.j_due || s.held || s.drag != SHELL_DRAG_NONE || now_ns < s.j_at + SHELL_JOURNAL_QUIET_NS { return false }
     s.j_due = false
-    shell_journal_write(mut s)
     true
+}
+
+/// A write of the journal on a thread, so the window does not wait for the disk.
+pub linear struct ShellWriter { pub job: Option<std.sys.Thread<str>> }
+
+pub fn shell_writer_new() -> ShellWriter { ShellWriter { job: .None } }
+
+pub struct ShellWriterJob { pub journal: DocJournalJob, pub path: str }
+
+/// Writes a job. "" when it worked, else the message.
+pub fn shell_writer_run(job: ShellWriterJob) -> str needs { std.sys.Fs } {
+    try {
+        doc_journal_put_all(job.journal)?
+        std.sys.Fs.write("${job.journal.dir}/path.txt", std.bytes.of_str(job.path))?
+        ""
+    } catch {
+        DocError { msg } => msg
+        std.sys.IoError { .. } => "Could not write the recovery file"
+    }
+}
+
+/// Takes the result of the write. With `wait` it waits for the end: file actions change the same folder.
+/// True when a write ended well.
+pub fn shell_writer_end(mut w: ShellWriter, mut s: Shell, wait: bool) -> bool {
+    let one = std.mem.replace(mut w.job, .None)
+    let .Some(t) = move one else { return false }
+    if !wait && !t.is_finished() {
+        let old = std.mem.replace(mut w.job, .Some(move t))
+        if move old is .Some(x) { let _ = std.sys.Thread.join(move x) }
+        return false
+    }
+    let why = std.sys.Thread.join(move t)
+    if why != "" && !s.j_failed { s.ses.say(why) }
+    s.j_failed = why != ""
+    why == ""
+}
+
+pub fn shell_writer_close(move w: ShellWriter) {
+    let ShellWriter { job } = move w
+    if move job is .Some(t) { let _ = std.sys.Thread.join(move t) }
+}
+
+/// Starts a write when one is due and none runs. When no thread can start, the window writes.
+pub fn shell_writer_tick(mut w: ShellWriter, mut s: Shell, now_ns: u64) needs { std.sys.Fs, std.sys.Threads } {
+    if w.job is .Some(_) { return }
+    if !shell_journal_due(mut s, now_ns) { return }
+    let job = ShellWriterJob { journal: doc_journal_snap(s.ses.doc, s.jdir), path: s.ses.path.clone() }
+    let got = std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("journal") }) { move j =>
+        shell_writer_run(j)
+    }
+    match move got {
+        .Ok(t) => {
+            let old = std.mem.replace(mut w.job, .Some(move t))
+            if move old is .Some(x) { let _ = std.sys.Thread.join(move x) }
+        }
+        .Err(_) => shell_journal_write(mut s)
+    }
 }
 
 /// The work is saved or thrown away: no copy of it stays.
@@ -155,7 +218,8 @@ pub fn shell_journal_recover(mut s: Shell) needs { std.sys.Fs } {
     if from.is_empty() { return }
     let lost: Vec<str> = []
     try {
-        let doc = doc_journal_recover(from, mut lost)?
+        // The session runs the replay.
+        let doc = doc_journal_open(from, mut lost)?
         let path = shell_journal_path(from)
         s.ses.open_doc(move doc, path)
         s.ses.doc.dirty = true

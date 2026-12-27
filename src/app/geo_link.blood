@@ -8,8 +8,10 @@ pub const GEO_SAME_FRAME_NS: u64 = 25_000_000
 /// One step may run this long. Then the process is stopped and the step goes off.
 pub const GEO_STEP_NS: u64 = 30_000_000_000
 /// A replay that nobody wants any more ends between two steps. When its step takes longer than this, the
-/// process is stopped: the next replay must not wait for it.
+/// process is stopped (`geo_patience`): the next replay must not wait for it.
 pub const GEO_KILL_NS: u64 = 700_000_000
+/// During a drag an older replay may still run this long, because its picture is worth showing.
+pub const GEO_DRAG_NS: u64 = 2_000_000_000
 /// "Updating" shows only after this time, so quick edits do not flicker.
 pub const GEO_SHOW_NS: u64 = 150_000_000
 /// After this many losses without one answer the window runs the steps itself.
@@ -46,6 +48,11 @@ pub linear struct GeoLink {
     pub assets: Map<str, u64>
     pub files: u64
     pub losses: u64
+    /// Faults at a known step since the last answer.
+    pub falls: u64
+    /// The work of the process so far: a new process must do some of it again.
+    pub spent_ms: f64
+    pub sent_ns: u64
     pub start_ns: u64
     /// How long the last replay took in the process.
     pub last_ms: f64
@@ -59,7 +66,7 @@ pub fn geo_link_new(exe: str, args: Vec<str>, dir: str) -> GeoLink {
     GeoLink {
         child: .None, exe: exe.clone(), args: args.clone(), dir: dir.clone(), step_ns: GEO_STEP_NS, inb: std.bytes.Bytes.new(), outb: std.bytes.Bytes.new(),
         n: 0, flying: 0, sent: geo_doc_none().good.clone(), sent_sig: 0, sent_base: 0, seen_ask: 0, sig: 0, step: 0, beat_ns: 0, stopping: false, stop_ns: 0,
-        since_ns: 0, assets: Map.new(), files: 0, losses: 0, start_ns: 0, last_ms: 0.0, starts: 0, answers: 0, take_ms: 0.0,
+        since_ns: 0, assets: Map.new(), files: 0, losses: 0, falls: 0, spent_ms: 0.0, sent_ns: 0, start_ns: 0, last_ms: 0.0, starts: 0, answers: 0, take_ms: 0.0,
     }
 }
 
@@ -94,6 +101,7 @@ priv fn geo_drop(mut l: GeoLink) needs { std.sys.Process, std.sys.Fs } {
     l.flying = 0
     l.step = 0
     l.stopping = false
+    l.spent_ms = 0.0
     l.assets = Map.new()
     geo_sweep(l.dir)
 }
@@ -243,6 +251,7 @@ priv fn geo_ask(mut l: GeoLink, s: Session, now: u64) needs { std.sys.Fs } {
     l.sent_base = geo_base_at(s)
     l.step = 0
     l.beat_ns = now
+    l.sent_ns = now
     l.stopping = false
     geo_say(mut l, GEO_REPLAY, geo_req_encode(geo_req_of(s.doc, l.n, l.sent_base)))
 }
@@ -264,6 +273,8 @@ priv fn geo_apply(mut l: GeoLink, mut s: Session, move a: GeoAns) {
         l.stopping = false
     }
     l.losses = 0
+    l.falls = 0
+    l.spent_ms += ms
     l.last_ms = ms
     l.answers += 1
     geo_take(mut s.doc, move a)
@@ -289,27 +300,41 @@ priv fn geo_apply(mut l: GeoLink, mut s: Session, move a: GeoAns) {
 /// a new process.
 priv fn geo_lost(mut l: GeoLink, mut s: Session, slow: bool) needs { std.sys.Process, std.sys.Fs } {
     geo_look(mut l, s)
-    let blame = if l.flying != 0 && !l.stopping && l.sig == l.sent_sig { l.step } else { 0u64 }
+    let step = l.step
+    let known = l.flying != 0 && step != 0 && s.doc.index_of(step) is .Some(_)
+    let blame = known && !l.stopping && (l.sig == l.sent_sig || l.falls > 0)
     let idle = l.flying == 0
     geo_drop(mut l)
-    if blame != 0 {
-        l.losses = 0
-        geo_step_off(mut s, blame, "", if slow { " needs too long. It is off for now." } else { " stopped the geometry engine. It is off for now." })
+    if blame {
+        l.falls = 0
+        geo_step_off(mut s, step, "", if slow { " needs too long. It is off for now." } else { " stopped the geometry engine. It is off for now." })
         ses_sync(mut s)
         return
     }
-    // One loss while nothing ran (somebody ended the process) is not a sign of trouble.
-    if !idle || std.perf.now_ns() - l.start_ns < 1_000_000_000 { l.losses += 1 }
-    if l.losses >= GEO_LOSSES {
-        s.doc.geo.away = false
-        s.doc.geo.waiting = false
-        s.geo.base_due = false
-        s.say("The geometry engine does not start. A big step can stop the window for a moment")
-        s.doc.regen()
-        geo_after(mut s)
-        ses_sync(mut s)
+    if known {
+        // The step was changed since. If it falls again, it goes off.
+        l.falls += 1
+        return
     }
+    // One loss while nothing ran (somebody ended the process) is not a sign of trouble.
+    if !idle || std.perf.now_ns() - l.start_ns < 1_000_000_000 { geo_loss(mut l, mut s) }
 }
+
+/// Counts a process that ended without a step to blame. After some the window works without it.
+priv fn geo_loss(mut l: GeoLink, mut s: Session) {
+    l.losses += 1
+    if l.losses < GEO_LOSSES { return }
+    s.doc.geo.away = false
+    s.doc.geo.waiting = false
+    s.geo.base_due = false
+    s.say("The geometry engine does not start. A big step can stop the window for a moment")
+    s.doc.regen()
+    geo_after(mut s)
+    ses_sync(mut s)
+}
+
+/// How long a replay that nobody wants may take to end: longer when the process holds much work.
+priv fn geo_patience(l: GeoLink) -> u64 { GEO_KILL_NS + (clampf(l.spent_ms, 0.0, 10000.0) * 1000000.0).to_u64() }
 
 /// One turn. True when the window must be drawn again.
 pub fn geo_pump(mut l: GeoLink, mut s: Session) -> bool needs { std.sys.Process, std.sys.Fs } {
@@ -328,13 +353,19 @@ pub fn geo_pump(mut l: GeoLink, mut s: Session) -> bool needs { std.sys.Process,
     // A few rounds: an answer can lead to the next question (a new bin that moves beside the others).
     for round in 0..4u64 {
         let now = std.perf.now_ns()
-        if l.child is .None && (l.starts == 0 || now - l.start_ns > 200_000_000) { geo_start(mut l, now) }
-        if l.child is .None { break }
+        if l.child is .None && (l.starts == 0 || now - l.start_ns > 200_000_000) {
+            geo_start(mut l, now)
+            if l.child is .None {
+                geo_loss(mut l, mut s)
+                changed = true
+            }
+        }
+        if l.child is .None || !s.doc.geo.away { break }
         geo_look(mut l, s)
         let want = geo_wanted(s)
         if l.flying != 0 && !l.stopping {
             let other = l.sig != l.sent_sig || (s.geo.base_due && geo_base_at(s) != l.sent_base)
-            if !want || (other && !geo_dragging(s)) {
+            if !want || (other && (!geo_dragging(s) || now - l.sent_ns > GEO_DRAG_NS)) {
                 geo_say(mut l, GEO_STOP, geo_n_bytes(l.flying))
                 l.stopping = true
                 l.stop_ns = now
@@ -380,7 +411,7 @@ pub fn geo_pump(mut l: GeoLink, mut s: Session) -> bool needs { std.sys.Process,
             break
         }
         let late = std.perf.now_ns()
-        if l.flying != 0 && l.stopping && late - l.stop_ns > GEO_KILL_NS {
+        if l.flying != 0 && l.stopping && late - l.stop_ns > geo_patience(l) {
             geo_drop(mut l)
             l.start_ns = 0
             continue

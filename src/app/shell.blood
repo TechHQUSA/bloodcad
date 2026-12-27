@@ -1512,7 +1512,7 @@ fn shell_draw_steps(s: Shell, mut v: ui.View<ShellMsg>, steps: Vec<ShellStepRow>
                                 let place = if i + 1 < 10 { "0${i + 1}" } else { "${i + 1}" }
                                 shell_text(mut v, "n", place, 10.0, ui.FACE_TABULAR_MONO, shell_rgb(if built { s.ses.theme.dim } else { s.ses.theme.faint }))
                                 if !steps[i].error.is_empty() { shell_symbol(mut v, "warn", "exclamationmark.triangle.fill", 11.0, shell_rgb(s.ses.theme.bad)) }
-                                shell_line(mut v, "t", steps[i].name, 13.0, ui.FACE_REGULAR, ink, 168.0)
+                                shell_line(mut v, "t", geo_row_name(s, id, steps[i].name), 13.0, ui.FACE_REGULAR, ink, 168.0)
                             }
                         }
                     }
@@ -2189,6 +2189,7 @@ pub fn shell_draw(s: Shell, mut v: ui.View<ShellMsg>) {
         v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
             if !s.palette && s.confirm == 0 && s.offer.is_empty() { shell_keys(s, mut v) }
             shell_draw_top(s, mut v)
+            geo_draw_line(s, mut v)
             v.row("mid", ui.Box { h: .Fill }) { mut v =>
                 shell_draw_toolbar(mut v, s.view.groups, s.ses.theme)
                 shell_draw_viewport(s, mut v)
@@ -2203,6 +2204,7 @@ pub fn shell_draw(s: Shell, mut v: ui.View<ShellMsg>) {
         shell_draw_palette(s, mut v)
         shell_draw_confirm(s, mut v)
         shell_draw_offer(s, mut v)
+        geo_draw_pill(s, mut v)
         shell_draw_toast(s, mut v)
         shell_draw_tip(s, mut v)
     }
@@ -2419,7 +2421,8 @@ fn shell_save(mut s: Shell, ask: bool, recovery: str) -> bool needs { ui.desktop
 /// Opens the project file `path`. False, with a message, when it cannot be read: the session stays as it was.
 pub fn shell_open_file(mut s: Shell, path: str) -> bool needs { std.sys.Fs } {
     try {
-        let doc = doc_load(path)?
+        // The session runs the replay.
+        let doc = doc_open(path)?
         s.ses.open_doc(move doc, path.clone())
         s.ses.say("Opened ${shell_base_name(path)}")
         shell_recent_add(mut s, path)
@@ -2476,6 +2479,8 @@ fn shell_import(mut s: Shell, flat: bool) needs { ui.desktop.Host, std.sys.Fs } 
 
 /// Export and screenshot: build the bytes, ask for a name, write.
 fn shell_export(mut s: Shell, id: u64) needs { ui.desktop.Host, std.sys.Fs } {
+    // A file must not hold an older model.
+    if geo_not_yet(mut s.ses) { return }
     let ext = if ses_format(id) is .Some(f) { f.ext.clone() } else { "png" }
     try {
         let data = if id == CMD_SCREENSHOT {
@@ -2895,7 +2900,7 @@ fn shell_present(s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window) needs {
 /// True when the arguments are one project file and nothing else: the window opens it.
 pub fn app_opens(args: [str]) -> bool { args.len() == 1 && !args[0].starts_with("-") && doc_path_ends(args[0], ".bwproj") }
 
-fn shell_live(file: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+fn shell_live(file: str, own: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
     // The theme of the last run. The settings file lives beside the recovery copy.
     let dir = shell_recovery_dir()
     let theme_name = thm_settings_load(dir)
@@ -2915,6 +2920,10 @@ fn shell_live(file: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.E
     // The locks are held until the window closes.
     let journals = shell_journals(dir)
     s.jdir = journals.mine.clone()
+    // Heavy steps run in a second process (`geo_link.blood`), and the journal is written on a thread.
+    s.ses.doc.geo.away = !own
+    let link = geo_link_open(s.jdir)
+    let writer = shell_writer_new()
     // An older version kept one copy in this file. With a project to open it waits for the next start.
     let recovery = if dir.is_empty() || !file.is_empty() { "" } else { "$dir/recover.bwproj" }
     if file.is_empty() { shell_recover(mut s, recovery) } else {
@@ -2937,7 +2946,7 @@ fn shell_live(file: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.E
     w.invalidate()
     while open {
         // Photo mode works between the events: no wait while passes remain.
-        let idle: u64 = if s.todo != 0 || s.ses.photo_busy() { 0 } else { 100 }
+        let idle: u64 = if s.todo != 0 || s.ses.photo_busy() { 0 } else if geo_busy(link, s.ses) { 8 } else { 100 }
         let wait = shell_wait_ms(w, w.now_ns, idle)
         open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 64u64)
@@ -2948,10 +2957,12 @@ fn shell_live(file: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.E
         let changed = false
         let action = shell_take_request(mut s)
         if action != 0 {
+            let _ = shell_writer_end(mut writer, mut s, true)
             shell_run_action(mut s, action, recovery)
             s.held = false
             changed = true
         }
+        if geo_pump(mut link, mut s.ses) { changed = true }
         if shell_fit_viewport(mut s, mut w, sh) { changed = true }
         let now = std.perf.now_ns()
         if s.ses.photo_on() {
@@ -2976,7 +2987,8 @@ fn shell_live(file: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.E
             }
         }
         // Unsaved work goes to the journal after each change, when the hand rests.
-        if shell_journal_tick(mut s, now) { shell_recovery_delete(recovery) }
+        if shell_writer_end(mut writer, mut s, false) { shell_recovery_delete(recovery) }
+        shell_writer_tick(mut writer, mut s, now)
         if shell_recent_step(mut s, mut sh) { changed = true }
         if shell_tick_toast(mut s, now) { changed = true }
         if shell_hover_tip(mut s, w) { changed = true }
@@ -3000,6 +3012,8 @@ fn shell_live(file: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.E
         }
     }
     // There is no way to ask "save?" while closing, so unsaved work is kept for the next start.
+    geo_link_close(move link)
+    shell_writer_close(move writer)
     if s.ses.doc.dirty { shell_journal_write(mut s) } else { shell_forget(mut s, recovery) }
     shell_journals_close(move journals)
     sh.close()
@@ -3008,7 +3022,10 @@ fn shell_live(file: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.E
 
 /// The window application. `args` are the program's arguments without its name: none, `--shot ...`, or
 /// one project file.
-pub fn app_run(args: [str]) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+pub fn app_run(args: [str]) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
     if args.len() > 0 && args[0] == "--shot" { return shell_shot(args) }
-    shell_live(if app_opens(args) { args[0].clone() } else { "" })
+    // `--no-worker`: all steps run in the window's own process.
+    let own = args.len() > 0 && args[0] == "--no-worker"
+    let rest = if own { args[1..args.len()].to_vec() } else { args.to_vec() }
+    shell_live(if app_opens(rest) { rest[0].clone() } else { "" }, own)
 }
