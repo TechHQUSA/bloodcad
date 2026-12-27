@@ -35,6 +35,8 @@ pub struct SesSketchState {
     pub revolve: bool
     pub grab: V2
     pub moved_once: bool
+    /// The constraints refused a move of this drag.
+    pub refused: bool
     /// The sketch is a section of a Loft. `loft` holds the sections before it; `up_from` is the
     /// plane of the last one and `up` the distance to it. `loft_step` is an existing Loft, or 0.
     pub lofting: bool
@@ -84,7 +86,7 @@ pub fn ses_sketch_none() -> SesSketchState {
     SesSketchState {
         sk: Sketch.new(), frame: Frame.world(), home: Frame.world(), plane: 0, has_face: false, face: FRef { body: 0, feat: 0, local: 0, p: zero3(), n: zero3() },
         body: 0, edit_step: 0, tool: CMD_SK_RECT, pts: [], fresh: false, cur: v2(0.0, 0.0), have_cur: false, snap: SK_SNAP_NONE,
-        undo: [], redo: [], pick: 0, sides: 6, slot_w: 8.0, naca: "2412", chord: 100.0, revolve: false, grab: v2(0.0, 0.0), moved_once: false,
+        undo: [], redo: [], pick: 0, sides: 6, slot_w: 8.0, naca: "2412", chord: 100.0, revolve: false, grab: v2(0.0, 0.0), moved_once: false, refused: false,
         lofting: false, loft: [], brought: false, loft_step: 0, loft_body: 0, up_from: Frame.world(), up: 0.0, pockets: false,
         stage: SES_STAGE_NONE, side: 0, edit_part: 0, marks: [],
         sel: [], hov: skr_none(), con: 0, solve: SesSolve { free: 0, failed: [] }, op: 0, op_x: [], op_way: 0, held: ses_held_none(),
@@ -766,6 +768,7 @@ pub fn ses_sketch_down(mut s: Session, x: f64, y: f64) {
             if r.shape != 0 {
                 s.sk.grab = p
                 s.sk.moved_once = false
+                s.sk.refused = false
                 s.ptr.mode = 6
             }
             s.view_dirty = true
@@ -808,18 +811,46 @@ pub fn ses_sketch_drag(mut s: Session, x: f64, y: f64) {
             let held = if one.kind == SKR_POINT || one.kind == SKR_CENTRE { one } else { skr(one.shape, SKR_CENTRE, 0) }
             if sks_point(next, held) is .None { held = skr(one.shape, SKR_POINT, 0) }
             if sks_point(next, held) is .None { held = skr_none() }
-            ses_drag_mark(mut s)
-            let _ = ses_try_change(mut s, move next, held)
+            ses_drag_to(mut s, move next, held)
             s.sk.grab = s.sk.grab.add(d)
         }
     }
 }
 
-/// One undo step for a whole drag.
-priv fn ses_drag_mark(mut s: Session) {
-    if s.sk.moved_once { return }
-    ses_sketch_mark(mut s)
-    s.sk.moved_once = true
+/// Takes one move of a drag, when the constraints allow it. The first change makes the one undo step of the
+/// whole drag.
+priv fn ses_drag_to(mut s: Session, move next: Sketch, held: SkRef) {
+    if s.sk.moved_once {
+        let _ = ses_try_change(mut s, move next, held)
+        return
+    }
+    let before = s.sk.sk.clone()
+    if ses_try_change(mut s, move next, held) && ses_shapes_moved(before, s.sk.sk) {
+        let after = std.mem.replace(mut s.sk.sk, before)
+        ses_sketch_mark(mut s)
+        s.sk.sk = move after
+        s.sk.moved_once = true
+        return
+    }
+    s.sk.sk = move before
+    s.sk.refused = true
+}
+
+/// True when a corner, a centre or a radius is not what it was. Both sketches have the same shapes. The
+/// limit is that of `ses_try_change`: the solver puts a shape back a little less exactly than it was.
+priv fn ses_shapes_moved(was: Sketch, now: Sketch) -> bool {
+    let tiny: f64 = 0.00001
+    for i in 0..was.shapes.len() {
+        if absf(was.shapes[i].r - now.shapes[i].r) > tiny { return true }
+        let n = sks_points(was.shapes[i])
+        for k in 0..n + 1 {
+            let r = if k < n { skr(i + 1, SKR_POINT, k) } else { skr(i + 1, SKR_CENTRE, 0) }
+            if sks_point(was, r) is .Some(p) {
+                if sks_point(now, r) is .Some(q) { if p.dist(q) > tiny { return true } }
+            }
+        }
+    }
+    false
 }
 
 /// True when the point can move without the rest of its shape.
@@ -856,8 +887,7 @@ priv fn ses_point_drag(mut s: Session, r: SkRef, p: V2) {
         next.shapes[i].b = b
     }
     if !sk_valid(next.shapes[i]) { return }
-    ses_drag_mark(mut s)
-    let _ = ses_try_change(mut s, move next, r)
+    ses_drag_to(mut s, move next, r)
 }
 
 pub fn ses_sketch_up(mut s: Session, x: f64, y: f64) {
@@ -881,6 +911,8 @@ pub fn ses_sketch_up(mut s: Session, x: f64, y: f64) {
         return
     }
     if s.ptr.mode == 6 && !s.ptr.moved && s.sk.sel.len() > 1 { ses_sk_select(mut s, s.sk.hov, false) }
+    // The whole drag moved nothing.
+    if s.ptr.mode == 6 && s.sk.refused && !s.sk.moved_once { s.say(ses_stuck_text(s)) }
     if s.ptr.mode != 5 { return }
     ses_cursor_to(mut s, x, y)
     if !s.sk.have_cur { return }
