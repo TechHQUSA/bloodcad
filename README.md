@@ -131,7 +131,7 @@ Read `AGENTS.md` before you write Blood. The design is in
 - macOS gives the app no right or middle mouse button, so navigation uses left drag, Shift and scroll.
 - Drag arrows exist for Extrude and Push/Pull. Other tools take numbers in the panel (Move, Turn and Scale also follow the mouse).
 - Closing the window does not ask to save. It keeps unsaved work in `~/.bloodcad`, and the next start offers it.
-- The program was named Bendwright before. The first start copies the settings and the recent projects from `~/.bloodcad` and offers the unsaved work there. It only reads that folder.
+- The program was named Bendwright before. The first start copies the settings and the recent projects from `~/.bendwright` and offers the unsaved work there. It only reads that folder.
 - The print check is a first version: size, volume, mass, layers, thinnest wall, overhang, bed contact. It is not a slicer.
 - Size limits, so that a damaged or hostile file cannot fill the memory. Each one fails with a reason:
   - One step makes at most 5,000,000 triangles, and no point may be farther than 1 km from the origin.
