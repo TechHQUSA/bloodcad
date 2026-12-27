@@ -1,0 +1,838 @@
+/// Tests of the document core: partial replay, planes, placements, groups, reference bodies, bake,
+/// checked accept, profile values, the journal, the thumbnail and the cache budget.
+namespace bw
+
+/// A ball of `seg` segments around: 2 * seg * (seg / 2 - 1) triangles, one free face.
+priv fn doc_ct_ball(seg: u64, r: f64) -> Solid {
+    let s = Solid.new()
+    let f = s.face(face_free(0))
+    let rings = seg / 2
+    let top = s.vert(v3(0.0, 0.0, r))
+    let bottom = s.vert(v3(0.0, 0.0, 0.0 - r))
+    for i in 1..rings {
+        let th = PI * i.to_f64() / rings.to_f64()
+        for j in 0..seg {
+            let ph = TAU * j.to_f64() / seg.to_f64()
+            let _ = s.vert(v3(r * th.sin() * ph.cos(), r * th.sin() * ph.sin(), r * th.cos()))
+        }
+    }
+    for j in 0..seg {
+        let j1 = (j + 1) % seg
+        s.add_tri(top, 2 + j, 2 + j1, f)
+        s.add_tri(bottom, 2 + (rings - 2) * seg + j1, 2 + (rings - 2) * seg + j, f)
+    }
+    for i in 1..(rings - 1) {
+        for j in 0..seg {
+            let j1 = (j + 1) % seg
+            let a = 2 + (i - 1) * seg + j
+            let d = 2 + (i - 1) * seg + j1
+            let b = 2 + i * seg + j
+            let c = 2 + i * seg + j1
+            s.add_quad(a, b, c, d, f)
+        }
+    }
+    s
+}
+
+/// True when the bodies equal those of the same document replayed from nothing.
+priv fn doc_ct_same(doc: Doc) -> bool {
+    let fresh = Doc.new()
+    fresh.d = doc.d.clone()
+    for i in 0..doc.assets.len() {
+        fresh.assets.push(DocAsset { key: doc.assets[i].key.clone(), solid: doc.assets[i].solid.clone(), stamp: doc.assets[i].stamp, baked: doc.assets[i].baked })
+    }
+    fresh.regen()
+    if fresh.bodies.len() != doc.bodies.len() { return false }
+    for i in 0..doc.bodies.len() {
+        if fresh.bodies[i].id != doc.bodies[i].id { return false }
+        if fresh.bodies[i].solid.ntri() != doc.bodies[i].solid.ntri() { return false }
+        if absf(fresh.bodies[i].solid.volume() - doc.bodies[i].solid.volume()) > 0.000001 { return false }
+        let a = fresh.bodies[i].solid.bbox()
+        let b = doc.bodies[i].solid.bbox()
+        if a.lo.dist(b.lo) > 0.000001 || a.hi.dist(b.hi) > 0.000001 { return false }
+    }
+    for i in 0..doc.errors.len() {
+        if fresh.errors[i] != doc.errors[i] { return false }
+    }
+    true
+}
+
+priv fn doc_ct_set(mut doc: Doc, id: u64, slot: u64, expr: str) {
+    if doc.index_of(id) is .Some(i) { doc.d.features[i].x[slot] = expr.clone() }
+}
+
+priv fn doc_ct_body(doc: Doc, id: u64) -> u64 { doc.body_index(id) ?? 0 }
+
+/// A reference to the face of body `id` with this tag.
+priv fn doc_ct_face(doc: Doc, id: u64, feat: u64, local: u64, p: V3) -> FRef {
+    let b = doc_ct_body(doc, id)
+    let fs = doc.bodies[b].solid.faces_tagged(feat, local)
+    doc_face_ref(doc.bodies[b], fs[0], p)
+}
+
+test "core: ten boxes with a round edge, a change to one box runs two steps" {
+    let doc = Doc.new()
+    let boxes: Vec<u64> = []
+    for i in 0..10u64 {
+        let b = feat_new(FK_BOX)
+        b.frame.o = v3(i.to_f64() * 60.0, 0.0, 0.0)
+        let id = doc.push(move b)
+        let r = feat_new(FK_FILLET)
+        r.body = id
+        r.edges.push(ERef { body: id, fa: id, la: 1, fb: id, lb: 5, p: v3(i.to_f64() * 60.0 + 20.0, 0.0, 20.0) })
+        let _ = doc.push(move r)
+        boxes.push(id)
+    }
+    assert doc.error_count() == 0
+    assert doc.bodies.len() == 10
+    doc.regen()
+    assert doc.regen_ran == 0
+    let tags = doc.srcs.clone()
+    doc_ct_set(mut doc, boxes[3], 2, "25")
+    doc.regen()
+    assert doc.regen_ran == 2
+    assert doc.error_count() == 0
+    for i in 0..10u64 {
+        if i == 3 { assert doc.srcs[i] != tags[i] } else { assert doc.srcs[i] == tags[i] }
+    }
+    assert doc.bodies[3].solid.is_closed()
+    assert doc_ct_same(doc)
+    // The order of the steps of other bodies does not matter: a new first step runs alone.
+    doc.d.cursor = 0
+    let _ = doc.add(feat_new(FK_SPHERE))
+    doc.d.cursor = doc.d.features.len()
+    doc.regen()
+    assert doc.regen_ran == 1
+    assert doc.bodies.len() == 11
+}
+
+test "core: a step follows a body it reads through a face, through tool and through a plane" {
+    // Through a face reference: a cylinder that stands on the top of a box.
+    let doc = Doc.new()
+    let a = doc.push(feat_new(FK_BOX))
+    let c = feat_new(FK_CYLINDER)
+    c.faces.push(doc_ct_face(doc, a, a, 5, v3(0.0, 0.0, 20.0)))
+    c.frame.o = v3(0.0, 0.0, 20.0)
+    let cid = doc.push(move c)
+    assert absf(doc.bodies[doc_ct_body(doc, cid)].solid.bbox().lo.z - 20.0) < 0.000001
+    doc_ct_set(mut doc, a, 2, "33")
+    doc.regen()
+    assert doc.regen_ran == 2
+    assert absf(doc.bodies[doc_ct_body(doc, cid)].solid.bbox().lo.z - 33.0) < 0.000001
+    assert doc_ct_same(doc)
+    // Through `tool`: the box is cut by the second body, which is kept.
+    let t = feat_new(FK_CYLINDER)
+    t.frame.o = v3(0.0, 0.0, 0.0 - 5.0)
+    t.x[1] = "60"
+    let tid = doc.push(move t)
+    let j = feat_new(FK_COMBINE)
+    j.body = a
+    j.tool = tid
+    j.op = FOP_CUT
+    j.flag[0] = true
+    let _ = doc.push(move j)
+    assert doc.error_count() == 0
+    let v1 = doc.bodies[doc_ct_body(doc, a)].solid.volume()
+    doc_ct_set(mut doc, tid, 0, "10")
+    doc.regen()
+    // The tool and the cut run again; the cylinder on top reads the box before the cut, so it stays.
+    assert doc.regen_ran == 2
+    let v2 = doc.bodies[doc_ct_body(doc, a)].solid.volume()
+    assert v2 > v1 + 1000.0
+    assert doc_ct_same(doc)
+    // Through a plane: a ball that sits on a plane 5 above the top of the box.
+    let p = feat_new(FK_PLANE)
+    p.faces.push(doc_ct_face(doc, a, a, 5, v3(15.0, 10.0, 33.0)))
+    p.frame.o = v3(15.0, 10.0, 33.0)
+    p.x[0] = "5"
+    let pid = doc.push(move p)
+    assert doc.error_count() == 0
+    let s = feat_new(FK_SPHERE)
+    s.plane = .Some(pid)
+    let sid = doc.push(move s)
+    assert doc.error_count() == 0
+    assert absf(doc.bodies[doc_ct_body(doc, sid)].solid.bbox().lo.z - 38.0) < 0.000001
+    doc_ct_set(mut doc, a, 2, "40")
+    doc.regen()
+    assert doc.error_count() == 0
+    assert absf(doc.bodies[doc_ct_body(doc, sid)].solid.bbox().lo.z - 45.0) < 0.000001
+    assert doc_ct_same(doc)
+    doc_ct_set(mut doc, pid, 0, "8")
+    doc.regen()
+    assert doc.regen_ran == 1
+    assert absf(doc.bodies[doc_ct_body(doc, sid)].solid.bbox().lo.z - 48.0) < 0.000001
+    assert doc_ct_same(doc)
+}
+
+test "core: planes and axes make no body, list their frames and fail with a reason" {
+    let doc = Doc.new()
+    let a = doc.push(feat_new(FK_BOX))
+    let p = feat_new(FK_PLANE)
+    p.faces.push(doc_ct_face(doc, a, a, 1, v3(20.0, 0.0, 10.0)))
+    p.frame = Frame { o: v3(20.0, 0.0, 10.0), x: V3.axis(1), y: V3.axis(2), z: V3.axis(0) }
+    p.x[0] = "10"
+    p.x[1] = "90"
+    let pid = doc.push(move p)
+    assert doc.error_count() == 0
+    assert doc.bodies.len() == 1
+    let fs = doc.frames()
+    assert fs.len() == 1
+    assert fs[0].id == pid && !fs[0].axis
+    // The face normal is +x. A turn of 90 degrees about the plane's x (world y) takes it to -y x z... the new normal.
+    let z = fs[0].frame.z
+    assert absf(z.len() - 1.0) < 0.000001
+    assert absf(z.dot(V3.axis(1))) < 0.000001
+    assert absf(absf(z.dot(V3.axis(2))) - 1.0) < 0.000001
+    assert absf(fs[0].frame.o.dist(v3(20.0, 0.0, 10.0)) - 10.0) < 0.000001
+    // A plane from another plane.
+    let q = feat_new(FK_PLANE)
+    q.plane = .Some(pid)
+    q.x[0] = "3"
+    let qid = doc.push(move q)
+    assert doc.error_count() == 0
+    if doc.frame_of(qid) is .Some(fr) {
+        assert absf(fr.o.dist(fs[0].frame.o) - 3.0) < 0.000001
+        assert fr.z.dist(fs[0].frame.z) < 0.000001
+    } else {
+        assert false
+    }
+    // An axis through a round face, and one along a box edge.
+    let c = feat_new(FK_CYLINDER)
+    c.frame.o = v3(100.0, 50.0, 0.0)
+    let cid = doc.push(move c)
+    let cb = doc_ct_body(doc, cid)
+    let round = NONE
+    for i in 0..doc.bodies[cb].solid.faces.len() { if doc.bodies[cb].solid.faces[i].kind == CYL { round = i } }
+    assert round != NONE
+    let ax = feat_new(FK_AXIS)
+    ax.faces.push(doc_face_ref(doc.bodies[cb], round, v3(110.0, 50.0, 5.0)))
+    let axid = doc.push(move ax)
+    assert doc.error_count() == 0
+    if doc.frame_of(axid) is .Some(fr) {
+        assert absf(absf(fr.z.z) - 1.0) < 0.000001
+        assert absf(fr.o.x - 100.0) < 0.000001 && absf(fr.o.y - 50.0) < 0.000001
+    } else {
+        assert false
+    }
+    let ex = feat_new(FK_AXIS)
+    ex.edges.push(ERef { body: a, fa: a, la: 1, fb: a, lb: 5, p: v3(20.0, 0.0, 20.0) })
+    let exid = doc.push(move ex)
+    assert doc.error_count() == 0
+    if doc.frame_of(exid) is .Some(fr) {
+        assert absf(absf(fr.z.y) - 1.0) < 0.000001
+        assert absf(fr.o.x - 20.0) < 0.000001 && absf(fr.o.z - 20.0) < 0.000001
+    } else {
+        assert false
+    }
+    assert doc.frames().len() == 4
+    assert doc.bodies.len() == 2
+    // A flat face is not an axis; a plane that is switched off stops the steps that use it.
+    let bad = feat_new(FK_AXIS)
+    bad.faces.push(doc_ct_face(doc, a, a, 5, v3(0.0, 0.0, 20.0)))
+    assert doc.try_push(move bad).contains("round face")
+    let s = feat_new(FK_SPHERE)
+    s.plane = .Some(qid)
+    let sid = doc.push(move s)
+    assert doc.error_count() == 0
+    if doc.index_of(pid) is .Some(i) { doc.d.features[i].off = true }
+    doc.regen()
+    assert doc.error_count() == 2
+    if doc.index_of(sid) is .Some(i) { assert doc.errors[i].contains("plane or axis") }
+    assert doc.body_index(sid) is .None
+    assert doc_frame_3pt(v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(2.0, 0.0, 0.0)) is .None
+    if doc_frame_3pt(v3(1.0, 1.0, 1.0), v3(2.0, 1.0, 1.0), v3(1.0, 5.0, 1.0)) is .Some(fr) {
+        assert fr.z.dist(V3.axis(2)) < 0.000001
+    } else {
+        assert false
+    }
+}
+
+test "core: a placement moves what is shown and replays no step" {
+    let doc = Doc.new()
+    let a = doc.push(feat_new(FK_BOX))
+    let to = Frame { o: v3(100.0, 0.0, 0.0), x: V3.axis(1), y: V3.axis(0).neg(), z: V3.axis(2) }
+    doc.checkpoint()
+    doc.place(a, to)
+    assert doc.bodies[0].is_placed()
+    // The history mesh stays; the shown copy is turned and moved.
+    assert absf(doc.bodies[0].solid.bbox().hi.x - 20.0) < 0.000001
+    let shown = doc.bodies[0].placed()
+    assert shown.problem() == ""
+    assert absf(shown.volume() - 24000.0) < 0.000001
+    assert absf(shown.bbox().lo.x - 85.0) < 0.000001 && absf(shown.bbox().hi.x - 115.0) < 0.000001
+    assert absf(shown.bbox().hi.y - 20.0) < 0.000001
+    assert shown.bbox().lo.dist(doc.bodies[0].bbox().lo) < 0.000001
+    assert shown.bbox().hi.dist(doc.bbox().hi) < 0.000001
+    let p = v3(3.0, 4.0, 5.0)
+    assert doc.bodies[0].to_history(doc.bodies[0].to_shown(p)).dist(p) < 0.000000001
+    doc.regen()
+    assert doc.regen_ran == 0
+    assert doc.bodies[0].is_placed()
+    // A step still reads the body where the history made it.
+    let h = feat_new(FK_HOLE)
+    h.body = a
+    h.frame.o = v3(5.0, 5.0, 20.0)
+    h.faces.push(doc_ct_face(doc, a, a, 5, v3(5.0, 5.0, 20.0)))
+    assert doc.try_push(move h) == ""
+    assert doc.bodies[0].solid.volume() < 24000.0
+    assert doc.bodies[0].is_placed()
+    // The project file keeps it; undo takes it away.
+    let back = doc_load_bytes(doc_save_bytes(doc)?)?
+    assert back.bodies[0].is_placed()
+    assert back.bodies[0].place.o.dist(to.o) < 0.000000001
+    assert doc.undo()
+    assert doc.undo()
+    assert !doc.bodies[0].is_placed()
+}
+
+test "core: a step on two bodies with different placements turns the placements into Move steps" {
+    let doc = Doc.new()
+    let a = doc.push(feat_new(FK_BOX))
+    let b = feat_new(FK_BOX)
+    b.x[0] = "10"
+    b.x[1] = "10"
+    b.x[2] = "50"
+    b.frame.o = v3(200.0, 0.0, 0.0)
+    let bid = doc.push(move b)
+    // Lay the tall box on its side across the first one.
+    let to = Frame { o: v3(0.0 - 25.0, 0.0, 210.0), x: V3.axis(2).neg(), y: V3.axis(1), z: V3.axis(0) }
+    doc.place(bid, to)
+    let want = csg_union(doc.bodies[0].solid, doc.bodies[1].placed()) catch { CsgError { .. } => Solid.new() }
+    assert want.is_closed()
+    let shown = doc.bodies[1].placed().bbox()
+    let steps = doc.d.features.len()
+    let j = feat_new(FK_COMBINE)
+    j.body = a
+    j.tool = bid
+    j.op = FOP_ADD
+    j.flag[0] = true
+    assert doc.try_push(move j) == ""
+    assert doc.d.features.len() == steps + 2
+    assert !doc.bodies[doc_ct_body(doc, bid)].is_placed()
+    let moved = doc.bodies[doc_ct_body(doc, bid)].solid.bbox()
+    assert moved.lo.dist(shown.lo) < 0.000001 && moved.hi.dist(shown.hi) < 0.000001
+    assert absf(doc.bodies[doc_ct_body(doc, a)].solid.volume() - want.volume()) < 0.0001
+    // Bodies with the same placement stay as they are.
+    let doc2 = Doc.new()
+    let c = doc2.push(feat_new(FK_BOX))
+    let d = doc2.push(feat_new(FK_CYLINDER))
+    doc2.place(c, to)
+    doc2.place(d, to)
+    let k = feat_new(FK_COMBINE)
+    k.body = c
+    k.tool = d
+    k.op = FOP_ADD
+    assert doc2.try_push(move k) == ""
+    assert doc2.d.features.len() == 3
+    assert doc2.bodies[0].is_placed()
+}
+
+test "core: Doc.place on a body of 100,000 triangles is far below 1 ms" {
+    let doc = Doc.new()
+    let key = doc.add_asset("ball", doc_ct_ball(320, 50.0))
+    let im = feat_new(FK_IMPORT)
+    im.text = key.clone()
+    let id = doc.push(move im)
+    assert doc.error_count() == 0
+    assert doc.bodies[0].solid.ntri() >= 100000
+    let t0 = std.perf.now_ns()
+    for i in 0..1000u64 {
+        doc.place(id, Frame { o: v3(i.to_f64(), 0.0, 0.0), ..Frame.world() })
+    }
+    let each = (std.perf.now_ns() - t0).to_f64() / 1000.0
+    // One call may take 1,000,000 ns. Other workers share the machine, so the test allows a tenth of that.
+    assert each < 100000.0
+    assert absf(doc.bodies[0].place.o.x - 999.0) < 0.000001
+    assert doc.regen_ran == 1
+}
+
+test "core: groups and reference bodies" {
+    let doc = Doc.new()
+    let a = doc.push(feat_new(FK_BOX))
+    let b = doc.push(feat_new(FK_CYLINDER))
+    doc.set_body_group(a, "Case")
+    doc.set_body_group(b, "Case")
+    assert doc.bodies[0].group == "Case"
+    assert doc.groups().len() == 1
+    doc.set_body_group(b, "")
+    doc.regen()
+    assert doc.bodies[0].group == "Case" && doc.bodies[1].group == ""
+    // An open mesh comes in as a reference body only.
+    let open = prim_box(v3(0.0, 0.0, 0.0), v3(10.0, 10.0, 10.0))
+    let _ = open.tface.pop() ?? 0
+    for k in 0..3u64 { let _ = open.tri.pop() ?? 0 }
+    assert !open.is_closed()
+    let key = doc.add_asset("scan", move open)
+    let im = feat_new(FK_IMPORT)
+    im.text = key.clone()
+    im.frame.o = v3(100.0, 0.0, 0.0)
+    let steps = doc.d.features.len()
+    assert doc.try_push(im.clone()).contains("not closed")
+    assert doc.d.features.len() == steps && doc.bodies.len() == 2
+    assert doc.try_push_as(move im, true) == ""
+    let rid = doc.last_id
+    assert doc.is_reference(rid)
+    assert doc.bodies[doc_ct_body(doc, rid)].reference
+    // A step cannot change it; a copy and a delete can name it.
+    let m = feat_new(FK_MOVE)
+    m.body = rid
+    m.x[0] = "5"
+    assert doc.try_push(move m).contains("reference body")
+    let j = feat_new(FK_COMBINE)
+    j.body = a
+    j.tool = rid
+    j.op = FOP_ADD
+    let why = doc.try_push(move j)
+    assert why != ""
+    assert doc.body_index(rid) is .Some(_)
+    let cp = feat_new(FK_COPY)
+    cp.body = rid
+    let _ = doc.push(move cp)
+    assert doc.error_count() == 0
+    let back = doc_load_bytes(doc_save_bytes(doc)?)?
+    assert back.is_reference(rid)
+    assert back.bodies[0].group == "Case"
+    let del = feat_new(FK_DELETE)
+    del.body = rid
+    assert doc.try_push(move del) == ""
+    assert doc.body_index(rid) is .None
+}
+
+test "core: checked accept keeps a good step and takes a bad one back" {
+    let doc = Doc.new()
+    let a = doc.push(feat_new(FK_BOX))
+    let r = feat_new(FK_FILLET)
+    r.body = a
+    r.edges.push(ERef { body: a, fa: a, la: 1, fb: a, lb: 5, p: v3(20.0, 0.0, 20.0) })
+    r.x[0] = "3"
+    assert doc.try_push(r.clone()) == ""
+    let rid = doc.last_id
+    let v = doc.bodies[0].solid.volume()
+    let undo = doc.undo_stack.len()
+    let big = r.clone()
+    big.x[0] = "500"
+    let why = doc.try_replace(rid, move big)
+    assert why != ""
+    assert doc.undo_stack.len() == undo
+    assert doc.error_count() == 0
+    assert absf(doc.bodies[0].solid.volume() - v) < 0.000001
+    let small = r.clone()
+    small.x[0] = "1"
+    assert doc.try_replace(rid, move small) == ""
+    assert doc.bodies[0].solid.volume() > v
+    assert doc.undo_stack.len() == undo + 1
+    let gone = feat_new(FK_FILLET)
+    gone.body = 999
+    assert doc.try_push(move gone) != ""
+    assert doc.d.features.len() == 2
+    assert doc.try_replace(999, feat_new(FK_BOX)) == "This step is gone"
+    // A failed try keeps what redo holds.
+    assert doc.undo()
+    assert doc.can_redo()
+    let bad = feat_new(FK_FILLET)
+    bad.body = 999
+    assert doc.try_push(move bad) != ""
+    assert doc.can_redo()
+}
+
+test "core: bake puts one import step in the place of the steps of a body" {
+    let doc = Doc.new()
+    assert doc.set_param("h", "20")
+    let bx = feat_new(FK_BOX)
+    bx.x[2] = "h"
+    let a = doc.push(move bx)
+    let r = feat_new(FK_FILLET)
+    r.body = a
+    r.edges.push(ERef { body: a, fa: a, la: 1, fb: a, lb: 5, p: v3(20.0, 0.0, 20.0) })
+    let _ = doc.push(move r)
+    // A second body that reads the first after its last step.
+    let c = feat_new(FK_CYLINDER)
+    c.faces.push(doc_ct_face(doc, a, a, 5, v3(0.0, 0.0, 20.0)))
+    c.frame.o = v3(0.0, 0.0, 20.0)
+    let cid = doc.push(move c)
+    doc.set_body_name(a, "Lid")
+    let v = doc.bodies[0].solid.volume()
+    let done = doc.bake(a)
+    assert done.err == ""
+    assert done.id == a && done.removed == 2 && !done.by_steps
+    assert doc.d.features.len() == 2
+    assert doc.d.features[0].kind == FK_IMPORT && doc.d.features[0].id == a
+    assert doc.error_count() == 0
+    assert doc.bodies[0].id == a && doc.bodies[0].name == "Lid"
+    assert absf(doc.bodies[0].solid.volume() - v) < 0.000000001
+    assert absf(doc.bodies[doc_ct_body(doc, cid)].solid.bbox().lo.z - 20.0) < 0.000001
+    // The body no longer follows the value; a new step still finds the old face.
+    assert doc.set_param("h", "50")
+    doc.regen()
+    assert absf(doc.bodies[0].solid.volume() - v) < 0.000000001
+    let h = feat_new(FK_HOLE)
+    h.body = a
+    h.frame.o = v3(0.0 - 10.0, 5.0, 20.0)
+    h.faces.push(doc_ct_face(doc, a, a, 5, v3(0.0 - 10.0, 5.0, 20.0)))
+    assert doc.try_push(move h) == ""
+    assert doc.bodies[0].solid.volume() < v
+    // The project file keeps the mesh exactly, with its tags.
+    let back = doc_load_bytes(doc_save_bytes(doc)?)?
+    assert back.error_count() == 0
+    assert absf(back.bodies[0].solid.volume() - doc.bodies[0].solid.volume()) < 0.000000001
+    assert back.bodies[0].solid.faces_tagged(a, 5).len() >= 1
+    // Undo: first the hole, then the bake.
+    assert doc.undo()
+    assert doc.undo()
+    assert doc.d.features.len() == 3
+    assert doc.d.features[0].kind == FK_BOX
+    assert absf(doc.bodies[0].solid.volume() - v) < 0.000001
+}
+
+test "core: bake is refused or done by steps when other bodies need the steps" {
+    // A step of another body reads the box before its last step.
+    let doc = Doc.new()
+    let a = doc.push(feat_new(FK_BOX))
+    let c = feat_new(FK_CYLINDER)
+    c.faces.push(doc_ct_face(doc, a, a, 5, v3(0.0, 0.0, 20.0)))
+    c.frame.o = v3(0.0, 0.0, 20.0)
+    let _ = doc.push(move c)
+    let r = feat_new(FK_FILLET)
+    r.body = a
+    r.edges.push(ERef { body: a, fa: a, la: 1, fb: a, lb: 5, p: v3(20.0, 0.0, 20.0) })
+    let _ = doc.push(move r)
+    let undo = doc.undo_stack.len()
+    let no = doc.bake(a)
+    assert no.err.contains("before its last step")
+    assert doc.d.features.len() == 3 && doc.undo_stack.len() == undo
+    // The box was joined with a body that stays: the steps stay, and steps are added.
+    let doc2 = Doc.new()
+    let b = doc2.push(feat_new(FK_BOX))
+    let t = feat_new(FK_CYLINDER)
+    t.x[1] = "40"
+    let tid = doc2.push(move t)
+    let j = feat_new(FK_COMBINE)
+    j.body = b
+    j.tool = tid
+    j.op = FOP_ADD
+    j.flag[0] = true
+    let _ = doc2.push(move j)
+    doc2.set_body_color(b, 0x123456u32)
+    doc2.set_body_group(b, "Base")
+    let v = doc2.bodies[0].solid.volume()
+    let done = doc2.bake(b)
+    assert done.err == ""
+    assert done.by_steps && done.id != b && done.removed == 0
+    assert doc2.d.features.len() == 5
+    assert doc2.body_index(b) is .None
+    let nb = doc_ct_body(doc2, done.id)
+    assert absf(doc2.bodies[nb].solid.volume() - v) < 0.000000001
+    assert doc2.bodies[nb].color == 0x123456u32 && doc2.bodies[nb].group == "Base"
+    assert doc2.body_index(tid) is .Some(_)
+    assert doc2.undo()
+    assert doc2.d.features.len() == 3
+    assert doc2.bake(777).err != ""
+}
+
+test "core: printer and material values in expressions, and a named value wins" {
+    let doc = Doc.new()
+    let f = feat_new(FK_BOX)
+    f.x[0] = "nozzle * 100"
+    f.x[1] = "fit * 100 + layer * 50"
+    f.x[2] = "bed_x / 10 + density + shrink"
+    let _ = doc.push(move f)
+    assert doc.error_count() == 0
+    assert absf(doc.bodies[0].solid.volume() - 40.0 * 30.0 * (22.0 + 1.24 + 0.003)) < 0.000001
+    doc.d.printer = "Voron 2.4 350"
+    doc.d.material = "ABS"
+    doc.regen()
+    assert doc.regen_ran == 1
+    assert absf(doc.bodies[0].solid.volume() - 40.0 * 30.0 * (35.0 + 1.04 + 0.007)) < 0.000001
+    assert doc.set_param("nozzle", "0.6")
+    doc.regen()
+    assert absf(doc.bodies[0].solid.volume() - 60.0 * 30.0 * (35.0 + 1.04 + 0.007)) < 0.000001
+    assert absf((doc.env.get("bed_z") ?? 0.0) - 340.0) < 0.000001
+}
+
+test "core: a format 1 project without the new fields opens, and a short size list uses the defaults" {
+    let doc = Doc.new()
+    let f = feat_new(FK_BOX)
+    let _ = f.x.pop() ?? ""
+    let id = doc.push(move f)
+    assert doc.error_count() == 0
+    assert absf(doc.bodies[0].solid.volume() - 24000.0) < 0.000001
+    doc.set_body_name(id, "Old")
+    let text = std.json.encode(doc.d)
+    assert text.contains("\"parts\":null") && text.contains("\"refs\":null") && text.contains("\"place\":null")
+    let old = text.replace(",\"parts\":null", "").replace(",\"plane\":null", "").replace(",\"bodies\":null", "")
+    old = old.replace(",\"group\":null", "").replace(",\"place\":null", "").replace(",\"refs\":null", "").replace("\"format\":2", "\"format\":1")
+    assert !old.contains("parts") && !old.contains("refs") && !old.contains("group") && old.contains("\"format\":1")
+    let a = zip.Archive.new()
+    a.put("doc.json", std.bytes.of_str(old), .Deflated) catch { _ => fail DocError { msg: "zip" } }
+    let back = doc_load_bytes(a.to_bytes())?
+    assert back.error_count() == 0
+    assert back.bodies.len() == 1 && back.bodies[0].name == "Old"
+    assert back.d.format == DOC_FORMAT
+    assert doc_save_bytes(back)?.len() > 0
+    // A body reference beyond the limit is refused.
+    let far = text.replace("\"body\":0", "\"body\":140737488355329")
+    let z = zip.Archive.new()
+    z.put("doc.json", std.bytes.of_str(far), .Deflated) catch { _ => fail DocError { msg: "zip" } }
+    let why = ""
+    let _ = doc_load_bytes(z.to_bytes()) catch { DocError { msg } => {
+        why = msg.clone()
+        Doc.new()
+    } }
+    assert why.contains("damaged")
+}
+
+test "core: the mesh file of a baked body keeps the mesh and refuses damaged bytes" {
+    let s = prim_cylinder(Frame.world(), 5.0, 10.0)
+    s.retag(42)
+    let bytes = doc_bwm_encode(s)
+    let back = doc_bwm_decode(bytes)?
+    assert back.problem() == ""
+    assert back.ntri() == s.ntri() && back.faces.len() == s.faces.len()
+    assert absf(back.volume() - s.volume()) < 0.000000000001
+    assert back.faces_tagged(42, 0).len() == s.faces_tagged(42, 0).len()
+    assert doc_solid_stamp(back) == doc_solid_stamp(s)
+    let fails: u64 = 0
+    // Too short, a wrong name, a count that does not fit, an index outside, a position that is not a number.
+    let short = bytes.slice(0, 20)
+    let _ = doc_bwm_decode(short) catch { DocError { .. } => {
+        fails += 1
+        Solid.new()
+    } }
+    let name = bytes.clone()
+    name[0] = 'X'
+    let _ = doc_bwm_decode(name) catch { DocError { .. } => {
+        fails += 1
+        Solid.new()
+    } }
+    let count = bytes.clone()
+    count[12] = 255u8
+    count[18] = 255u8
+    let _ = doc_bwm_decode(count) catch { DocError { .. } => {
+        fails += 1
+        Solid.new()
+    } }
+    let index = bytes.clone()
+    let at = 28 + s.pos.len() * 24
+    index[at + 3] = 127u8
+    let _ = doc_bwm_decode(index) catch { DocError { .. } => {
+        fails += 1
+        Solid.new()
+    } }
+    let nan = bytes.clone()
+    for k in 0..8u64 { nan[28 + k] = 255u8 }
+    let _ = doc_bwm_decode(nan) catch { DocError { .. } => {
+        fails += 1
+        Solid.new()
+    } }
+    let cut = bytes.slice(0, bytes.len() - 1)
+    let _ = doc_bwm_decode(cut) catch { DocError { .. } => {
+        fails += 1
+        Solid.new()
+    } }
+    assert fails == 6
+}
+
+test "core: the journal writes the document and each mesh once, reads it back and clears" {
+    provide { std.sys.MemFs } {
+        let doc = Doc.new()
+        let a = doc.push(feat_new(FK_BOX))
+        let r = feat_new(FK_FILLET)
+        r.body = a
+        r.edges.push(ERef { body: a, fa: a, la: 1, fb: a, lb: 5, p: v3(20.0, 0.0, 20.0) })
+        let _ = doc.push(move r)
+        assert doc.bake(a).err == ""
+        let key = doc.add_asset("part", prim_sphere(v3(0.0, 0.0, 0.0), 5.0))
+        let im = feat_new(FK_IMPORT)
+        im.text = key.clone()
+        im.frame.o = v3(100.0, 0.0, 0.0)
+        let _ = doc.push(move im)
+        doc.place(a, Frame { o: v3(0.0, 50.0, 0.0), ..Frame.world() })
+        assert !doc_journal_exists("jr")
+        doc_journal_write(doc, "jr")?
+        assert doc_journal_exists("jr")
+        let files = std.sys.Fs.list("jr/assets")?
+        assert files.len() == 2
+        // A second write keeps the mesh files and leaves no temporary file.
+        let _ = doc.push(feat_new(FK_CYLINDER))
+        doc_journal_write(doc, "jr")?
+        assert std.sys.Fs.list("jr/assets")?.len() == 2
+        assert std.sys.Fs.list("jr")?.len() == 2
+        let back = doc_journal_read("jr")?
+        assert back.error_count() == 0
+        assert back.bodies.len() == 3
+        assert absf(back.bodies[0].solid.volume() - doc.bodies[0].solid.volume()) < 0.000000001
+        assert absf(back.bodies[1].solid.volume() - doc.bodies[1].solid.volume()) < 0.000000001
+        assert back.bodies[0].is_placed()
+        assert back.bodies[0].solid.faces_tagged(a, 5).len() == 1
+        // Damaged files fail with a reason.
+        std.sys.Fs.make_dir_all("bad")?
+        std.sys.Fs.write("bad/doc.json", std.bytes.of_str("{\"format\":1,"))?
+        let why = ""
+        let _ = doc_journal_read("bad") catch { DocError { msg } => {
+            why = msg.clone()
+            Doc.new()
+        } }
+        assert why.contains("damaged")
+        let _ = doc_journal_read("none") catch { DocError { msg } => {
+            why = msg.clone()
+            Doc.new()
+        } }
+        assert why.contains("no recovery file")
+        doc_journal_clear("jr")
+        assert !doc_journal_exists("jr")
+        assert std.sys.Fs.list("jr/assets")?.len() == 0
+        doc_journal_clear("none")
+    }
+}
+
+test "core: the project file holds a picture that is read without the model" {
+    let doc = Doc.new()
+    let _ = doc.push(feat_new(FK_BOX))
+    let px: Vec<u8> = Vec.filled<u8>(4 * 4 * 4, 200u8)
+    let png = png_encode_rgba(px, 4, 4)?
+    let bytes = doc_save_bytes_thumb(doc, png)?
+    let got = doc_thumb(bytes)
+    assert got.len() == png.len()
+    for i in 0..png.len() { assert got[i] == png[i] }
+    assert doc_load_bytes(bytes)?.bodies.len() == 1
+    assert doc_thumb(doc_save_bytes(doc)?).len() == 0
+    assert doc_thumb(std.bytes.of_str("nope")).len() == 0
+    assert doc_save_bytes_with(doc, png)?.len() == bytes.len()
+}
+
+test "core: two imports never share a key, and the same mesh is stored once" {
+    let doc = Doc.new()
+    let k1 = doc.add_asset("part", prim_sphere(v3(0.0, 0.0, 0.0), 5.0))
+    let k2 = doc.add_asset("part", prim_sphere(v3(0.0, 0.0, 0.0), 6.0))
+    let k3 = doc.add_asset("part", prim_sphere(v3(0.0, 0.0, 0.0), 5.0))
+    assert k1 != k2 && k1 == k3
+    assert doc.assets.len() == 2
+    let odd = doc.add_asset("../my part?.stl", prim_box(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0)))
+    assert !odd.contains("/") && !odd.contains(".") && !odd.contains(" ")
+    // A load drops the meshes no step uses. A new import after it cannot get the key of a kept mesh.
+    let im = feat_new(FK_IMPORT)
+    im.text = k2.clone()
+    let _ = doc.push(move im)
+    let back = doc_load_bytes(doc_save_bytes(doc)?)?
+    assert back.assets.len() == 1
+    let k4 = back.add_asset("part", prim_sphere(v3(0.0, 0.0, 0.0), 7.0))
+    assert k4 != k2
+    let im2 = feat_new(FK_IMPORT)
+    im2.text = k4.clone()
+    im2.frame.o = v3(50.0, 0.0, 0.0)
+    let _ = back.push(move im2)
+    assert back.error_count() == 0
+    assert back.bodies[1].solid.volume() > back.bodies[0].solid.volume() * 1.3
+}
+
+/// A ball of about 40,000 triangles with `moves` Move steps of 1 mm in x.
+priv fn doc_ct_heavy(moves: u64) -> Doc {
+    let doc = Doc.new()
+    let key = doc.add_asset("ball", doc_ct_ball(200, 30.0))
+    let im = feat_new(FK_IMPORT)
+    im.text = key.clone()
+    let id = doc.add(move im)
+    for i in 0..moves {
+        let m = feat_new(FK_MOVE)
+        m.body = id
+        m.x[0] = "1"
+        let _ = doc.add(move m)
+    }
+    doc.regen()
+    doc
+}
+
+test "core: many Move steps on a heavy body keep the cache inside its budget" {
+    let doc = doc_ct_heavy(100)
+    let tris = doc.bodies[0].solid.ntri()
+    assert tris == 39600
+    assert doc.error_count() == 0
+    assert doc.regen_ran == 101
+    // 101 results of 39,600 triangles are 4,000,000. The cache holds the budget and a few bodies more.
+    assert doc.cache_tris <= DOC_CACHE_TRIS + 3 * tris
+    assert absf(doc.bodies[0].solid.bbox().center().x - 100.0) < 0.000001
+    doc.regen()
+    assert doc.regen_ran == 0
+    // A change near the end, behind results the cache dropped: the first replay makes the dropped
+    // results it needs again (not all of them), every later replay starts at the changed step.
+    let late = doc.d.features[90].id
+    doc_ct_set(mut doc, late, 0, "2")
+    doc.regen()
+    assert doc.regen_ran > 11 && doc.regen_ran < 60
+    assert absf(doc.bodies[0].solid.bbox().center().x - 101.0) < 0.000001
+    doc_ct_set(mut doc, late, 0, "3")
+    doc.regen()
+    assert doc.regen_ran == 11
+    assert absf(doc.bodies[0].solid.bbox().center().x - 102.0) < 0.000001
+    // A change in the middle, after the cache dropped all but the last results.
+    let mid = doc.d.features[50].id
+    doc_ct_set(mut doc, mid, 0, "2")
+    doc.regen()
+    assert doc.regen_ran == 101
+    doc_ct_set(mut doc, mid, 0, "3")
+    doc.regen()
+    assert doc.regen_ran == 51
+    doc_ct_set(mut doc, mid, 0, "4")
+    doc.regen()
+    assert doc.regen_ran == 51
+    assert absf(doc.bodies[0].solid.bbox().center().x - 105.0) < 0.000001
+    assert doc.cache_tris <= DOC_CACHE_TRIS + 3 * tris
+    assert doc.bodies[0].solid.ntri() == tris
+    // Undo goes back to a result the cache may have dropped: it is made again, and it is right.
+    doc.checkpoint()
+    doc_ct_set(mut doc, mid, 0, "9")
+    doc.regen()
+    assert doc.undo()
+    assert absf(doc.bodies[0].solid.bbox().center().x - 105.0) < 0.000001
+    assert doc.bodies[0].solid.problem() == ""
+}
+
+test "core: a replay to an earlier step and back runs no step the second time" {
+    let doc = doc_ct_heavy(100)
+    let n = doc.d.features.len()
+    assert doc.cache_tris > 0
+    // What the window does to show the bodies before a step. The result before step 90 was
+    // dropped, so the first look makes it again. After that, going there and back runs nothing.
+    doc.set_cursor(90)
+    doc.regen()
+    assert doc.regen_ran > 0 && doc.regen_ran < 90
+    assert absf(doc.bodies[0].solid.bbox().center().x - 89.0) < 0.000001
+    doc.set_cursor(n)
+    doc.regen()
+    assert doc.regen_ran == 0
+    assert absf(doc.bodies[0].solid.bbox().center().x - 100.0) < 0.000001
+    for round in 0..3u64 {
+        doc.set_cursor(90)
+        doc.regen()
+        assert doc.regen_ran == 0
+        assert absf(doc.bodies[0].solid.bbox().center().x - 89.0) < 0.000001
+        doc.set_cursor(n)
+        doc.regen()
+        assert doc.regen_ran == 0
+    }
+    // A result that the cache still holds costs nothing at all.
+    doc.set_cursor(40)
+    doc.regen()
+    assert doc.regen_ran == 0
+    doc.set_cursor(n)
+    doc.regen()
+    assert doc.regen_ran == 0
+    assert doc.cache_tris <= DOC_CACHE_TRIS + 3 * 39600
+}
+
+test "core: a step that takes the bodies past the triangle budget fails with a reason" {
+    let doc = doc_ct_heavy(1)
+    doc.tri_budget = 50000
+    let c = feat_new(FK_COPY)
+    c.body = doc.bodies[0].id
+    let why = doc.try_push(c.clone())
+    assert why.contains("triangles")
+    assert doc.bodies.len() == 1
+    let _ = doc.push(move c)
+    assert doc.error_count() == 1
+    assert doc.bodies.len() == 1
+    doc.tri_budget = DOC_LIVE_TRIS
+    doc.regen()
+    assert doc.error_count() == 0
+    assert doc.bodies.len() == 2
+}

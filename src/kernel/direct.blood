@@ -1,0 +1,1343 @@
+/// Direct edits of the faces of a solid: move, scale and tilt a face, resize a round hole or boss,
+/// merge faces, remove a feature and move a hole. No history is needed: each edit reads the
+/// triangles and the face table and gives a new closed solid, or fails with a reason.
+namespace bw
+
+pub struct DirError { pub msg: str }
+
+/// How far a point may leave its plane or its cylinder and still count as on it.
+priv const DIR_FLAT: f64 = 0.001
+/// Two points closer than this are one point.
+priv const DIR_TINY: f64 = 0.0000001
+/// No coordinate may be farther out than 1 km.
+priv const DIR_FAR: f64 = 1000000.0
+/// How far a cutter sticks out into air.
+priv const DIR_MARGIN: f64 = 0.05
+priv const DIR_MAX_TRIS: u64 = 4000000
+
+priv fn dir_cross_msg() -> str { "This change makes the body cross itself" }
+
+// ---------------------------------------------------------------- input checks
+
+priv fn dir_ok_num(x: f64) -> bool { x == x && absf(x) <= DIR_FAR }
+priv fn dir_ok_v3(p: V3) -> bool { dir_ok_num(p.x) && dir_ok_num(p.y) && dir_ok_num(p.z) }
+
+/// Fails unless the solid is closed and every index and coordinate in it is safe to use.
+priv fn dir_check_solid(s: Solid) fails { DirError } {
+    let nt = s.tface.len()
+    if nt == 0 { fail DirError { msg: "There is no body to change" } }
+    if nt > DIR_MAX_TRIS { fail DirError { msg: "The body has too many triangles for a direct edit" } }
+    if s.tri.len() != nt * 3 { fail DirError { msg: "The body is damaged (triangle list)" } }
+    let nv = s.pos.len()
+    for i in 0..s.tri.len() {
+        if s.tri[i] >= nv { fail DirError { msg: "The body is damaged (point index)" } }
+    }
+    for t in 0..nt {
+        if s.tface[t] >= s.faces.len() { fail DirError { msg: "The body is damaged (face index)" } }
+    }
+    for p in s.pos {
+        if !dir_ok_v3(p) { fail DirError { msg: "The body has a point that is not a number or is too far away" } }
+    }
+    if !s.is_closed() { fail DirError { msg: "The body is not a closed solid" } }
+}
+
+priv fn dir_check_face(s: Solid, face: u64) fails { DirError } {
+    if face >= s.faces.len() { fail DirError { msg: "That face is no longer there. Pick it again." } }
+    for t in 0..s.ntri() {
+        if s.tface[t] == face { return }
+    }
+    fail DirError { msg: "That face is no longer there. Pick it again." }
+}
+
+/// Marks the points that the triangles of `face` use.
+priv fn dir_face_points(s: Solid, face: u64) -> Vec<bool> {
+    let m: Vec<bool> = Vec.filled<bool>(s.pos.len(), false)
+    for t in 0..s.ntri() {
+        if s.tface[t] != face { continue }
+        for k in 0..3u64 { m[s.tri[t * 3 + k]] = true }
+    }
+    m
+}
+
+priv fn dir_tri_cross(s: Solid, t: u64) -> V3 {
+    let a = s.pos[s.tri[t * 3]]
+    let b = s.pos[s.tri[t * 3 + 1]]
+    let c = s.pos[s.tri[t * 3 + 2]]
+    b.sub(a).cross(c.sub(a))
+}
+
+/// Distance of `p` from the line through `o` along the unit vector `a`.
+priv fn dir_axis_dist(p: V3, o: V3, a: V3) -> f64 {
+    let d = p.sub(o)
+    d.sub(a.scale(d.dot(a))).len()
+}
+
+// ---------------------------------------------------------------- crossing test
+
+priv fn dir_edge_side(a: V3, b: V3, x: V3, u: V3) -> bool {
+    let e = b.sub(a)
+    let l = e.len()
+    if l < 0.00000000000001 { return false }
+    e.cross(x.sub(a)).dot(u) >= 0.0 - DIR_TINY * l
+}
+
+/// True when the segment p-q goes through the triangle a-b-c: the ends lie on the two sides of
+/// its plane and the meeting point is in the triangle or on its border.
+priv fn dir_seg_tri(p: V3, q: V3, a: V3, b: V3, c: V3) -> bool {
+    let n = b.sub(a).cross(c.sub(a))
+    let l = n.len()
+    if l < 0.00000000000001 { return false }
+    let u = n.scale(1.0 / l)
+    let dp = p.sub(a).dot(u)
+    let dq = q.sub(a).dot(u)
+    let down = dp > DIR_TINY && dq < 0.0 - DIR_TINY
+    let up = dp < 0.0 - DIR_TINY && dq > DIR_TINY
+    if !down && !up { return false }
+    let x = p.lerp(q, dp / (dp - dq))
+    dir_edge_side(a, b, x, u) && dir_edge_side(b, c, x, u) && dir_edge_side(c, a, x, u)
+}
+
+priv fn dir_drop(p: V3, ax: u64) -> V2 {
+    if ax == 0 { V2 { x: p.y, y: p.z } } else if ax == 1 { V2 { x: p.z, y: p.x } } else { V2 { x: p.x, y: p.y } }
+}
+
+priv fn dir_orient(a: V2, b: V2, c: V2) -> f64 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+
+/// True when two segments in a plane cross at one inner point of each.
+priv fn dir_seg2(a: V2, b: V2, c: V2, d: V2) -> bool {
+    let e: f64 = 0.000000001
+    let o1 = dir_orient(a, b, c)
+    let o2 = dir_orient(a, b, d)
+    let o3 = dir_orient(c, d, a)
+    let o4 = dir_orient(c, d, b)
+    let s1 = (o1 > e && o2 < 0.0 - e) || (o1 < 0.0 - e && o2 > e)
+    let s2 = (o3 > e && o4 < 0.0 - e) || (o3 < 0.0 - e && o4 > e)
+    s1 && s2
+}
+
+/// True when `p` is inside the triangle and not on its border.
+priv fn dir_in2(a: V2, b: V2, c: V2, p: V2) -> bool {
+    let e: f64 = 0.000000001
+    let w = dir_orient(a, b, c)
+    let sg = if w < 0.0 { 0.0 - 1.0 } else { 1.0 }
+    dir_orient(a, b, p) * sg > e && dir_orient(b, c, p) * sg > e && dir_orient(c, a, p) * sg > e
+}
+
+/// Two triangles in one plane: true when they cover a common area.
+priv fn dir_flat_pair(a: [V2], b: [V2], ia: [u64], ib: [u64]) -> bool {
+    for i in 0..3u64 {
+        let i2 = (i + 1) % 3
+        for j in 0..3u64 {
+            let j2 = (j + 1) % 3
+            if ia[i] == ib[j] || ia[i] == ib[j2] || ia[i2] == ib[j] || ia[i2] == ib[j2] { continue }
+            if dir_seg2(a[i], a[i2], b[j], b[j2]) { return true }
+        }
+    }
+    for i in 0..3u64 {
+        if ia[i] != ib[0] && ia[i] != ib[1] && ia[i] != ib[2] && dir_in2(b[0], b[1], b[2], a[i]) { return true }
+        if ib[i] != ia[0] && ib[i] != ia[1] && ib[i] != ia[2] && dir_in2(a[0], a[1], a[2], b[i]) { return true }
+    }
+    let ca = a[0].add(a[1]).add(a[2]).scale(1.0 / 3.0)
+    let cb = b[0].add(b[1]).add(b[2]).scale(1.0 / 3.0)
+    dir_in2(b[0], b[1], b[2], ca) || dir_in2(a[0], a[1], a[2], cb)
+}
+
+/// True when two triangles cross. `ia` and `ib` are the point numbers after welding, so that
+/// triangles that share a corner or an edge are known as neighbours.
+priv fn dir_tri_pair(a: [V3], b: [V3], ia: [u64], ib: [u64]) -> bool {
+    let shared: u64 = 0
+    for i in 0..3u64 {
+        if ia[i] == ib[0] || ia[i] == ib[1] || ia[i] == ib[2] { shared += 1 }
+    }
+    if shared == 3 { return true }
+    let na = a[1].sub(a[0]).cross(a[2].sub(a[0]))
+    let nb = b[1].sub(b[0]).cross(b[2].sub(b[0]))
+    let la = na.len()
+    let lb = nb.len()
+    if la < 0.00000000000001 || lb < 0.00000000000001 { return false }
+    let ua = na.scale(1.0 / la)
+    let ub = nb.scale(1.0 / lb)
+    let d0 = b[0].sub(a[0]).dot(ua)
+    let d1 = b[1].sub(a[0]).dot(ua)
+    let d2 = b[2].sub(a[0]).dot(ua)
+    let flat = absf(d0) < DIR_TINY && absf(d1) < DIR_TINY && absf(d2) < DIR_TINY
+    if shared == 2 {
+        // Neighbours across an edge cross only when one is folded back onto the other.
+        if !flat { return false }
+        let p = zero3()
+        let q = zero3()
+        let x = zero3()
+        let y = zero3()
+        let got: u64 = 0
+        for i in 0..3u64 {
+            if ia[i] == ib[0] || ia[i] == ib[1] || ia[i] == ib[2] {
+                if got == 0 { p = a[i] } else { q = a[i] }
+                got += 1
+            } else {
+                x = a[i]
+            }
+            if ib[i] != ia[0] && ib[i] != ia[1] && ib[i] != ia[2] { y = b[i] }
+        }
+        let e = q.sub(p)
+        return e.cross(x.sub(p)).dot(e.cross(y.sub(p))) > 0.0
+    }
+    if flat {
+        let ax: u64 = if absf(ua.x) >= absf(ua.y) && absf(ua.x) >= absf(ua.z) { 0 } else if absf(ua.y) >= absf(ua.z) { 1 } else { 2 }
+        let a2: Vec<V2> = [dir_drop(a[0], ax), dir_drop(a[1], ax), dir_drop(a[2], ax)]
+        let b2: Vec<V2> = [dir_drop(b[0], ax), dir_drop(b[1], ax), dir_drop(b[2], ax)]
+        return dir_flat_pair(a2, b2, ia, ib)
+    }
+    // All of one triangle on one side of the other: no crossing.
+    if (d0 > 0.0 - DIR_TINY && d1 > 0.0 - DIR_TINY && d2 > 0.0 - DIR_TINY) || (d0 < DIR_TINY && d1 < DIR_TINY && d2 < DIR_TINY) { return false }
+    let e0 = a[0].sub(b[0]).dot(ub)
+    let e1 = a[1].sub(b[0]).dot(ub)
+    let e2 = a[2].sub(b[0]).dot(ub)
+    if (e0 > 0.0 - DIR_TINY && e1 > 0.0 - DIR_TINY && e2 > 0.0 - DIR_TINY) || (e0 < DIR_TINY && e1 < DIR_TINY && e2 < DIR_TINY) { return false }
+    for i in 0..3u64 {
+        let i2 = (i + 1) % 3
+        // An edge that starts at a shared corner cannot go through the other triangle.
+        let a_free = shared == 0 || (ia[i] != ib[0] && ia[i] != ib[1] && ia[i] != ib[2] && ia[i2] != ib[0] && ia[i2] != ib[1] && ia[i2] != ib[2])
+        if a_free && dir_seg_tri(a[i], a[i2], b[0], b[1], b[2]) { return true }
+        let b_free = shared == 0 || (ib[i] != ia[0] && ib[i] != ia[1] && ib[i] != ia[2] && ib[i2] != ia[0] && ib[i2] != ia[1] && ib[i2] != ia[2])
+        if b_free && dir_seg_tri(b[i], b[i2], a[0], a[1], a[2]) { return true }
+    }
+    false
+}
+
+priv fn dir_cell(x: f64, lo: f64, cell: f64, n: u64) -> u64 {
+    let c = ((x - lo) / cell).floor()
+    if !(c > 0.0) { return 0 }
+    let top = (n - 1).to_f64()
+    if c >= top { n - 1 } else { c.to_u64() }
+}
+
+priv fn dir_axis_cells(size: f64, cell: f64) -> u64 {
+    let c = (size / cell).floor()
+    if !(c > 0.0) { return 1 }
+    if c >= 63.0 { 64 } else { c.to_u64() + 1 }
+}
+
+/// The number of triangle pairs that cross. Pairs are found through a grid of cells.
+pub fn dir_cross_count(s: Solid) -> u64 {
+    let nt = s.ntri()
+    if nt < 2 || s.tri.len() != nt * 3 { return 0 }
+    let nv = s.pos.len()
+    for i in 0..s.tri.len() {
+        if s.tri[i] >= nv { return 0 }
+    }
+    let w = Welder.new(DIR_TINY)
+    let vid: Vec<u64> = Vec.with_capacity<u64>(nv)
+    for i in 0..nv { vid.push(w.add(s.pos[i])) }
+    let lo: Vec<V3> = Vec.with_capacity<V3>(nt)
+    let hi: Vec<V3> = Vec.with_capacity<V3>(nt)
+    let all = Aabb.empty()
+    for t in 0..nt {
+        let b = Aabb.empty().add(s.pos[s.tri[t * 3]]).add(s.pos[s.tri[t * 3 + 1]]).add(s.pos[s.tri[t * 3 + 2]])
+        lo.push(b.lo)
+        hi.push(b.hi)
+        all = all.add(b.lo).add(b.hi)
+    }
+    let size = all.size()
+    let diag = size.len()
+    if !(diag > 0.0) || !(diag <= DIR_FAR * 4.0) { return 0 }
+    let cell = diag / (std.f64.cbrt(nt.to_f64()) * 1.5 + 1.0)
+    let nx: u64 = 1
+    let ny: u64 = 1
+    let nz: u64 = 1
+    let total: u64 = 0
+    while true {
+        nx = dir_axis_cells(size.x, cell)
+        ny = dir_axis_cells(size.y, cell)
+        nz = dir_axis_cells(size.z, cell)
+        total = 0
+        for t in 0..nt {
+            let dx = dir_cell(hi[t].x, all.lo.x, cell, nx) - dir_cell(lo[t].x, all.lo.x, cell, nx) + 1
+            let dy = dir_cell(hi[t].y, all.lo.y, cell, ny) - dir_cell(lo[t].y, all.lo.y, cell, ny) + 1
+            let dz = dir_cell(hi[t].z, all.lo.z, cell, nz) - dir_cell(lo[t].z, all.lo.z, cell, nz) + 1
+            total += dx * dy * dz
+        }
+        if total <= nt * 16 + 4096 || (nx == 1 && ny == 1 && nz == 1) { break }
+        cell = cell * 2.0
+    }
+    let ncell = nx * ny * nz
+    let start: Vec<u64> = Vec.filled<u64>(ncell + 1, 0)
+    for pass in 0..2u64 {
+        // Pass 0 counts the triangles of each cell; pass 1 writes them.
+        let items: Vec<u64> = Vec.filled<u64>(if pass == 0 { 0 } else { total }, 0)
+        let fill: Vec<u64> = if pass == 0 { [] } else { start.clone() }
+        for t in 0..nt {
+            let x0 = dir_cell(lo[t].x, all.lo.x, cell, nx)
+            let x1 = dir_cell(hi[t].x, all.lo.x, cell, nx)
+            let y0 = dir_cell(lo[t].y, all.lo.y, cell, ny)
+            let y1 = dir_cell(hi[t].y, all.lo.y, cell, ny)
+            let z0 = dir_cell(lo[t].z, all.lo.z, cell, nz)
+            let z1 = dir_cell(hi[t].z, all.lo.z, cell, nz)
+            for ix in x0..(x1 + 1) {
+                for iy in y0..(y1 + 1) {
+                    for iz in z0..(z1 + 1) {
+                        let c = (ix * ny + iy) * nz + iz
+                        if pass == 0 {
+                            start[c + 1] += 1
+                        } else {
+                            items[fill[c]] = t
+                            fill[c] += 1
+                        }
+                    }
+                }
+            }
+        }
+        if pass == 0 {
+            for c in 0..ncell { start[c + 1] += start[c] }
+            continue
+        }
+        let count: u64 = 0
+        for c in 0..ncell {
+            let ix = c / (ny * nz)
+            let iy = (c / nz) % ny
+            let iz = c % nz
+            for i in start[c]..start[c + 1] {
+                let ta = items[i]
+                for j in (i + 1)..start[c + 1] {
+                    let tb = items[j]
+                    let mx = maxf(lo[ta].x, lo[tb].x)
+                    let my = maxf(lo[ta].y, lo[tb].y)
+                    let mz = maxf(lo[ta].z, lo[tb].z)
+                    if mx > minf(hi[ta].x, hi[tb].x) + DIR_TINY || my > minf(hi[ta].y, hi[tb].y) + DIR_TINY || mz > minf(hi[ta].z, hi[tb].z) + DIR_TINY { continue }
+                    // A pair that shares several cells is tested in one of them only.
+                    if dir_cell(mx, all.lo.x, cell, nx) != ix || dir_cell(my, all.lo.y, cell, ny) != iy || dir_cell(mz, all.lo.z, cell, nz) != iz { continue }
+                    let pa: Vec<V3> = [s.pos[s.tri[ta * 3]], s.pos[s.tri[ta * 3 + 1]], s.pos[s.tri[ta * 3 + 2]]]
+                    let pb: Vec<V3> = [s.pos[s.tri[tb * 3]], s.pos[s.tri[tb * 3 + 1]], s.pos[s.tri[tb * 3 + 2]]]
+                    let ia: Vec<u64> = [vid[s.tri[ta * 3]], vid[s.tri[ta * 3 + 1]], vid[s.tri[ta * 3 + 2]]]
+                    let ib: Vec<u64> = [vid[s.tri[tb * 3]], vid[s.tri[tb * 3 + 1]], vid[s.tri[tb * 3 + 2]]]
+                    if dir_tri_pair(pa, pb, ia, ib) { count += 1 }
+                }
+            }
+        }
+        return count
+    }
+    0
+}
+
+/// True when two triangles of the solid cross each other.
+pub fn dir_crosses(s: Solid) -> bool { dir_cross_count(s) > 0 }
+
+/// Fails when `now` has more crossing triangle pairs than `old` had.
+priv fn dir_no_new_cross(old: Solid, now: Solid) fails { DirError } {
+    let after = dir_cross_count(now)
+    if after == 0 { return }
+    if after > dir_cross_count(old) { fail DirError { msg: dir_cross_msg() } }
+}
+
+// ---------------------------------------------------------------- face table after an edit
+
+/// Sets the surface data of each marked face again from its points. Returns "" or the reason
+/// the edit is refused: a flat face must stay flat and its triangles must keep their side.
+/// A round face whose points left the cylinder becomes a free face.
+priv fn dir_refit(mut s: Solid, touched: [bool]) -> str {
+    let nf = s.faces.len()
+    let best: Vec<f64> = Vec.filled<f64>(nf, 0.0)
+    let bt: Vec<u64> = Vec.filled<u64>(nf, NONE)
+    for t in 0..s.ntri() {
+        let f = s.tface[t]
+        if !touched[f] { continue }
+        let a = s.tri_area(t)
+        if a > best[f] {
+            best[f] = a
+            bt[f] = t
+        }
+    }
+    for f in 0..nf {
+        if bt[f] == NONE || s.faces[f].kind != PLANE { continue }
+        let n = s.tri_normal(bt[f])
+        let o = s.pos[s.tri[bt[f] * 3]]
+        s.faces[f] = Face { o, n, ..s.faces[f] }
+    }
+    let round: Vec<bool> = Vec.filled<bool>(nf, true)
+    for t in 0..s.ntri() {
+        let f = s.tface[t]
+        if !touched[f] { continue }
+        let fc = s.faces[f]
+        if fc.kind == PLANE {
+            for k in 0..3u64 {
+                if absf(s.pos[s.tri[t * 3 + k]].sub(fc.o).dot(fc.n)) > DIR_FLAT { return "This change would bend a flat face of the body" }
+            }
+            if dir_tri_cross(s, t).dot(fc.n) < 0.0 - 0.000000000001 { return dir_cross_msg() }
+        } else if fc.kind == CYL {
+            for k in 0..3u64 {
+                if absf(dir_axis_dist(s.pos[s.tri[t * 3 + k]], fc.o, fc.n) - fc.r) > DIR_FLAT { round[f] = false }
+            }
+        }
+    }
+    for f in 0..nf {
+        if touched[f] && s.faces[f].kind == CYL && !round[f] { s.faces[f] = Face { kind: FREE, ..s.faces[f] } }
+    }
+    ""
+}
+
+/// Makes the triangles of one flat face again from its outlines. False when the outlines are
+/// not a clean shape any more (they cross, or a hole left its face).
+priv fn dir_remesh(mut s: Solid, f: u64) -> bool {
+    let other: Vec<bool> = Vec.with_capacity<bool>(s.ntri())
+    for t in 0..s.ntri() { other.push(s.tface[t] != f) }
+    let loops = dir_open_loops(s, other) catch { DirError { .. } => return false }
+    if loops.len() == 0 { return false }
+    let fr = Frame.from_normal(s.faces[f].o, s.faces[f].n)
+    let pts: Vec<V2> = []
+    let vid: Vec<u64> = []
+    let lps: Vec<Vec<u64>> = []
+    let want: f64 = 0.0
+    for li in 0..loops.len() {
+        let idx: Vec<u64> = []
+        let ring: Vec<V2> = []
+        for i in 0..loops[li].v.len() {
+            let q = fr.local2(s.pos[loops[li].v[i]])
+            idx.push(pts.len())
+            pts.push(q)
+            ring.push(q)
+            vid.push(loops[li].v[i])
+        }
+        want = want + poly_area(ring)
+        lps.push(move idx)
+    }
+    let tris = poly_triangulate(pts, lps)
+    let got: f64 = 0.0
+    for t in 0..(tris.len() / 3) {
+        got = got + dir_orient(pts[tris[t * 3]], pts[tris[t * 3 + 1]], pts[tris[t * 3 + 2]]) * 0.5
+    }
+    if want <= 0.0 || absf(got - want) > 0.000001 * maxf(1.0, want) { return false }
+    let tri: Vec<u64> = []
+    let tface: Vec<u64> = []
+    for t in 0..s.ntri() {
+        if s.tface[t] == f { continue }
+        tri.push(s.tri[t * 3])
+        tri.push(s.tri[t * 3 + 1])
+        tri.push(s.tri[t * 3 + 2])
+        tface.push(s.tface[t])
+    }
+    for t in 0..(tris.len() / 3) {
+        tri.push(vid[tris[t * 3]])
+        tri.push(vid[tris[t * 3 + 1]])
+        tri.push(vid[tris[t * 3 + 2]])
+        tface.push(f)
+    }
+    s.tri = move tri
+    s.tface = move tface
+    true
+}
+
+/// The face table after points moved (`old` has the same triangles at the old places). Returns ""
+/// or the reason the edit is refused. A flat face must stay flat and must not turn over; when
+/// some of its triangles turned over (a hole moved inside it), its triangles are made again.
+/// A round face whose points left the cylinder becomes a free face.
+priv fn dir_reface(old: Solid, mut s: Solid, touched: [bool]) -> str {
+    let nf = s.faces.len()
+    let sum_new: Vec<V3> = Vec.filled<V3>(nf, zero3())
+    let sum_old: Vec<V3> = Vec.filled<V3>(nf, zero3())
+    let first: Vec<u64> = Vec.filled<u64>(nf, NONE)
+    for t in 0..s.ntri() {
+        let f = s.tface[t]
+        if !touched[f] { continue }
+        sum_new[f] = sum_new[f].add(dir_tri_cross(s, t))
+        sum_old[f] = sum_old[f].add(dir_tri_cross(old, t))
+        if first[f] == NONE { first[f] = s.tri[t * 3] }
+    }
+    for f in 0..nf {
+        if first[f] == NONE || s.faces[f].kind != PLANE { continue }
+        if sum_new[f].len() < 0.000000000001 || sum_new[f].dot(sum_old[f]) <= 0.0 { return dir_cross_msg() }
+        s.faces[f] = Face { o: s.pos[first[f]], n: sum_new[f].norm(), ..s.faces[f] }
+    }
+    let round: Vec<bool> = Vec.filled<bool>(nf, true)
+    let redo: Vec<bool> = Vec.filled<bool>(nf, false)
+    for t in 0..s.ntri() {
+        let f = s.tface[t]
+        if !touched[f] { continue }
+        let fc = s.faces[f]
+        if fc.kind == PLANE {
+            for k in 0..3u64 {
+                if absf(s.pos[s.tri[t * 3 + k]].sub(fc.o).dot(fc.n)) > DIR_FLAT { return "This change would bend a flat face of the body" }
+            }
+            let was = dir_tri_cross(old, t).dot(sum_old[f])
+            if was > 0.0 && dir_tri_cross(s, t).dot(fc.n) < 0.000000000001 { redo[f] = true }
+        } else if fc.kind == CYL {
+            for k in 0..3u64 {
+                if absf(dir_axis_dist(s.pos[s.tri[t * 3 + k]], fc.o, fc.n) - fc.r) > DIR_FLAT { round[f] = false }
+            }
+        }
+    }
+    for f in 0..nf {
+        if touched[f] && s.faces[f].kind == CYL && !round[f] { s.faces[f] = Face { kind: FREE, ..s.faces[f] } }
+        if redo[f] && !dir_remesh(mut s, f) { return dir_cross_msg() }
+    }
+    ""
+}
+
+/// The checks after an edit that moved points and kept the triangles: no triangle of a curved
+/// face turned over, flat faces are still flat, the body is closed with volume, and nothing crosses.
+priv fn dir_finish(old: Solid, move edited: Solid, moved: [bool]) -> Solid fails { DirError } {
+    let s = move edited
+    for p in s.pos {
+        if !dir_ok_v3(p) { fail DirError { msg: "This change moves a point too far away" } }
+    }
+    let touched: Vec<bool> = Vec.filled<bool>(s.faces.len(), false)
+    for t in 0..s.ntri() {
+        if !moved[s.tri[t * 3]] && !moved[s.tri[t * 3 + 1]] && !moved[s.tri[t * 3 + 2]] { continue }
+        touched[s.tface[t]] = true
+        if s.faces[s.tface[t]].kind == PLANE { continue }
+        let n0 = dir_tri_cross(old, t)
+        let n1 = dir_tri_cross(s, t)
+        if n0.len() < 0.000000000001 { continue }
+        if n1.len() < 0.000000000001 || n0.dot(n1) <= 0.0 { fail DirError { msg: dir_cross_msg() } }
+    }
+    let why = dir_reface(old, mut s, touched)
+    if why != "" { fail DirError { msg: why } }
+    if !s.is_closed() { fail DirError { msg: dir_cross_msg() } }
+    dir_no_new_cross(old, s)?
+    s
+}
+
+// ---------------------------------------------------------------- move, scale, tilt
+
+/// Moves the points of one face by `d`. The faces around it follow. No face is new, so every
+/// face keeps its tag and `feat` is not used.
+pub fn dir_move_face(s: Solid, face: u64, d: V3, feat: u64) -> Solid fails { DirError } {
+    let _ = feat
+    dir_check_solid(s)?
+    dir_check_face(s, face)?
+    if !dir_ok_v3(d) { fail DirError { msg: "The distance is not a number or is too large" } }
+    if d.len() < 0.000000001 { return s.clone() }
+    let out = s.clone()
+    let moved = dir_face_points(s, face)
+    for i in 0..s.pos.len() {
+        if moved[i] { out.pos[i] = s.pos[i].add(d) }
+    }
+    let f = out.faces[face]
+    out.faces[face] = Face { o: f.o.add(d), ..f }
+    dir_finish(s, move out, moved)?
+}
+
+/// Area centre of one face.
+priv fn dir_face_centre(s: Solid, face: u64) -> V3 {
+    let c = zero3()
+    let w: f64 = 0.0
+    for t in 0..s.ntri() {
+        if s.tface[t] != face { continue }
+        let a = s.tri_area(t)
+        c = c.madd(s.tri_center(t), a)
+        w = w + a
+    }
+    if w > 0.0 { c.scale(1.0 / w) } else { c }
+}
+
+/// Scales a flat face in its plane about its centre by `k`. The faces around it follow.
+pub fn dir_scale_face(s: Solid, face: u64, k: f64, feat: u64) -> Solid fails { DirError } {
+    let _ = feat
+    dir_check_solid(s)?
+    dir_check_face(s, face)?
+    if s.faces[face].kind != PLANE { fail DirError { msg: "Only a flat face can be scaled" } }
+    if !(k >= 0.001 && k <= 1000.0) { fail DirError { msg: "The scale factor must be between 0.001 and 1000" } }
+    if absf(k - 1.0) < 0.000000001 { return s.clone() }
+    let c = dir_face_centre(s, face)
+    let out = s.clone()
+    let moved = dir_face_points(s, face)
+    for i in 0..s.pos.len() {
+        if moved[i] { out.pos[i] = c.add(s.pos[i].sub(c).scale(k)) }
+    }
+    dir_finish(s, move out, moved)?
+}
+
+/// Tilts a flat face by `deg` degrees about the hinge line from `edge_a` to `edge_b` (a positive
+/// angle turns like a right-hand screw that goes from a to b). The faces around it follow.
+pub fn dir_tweak_face(s: Solid, face: u64, edge_a: V3, edge_b: V3, deg: f64, feat: u64) -> Solid fails { DirError } {
+    let _ = feat
+    dir_check_solid(s)?
+    dir_check_face(s, face)?
+    if s.faces[face].kind != PLANE { fail DirError { msg: "Only a flat face can be tilted" } }
+    if !dir_ok_v3(edge_a) || !dir_ok_v3(edge_b) { fail DirError { msg: "The hinge edge is not usable" } }
+    let axis = edge_b.sub(edge_a)
+    if axis.len() < 0.000001 { fail DirError { msg: "The hinge edge has no length" } }
+    if !(deg > 0.0 - 90.0 && deg < 90.0) { fail DirError { msg: "The angle must be between -90 and 90 degrees" } }
+    if absf(deg) < 0.000000001 { return s.clone() }
+    let m = M4.rotate_about(edge_a, axis.norm(), deg * PI / 180.0)
+    let out = s.clone()
+    let moved = dir_face_points(s, face)
+    for i in 0..s.pos.len() {
+        if moved[i] { out.pos[i] = m.point(s.pos[i]) }
+    }
+    dir_finish(s, move out, moved)?
+}
+
+// ---------------------------------------------------------------- merge
+
+priv fn dir_root(mut up: Vec<u64>, x: u64) -> u64 {
+    let r = x
+    while up[r] != r { r = up[r] }
+    let y = x
+    while up[y] != r {
+        let next = up[y]
+        up[y] = r
+        y = next
+    }
+    r
+}
+
+/// Makes one face entry of faces that lie in one plane (or on one cylinder) and touch. The first
+/// face of the list gives the tag. Triangles do not change.
+pub fn dir_merge_faces(s: Solid, faces: [u64]) -> Solid fails { DirError } {
+    dir_check_solid(s)?
+    let pick: Vec<u64> = []
+    for f in faces {
+        dir_check_face(s, f)?
+        if !pick.contains(f) { pick.push(f) }
+    }
+    if pick.len() < 2 { fail DirError { msg: "Pick two or more faces to merge" } }
+    let a = s.faces[pick[0]]
+    if a.kind != PLANE && a.kind != CYL { fail DirError { msg: "Only flat faces in one plane, or round faces of one cylinder, can be merged" } }
+    for i in 1..pick.len() {
+        let b = s.faces[pick[i]]
+        let same = false
+        if a.kind == PLANE && b.kind == PLANE {
+            same = a.n.dot(b.n) > 0.999999 && absf(b.o.sub(a.o).dot(a.n)) <= DIR_FLAT
+        } else if a.kind == CYL && b.kind == CYL {
+            same = absf(a.n.dot(b.n)) > 0.999999 && absf(a.r - b.r) <= DIR_FLAT && dir_axis_dist(b.o, a.o, a.n) <= DIR_FLAT
+        }
+        if !same { fail DirError { msg: "These faces do not lie in one plane or on one cylinder" } }
+    }
+    let up: Vec<u64> = []
+    for i in 0..s.faces.len() { up.push(i) }
+    for e in s.feature_edges() {
+        if !pick.contains(e.f) || !pick.contains(e.g) { continue }
+        let x = dir_root(mut up, e.f)
+        let y = dir_root(mut up, e.g)
+        if x != y { up[x] = y }
+    }
+    let r0 = dir_root(mut up, pick[0])
+    for i in 1..pick.len() {
+        if dir_root(mut up, pick[i]) != r0 { fail DirError { msg: "These faces do not touch each other" } }
+    }
+    let out = s.clone()
+    for t in 0..out.ntri() {
+        if pick.contains(out.tface[t]) { out.tface[t] = pick[0] }
+    }
+    out.compact()
+    out
+}
+
+// ---------------------------------------------------------------- gaps and caps
+
+/// The outline of a gap: `v[i]` to `v[i + 1]` runs with the kept face `g[i]` on its left.
+priv struct DirLoop { pub v: Vec<u64>, pub g: Vec<u64> }
+
+/// The outlines between the kept triangles and the triangles marked in `gone`.
+priv fn dir_open_loops(s: Solid, gone: [bool]) -> Vec<DirLoop> fails { DirError } {
+    let nv = s.pos.len()
+    let cut: Map<u64, bool> = Map.new()
+    for t in 0..s.ntri() {
+        if !gone[t] { continue }
+        for k in 0..3u64 { cut.insert(s.tri[t * 3 + k] * nv + s.tri[t * 3 + (k + 1) % 3], true) }
+    }
+    let edges: Vec<FEdge> = []
+    let out_of: Map<u64, Vec<u64>> = Map.new()
+    for t in 0..s.ntri() {
+        if gone[t] { continue }
+        for k in 0..3u64 {
+            let a = s.tri[t * 3 + k]
+            let b = s.tri[t * 3 + (k + 1) % 3]
+            if !cut.contains(b * nv + a) { continue }
+            let lst: Vec<u64> = out_of.remove(a) ?? []
+            lst.push(edges.len())
+            out_of.insert(a, move lst)
+            edges.push(FEdge { a, b, f: s.tface[t], g: s.tface[t] })
+        }
+    }
+    let used: Vec<bool> = Vec.filled<bool>(edges.len(), false)
+    let loops: Vec<DirLoop> = []
+    for i in 0..edges.len() {
+        if used[i] { continue }
+        let start = edges[i].a
+        let v: Vec<u64> = []
+        let g: Vec<u64> = []
+        let cur = start
+        let closed = false
+        while true {
+            let next = NONE
+            if out_of.get_view(cur) is .Some(lst) {
+                for j in 0..lst.len() {
+                    if !used[lst[j]] {
+                        next = lst[j]
+                        break
+                    }
+                }
+            }
+            if next == NONE { break }
+            used[next] = true
+            v.push(cur)
+            g.push(edges[next].f)
+            cur = edges[next].b
+            if cur == start {
+                closed = true
+                break
+            }
+        }
+        if !closed || v.len() < 3 { fail DirError { msg: "The gap these faces leave has no clean outline" } }
+        loops.push(DirLoop { v: move v, g: move g })
+    }
+    loops
+}
+
+/// A gap outline turned round, so that a cap made from it faces out of the body. `face` is a
+/// flat kept face next to the gap that lies in the plane of the cap, or NONE.
+priv struct DirRing { pub ids: Vec<u64>, pub n: V3, pub o: V3, pub area: f64, pub flat: bool, pub face: u64 }
+
+priv fn dir_rings(s: Solid, loops: [DirLoop]) -> Vec<DirRing> {
+    let out: Vec<DirRing> = []
+    for li in 0..loops.len() {
+        let m = loops[li].v.len()
+        let ids: Vec<u64> = Vec.with_capacity<u64>(m)
+        for i in 0..m { ids.push(loops[li].v[m - 1 - i]) }
+        let nn = zero3()
+        let o = zero3()
+        for i in 0..m {
+            let a = s.pos[ids[i]]
+            let b = s.pos[ids[(i + 1) % m]]
+            nn = V3 { x: nn.x + (a.y - b.y) * (a.z + b.z), y: nn.y + (a.z - b.z) * (a.x + b.x), z: nn.z + (a.x - b.x) * (a.y + b.y) }
+            o = o.add(a)
+        }
+        o = o.scale(1.0 / m.to_f64())
+        let area = nn.len() * 0.5
+        let n = nn.norm()
+        let flat = m >= 3 && area > 0.000000000001
+        for i in 0..m {
+            if absf(s.pos[ids[i]].sub(o).dot(n)) > DIR_FLAT { flat = false }
+        }
+        let face = NONE
+        if flat {
+            for i in 0..m {
+                let g = loops[li].g[i]
+                let fc = s.faces[g]
+                if fc.kind == PLANE && fc.n.dot(n) > 0.999999 && absf(fc.o.sub(o).dot(n)) <= DIR_FLAT && g < face { face = g }
+            }
+        }
+        out.push(DirRing { ids: move ids, n, o, area, flat, face })
+    }
+    out
+}
+
+/// One flat cap: triangles (point numbers of the solid), its plane, the kept face it extends
+/// (or NONE) and the rings it closes.
+priv struct DirCap { pub tri: Vec<u64>, pub n: V3, pub o: V3, pub face: u64, pub rings: Vec<u64> }
+
+/// Flat caps for the rings. Rings in one plane are closed together, so that a ring inside another
+/// becomes a hole of its cap.
+priv fn dir_caps(s: Solid, rings: [DirRing]) -> Vec<DirCap> fails { DirError } {
+    let order: Vec<u64> = []
+    for r in 0..rings.len() {
+        if !rings[r].flat { fail DirError { msg: "The gap these faces leave is not flat" } }
+        let at = order.len()
+        order.push(r)
+        while at > 0 && rings[order[at - 1]].area < rings[r].area {
+            order[at] = order[at - 1]
+            at -= 1
+        }
+        order[at] = r
+    }
+    let caps: Vec<DirCap> = []
+    for oi in 0..order.len() {
+        let r = order[oi]
+        let placed = false
+        for ci in 0..caps.len() {
+            let dn = rings[r].n.dot(caps[ci].n)
+            if absf(dn) < 0.999999999 { continue }
+            if absf(rings[r].o.sub(caps[ci].o).dot(caps[ci].n)) > DIR_FLAT { continue }
+            if dn < 0.0 {
+                // A ring that runs the other way is a hole, and only inside the outline of this cap.
+                let fr = Frame.from_normal(caps[ci].o, caps[ci].n)
+                let first = caps[ci].rings[0]
+                let outline: Vec<V2> = []
+                for i in 0..rings[first].ids.len() { outline.push(fr.local2(s.pos[rings[first].ids[i]])) }
+                if !poly_contains(outline, fr.local2(s.pos[rings[r].ids[0]])) { continue }
+            } else if rings[r].face < caps[ci].face {
+                caps[ci].face = rings[r].face
+            }
+            caps[ci].rings.push(r)
+            placed = true
+            break
+        }
+        if !placed {
+            let mine: Vec<u64> = [r]
+            caps.push(DirCap { tri: [], n: rings[r].n, o: rings[r].o, face: rings[r].face, rings: move mine })
+        }
+    }
+    for ci in 0..caps.len() {
+        let fr = Frame.from_normal(caps[ci].o, caps[ci].n)
+        let pts: Vec<V2> = []
+        let vid: Vec<u64> = []
+        let lps: Vec<Vec<u64>> = []
+        let want: f64 = 0.0
+        for k in 0..caps[ci].rings.len() {
+            let r = caps[ci].rings[k]
+            let idx: Vec<u64> = []
+            let ring: Vec<V2> = []
+            for i in 0..rings[r].ids.len() {
+                let q = fr.local2(s.pos[rings[r].ids[i]])
+                idx.push(pts.len())
+                pts.push(q)
+                ring.push(q)
+                vid.push(rings[r].ids[i])
+            }
+            want = want + poly_area(ring)
+            lps.push(move idx)
+        }
+        let tris = poly_triangulate(pts, lps)
+        let got: f64 = 0.0
+        let tri: Vec<u64> = []
+        for t in 0..(tris.len() / 3) {
+            got = got + dir_orient(pts[tris[t * 3]], pts[tris[t * 3 + 1]], pts[tris[t * 3 + 2]]) * 0.5
+            tri.push(vid[tris[t * 3]])
+            tri.push(vid[tris[t * 3 + 1]])
+            tri.push(vid[tris[t * 3 + 2]])
+        }
+        if want <= 0.0 || absf(got - want) > 0.000001 * maxf(1.0, want) { fail DirError { msg: "The gap could not be closed with a flat face" } }
+        caps[ci].tri = move tri
+    }
+    caps
+}
+
+/// The solid without the triangles in `gone`, with the caps put in. A cap that extends a kept
+/// face joins it; another cap is a new face of `feat`.
+priv fn dir_fill(s: Solid, gone: [bool], caps: [DirCap], feat: u64) -> Solid {
+    let out = Solid { pos: s.pos.clone(), tri: [], tface: [], faces: s.faces.clone() }
+    for t in 0..s.ntri() {
+        if !gone[t] { out.add_tri(s.tri[t * 3], s.tri[t * 3 + 1], s.tri[t * 3 + 2], s.tface[t]) }
+    }
+    let local: u64 = 0
+    for ci in 0..caps.len() {
+        let f = caps[ci].face
+        if f == NONE {
+            f = out.face(Face { feat, ..face_plane(local, caps[ci].o, caps[ci].n) })
+            local += 1
+        }
+        for t in 0..(caps[ci].tri.len() / 3) {
+            out.add_tri(caps[ci].tri[t * 3], caps[ci].tri[t * 3 + 1], caps[ci].tri[t * 3 + 2], f)
+        }
+    }
+    out
+}
+
+/// The closed solid that fills the gap: the removed triangles turned over, plus the caps. With a
+/// margin each cap sits that far outside the body, on a short collar, so that a cut with the plug
+/// starts in air. `feat` is the tag of the plug faces (their local numbers stay); NONE keeps the tags.
+priv fn dir_plug(s: Solid, gone: [bool], rings: [DirRing], caps: [DirCap], margin: f64, feat: u64) -> Solid {
+    let p = Solid { pos: s.pos.clone(), tri: [], tface: [], faces: s.faces.clone() }
+    if feat != NONE { p.retag(feat) }
+    for t in 0..s.ntri() {
+        if gone[t] { p.add_tri(s.tri[t * 3], s.tri[t * 3 + 2], s.tri[t * 3 + 1], s.tface[t]) }
+    }
+    for ci in 0..caps.len() {
+        let lid = p.face(face_plane(1000 + ci * 2, caps[ci].o.madd(caps[ci].n, margin), caps[ci].n))
+        if margin <= 0.0 {
+            for t in 0..(caps[ci].tri.len() / 3) {
+                p.add_tri(caps[ci].tri[t * 3], caps[ci].tri[t * 3 + 1], caps[ci].tri[t * 3 + 2], lid)
+            }
+            continue
+        }
+        let collar = p.face(face_free(1001 + ci * 2))
+        let up: Map<u64, u64> = Map.new()
+        for k in 0..caps[ci].rings.len() {
+            let r = caps[ci].rings[k]
+            let m = rings[r].ids.len()
+            for i in 0..m {
+                let v = rings[r].ids[i]
+                if !up.contains(v) { up.insert(v, p.vert(s.pos[v].madd(caps[ci].n, margin))) }
+            }
+            for i in 0..m {
+                let a = rings[r].ids[i]
+                let b = rings[r].ids[(i + 1) % m]
+                p.add_quad(a, b, up.lookup(b) ?? b, up.lookup(a) ?? a, collar)
+            }
+        }
+        for t in 0..(caps[ci].tri.len() / 3) {
+            let a = caps[ci].tri[t * 3]
+            let b = caps[ci].tri[t * 3 + 1]
+            let c = caps[ci].tri[t * 3 + 2]
+            p.add_tri(up.lookup(a) ?? a, up.lookup(b) ?? b, up.lookup(c) ?? c, lid)
+        }
+    }
+    p.compact()
+    p.fix_plane_normals()
+    p
+}
+
+/// Removes closed parts that have no volume (a face left alone with its cap). Returns the number
+/// of parts that are inside out (hollows).
+priv fn dir_drop_shells(mut s: Solid) -> u64 {
+    let nv = s.pos.len()
+    let up: Vec<u64> = []
+    for i in 0..nv { up.push(i) }
+    for t in 0..s.ntri() {
+        let a = dir_root(mut up, s.tri[t * 3])
+        let b = dir_root(mut up, s.tri[t * 3 + 1])
+        if a != b { up[a] = b }
+        let c = dir_root(mut up, s.tri[t * 3 + 2])
+        if b != c { up[b] = c }
+    }
+    let vol: Vec<f64> = Vec.filled<f64>(nv, 0.0)
+    for t in 0..s.ntri() {
+        let r = dir_root(mut up, s.tri[t * 3])
+        vol[r] = vol[r] + s.pos[s.tri[t * 3]].dot(s.pos[s.tri[t * 3 + 1]].cross(s.pos[s.tri[t * 3 + 2]])) / 6.0
+    }
+    let hollow: u64 = 0
+    for v in 0..nv {
+        if up[v] == v && vol[v] < 0.0 - 0.000000001 { hollow += 1 }
+    }
+    let tri: Vec<u64> = []
+    let tface: Vec<u64> = []
+    for t in 0..s.ntri() {
+        let r = dir_root(mut up, s.tri[t * 3])
+        if absf(vol[r]) <= 0.000000001 { continue }
+        tri.push(s.tri[t * 3])
+        tri.push(s.tri[t * 3 + 1])
+        tri.push(s.tri[t * 3 + 2])
+        tface.push(s.tface[t])
+    }
+    s.tri = move tri
+    s.tface = move tface
+    hollow
+}
+
+priv fn dir_hollows(s: Solid) -> u64 {
+    let c = s.clone()
+    dir_drop_shells(mut c)
+}
+
+priv fn dir_gone_tris(s: Solid, faces: [bool]) -> Vec<bool> {
+    let gone: Vec<bool> = Vec.with_capacity<bool>(s.ntri())
+    for t in 0..s.ntri() { gone.push(faces[s.tface[t]]) }
+    gone
+}
+
+// ---------------------------------------------------------------- defeature
+
+/// Closes the gap of removed faces by making the flat faces around it longer until two of them
+/// meet in a sharp edge (a round or cut edge between two flat faces). The triangles in `gone`
+/// are dropped; points are moved and welded; face numbers stay.
+priv fn dir_extend(s: Solid, gone: [bool]) -> Solid fails { DirError } {
+    let loops = dir_open_loops(s, gone)?
+    let pn: Vec<V3> = []
+    let pw: Vec<f64> = []
+    let pid: Map<u64, u64> = Map.new()
+    for li in 0..loops.len() {
+        for i in 0..loops[li].g.len() {
+            let g = loops[li].g[i]
+            if pid.contains(g) { continue }
+            let fc = s.faces[g]
+            if fc.kind != PLANE { fail DirError { msg: "A face next to the gap is not flat" } }
+            let w = fc.n.dot(fc.o)
+            let at = NONE
+            for j in 0..pn.len() {
+                if pn[j].dot(fc.n) > 0.999999999 && absf(pw[j] - w) < 0.000001 { at = j }
+            }
+            if at == NONE {
+                at = pn.len()
+                pn.push(fc.n)
+                pw.push(w)
+            }
+            pid.insert(g, at)
+        }
+    }
+    let np = pn.len()
+    if np < 2 || np > 60 { fail DirError { msg: "The faces next to the gap do not meet in one edge" } }
+    // The planes each outline point lies on.
+    let vm: Map<u64, u64> = Map.new()
+    for li in 0..loops.len() {
+        for i in 0..loops[li].v.len() { vm.insert(loops[li].v[i], 0) }
+    }
+    for t in 0..s.ntri() {
+        if gone[t] { continue }
+        let j = pid.lookup(s.tface[t]) ?? NONE
+        if j == NONE { continue }
+        for k in 0..3u64 {
+            let v = s.tri[t * 3 + k]
+            if vm.lookup(v) is .Some(m) { vm.insert(v, m | (1u64 << j)) }
+        }
+    }
+    for i in 0..np {
+        for j in (i + 1)..np {
+            let u0 = pn[i].cross(pn[j])
+            if u0.len() < 0.000001 { continue }
+            let u = u0.norm()
+            let ok = true
+            for k in 0..np {
+                if k != i && k != j && absf(pn[k].dot(u)) < 0.000001 { ok = false }
+            }
+            if !ok { continue }
+            let det = pn[i].dot(pn[j].cross(u))
+            let p0 = pn[j].cross(u).scale(pw[i] / det).add(u.cross(pn[i]).scale(pw[j] / det))
+            let cand = Solid { pos: s.pos.clone(), tri: [], tface: [], faces: s.faces.clone() }
+            for li in 0..loops.len() {
+                for vi in 0..loops[li].v.len() {
+                    let v = loops[li].v[vi]
+                    let m = vm.lookup(v) ?? 0
+                    let target = p0.madd(u, s.pos[v].sub(p0).dot(u))
+                    let have = false
+                    for k in 0..np {
+                        if k == i || k == j || ((m >> k) & 1) == 0 { continue }
+                        let q = p0.madd(u, (pw[k] - pn[k].dot(p0)) / pn[k].dot(u))
+                        if have && q.dist(target) > 0.000001 { ok = false }
+                        target = q
+                        have = true
+                    }
+                    cand.pos[v] = target
+                }
+            }
+            if !ok { continue }
+            for t in 0..s.ntri() {
+                if gone[t] { continue }
+                cand.add_tri(s.tri[t * 3], s.tri[t * 3 + 1], s.tri[t * 3 + 2], s.tface[t])
+                let fc = s.faces[s.tface[t]]
+                if fc.kind == PLANE && dir_tri_cross(cand, cand.ntri() - 1).dot(fc.n) < 0.0 - 0.000000000001 { ok = false }
+            }
+            if !ok { continue }
+            cand.weld(DIR_TINY)
+            if cand.ntri() == 0 || cand.closed_problem() != "" { continue }
+            let all: Vec<bool> = Vec.filled<bool>(cand.faces.len(), true)
+            if dir_refit(mut cand, all) != "" { continue }
+            return cand
+        }
+    }
+    fail DirError { msg: "The faces next to the gap do not meet in one edge" }
+}
+
+/// Removes faces and closes the body again. A flat gap gets a flat cap (a hole in a flat wall, a
+/// pocket, a boss). A round or cut edge between two flat faces becomes a sharp edge again. A face
+/// that is left alone (the floor of a hole whose wall was removed) goes too. New faces get `feat`.
+pub fn dir_defeature(s: Solid, faces: [u64], feat: u64) -> Solid fails { DirError } {
+    dir_check_solid(s)?
+    if faces.len() == 0 { fail DirError { msg: "Pick the faces to remove" } }
+    let nf = s.faces.len()
+    let pick: Vec<bool> = Vec.filled<bool>(nf, false)
+    for f in faces {
+        dir_check_face(s, f)?
+        pick[f] = true
+    }
+    let left = false
+    for t in 0..s.ntri() {
+        if !pick[s.tface[t]] { left = true }
+    }
+    if !left { fail DirError { msg: "Nothing would be left of the body" } }
+    // Faces that touch are removed as one group.
+    let up: Vec<u64> = []
+    for i in 0..nf { up.push(i) }
+    for e in s.feature_edges() {
+        if !pick[e.f] || !pick[e.g] { continue }
+        let x = dir_root(mut up, e.f)
+        let y = dir_root(mut up, e.g)
+        if x != y { up[x] = y }
+    }
+    let hollow_before = dir_hollows(s)
+    let work = s.clone()
+    work.fix_plane_normals()
+    let flat: Vec<bool> = Vec.filled<bool>(nf, false)
+    let any_flat = false
+    for root in 0..nf {
+        if !pick[root] || dir_root(mut up, root) != root { continue }
+        let group: Vec<bool> = Vec.filled<bool>(work.faces.len(), false)
+        for f in 0..nf {
+            if pick[f] && dir_root(mut up, f) == root { group[f] = true }
+        }
+        let gone = dir_gone_tris(work, group)
+        let loops = dir_open_loops(work, gone)?
+        let rings = dir_rings(work, loops)
+        let all_flat = true
+        let all_extend = true
+        for r in 0..rings.len() {
+            if !rings[r].flat { all_flat = false }
+            if rings[r].face == NONE { all_extend = false }
+        }
+        if !(all_flat && all_extend) {
+            let ext = dir_extend(work, gone) catch { DirError { .. } => Solid.new() }
+            if !ext.is_empty() {
+                work = move ext
+                continue
+            }
+            if !all_flat { fail DirError { msg: "These faces cannot be removed yet. A flat gap can be closed, and a round or cut edge between two flat faces can be made sharp again." } }
+        }
+        for f in 0..nf {
+            if group[f] { flat[f] = true }
+        }
+        any_flat = true
+    }
+    if any_flat {
+        let group: Vec<bool> = Vec.filled<bool>(work.faces.len(), false)
+        for f in 0..nf { group[f] = flat[f] }
+        let gone = dir_gone_tris(work, group)
+        let loops = dir_open_loops(work, gone)?
+        let rings = dir_rings(work, loops)
+        let caps = dir_caps(work, rings)?
+        work = dir_fill(work, gone, caps, feat)
+    }
+    let hollow = dir_drop_shells(mut work)
+    if work.ntri() == 0 { fail DirError { msg: "Nothing would be left of the body" } }
+    if hollow > hollow_before { fail DirError { msg: "Removing these faces would leave a hollow inside the body" } }
+    work.compact()
+    if !work.is_closed() { fail DirError { msg: "The gap these faces leave could not be closed" } }
+    dir_no_new_cross(s, work)?
+    work
+}
+
+// ---------------------------------------------------------------- holes
+
+/// How one face lies about an axis: the largest distance of its points, and the smallest and
+/// largest part of its triangle normals that points away from the axis.
+@derive(Copy)
+priv struct DirAbout { pub far: f64, pub lo: f64, pub hi: f64 }
+
+priv fn dir_about(s: Solid, o: V3, a: V3) -> Vec<DirAbout> {
+    let out: Vec<DirAbout> = Vec.filled<DirAbout>(s.faces.len(), DirAbout { far: 0.0, lo: 2.0, hi: 0.0 - 2.0 })
+    for t in 0..s.ntri() {
+        let f = s.tface[t]
+        let st = out[f]
+        for k in 0..3u64 { st.far = maxf(st.far, dir_axis_dist(s.pos[s.tri[t * 3 + k]], o, a)) }
+        let n = dir_tri_cross(s, t)
+        if n.len() > 0.00000000000001 {
+            let d = s.tri_center(t).sub(o)
+            let rad = d.sub(a.scale(d.dot(a))).norm()
+            let part = n.norm().dot(rad)
+            st.lo = minf(st.lo, part)
+            st.hi = maxf(st.hi, part)
+        }
+        out[f] = st
+    }
+    out
+}
+
+priv fn dir_coaxial(fc: Face, o: V3, a: V3) -> bool {
+    fc.kind == CYL && absf(fc.n.dot(a)) > 0.999999999 && dir_axis_dist(fc.o, o, a) < 0.000001
+}
+
+/// The faces of the hole that `face` is a wall of: the wall, what lies deeper inside it (floor,
+/// narrower bores) and, with `whole`, the wider parts above it (counterbore, countersink).
+priv fn dir_hole_set(s: Solid, face: u64, whole: bool) -> Vec<bool> fails { DirError } {
+    let w = s.faces[face]
+    if w.kind != CYL { fail DirError { msg: "Pick the round wall of a hole" } }
+    let ab = dir_about(s, w.o, w.n)
+    if ab[face].hi > 0.0 - 0.5 { fail DirError { msg: "That face is not the wall of a round hole" } }
+    let inside: Vec<bool> = Vec.filled<bool>(s.faces.len(), false)
+    inside[face] = true
+    let reach = w.r
+    let edges = s.feature_edges()
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..(edges.len() * 2) {
+            let e = edges[i / 2]
+            let f = if i % 2 == 0 { e.f } else { e.g }
+            let g = if i % 2 == 0 { e.g } else { e.f }
+            if !inside[f] || inside[g] { continue }
+            if ab[g].hi > 0.000001 { continue }
+            let fc = s.faces[g]
+            let take = ab[g].far <= reach + 0.000001
+            if !take && whole && ab[g].hi < 0.0 - 0.001 && (fc.kind == FREE || dir_coaxial(fc, w.o, w.n)) { take = true }
+            if !take && whole && fc.kind == PLANE && absf(fc.n.dot(w.n)) > 0.999999999 {
+                // The step of a counterbore: its rim is the foot of a wider wall of the same hole.
+                for k in 0..(edges.len() * 2) {
+                    let e2 = edges[k / 2]
+                    let f2 = if k % 2 == 0 { e2.f } else { e2.g }
+                    let h = if k % 2 == 0 { e2.g } else { e2.f }
+                    if f2 != g || h == f { continue }
+                    if dir_coaxial(s.faces[h], w.o, w.n) && ab[h].hi < 0.0 - 0.5 && absf(s.faces[h].r - ab[g].far) <= 0.000001 { take = true }
+                }
+            }
+            if !take { continue }
+            inside[g] = true
+            reach = maxf(reach, ab[g].far)
+            changed = true
+        }
+    }
+    inside
+}
+
+/// The faces of the whole hole that `face` is a wall of (wall, floor, counterbore, countersink).
+pub fn dir_hole_faces(s: Solid, face: u64) -> Vec<u64> fails { DirError } {
+    dir_check_solid(s)?
+    dir_check_face(s, face)?
+    let inside = dir_hole_set(s, face, true)?
+    let out: Vec<u64> = []
+    for f in 0..inside.len() {
+        if inside[f] { out.push(f) }
+    }
+    out
+}
+
+priv fn dir_cut(a: Solid, b: Solid, op: u8, why: str) -> Solid fails { DirError } {
+    let r = csg_boolean(a, b, op) catch { CsgError { msg } => fail DirError { msg: msg.clone() } }
+    if r.is_empty() || !r.is_closed() { fail DirError { msg: why.clone() } }
+    r
+}
+
+/// Moves a hole sideways by `d`: the hole is closed, then the same hole is cut again at the new
+/// place. `face` is a round wall of the hole. The faces of the moved hole get `feat` and keep
+/// their local numbers.
+pub fn dir_move_hole(s: Solid, face: u64, d: V3, feat: u64) -> Solid fails { DirError } {
+    dir_check_solid(s)?
+    dir_check_face(s, face)?
+    if !dir_ok_v3(d) { fail DirError { msg: "The distance is not a number or is too large" } }
+    let work = s.clone()
+    work.fix_plane_normals()
+    let inside = dir_hole_set(work, face, true)?
+    let axis = work.faces[face].n
+    let along = d.dot(axis)
+    if absf(along) > 0.0001 { fail DirError { msg: "A hole moves sideways only, across its own direction" } }
+    let side = d.sub(axis.scale(along))
+    if side.len() < 0.000000001 { return s.clone() }
+    let gone = dir_gone_tris(work, inside)
+    let loops = dir_open_loops(work, gone)?
+    let rings = dir_rings(work, loops)
+    for r in 0..rings.len() {
+        if !rings[r].flat { fail DirError { msg: "This hole does not open on a flat face, so it cannot be moved yet" } }
+    }
+    let caps = dir_caps(work, rings)?
+    let body = dir_fill(work, gone, caps, feat)
+    let _ = dir_drop_shells(mut body)
+    body.compact()
+    if !body.is_closed() { fail DirError { msg: "This hole could not be closed, so it cannot be moved yet" } }
+    let plug = dir_plug(work, gone, rings, caps, DIR_MARGIN, feat)
+    if !plug.is_closed() { fail DirError { msg: "That face is not the wall of a hole that can be moved" } }
+    plug.transform(M4.translate(side))
+    let out = dir_cut(body, plug, CSG_SUBTRACT, "The hole cannot be moved there")?
+    if out.volume() > body.volume() - 0.000000001 { fail DirError { msg: "The hole would be outside the body" } }
+    ops_merge_coplanar(mut out)
+    out.compact()
+    out
+}
+
+/// How one end of a round wall meets the body: 1 when a flat face square to the axis closes it
+/// (the floor of a hole, the foot of a boss), 0 when it is an open rim, 2 when it is neither.
+priv fn dir_end_kind(s: Solid, lp: DirLoop, axis: V3, sign: f64) -> u64 {
+    let shut: u64 = 0
+    for i in 0..lp.g.len() {
+        let fc = s.faces[lp.g[i]]
+        if fc.kind == PLANE && fc.n.dot(axis) * sign > 0.999999 { shut += 1 }
+    }
+    if shut == 0 { 0 } else if shut == lp.g.len() { 1 } else { 2 }
+}
+
+/// Gives the round wall of a hole or of a boss the radius `r`. The wall is removed and a fresh
+/// cylinder is cut (hole) or added (boss), so the new wall has the segment count of its size.
+/// The new wall is face 2 of `feat`; its flat ends are 0 and 1.
+pub fn dir_resize_cyl(s: Solid, face: u64, r: f64, feat: u64) -> Solid fails { DirError } {
+    dir_check_solid(s)?
+    dir_check_face(s, face)?
+    let work = s.clone()
+    work.fix_plane_normals()
+    let w = work.faces[face]
+    if w.kind != CYL { fail DirError { msg: "Pick a round face: the wall of a hole or of a round boss" } }
+    if !(r >= 0.001 && r <= DIR_FAR * 0.1) { fail DirError { msg: "The radius must be more than zero" } }
+    if absf(r - w.r) < 0.000000001 { return s.clone() }
+    let nf = work.faces.len()
+    let only: Vec<bool> = Vec.filled<bool>(nf, false)
+    only[face] = true
+    let wall = dir_gone_tris(work, only)
+    let t0: f64 = DIR_FAR * 4.0
+    let t1: f64 = 0.0 - DIR_FAR * 4.0
+    for t in 0..work.ntri() {
+        if !wall[t] { continue }
+        for k in 0..3u64 {
+            let p = work.pos[work.tri[t * 3 + k]]
+            if absf(dir_axis_dist(p, w.o, w.n) - w.r) > DIR_FLAT { fail DirError { msg: "This face is no longer round, so it cannot be resized" } }
+            let h = p.sub(w.o).dot(w.n)
+            t0 = minf(t0, h)
+            t1 = maxf(t1, h)
+        }
+    }
+    if t1 - t0 < 0.000001 { fail DirError { msg: "This round face has no length" } }
+    // The wall must be a whole tube with two square ends.
+    let ends = dir_open_loops(work, wall)?
+    let why_not = "Only a whole round hole or boss with square ends can be resized yet"
+    if ends.len() != 2 { fail DirError { msg: why_not } }
+    let kind_lo: u64 = 2
+    let kind_hi: u64 = 2
+    let about = dir_about(work, w.o, w.n)
+    let hole = about[face].hi < 0.0 - 0.5
+    let boss = about[face].lo > 0.5
+    if !hole && !boss { fail DirError { msg: why_not } }
+    for e in 0..2u64 {
+        let turn: f64 = 0.0
+        let level = work.pos[ends[e].v[0]].sub(w.o).dot(w.n)
+        let m = ends[e].v.len()
+        let fr = Frame.from_normal(w.o, w.n)
+        for i in 0..m {
+            let p = work.pos[ends[e].v[i]]
+            if absf(p.sub(w.o).dot(w.n) - level) > 0.000001 { fail DirError { msg: why_not } }
+            let a = fr.local2(p)
+            let b = fr.local2(work.pos[ends[e].v[(i + 1) % m]])
+            turn = turn + std.f64.atan2(a.cross(b), a.dot(b))
+        }
+        if absf(absf(turn) - TAU) > 0.001 { fail DirError { msg: why_not } }
+        if absf(level - t0) < 0.000001 {
+            kind_lo = dir_end_kind(work, ends[e], w.n, 1.0)
+        } else if absf(level - t1) < 0.000001 {
+            kind_hi = dir_end_kind(work, ends[e], w.n, 0.0 - 1.0)
+        }
+    }
+    if kind_lo == 2 || kind_hi == 2 { fail DirError { msg: why_not } }
+    // A hole is cut from a shut end to a little outside an open end. A boss is added from an open
+    // end to a little inside the body at a shut end.
+    let z0 = if (hole && kind_lo == 0) || (boss && kind_lo == 1) { t0 - DIR_MARGIN } else { t0 }
+    let z1 = if (hole && kind_hi == 0) || (boss && kind_hi == 1) { t1 + DIR_MARGIN } else { t1 }
+    let tool = prim_cylinder(Frame.from_normal(w.o.madd(w.n, z0), w.n), r, z1 - z0)
+    tool.retag(feat)
+    let group = only.clone()
+    let deeper: Vec<bool> = Vec.filled<bool>(nf, false)
+    let any_deeper = false
+    if hole {
+        // What lies inside the hole goes with the wall and is cut again after it.
+        group = dir_hole_set(work, face, false)?
+        let edges = work.feature_edges()
+        for f in 0..nf {
+            if !group[f] || f == face { continue }
+            let fc = work.faces[f]
+            let floor = false
+            if fc.kind == PLANE && absf(fc.n.dot(w.n)) > 0.999999 {
+                let level = fc.o.sub(w.o).dot(w.n)
+                let at_end = absf(level - t0) < 0.000001 || absf(level - t1) < 0.000001
+                for i in 0..edges.len() {
+                    if at_end && ((edges[i].f == f && edges[i].g == face) || (edges[i].g == f && edges[i].f == face)) { floor = true }
+                }
+            }
+            if !floor {
+                deeper[f] = true
+                any_deeper = true
+            }
+        }
+    }
+    let gone = dir_gone_tris(work, group)
+    let loops = dir_open_loops(work, gone)?
+    let rings = dir_rings(work, loops)
+    let caps = dir_caps(work, rings) catch { DirError { .. } => fail DirError { msg: why_not } }
+    let hollow_before = dir_hollows(work)
+    let body = dir_fill(work, gone, caps, feat)
+    let hollow = dir_drop_shells(mut body)
+    if hollow > hollow_before { fail DirError { msg: "Only a plain round boss can be resized: this one carries other shapes" } }
+    body.compact()
+    let out = Solid.new()
+    if body.ntri() == 0 {
+        if !boss { fail DirError { msg: why_not } }
+        out = move tool
+    } else {
+        if !body.is_closed() { fail DirError { msg: why_not } }
+        let op = if hole { CSG_SUBTRACT } else { CSG_UNION }
+        out = dir_cut(body, tool, op, "The round face cannot have that size")?
+    }
+    if any_deeper {
+        let gone2 = dir_gone_tris(work, deeper)
+        let loops2 = dir_open_loops(work, gone2)?
+        let rings2 = dir_rings(work, loops2)
+        let caps2 = dir_caps(work, rings2) catch { DirError { .. } => fail DirError { msg: why_not } }
+        let plug = dir_plug(work, gone2, rings2, caps2, DIR_MARGIN, NONE)
+        if !plug.is_closed() { fail DirError { msg: why_not } }
+        out = dir_cut(out, plug, CSG_SUBTRACT, "The round face cannot have that size")?
+    }
+    ops_merge_coplanar(mut out)
+    out.compact()
+    out
+}

@@ -34,6 +34,8 @@ pub struct ShellView {
     /// The standard view the camera is in ("Front", "Iso", ...), and its projection.
     pub view_name: str = ""
     pub ortho: bool = false
+    /// Photo mode is on.
+    pub photo: bool = false
 }
 
 fn shell_empty_panel() -> SesPanel {
@@ -122,6 +124,8 @@ pub struct Shell {
     pub tip_x: f32 = 0.0
     pub tip_y: f32 = 0.0
     pub check_key: str = ""
+    /// Where a photo goes when the project has no file yet ("" = the working folder).
+    pub photo_dir: str = ""
     // what was forwarded to the session (tests read these)
     pub last_cmd: u64 = 0
     pub n_down: u64 = 0
@@ -217,6 +221,7 @@ fn shell_sync(mut s: Shell) {
         s.view.readout = s.ses.readout.clone()
         s.view.view_name = ses_view_name(s.ses.cam)
         s.view.ortho = s.ses.cam.ortho
+        s.view.photo = s.ses.photo_on()
         shell_sync_lists(mut s)
         shell_sync_check(mut s)
     }
@@ -727,10 +732,8 @@ pub fn shell_on(mut s: Shell, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) 
         .Confirm { choice } => shell_confirm(mut s, choice)
         .ToastClear => s.toast = ""
         .NextTheme => {
-            let next = thm_next(s.ses.theme.name)
-            shell_note(mut s, "theme ${next.name}")
-            s.ses.theme = move next
-            s.ses.view_dirty = true
+            shell_command(mut s, CMD_THEME)
+            shell_note(mut s, "theme ${s.ses.theme.name}")
         }
     }
     shell_sync(mut s)
@@ -1000,6 +1003,7 @@ fn shell_draw_top(s: Shell, mut v: ui.View<ShellMsg>) {
         shell_top_button(mut v, CMD_ZOOM_IN, "plus.magnifyingglass", "", false, s.ses.theme)
         shell_top_button(mut v, CMD_ZOOM_OUT, "minus.magnifyingglass", "", false, s.ses.theme)
         v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+        shell_top_button(mut v, CMD_PHOTO, "camera.aperture", "Photo", s.view.photo, s.ses.theme)
         shell_top_button(mut v, CMD_CHECK, "checkmark.seal", if shell_wide(s) { "Print check" } else { "" }, s.view.check_on, s.ses.theme)
         v.spacer("gap", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
         // Not a session command: it opens the palette.
@@ -1781,8 +1785,8 @@ fn shell_hover_tip(mut s: Shell, w: ui.Scene<ShellMsg>) -> bool {
     let tip = ""
     let x: f32 = 0.0
     let y: f32 = 0.0
-    let tops: Vec<u64> = [CMD_NEW, CMD_OPEN, CMD_SAVE, CMD_EXPORT_STL, CMD_EXPORT_3MF, CMD_IMPORT, CMD_UNDO, CMD_REDO, CMD_FIT, CMD_ZOOM_IN, CMD_ZOOM_OUT, CMD_CHECK]
-    let names: Vec<str> = ["New", "Open", "Save", "Export STL", "Export 3MF", "Import a mesh", "Undo", "Redo", "Fit view", "Zoom in", "Zoom out", "Print check"]
+    let tops: Vec<u64> = [CMD_NEW, CMD_OPEN, CMD_SAVE, CMD_EXPORT_STL, CMD_EXPORT_3MF, CMD_IMPORT, CMD_UNDO, CMD_REDO, CMD_FIT, CMD_ZOOM_IN, CMD_ZOOM_OUT, CMD_CHECK, CMD_PHOTO]
+    let names: Vec<str> = ["New", "Open", "Save", "Export STL", "Export 3MF", "Import a mesh", "Undo", "Redo", "Fit view", "Zoom in", "Zoom out", "Print check", "Photo mode: a ray traced picture"]
     for i in 0..tops.len() {
         let id = shell_top_id(tops[i])
         if at == id && !s.palette && s.confirm == 0 {
@@ -2052,6 +2056,45 @@ fn shell_export(mut s: Shell, id: u64) needs { ui.desktop.Host, std.sys.Fs } {
     }
 }
 
+/// The first free name `DIR/STEM-photo-N.png`.
+fn shell_photo_path(dir: str, stem: str) -> str needs { std.sys.Fs } {
+    let base = if dir.is_empty() { stem.clone() } else if dir.ends_with("/") { "$dir$stem" } else { "$dir/$stem" }
+    for n in 1..1000u64 {
+        let p = "$base-photo-$n.png"
+        let taken = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if !taken { return p }
+    }
+    "$base-photo.png"
+}
+
+/// Writes the photo beside the project file, or into the working folder when there is none.
+fn shell_photo_save(mut s: Shell) needs { std.sys.Fs } {
+    let png = s.ses.photo_png()
+    if png.is_empty() {
+        s.ses.say("The photo is not ready yet")
+        return
+    }
+    let dir = s.photo_dir.clone()
+    let stem = "bendwright"
+    if !s.ses.path.is_empty() {
+        dir = std.path.parent(s.ses.path) catch { std.NotFound { .. } => "" }
+        let name = shell_base_name(s.ses.path)
+        if name.ends_with(".bwproj") && name.len() > 7 {
+            let cut: view str = name[0..name.len() - 7]
+            stem = cut.to_owned()
+        } else if !name.is_empty() {
+            stem = move name
+        }
+    }
+    let path = shell_photo_path(dir, stem)
+    try {
+        std.sys.Fs.write(path, png)?
+        s.ses.say("Saved photo: $path")
+    } catch {
+        std.sys.IoError { .. } => s.ses.say("Could not save the photo: $path cannot be written")
+    }
+}
+
 /// Carries out one file action. `recovery` is the recovery file, "" for none.
 pub fn shell_run_action(mut s: Shell, id: u64, recovery: str) needs { ui.desktop.Host, std.sys.Fs } {
     if id == CMD_NEW {
@@ -2070,6 +2113,8 @@ pub fn shell_run_action(mut s: Shell, id: u64, recovery: str) needs { ui.desktop
         shell_import(mut s)
     } else if id == CMD_EXPORT_STL || id == CMD_EXPORT_3MF || id == CMD_EXPORT_OBJ || id == CMD_SCREENSHOT {
         shell_export(mut s, id)
+    } else if id == CMD_PHOTO_SAVE {
+        shell_photo_save(mut s)
     }
 }
 
@@ -2088,6 +2133,13 @@ struct ShellShot {
     height: f32 = 800.0
     /// The theme of the picture.
     theme: str = "Blood"
+    /// Photo mode with this many passes before the capture; 0 = the normal view.
+    photo: u64 = 0
+    studio: str = ""
+    finish: str = ""
+    printed: bool = false
+    /// Print timings of the view to stderr.
+    bench: bool = false
 }
 
 fn shell_number(text: str, fallback: f32) -> f32 {
@@ -2116,10 +2168,28 @@ pub fn shell_shot_args(args: [str]) -> ShellShot {
         } else if a == "--size" {
             let parts = next.split("x")
             if parts.len() == 2 {
-                o.width = shell_number(parts[0], o.width)
-                o.height = shell_number(parts[1], o.height)
+                // A size that is not a number, or is too small or too large, keeps the default.
+                let w = shell_number(parts[0], o.width)
+                let h = shell_number(parts[1], o.height)
+                if w >= 16.0 && w <= 8192.0 && h >= 16.0 && h <= 8192.0 {
+                    o.width = w
+                    o.height = h
+                }
             }
             i += 1
+        } else if a == "--photo" {
+            o.photo = clampf((std.num.parse_f64(next) ?? 16.0), 1.0, 4096.0).to_u64()
+            if !next.is_empty() && !next.starts_with("--") { i += 1 }
+        } else if a == "--studio" {
+            o.studio = move next
+            i += 1
+        } else if a == "--finish" {
+            o.finish = move next
+            i += 1
+        } else if a == "--printed" {
+            o.printed = true
+        } else if a == "--bench" {
+            o.bench = true
         } else if a == "--demo" {
             o.demo = true
         } else if a == "--palette" {
@@ -2138,7 +2208,8 @@ fn shell_frame(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, now_n
     let kind = w.step_host_with(s, mut sh, shell_draw)
     if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present_offscreen(mut w, kind, false) }
     let changed = shell_fit_viewport(mut s, mut w, sh)
-    if !s.fake && s.ses.render(true) {
+    // A screenshot shows the still view: sharp, with shadow, occlusion and smoothing.
+    if !s.fake && s.ses.settle() {
         shell_upload(mut s, mut sh)
         changed = true
     }
@@ -2177,7 +2248,8 @@ fn shell_save_png(sh: ui.Window, path: str) -> bool needs { ui.WindowHost, std.s
     }
 }
 
-/// `--shot PATH [--demo] [--run "id,id"] [--size WxH] [--palette] [--confirm] [--hover "x,y"] [--theme NAME]`.
+/// `--shot PATH [--demo] [--run "id,id"] [--size WxH] [--palette] [--confirm] [--hover "x,y"] [--theme NAME]
+/// [--photo PASSES] [--studio NAME] [--finish NAME] [--printed] [--bench]`.
 /// Never touches the recovery file.
 /// One step of a `--run` script. Positions are in points inside the 3D view.
 ///   `10`              run command 10
@@ -2228,7 +2300,44 @@ fn shell_script_step(mut s: Shell, text: str) {
     }
 }
 
-fn shell_shot(args: [str]) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+/// Timings of the view on the document that is open, to stderr.
+fn shell_bench(mut s: Shell) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let ms = 1000000.0
+    // Orbit: the low-resolution draw of every pointer move.
+    let t0 = std.perf.now_ns()
+    let frames: u64 = 40
+    for i in 0..frames {
+        s.ses.cam.orbit(3.0, if i % 2 == 0 { 1.0 } else { 0.0 - 1.0 })
+        s.ses.view_dirty = true
+        let _ = s.ses.render(false)
+    }
+    let orbit = (std.perf.now_ns() - t0).to_f64() / ms / frames.to_f64()
+    let t1 = std.perf.now_ns()
+    let _ = s.ses.settle()
+    let settle = (std.perf.now_ns() - t1).to_f64() / ms
+    // A redraw that keeps the masks: a hover.
+    s.ses.view_dirty = true
+    let t2 = std.perf.now_ns()
+    let _ = s.ses.settle()
+    let again = (std.perf.now_ns() - t2).to_f64() / ms
+    std.sys.Stdio.eprintln("view ${s.ses.canvas.w} x ${s.ses.canvas.h} px, scale ${s.ses.scale}")
+    std.sys.Stdio.eprintln("orbit frame ${ses_num(orbit)} ms (${ses_num(1000.0 / maxf(orbit, 0.001))} frames per second)")
+    std.sys.Stdio.eprintln("settle ${ses_num(settle)} ms, of which masks ${ses_num(s.ses.fx.mask_ms)} ms; redraw with kept masks ${ses_num(again)} ms")
+    // Photo mode while the camera moves: one preview each frame.
+    s.ses.command(CMD_PHOTO)
+    let _ = s.ses.photo_step(1)
+    let t3 = std.perf.now_ns()
+    for i in 0..10u64 {
+        s.ses.cam.orbit(3.0, 0.0)
+        let _ = s.ses.photo_step(1)
+    }
+    let pre = (std.perf.now_ns() - t3).to_f64() / ms / 10.0
+    while s.ses.photo_passes() < 4 { let _ = s.ses.photo_step(200000000) }
+    std.sys.Stdio.eprintln("photo film ${s.ses.fx.film.w} x ${s.ses.fx.film.h}: preview frame ${ses_num(pre)} ms, one pass ${ses_num(ses_photo_pass_ms(s.ses))} ms")
+    s.ses.command(CMD_PHOTO)
+}
+
+fn shell_shot(args: [str]) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let o = shell_shot_args(args)
     if o.path.is_empty() {
         std.sys.Stdio.eprintln("--shot needs a file name")
@@ -2251,6 +2360,21 @@ fn shell_shot(args: [str]) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdi
         shell_script_step(mut s, text)
         // No file work in screenshot mode.
         s.ses.request = 0
+    }
+    if o.bench { shell_bench(mut s) }
+    if o.photo > 0 {
+        if !o.studio.is_empty() { s.ses.set_studio(o.studio) }
+        if !o.finish.is_empty() { s.ses.set_finish(o.finish) }
+        s.ses.set_printed(o.printed)
+        if !s.ses.photo_on() { s.ses.command(CMD_PHOTO) }
+        // The picture changes only between frames here, so each step may take long.
+        let guard: u64 = 0
+        while s.ses.photo_on() && s.ses.photo_passes() < o.photo && guard < 100000 {
+            let _ = s.ses.photo_step(250000000)
+            guard += 1
+        }
+        s.ses.view_dirty = true
+        if s.ses.photo_step(1) { shell_upload(mut s, mut sh) }
     }
     shell_sync(mut s)
     s.palette = o.palette
@@ -2289,7 +2413,7 @@ fn shell_present(s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window) needs {
     if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
 }
 
-fn shell_live() -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs } {
+fn shell_live() -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
     // The theme of the last run. The settings file lives beside the recovery copy.
     let dir = shell_recovery_dir()
     let theme_name = thm_settings_load(dir)
@@ -2298,6 +2422,7 @@ fn shell_live() -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.s
     let _ = sh.set_min_size(1000.0, 640.0)
     let s = shell_new(Session.new())
     s.ses.theme = thm_named(theme_name)
+    s.photo_dir = std.os.env("PWD") catch { std.NotFound { .. } => "" }
     // An estimate until the first layout: the window without the side panels and bars.
     let ps = sh.pixel_size()
     let scale = ps.w.to_f64() / 1280.0
@@ -2316,7 +2441,8 @@ fn shell_live() -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.s
     let saved_rev: u64 = 0
     w.invalidate()
     while open {
-        let idle: u64 = if s.todo != 0 { 0 } else { 100 }
+        // Photo mode works between the events: no wait while passes remain.
+        let idle: u64 = if s.todo != 0 || s.ses.photo_busy() { 0 } else { 100 }
         let wait = shell_wait_ms(w, w.now_ns, idle)
         open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 64u64)
@@ -2333,13 +2459,23 @@ fn shell_live() -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.s
         }
         if shell_fit_viewport(mut s, mut w, sh) { changed = true }
         let now = std.perf.now_ns()
-        if s.ses.render(false) {
+        if s.ses.photo_on() {
+            // One slice of the photo, then events again. The session limits how often the picture changes.
+            soft_since = 0
+            let passes = s.ses.photo_passes()
+            if s.ses.photo_step(30_000_000) {
+                shell_upload(mut s, mut sh)
+                changed = true
+            }
+            if !s.ses.photo_on() || s.ses.photo_passes() != passes { changed = true }
+        } else if s.ses.render(false) {
             shell_upload(mut s, mut sh)
-            soft_since = if s.scale > 1.0 { now } else { 0 }
+            soft_since = now
             changed = true
         } else if soft_since != 0 && now - soft_since >= 200_000_000 {
+            // The view rests: the sharp picture with shadow, occlusion and smoothing.
             soft_since = 0
-            if s.ses.render(true) {
+            if s.ses.settle() {
                 shell_upload(mut s, mut sh)
                 changed = true
             }
@@ -2378,7 +2514,7 @@ fn shell_live() -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.s
 }
 
 /// The window application. `args` are the program's arguments without its name.
-pub fn app_run(args: [str]) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn app_run(args: [str]) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     if args.len() > 0 && args[0] == "--shot" { return shell_shot(args) }
     shell_live()
 }

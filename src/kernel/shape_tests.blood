@@ -1,0 +1,961 @@
+/// Tests of `shape.blood`: volumes against closed forms, valid solids and each failure case.
+namespace bw
+
+priv fn shp_test_near(a: f64, b: f64, tol: f64) -> bool { absf(a - b) <= tol }
+
+/// Area of a regular polygon with `n` corners on a circle of radius `r`.
+priv fn shp_test_ngon(r: f64, n: u64) -> f64 { 0.5 * n.to_f64() * r * r * (TAU / n.to_f64()).sin() }
+
+/// Volume between two flat outlines of the same shape with areas `a` and `b`, `h` apart.
+priv fn shp_test_frustum(a: f64, b: f64, h: f64) -> f64 { h / 3.0 * (a + b + (a * b).sqrt()) }
+
+@overflow(wrap)
+priv fn shp_test_rand(mut seed: u64, span: f64) -> f64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    ((seed >> 11) & 9007199254740991).to_f64() / 9007199254740992.0 * span
+}
+
+priv fn shp_test_rect(w: f64, h: f64) -> Profile {
+    Profile.of(loop_rect(v2(0.0 - w * 0.5, 0.0 - h * 0.5), v2(w * 0.5, h * 0.5), 2))
+}
+
+priv fn shp_test_frame(o: V3) -> Frame {
+    let f = Frame.world()
+    f.o = o
+    f
+}
+
+priv fn shp_test_section(move ring: Loop2, z: f64) -> ShpSection {
+    ShpSection { ring: move ring, frame: shp_test_frame(v3(0.0, 0.0, z)) }
+}
+
+/// The solid without the triangles of one face.
+priv fn shp_test_without(s: Solid, face: u64) -> Solid {
+    let out = Solid.new()
+    out.pos = s.pos.clone()
+    out.faces = s.faces.clone()
+    for t in 0..s.ntri() {
+        if s.tface[t] == face { continue }
+        out.add_tri(s.tri[t * 3], s.tri[t * 3 + 1], s.tri[t * 3 + 2], s.tface[t])
+    }
+    out
+}
+
+/// Each face of the solid as a surface of its own, with its own points.
+priv fn shp_test_faces(s: Solid) -> Vec<Solid> {
+    let out: Vec<Solid> = []
+    for f in 0..s.faces.len() {
+        let one = Solid.new()
+        one.pos = s.pos.clone()
+        one.faces = s.faces.clone()
+        for t in 0..s.ntri() {
+            if s.tface[t] == f { one.add_tri(s.tri[t * 3], s.tri[t * 3 + 1], s.tri[t * 3 + 2], f) }
+        }
+        if one.ntri() == 0 { continue }
+        one.compact()
+        out.push(move one)
+    }
+    out
+}
+
+/// True when every plane face has the normal of its triangles.
+priv fn shp_test_planes_true(s: Solid) -> bool {
+    for t in 0..s.ntri() {
+        let fc = s.faces[s.tface[t]]
+        if fc.kind == PLANE && s.tri_area(t) > 0.000000001 && s.tri_normal(t).dot(fc.n) < 0.999999 { return false }
+    }
+    true
+}
+
+priv fn shp_test_planes(s: Solid) -> u64 {
+    let n: u64 = 0
+    for fc in s.faces { if fc.kind == PLANE { n += 1 } }
+    n
+}
+
+// ---------------------------------------------------------------- offset
+
+test "shape offset of a rectangle rounds corners outward and keeps them sharp inward" {
+    let r = loop_rect(v2(0.0, 0.0), v2(20.0, 10.0), 2)
+    let out = shp_offset_loop(r, 2.0)?
+    let want = 200.0 + 60.0 * 2.0 + PI * 4.0
+    assert out.area() <= want + 0.000000001 && out.area() > want - 0.2
+    let lines: u64 = 0
+    for i in 0..out.pts.len() {
+        let e = out.edges[i]
+        let p = out.pts[i]
+        assert p.x > 0.0 - 2.000000001 && p.x < 22.000000001 && p.y > 0.0 - 2.000000001 && p.y < 12.000000001
+        if e.arc {
+            assert e.id >= 6 && shp_test_near(e.r, 2.0, 0.000000001)
+            assert shp_test_near(p.dist(e.c), 2.0, 0.000000001)
+        } else {
+            assert e.id >= 2 && e.id <= 5
+            lines += 1
+        }
+    }
+    assert lines == 4
+    let inn = shp_offset_loop(r, 0.0 - 2.0)?
+    assert inn.pts.len() == 4
+    assert shp_test_near(inn.area(), 16.0 * 6.0, 0.000000001)
+    // A clockwise loop grows the same way.
+    let cw = shp_offset_loop(r.reversed(), 2.0)?
+    assert shp_test_near(cw.area(), 0.0 - out.area(), 0.000000001)
+    let same = shp_offset_loop(r, 0.0)?
+    assert same.pts.len() == 4 && shp_test_near(same.area(), 200.0, 0.000000001)
+}
+
+test "shape offset of a circle stays a circle with the same points" {
+    let c = loop_circle(v2(1.0, 2.0), 5.0, 7)
+    let big = shp_offset_loop(c, 1.0)?
+    let small = shp_offset_loop(c, 0.0 - 1.0)?
+    assert big.pts.len() == c.pts.len() && small.pts.len() == c.pts.len()
+    for i in 0..c.pts.len() {
+        assert shp_test_near(big.pts[i].dist(v2(1.0, 2.0)), 6.0, 0.000000001)
+        assert shp_test_near(small.pts[i].dist(v2(1.0, 2.0)), 4.0, 0.000000001)
+        assert big.edges[i].arc && big.edges[i].id == 7 && shp_test_near(big.edges[i].r, 6.0, 0.000000001)
+        assert shp_test_near(small.edges[i].r, 4.0, 0.000000001)
+    }
+}
+
+test "shape offset of an L shape and of a rounded rectangle" {
+    let l = loop_points([v2(0.0, 0.0), v2(10.0, 0.0), v2(10.0, 4.0), v2(4.0, 4.0), v2(4.0, 10.0), v2(0.0, 10.0)], 2)
+    let out = shp_offset_loop(l, 1.0)?
+    // Area + rim + five quarter circles - the square that the inner corner counts twice.
+    let want = 64.0 + 40.0 + 5.0 * PI / 4.0 - 1.0
+    assert out.area() <= want + 0.000000001 && out.area() > want - 0.15
+    let inn = shp_offset_loop(l, 0.0 - 1.0)?
+    // The inner corner becomes a quarter circle of radius 1.
+    let want_in = 64.0 - 40.0 + 5.0 - PI / 4.0
+    assert shp_test_near(inn.area(), want_in, 0.05)
+    let rr = loop_rounded_rect(v2(0.0, 0.0), v2(20.0, 10.0), 2.0, 2)
+    let less = shp_offset_loop(rr, 0.0 - 1.0)?
+    assert shp_test_near(less.area(), 18.0 * 8.0 - (4.0 - PI), 0.05)
+    // Past the corner radius the corners become sharp.
+    let sharp = shp_offset_loop(rr, 0.0 - 3.0)?
+    assert shp_test_near(sharp.area(), 14.0 * 4.0, 0.000001)
+    assert sharp.pts.len() == 4
+}
+
+test "shape offset fails when the loop closes up or crosses itself" {
+    let thin = loop_rect(v2(0.0, 0.0), v2(10.0, 2.0), 2)
+    let why = ""
+    let _ = shp_offset_loop(thin, 0.0 - 1.5) catch { ShpError { msg } => {
+        why = msg
+        Loop2.new()
+    } }
+    assert why == "The offset closes the shape up"
+    // Two squares joined by a neck 1 wide: 1 inward makes the walls of the neck pass each other.
+    let bell = loop_points([
+        v2(0.0, 0.0), v2(4.0, 0.0), v2(4.0, 1.5), v2(8.0, 1.5), v2(8.0, 0.0), v2(12.0, 0.0),
+        v2(12.0, 4.0), v2(8.0, 4.0), v2(8.0, 2.5), v2(4.0, 2.5), v2(4.0, 4.0), v2(0.0, 4.0),
+    ], 2)
+    let why2 = ""
+    let _ = shp_offset_loop(bell, 0.0 - 1.0) catch { ShpError { msg } => {
+        why2 = msg
+        Loop2.new()
+    } }
+    assert why2 == "The offset makes the outline cross itself"
+    assert shp_offset_loop(bell, 0.0 - 0.25)?.area() > 0.0
+    // Damaged input.
+    let zero: f64 = 0.0
+    let bad = loop_rect(v2(0.0, 0.0), v2(zero / zero, 2.0), 2)
+    let why3 = ""
+    let _ = shp_offset_loop(bad, 1.0) catch { ShpError { msg } => {
+        why3 = msg
+        Loop2.new()
+    } }
+    assert why3.contains("not a number")
+    let why4 = ""
+    let _ = shp_offset_loop(thin, zero / zero) catch { ShpError { msg } => {
+        why4 = msg
+        Loop2.new()
+    } }
+    assert why4.contains("distance")
+    let two = Loop2.new()
+    two.push(v2(0.0, 0.0), pedge_line(2))
+    two.push(v2(1.0, 0.0), pedge_line(3))
+    let why5 = ""
+    let _ = shp_offset_loop(two, 1.0) catch { ShpError { msg } => {
+        why5 = msg
+        Loop2.new()
+    } }
+    assert why5.contains("three points")
+}
+
+test "shape offset of a profile moves holes the other way" {
+    let p = shp_test_rect(20.0, 10.0)
+    p.add(loop_circle(v2(0.0, 0.0), 3.0, 6).reversed())
+    let n = p.loops[1].pts.len()
+    let grown = shp_offset_profile(p, 1.0)?
+    assert grown.loops.len() == 2
+    for q in grown.loops[1].pts { assert shp_test_near(q.len(), 2.0, 0.000000001) }
+    assert grown.loops[1].area() < 0.0
+    assert grown.loops[0].area() > 20.0 * 10.0 + 60.0
+    // A hole that closes up goes away.
+    let filled = shp_offset_profile(p, 3.5)?
+    assert filled.loops.len() == 1
+    let shrunk = shp_offset_profile(p, 0.0 - 1.0)?
+    assert shp_test_near(shrunk.area(), 18.0 * 8.0 - shp_test_ngon(4.0, n), 0.000001)
+    // The hole grows into the outline.
+    let why = ""
+    let _ = shp_offset_profile(p, 0.0 - 2.5) catch { ShpError { msg } => {
+        why = msg
+        Profile.new()
+    } }
+    assert why == "The offset makes two outlines run into each other"
+    let why2 = ""
+    let _ = shp_offset_profile(Profile.new(), 1.0) catch { ShpError { msg } => {
+        why2 = msg
+        Profile.new()
+    } }
+    assert why2 == "The profile is empty"
+}
+
+// ---------------------------------------------------------------- drafted extrude
+
+test "shape drafted box has the volume of its closed form" {
+    let p = shp_test_rect(20.0, 10.0)
+    let d = std.f64.tan(deg(10.0)) * 5.0
+    let want = 5.0 / 6.0 * (200.0 + 4.0 * (20.0 - d) * (10.0 - d) + (20.0 - 2.0 * d) * (10.0 - 2.0 * d))
+    let s = shp_extrude_draft(p, Frame.world(), 0.0, 5.0, 10.0)?
+    assert s.problem() == ""
+    assert shp_test_near(s.volume(), want, 0.000000001)
+    assert s.faces.len() == 6 && shp_test_planes(s) == 6
+    assert shp_test_planes_true(s)
+    for i in 0..6u64 { assert s.faces_tagged(0, i).len() == 1 }
+    // The right side leans 10 degrees.
+    let right = s.faces[s.faces_tagged(0, 3)[0]]
+    assert shp_test_near(right.n.x, deg(10.0).cos(), 0.000000001) && shp_test_near(right.n.z, deg(10.0).sin(), 0.000000001)
+    // Exact at z0, narrower at z1.
+    let bb = s.bbox()
+    assert shp_test_near(bb.hi.x, 10.0, 0.000000001)
+    let down = shp_extrude_draft(p, Frame.world(), 5.0, 0.0, 10.0)?
+    assert down.problem() == ""
+    assert shp_test_near(down.volume(), want, 0.000000001)
+    let top_wide = false
+    for q in down.pos { if q.z > 4.9 && q.x > 9.999 { top_wide = true } }
+    assert top_wide
+    assert shp_test_planes_true(down)
+    // A negative angle widens.
+    let wide = shp_extrude_draft(p, Frame.world(), 0.0, 5.0, 0.0 - 10.0)?
+    let want_wide = 5.0 / 6.0 * (200.0 + 4.0 * (20.0 + d) * (10.0 + d) + (20.0 + 2.0 * d) * (10.0 + 2.0 * d))
+    assert wide.problem() == ""
+    assert shp_test_near(wide.volume(), want_wide, 0.000000001)
+    // No draft is the plain extrude.
+    let plain = shp_extrude_draft(p, Frame.world(), 0.0, 5.0, 0.0)?
+    assert shp_test_near(plain.volume(), 1000.0, 0.000000001)
+}
+
+test "shape drafted plate with a round hole" {
+    let p = shp_test_rect(20.0, 20.0)
+    p.add(loop_circle_n(v2(0.0, 0.0), 3.0, 6, 32).reversed())
+    let d = std.f64.tan(deg(5.0)) * 4.0
+    let s = shp_extrude_draft(p, shp_test_frame(v3(1.0, 2.0, 3.0)), 0.0, 4.0, 5.0)?
+    assert s.problem() == ""
+    let outer = 4.0 / 6.0 * (400.0 + 4.0 * (20.0 - d) * (20.0 - d) + (20.0 - 2.0 * d) * (20.0 - 2.0 * d))
+    let hole = shp_test_frustum(shp_test_ngon(3.0, 32), shp_test_ngon(3.0 + d, 32), 4.0)
+    assert shp_test_near(s.volume(), outer - hole, 0.000001)
+    assert s.faces.len() == 7
+    assert s.faces[s.faces_tagged(0, 6)[0]].kind == FREE
+    // Without a draft the hole is a cylinder.
+    let flat = shp_extrude_draft(p, Frame.world(), 0.0, 4.0, 0.0)?
+    assert flat.faces[flat.faces_tagged(0, 6)[0]].kind == CYL
+}
+
+test "shape drafted extrude fails when the draft closes the shape up" {
+    let p = shp_test_rect(4.0, 4.0)
+    let why = ""
+    let _ = shp_extrude_draft(p, Frame.world(), 0.0, 10.0, 45.0) catch { ShpError { msg } => {
+        why = msg
+        Solid.new()
+    } }
+    assert why == "The draft closes the shape up"
+    let why2 = ""
+    let _ = shp_extrude_draft(p, Frame.world(), 0.0, 10.0, 85.0) catch { ShpError { msg } => {
+        why2 = msg
+        Solid.new()
+    } }
+    assert why2.contains("between -80 and 80")
+    let why3 = ""
+    let _ = shp_extrude_draft(p, Frame.world(), 2.0, 2.0, 5.0) catch { ShpError { msg } => {
+        why3 = msg
+        Solid.new()
+    } }
+    assert why3 == "The extrude has no height"
+    // A hole that grows through the outline.
+    let holed = shp_test_rect(10.0, 10.0)
+    holed.add(loop_circle(v2(0.0, 0.0), 4.0, 6).reversed())
+    let why4 = ""
+    let _ = shp_extrude_draft(holed, Frame.world(), 0.0, 2.0, 5.0) catch { ShpError { msg } => {
+        why4 = msg
+        Solid.new()
+    } }
+    assert why4 == ""
+    let why5 = ""
+    let _ = shp_extrude_draft(holed, Frame.world(), 0.0, 10.0, 8.0) catch { ShpError { msg } => {
+        why5 = msg
+        Solid.new()
+    } }
+    assert why5 == "The draft closes the shape up"
+}
+
+// ---------------------------------------------------------------- sweep
+
+test "shape sweep along a straight line is a box" {
+    let p = shp_test_rect(4.0, 4.0)
+    let s = shp_sweep(p, Frame.world(), [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 10.0)], false, 0.0, 1.0)?
+    assert s.problem() == ""
+    assert shp_test_near(s.volume(), 160.0, 0.000000001)
+    assert s.faces.len() == 6 && shp_test_planes(s) == 6
+    assert shp_test_planes_true(s)
+    for i in 0..6u64 { assert s.faces_tagged(0, i).len() == 1 }
+    // The other way along the line.
+    let back = shp_sweep(p, Frame.world(), [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0 - 10.0)], false, 0.0, 1.0)?
+    assert back.problem() == ""
+    assert shp_test_near(back.volume(), 160.0, 0.000000001)
+    assert shp_test_planes_true(back)
+    // A round profile gives a cylinder face.
+    let rod = shp_sweep(Profile.of(loop_circle(v2(0.0, 0.0), 2.0, 2)), Frame.world(), [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 10.0)], false, 0.0, 1.0)?
+    assert rod.faces[rod.faces_tagged(0, 2)[0]].kind == CYL
+    assert shp_test_near(rod.faces[rod.faces_tagged(0, 2)[0]].r, 2.0, 0.000000001)
+}
+
+test "shape sweep mitres a sharp corner" {
+    let p = shp_test_rect(4.0, 4.0)
+    let s = shp_sweep(p, Frame.world(), [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 10.0), v3(10.0, 0.0, 10.0)], false, 0.0, 1.0)?
+    assert s.problem() == ""
+    assert shp_test_near(s.volume(), 16.0 * 20.0, 0.000000001)
+    // Two caps and four sides on each leg, all flat.
+    assert s.faces.len() == 10 && shp_test_planes(s) == 10
+    assert shp_test_planes_true(s)
+    assert s.faces_tagged(0, 2).len() == 2
+    let bb = s.bbox()
+    assert shp_test_near(bb.hi.z, 12.0, 0.000000001) && shp_test_near(bb.hi.x, 10.0, 0.000000001)
+}
+
+test "shape sweep of a circle along an arc is a piece of a torus" {
+    let path: Vec<V3> = []
+    for i in 0..17u64 {
+        let t = PI / 2.0 * i.to_f64() / 16.0
+        path.push(v3(6.0 * (1.0 - t.cos()), 0.0, 6.0 * t.sin()))
+    }
+    let s = shp_sweep(Profile.of(loop_circle_n(v2(0.0, 0.0), 1.0, 2, 16)), Frame.world(), path, false, 0.0, 1.0)?
+    assert s.problem() == ""
+    // Area across the path times the length of the path.
+    let len = 16.0 * 2.0 * 6.0 * (PI / 64.0).sin()
+    let want = shp_test_ngon(1.0, 16) * (PI / 64.0).cos() * len
+    assert shp_test_near(s.volume(), want, 0.000001)
+    let torus = PI * 1.0 * (PI / 2.0) * 6.0
+    assert shp_test_near(s.volume(), torus, torus * 0.03)
+    assert s.faces.len() == 3
+    assert s.faces[s.faces_tagged(0, 2)[0]].kind == FREE
+}
+
+test "shape sweep around a closed ring is a torus" {
+    let path: Vec<V3> = []
+    for i in 0..48u64 {
+        let t = TAU * i.to_f64() / 48.0
+        path.push(v3(10.0 * t.cos(), 10.0 * t.sin(), 0.0))
+    }
+    let f = Frame { o: v3(10.0, 0.0, 0.0), x: V3.axis(2), y: V3.axis(0), z: V3.axis(1) }
+    let s = shp_sweep(Profile.of(loop_circle(v2(0.0, 0.0), 2.0, 2)), f, path, true, 0.0, 1.0)?
+    assert s.problem() == ""
+    let torus = 2.0 * PI * PI * 10.0 * 4.0
+    assert shp_test_near(s.volume(), torus, torus * 0.02)
+    assert s.faces.len() == 1
+    // A ring that is not flat closes too.
+    let wavy: Vec<V3> = []
+    for i in 0..48u64 {
+        let t = TAU * i.to_f64() / 48.0
+        wavy.push(v3(10.0 * t.cos(), 10.0 * t.sin(), 2.0 * (2.0 * t).sin()))
+    }
+    let fw = Frame.from_normal(wavy[0], wavy[1].sub(wavy[0]))
+    let w = shp_sweep(shp_test_rect(2.0, 2.0), fw, wavy, true, 0.0, 1.0)?
+    assert w.problem() == ""
+    assert w.volume() > 4.0 * 62.0 && w.volume() < 4.0 * 70.0
+}
+
+test "shape sweep with a twist and with an end scale" {
+    let path: Vec<V3> = []
+    for i in 0..41u64 { path.push(v3(0.0, 0.0, 0.5 * i.to_f64())) }
+    let s = shp_sweep(shp_test_rect(4.0, 4.0), Frame.world(), path, false, 90.0, 1.0)?
+    assert s.problem() == ""
+    assert shp_test_near(s.volume(), 320.0, 320.0 * 0.005)
+    assert s.faces.len() == 6
+    // The end is turned a quarter: a corner of the start is a corner of the end.
+    let found = false
+    for q in s.pos { if q.dist(v3(2.0, 2.0, 20.0)) < 0.000001 { found = true } }
+    assert found
+    let half = shp_sweep(shp_test_rect(4.0, 4.0), Frame.world(), path, false, 45.0, 1.0)?
+    let turned = false
+    for q in half.pos { if q.dist(v3(0.0, 8.0f64.sqrt(), 20.0)) < 0.000001 { turned = true } }
+    assert turned
+    let cone = shp_sweep(shp_test_rect(4.0, 4.0), Frame.world(), [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 10.0)], false, 0.0, 0.5)?
+    assert cone.problem() == ""
+    assert shp_test_near(cone.volume(), shp_test_frustum(16.0, 4.0, 10.0), 0.000000001)
+}
+
+test "shape sweep fails on a tight bend and on other bad paths" {
+    let p = shp_test_rect(4.0, 4.0)
+    let why = ""
+    let _ = shp_sweep(p, Frame.world(), [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 10.0), v3(1.0, 0.0, 10.0), v3(1.0, 0.0, 0.0)], false, 0.0, 1.0) catch { ShpError { msg } => {
+        why = msg
+        Solid.new()
+    } }
+    assert why == "The path bends tighter than the profile is wide"
+    let why2 = ""
+    let _ = shp_sweep(p, Frame.world(), [v3(0.0, 0.0, 0.0)], false, 0.0, 1.0) catch { ShpError { msg } => {
+        why2 = msg
+        Solid.new()
+    } }
+    assert why2.contains("at least two points")
+    let why3 = ""
+    let _ = shp_sweep(p, Frame.world(), [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 10.0), v3(0.0, 0.0, 5.0)], false, 0.0, 1.0) catch { ShpError { msg } => {
+        why3 = msg
+        Solid.new()
+    } }
+    assert why3 == "The path turns back on itself"
+    let why4 = ""
+    let _ = shp_sweep(p, Frame.world(), [v3(0.0, 0.0, 0.0), v3(10.0, 0.0, 0.0)], false, 0.0, 1.0) catch { ShpError { msg } => {
+        why4 = msg
+        Solid.new()
+    } }
+    assert why4 == "The profile must face along the path"
+    let ring: Vec<V3> = [v3(0.0, 0.0, 0.0), v3(0.0, 30.0, 30.0), v3(0.0, 0.0 - 30.0, 30.0)]
+    let why5 = ""
+    let _ = shp_sweep(p, Frame.world(), ring, true, 45.0, 1.0) catch { ShpError { msg } => {
+        why5 = msg
+        Solid.new()
+    } }
+    assert why5.contains("whole turns")
+    let zero: f64 = 0.0
+    let why6 = ""
+    let _ = shp_sweep(p, Frame.world(), [v3(0.0, 0.0, 0.0), v3(0.0, zero / zero, 10.0)], false, 0.0, 1.0) catch { ShpError { msg } => {
+        why6 = msg
+        Solid.new()
+    } }
+    assert why6.contains("not a number")
+    let why7 = ""
+    let _ = shp_sweep(p, Frame.world(), [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 10.0)], false, 0.0, 0.0) catch { ShpError { msg } => {
+        why7 = msg
+        Solid.new()
+    } }
+    assert why7.contains("end scale")
+}
+
+// ---------------------------------------------------------------- loft
+
+test "shape loft of two squares is a frustum" {
+    let secs: Vec<ShpSection> = []
+    secs.push(shp_test_section(loop_rect(v2(0.0 - 2.0, 0.0 - 2.0), v2(2.0, 2.0), 2), 0.0))
+    secs.push(shp_test_section(loop_rect(v2(0.0 - 1.0, 0.0 - 1.0), v2(1.0, 1.0), 2), 3.0))
+    let s = shp_loft(secs)?
+    assert s.problem() == ""
+    assert shp_test_near(s.volume(), 28.0, 0.000000001)
+    assert s.ntri() == 12
+    assert s.faces.len() == 6 && shp_test_planes(s) == 6
+    assert shp_test_planes_true(s)
+    for i in 0..6u64 { assert s.faces_tagged(0, i).len() == 1 }
+}
+
+test "shape loft lines up start points and directions" {
+    // The second square starts at another corner and runs the other way.
+    let top = Loop2.new()
+    top.push(v2(1.0, 1.0), pedge_line(2))
+    top.push(v2(1.0, 0.0 - 1.0), pedge_line(3))
+    top.push(v2(0.0 - 1.0, 0.0 - 1.0), pedge_line(4))
+    top.push(v2(0.0 - 1.0, 1.0), pedge_line(5))
+    let secs: Vec<ShpSection> = []
+    secs.push(shp_test_section(loop_rect(v2(0.0 - 2.0, 0.0 - 2.0), v2(2.0, 2.0), 2), 0.0))
+    secs.push(shp_test_section(move top, 3.0))
+    let s = shp_loft(secs)?
+    assert s.problem() == ""
+    assert shp_test_near(s.volume(), 28.0, 0.000000001)
+    // Top section first: the same solid.
+    let rev: Vec<ShpSection> = []
+    rev.push(shp_test_section(loop_rect(v2(0.0 - 1.0, 0.0 - 1.0), v2(1.0, 1.0), 2), 3.0))
+    rev.push(shp_test_section(loop_rect(v2(0.0 - 2.0, 0.0 - 2.0), v2(2.0, 2.0), 2), 0.0))
+    let r = shp_loft(rev)?
+    assert r.problem() == ""
+    assert shp_test_near(r.volume(), 28.0, 0.000000001)
+}
+
+test "shape loft from a square to a circle keeps the corners" {
+    let secs: Vec<ShpSection> = []
+    secs.push(shp_test_section(loop_rect(v2(0.0 - 5.0, 0.0 - 5.0), v2(5.0, 5.0), 2), 0.0))
+    secs.push(shp_test_section(loop_circle_n(v2(0.0, 0.0), 3.0, 9, 30), 10.0))
+    let s = shp_loft(secs)?
+    assert s.problem() == ""
+    let lo = shp_test_ngon(3.0, 30) * 10.0
+    assert s.volume() > lo && s.volume() < 1000.0
+    let mid = shp_test_frustum(100.0, shp_test_ngon(3.0, 30), 10.0)
+    assert shp_test_near(s.volume(), mid, mid * 0.05)
+    let corners: u64 = 0
+    for q in s.pos { if shp_test_near(absf(q.x), 5.0, 0.000000001) && shp_test_near(absf(q.y), 5.0, 0.000000001) && absf(q.z) < 0.000000001 { corners += 1 } }
+    assert corners == 4
+    // No sliver in the caps.
+    for t in 0..s.ntri() { assert s.tri_area(t) > 0.0000001 }
+    // The four sides of the square are four faces.
+    assert s.faces.len() == 6
+}
+
+test "shape loft through three sections bends smoothly" {
+    let secs: Vec<ShpSection> = []
+    secs.push(shp_test_section(loop_circle_n(v2(0.0, 0.0), 5.0, 2, 32), 0.0))
+    secs.push(shp_test_section(loop_circle_n(v2(0.0, 0.0), 8.0, 2, 32), 10.0))
+    secs.push(shp_test_section(loop_circle_n(v2(0.0, 0.0), 5.0, 2, 32), 20.0))
+    let s = shp_loft(secs)?
+    assert s.problem() == ""
+    let straight = 2.0 * shp_test_frustum(shp_test_ngon(5.0, 32), shp_test_ngon(8.0, 32), 10.0)
+    assert s.volume() > straight + 50.0
+    assert s.volume() < shp_test_ngon(8.5, 32) * 20.0
+    assert s.pos.len() > 3 * 32
+    let bb = s.bbox()
+    assert bb.hi.x < 8.3 && bb.hi.x > 7.999999
+}
+
+test "shape loft fails on one section and on sections that cross" {
+    let one: Vec<ShpSection> = []
+    one.push(shp_test_section(loop_rect(v2(0.0, 0.0), v2(1.0, 1.0), 2), 0.0))
+    let why = ""
+    let _ = shp_loft(one) catch { ShpError { msg } => {
+        why = msg
+        Solid.new()
+    } }
+    assert why == "A loft needs at least two sections"
+    let same: Vec<ShpSection> = []
+    same.push(shp_test_section(loop_rect(v2(0.0, 0.0), v2(1.0, 1.0), 2), 0.0))
+    same.push(shp_test_section(loop_rect(v2(0.0, 0.0), v2(1.0, 1.0), 2), 0.0))
+    let why2 = ""
+    let _ = shp_loft(same) catch { ShpError { msg } => {
+        why2 = msg
+        Solid.new()
+    } }
+    assert why2 == "Two sections are at the same place"
+    // The second section is tilted so far that it cuts through the first.
+    let tilt = Frame.from_normal(v3(0.0, 0.0, 1.0), v3(0.0, 0.0 - 0.866, 0.5))
+    let cross: Vec<ShpSection> = []
+    cross.push(shp_test_section(loop_rect(v2(0.0 - 5.0, 0.0 - 5.0), v2(5.0, 5.0), 2), 0.0))
+    cross.push(ShpSection { ring: loop_rect(v2(0.0 - 5.0, 0.0 - 5.0), v2(5.0, 5.0), 2), frame: tilt })
+    let why3 = ""
+    let _ = shp_loft(cross) catch { ShpError { msg } => {
+        why3 = msg
+        Solid.new()
+    } }
+    assert why3 == "Two sections cross or touch"
+    let zero: f64 = 0.0
+    let nan: Vec<ShpSection> = []
+    nan.push(shp_test_section(loop_rect(v2(0.0, 0.0), v2(1.0, 1.0), 2), 0.0))
+    nan.push(shp_test_section(loop_rect(v2(0.0, 0.0), v2(1.0, 1.0), 2), zero / zero))
+    let why4 = ""
+    let _ = shp_loft(nan) catch { ShpError { msg } => {
+        why4 = msg
+        Solid.new()
+    } }
+    assert why4 == "The plane of a section is not usable"
+}
+
+test "shape guided loft touches the guide" {
+    let secs: Vec<ShpSection> = []
+    secs.push(shp_test_section(loop_circle_n(v2(0.0, 0.0), 5.0, 2, 32), 0.0))
+    secs.push(shp_test_section(loop_circle_n(v2(0.0, 0.0), 5.0, 2, 32), 10.0))
+    let s = shp_loft_guided(secs, [v3(5.0, 0.0, 0.0), v3(8.0, 0.0, 5.0), v3(5.0, 0.0, 10.0)])?
+    assert s.problem() == ""
+    let want = 2.0 * shp_test_frustum(shp_test_ngon(5.0, 32), shp_test_ngon(8.0, 32), 5.0)
+    assert shp_test_near(s.volume(), want, 0.000001)
+    let touch = false
+    for q in s.pos { if q.dist(v3(8.0, 0.0, 5.0)) < 0.000000001 { touch = true } }
+    assert touch
+    // A guide that runs from the last section to the first gives the same solid.
+    let back = shp_loft_guided(secs, [v3(5.0, 0.0, 10.0), v3(8.0, 0.0, 5.0), v3(5.0, 0.0, 0.0)])?
+    assert shp_test_near(back.volume(), want, 0.000001)
+    // A guide that is off the sections by 1 mm keeps the sections and moves the middle by the same.
+    let off = shp_loft_guided(secs, [v3(6.0, 0.0, 0.0), v3(9.0, 0.0, 5.0), v3(6.0, 0.0, 10.0)])?
+    assert shp_test_near(off.volume(), want, 0.000001)
+    let why = ""
+    let _ = shp_loft_guided(secs, [v3(20.0, 0.0, 0.0 - 5.0), v3(20.0, 0.0, 0.0 - 1.0)]) catch { ShpError { msg } => {
+        why = msg
+        Solid.new()
+    } }
+    assert why == "The guide does not reach from one section to the next"
+    let why2 = ""
+    let _ = shp_loft_guided(secs, [v3(5.0, 0.0, 0.0)]) catch { ShpError { msg } => {
+        why2 = msg
+        Solid.new()
+    } }
+    assert why2 == "The guide needs at least two points"
+}
+
+// ---------------------------------------------------------------- taper
+
+test "shape taper of a box and of a cylinder" {
+    let box = prim_box(v3(0.0 - 5.0, 0.0 - 5.0, 0.0), v3(5.0, 5.0, 10.0))
+    let d = std.f64.tan(deg(10.0)) * 10.0
+    let s = shp_taper(box, zero3(), V3.axis(2), 10.0)?
+    assert s.is_closed()
+    let half = 5.0 - d / 2.0f64.sqrt()
+    assert shp_test_near(s.volume(), shp_test_frustum(100.0, 4.0 * half * half, 10.0), 0.000000001)
+    assert shp_test_planes(s) == 6 && shp_test_planes_true(s)
+    let wide = shp_taper(box, zero3(), V3.axis(2), 0.0 - 10.0)?
+    let half2 = 5.0 + d / 2.0f64.sqrt()
+    assert shp_test_near(wide.volume(), shp_test_frustum(100.0, 4.0 * half2 * half2, 10.0), 0.000000001)
+    let same = shp_taper(box, zero3(), V3.axis(2), 0.0)?
+    assert shp_test_near(same.volume(), 1000.0, 0.000000001)
+    let cyl = prim_cylinder(Frame.world(), 5.0, 10.0)
+    let n = circle_segments(5.0, CHORD_TOL)
+    let cone = shp_taper(cyl, zero3(), V3.axis(2), 10.0)?
+    assert cone.problem() == ""
+    assert shp_test_near(cone.volume(), shp_test_frustum(shp_test_ngon(5.0, n), shp_test_ngon(5.0 - d, n), 10.0), 0.000001)
+    assert cone.faces[cone.faces_tagged(0, 2)[0]].kind == FREE
+    assert cone.faces[cone.faces_tagged(0, 1)[0]].kind == PLANE
+}
+
+test "shape taper keeps flat walls flat" {
+    // A plate off the axis with a hole: the walls lean, and each stays one flat face.
+    let plate = csg_subtract(prim_box(v3(2.0, 0.0 - 5.0, 0.0), v3(18.0, 5.0, 12.0)), prim_cylinder(Frame.from_normal(v3(10.0, 0.0 - 6.0, 6.0), V3.axis(1)), 2.5, 12.0))?
+    let flat_before = shp_test_planes(plate)
+    let s = shp_taper(plate, zero3(), V3.axis(2), 8.0)?
+    assert s.is_closed()
+    assert shp_test_planes(s) == flat_before && shp_test_planes_true(s)
+    // The farthest corner moves by tan(angle) * height.
+    let far = v3(18.0, 5.0, 0.0).len()
+    let top = far - std.f64.tan(deg(8.0)) * 12.0
+    let best: f64 = 0.0
+    for q in s.pos { if q.z > 11.999 { best = maxf(best, v3(q.x, q.y, 0.0).len()) } }
+    assert shp_test_near(best, top, 0.000000001)
+    assert s.volume() < plate.volume()
+}
+
+test "shape offset of random outlines grows or shrinks or fails with a reason" {
+    let seed: u64 = 20261226
+    let made: u64 = 0
+    for round in 0..150u64 {
+        let n = 5 + shp_test_rand(mut seed, 12.0).to_u64()
+        let pts: Vec<V2> = []
+        for i in 0..n {
+            let t = TAU * (i.to_f64() + 0.6 * shp_test_rand(mut seed, 1.0)) / n.to_f64()
+            let r = 3.0 + shp_test_rand(mut seed, 7.0)
+            pts.push(v2(r * t.cos(), r * t.sin()))
+        }
+        let l = loop_points(pts, 2)
+        let d = shp_test_rand(mut seed, 5.0) - 2.5
+        let got = shp_offset_loop(l, d) catch { ShpError { .. } => Loop2.new() }
+        if got.pts.len() == 0 { continue }
+        made += 1
+        assert got.pts.len() >= 3
+        if d > 0.01 { assert got.area() > l.area() }
+        if d < 0.0 - 0.01 { assert got.area() < l.area() && got.area() > 0.0 }
+        // The result can be extruded.
+        assert prim_extrude(Profile.of(move got), Frame.world(), 0.0, 1.0).problem() == ""
+    }
+    assert made > 60
+}
+
+test "shape taper fails when a part closes up" {
+    let box = prim_box(v3(0.0 - 5.0, 0.0 - 5.0, 0.0), v3(5.0, 5.0, 10.0))
+    let why = ""
+    let _ = shp_taper(box, zero3(), V3.axis(2), 45.0) catch { ShpError { msg } => {
+        why = msg
+        Solid.new()
+    } }
+    assert why == "The taper closes the shape up"
+    let why2 = ""
+    let _ = shp_taper(box, zero3(), zero3(), 5.0) catch { ShpError { msg } => {
+        why2 = msg
+        Solid.new()
+    } }
+    assert why2 == "The taper axis has no direction"
+    let why3 = ""
+    let _ = shp_taper(Solid.new(), zero3(), V3.axis(2), 5.0) catch { ShpError { msg } => {
+        why3 = msg
+        Solid.new()
+    } }
+    assert why3 == "There is no shape to taper"
+    let zero: f64 = 0.0
+    let why4 = ""
+    let _ = shp_taper(box, zero3(), V3.axis(2), zero / zero) catch { ShpError { msg } => {
+        why4 = msg
+        Solid.new()
+    } }
+    assert why4.contains("not a usable number")
+}
+
+// ---------------------------------------------------------------- separate
+
+test "shape separate gives the pieces and keeps a hollow with its shell" {
+    let a = prim_box(v3(0.0, 0.0, 0.0), v3(10.0, 10.0, 10.0))
+    let two = a.clone()
+    two.append(prim_box(v3(20.0, 0.0, 0.0), v3(25.0, 5.0, 5.0)))
+    let parts = shp_separate(two)
+    assert parts.len() == 2
+    assert shp_test_near(parts[0].volume(), 1000.0, 0.000000001) && shp_test_near(parts[1].volume(), 125.0, 0.000000001)
+    assert parts[0].problem() == "" && parts[1].problem() == ""
+    assert parts[1].faces.len() == 6 && parts[1].pos.len() == 8
+    // A box with a hollow, and a small box inside the hollow.
+    let hollow = a.clone()
+    let inner = prim_box(v3(2.0, 2.0, 2.0), v3(8.0, 8.0, 8.0))
+    inner.flip()
+    hollow.append(inner)
+    let one = shp_separate(hollow)
+    assert one.len() == 1
+    assert shp_test_near(one[0].volume(), 1000.0 - 216.0, 0.000000001)
+    hollow.append(prim_box(v3(4.0, 4.0, 4.0), v3(6.0, 6.0, 6.0)))
+    let nested = shp_separate(hollow)
+    assert nested.len() == 2
+    assert shp_test_near(nested[0].volume(), 784.0, 0.000000001) && shp_test_near(nested[1].volume(), 8.0, 0.000000001)
+    assert shp_separate(a).len() == 1
+    assert shp_separate(Solid.new()).len() == 0
+    // A damaged mesh comes back as it is, without a trap.
+    let bad = a.clone()
+    bad.tri[0] = 999
+    assert shp_separate(bad).len() == 1
+    assert shp_open_edges(bad) > 0
+}
+
+// ---------------------------------------------------------------- open edges and patch
+
+test "shape patch closes a flat hole with a plane face" {
+    let box = prim_box(v3(0.0, 0.0, 0.0), v3(10.0, 10.0, 10.0))
+    assert shp_open_edges(box) == 0
+    let open = shp_test_without(box, 5)
+    assert shp_open_edges(open) == 4
+    let s = shp_patch(open)?
+    assert s.is_closed()
+    assert shp_test_near(s.volume(), 1000.0, 0.000000001)
+    let lid = s.faces[s.faces.len() - 1]
+    assert lid.kind == PLANE && lid.local == 6 && lid.n.z > 0.999999
+    // One triangle gone.
+    let nick = Solid.new()
+    nick.pos = box.pos.clone()
+    nick.faces = box.faces.clone()
+    for t in 1..box.ntri() { nick.add_tri(box.tri[t * 3], box.tri[t * 3 + 1], box.tri[t * 3 + 2], box.tface[t]) }
+    assert shp_open_edges(nick) == 3
+    let mended = shp_patch(nick)?
+    assert mended.problem() == ""
+    assert shp_test_near(mended.volume(), 1000.0, 0.000000001)
+    // A closed solid comes back as it is.
+    assert shp_patch(box)?.ntri() == box.ntri()
+}
+
+test "shape patch of a round hole, of a hole with points on straight runs and of two holes" {
+    let cyl = prim_cylinder(Frame.world(), 5.0, 10.0)
+    let n = circle_segments(5.0, CHORD_TOL)
+    let cup = shp_test_without(cyl, 1)
+    assert shp_open_edges(cup) == n
+    let s = shp_patch(cup)?
+    assert s.problem() == ""
+    assert shp_test_near(s.volume(), cyl.volume(), 0.000000001)
+    // Both caps gone.
+    let tube = shp_test_without(cup, 0)
+    assert shp_open_edges(tube) == 2 * n
+    let s2 = shp_patch(tube)?
+    assert s2.problem() == ""
+    assert shp_test_near(s2.volume(), cyl.volume(), 0.000000001)
+    // Extra points in the middle of two sides.
+    let bar = prim_extrude(Profile.of(loop_points([v2(0.0, 0.0), v2(5.0, 0.0), v2(10.0, 0.0), v2(10.0, 10.0), v2(5.0, 10.0), v2(0.0, 10.0)], 2)), Frame.world(), 0.0, 10.0)
+    let s3 = shp_patch(shp_test_without(bar, 1))?
+    assert s3.problem() == ""
+    assert shp_test_near(s3.volume(), 1000.0, 0.000000001)
+    for t in 0..s3.ntri() { assert s3.tri_area(t) > 0.000001 }
+    // The top of a ball cut away.
+    let ball = prim_sphere(zero3(), 10.0)
+    let cut = Solid.new()
+    cut.pos = ball.pos.clone()
+    cut.faces = ball.faces.clone()
+    for t in 0..ball.ntri() {
+        if ball.tri_center(t).z > 6.0 { continue }
+        cut.add_tri(ball.tri[t * 3], ball.tri[t * 3 + 1], ball.tri[t * 3 + 2], ball.tface[t])
+    }
+    assert shp_open_edges(cut) > 0
+    let s4 = shp_patch(cut)?
+    assert s4.problem() == ""
+    assert s4.volume() < ball.volume() && s4.volume() > ball.volume() * 0.8
+    // Cut along a ring of points: the hole is flat.
+    let level = Solid.new()
+    level.pos = ball.pos.clone()
+    level.faces = ball.faces.clone()
+    for t in 0..ball.ntri() {
+        let top = maxf(ball.pos[ball.tri[t * 3]].z, maxf(ball.pos[ball.tri[t * 3 + 1]].z, ball.pos[ball.tri[t * 3 + 2]].z))
+        if top > 6.0 { continue }
+        level.add_tri(ball.tri[t * 3], ball.tri[t * 3 + 1], ball.tri[t * 3 + 2], ball.tface[t])
+    }
+    let s5 = shp_patch(level)?
+    assert s5.problem() == ""
+    assert s5.faces[s5.faces.len() - 1].kind == PLANE
+    assert s5.faces[s5.faces.len() - 1].n.z > 0.999999
+}
+
+test "shape patch fails on nothing, on a damaged mesh and on a surface that faces two ways" {
+    let why = ""
+    let _ = shp_patch(Solid.new()) catch { ShpError { msg } => {
+        why = msg
+        Solid.new()
+    } }
+    assert why == "There is nothing to patch"
+    let box = prim_box(v3(0.0, 0.0, 0.0), v3(10.0, 10.0, 10.0))
+    let bad = box.clone()
+    bad.tri[0] = 999
+    let why2 = ""
+    let _ = shp_patch(bad) catch { ShpError { msg } => {
+        why2 = msg
+        Solid.new()
+    } }
+    assert why2 == "The mesh is damaged"
+    let turned = box.clone()
+    for t in 0..turned.ntri() {
+        if turned.tface[t] != 5 { continue }
+        let b = turned.tri[t * 3 + 1]
+        turned.tri[t * 3 + 1] = turned.tri[t * 3 + 2]
+        turned.tri[t * 3 + 2] = b
+    }
+    assert shp_open_edges(turned) == 8
+    let why3 = ""
+    let _ = shp_patch(turned) catch { ShpError { msg } => {
+        why3 = msg
+        Solid.new()
+    } }
+    assert why3.contains("sew it first")
+}
+
+// ---------------------------------------------------------------- sew
+
+test "shape sew joins six faces into a box" {
+    let box = prim_box(v3(0.0, 0.0, 0.0), v3(10.0, 10.0, 10.0))
+    let faces = shp_test_faces(box)
+    assert faces.len() == 6
+    let s = shp_sew(faces, 0.001)?
+    assert s.problem() == ""
+    assert shp_test_near(s.volume(), 1000.0, 0.000000001)
+    assert s.pos.len() == 8 && s.faces.len() == 6
+    // One face turned the wrong way is turned back.
+    let mixed = shp_test_faces(box)
+    mixed[3].flip()
+    let s2 = shp_sew(mixed, 0.001)?
+    assert s2.problem() == ""
+    assert shp_test_near(s2.volume(), 1000.0, 0.000000001)
+    // All faces inside out.
+    let inside = shp_test_faces(box)
+    for i in 0..inside.len() { inside[i].flip() }
+    let s3 = shp_sew(inside, 0.001)?
+    assert shp_test_near(s3.volume(), 1000.0, 0.000000001)
+    // A small gap closes inside the tolerance only.
+    let gap = shp_test_faces(box)
+    gap[5].transform(M4.translate(v3(0.004, 0.0, 0.0)))
+    let s4 = shp_sew(gap, 0.01)?
+    assert s4.problem() == ""
+    assert shp_test_near(s4.volume(), 1000.0, 0.5)
+    let why = ""
+    let _ = shp_sew(gap, 0.0) catch { ShpError { msg } => {
+        why = msg
+        Solid.new()
+    } }
+    assert why.contains("open edges are left")
+}
+
+test "shape sew fails with open edges and joins two boxes that share a face" {
+    let box = prim_box(v3(0.0, 0.0, 0.0), v3(10.0, 10.0, 10.0))
+    let five = shp_test_faces(box)
+    let _ = five.pop() ?? Solid.new()
+    let why = ""
+    let _ = shp_sew(five, 0.001) catch { ShpError { msg } => {
+        why = msg
+        Solid.new()
+    } }
+    assert why == "The parts do not close up: 4 open edges are left"
+    let pair: Vec<Solid> = []
+    pair.push(box.clone())
+    pair.push(prim_box(v3(10.0, 0.0, 0.0), v3(20.0, 10.0, 10.0)))
+    let s = shp_sew(pair, 0.001)?
+    assert s.problem() == ""
+    assert shp_test_near(s.volume(), 2000.0, 0.000000001)
+    assert s.ntri() == 20
+    let none: Vec<Solid> = []
+    let why2 = ""
+    let _ = shp_sew(none, 0.001) catch { ShpError { msg } => {
+        why2 = msg
+        Solid.new()
+    } }
+    assert why2 == "There is nothing to sew"
+    let why3 = ""
+    let _ = shp_sew(pair, 0.0 - 1.0) catch { ShpError { msg } => {
+        why3 = msg
+        Solid.new()
+    } }
+    assert why3.contains("tolerance")
+    let bad = box.clone()
+    bad.tri[0] = 999
+    let bads: Vec<Solid> = []
+    bads.push(move bad)
+    let why4 = ""
+    let _ = shp_sew(bads, 0.001) catch { ShpError { msg } => {
+        why4 = msg
+        Solid.new()
+    } }
+    assert why4 == "A part has a damaged mesh"
+}
+
+// ---------------------------------------------------------------- fill
+
+test "shape fill gives the cell at the point" {
+    let tools: Vec<Solid> = []
+    tools.push(prim_box(v3(0.0, 0.0, 0.0), v3(10.0, 10.0, 10.0)))
+    tools.push(prim_box(v3(5.0, 0.0, 0.0), v3(15.0, 10.0, 10.0)))
+    let both = shp_fill(tools, v3(7.0, 5.0, 5.0))?
+    assert both.is_closed()
+    assert shp_test_near(both.volume(), 500.0, 0.000001)
+    let left = shp_fill(tools, v3(2.0, 5.0, 5.0))?
+    assert left.is_closed()
+    assert shp_test_near(left.volume(), 500.0, 0.000001)
+    assert left.bbox().hi.x < 5.000001
+    let right = shp_fill(tools, v3(12.0, 5.0, 5.0))?
+    assert shp_test_near(right.volume(), 500.0, 0.000001)
+    assert right.bbox().lo.x > 4.999999
+}
+
+test "shape fill finds the hollow that the tools enclose" {
+    let box = prim_box(v3(0.0, 0.0, 0.0), v3(10.0, 10.0, 10.0))
+    let shell = csg_subtract(box, prim_box(v3(2.0, 2.0, 2.0), v3(8.0, 8.0, 8.0)))?
+    let one: Vec<Solid> = []
+    one.push(move shell)
+    let core = shp_fill(one, v3(5.0, 5.0, 5.0))?
+    assert core.is_closed()
+    assert shp_test_near(core.volume(), 216.0, 0.000001)
+    // A cup and a lid.
+    let cup = csg_subtract(box, prim_box(v3(2.0, 2.0, 2.0), v3(8.0, 8.0, 12.0)))?
+    let tools: Vec<Solid> = []
+    tools.push(cup.clone())
+    tools.push(prim_box(v3(0.0, 0.0, 10.0), v3(10.0, 10.0, 12.0)))
+    let room = shp_fill(tools, v3(5.0, 5.0, 5.0))?
+    assert room.is_closed()
+    assert shp_test_near(room.volume(), 6.0 * 6.0 * 8.0, 0.000001)
+    // The cup without the lid is open.
+    let open: Vec<Solid> = []
+    open.push(move cup)
+    let why = ""
+    let _ = shp_fill(open, v3(5.0, 5.0, 5.0)) catch { ShpError { msg } => {
+        why = msg
+        Solid.new()
+    } }
+    assert why == "The point is not enclosed by the shapes"
+    let why2 = ""
+    let _ = shp_fill(open, v3(50.0, 5.0, 5.0)) catch { ShpError { msg } => {
+        why2 = msg
+        Solid.new()
+    } }
+    assert why2 == "The point is not enclosed by the shapes"
+    let none: Vec<Solid> = []
+    let why3 = ""
+    let _ = shp_fill(none, v3(5.0, 5.0, 5.0)) catch { ShpError { msg } => {
+        why3 = msg
+        Solid.new()
+    } }
+    assert why3 == "Fill needs at least one shape"
+    let broken: Vec<Solid> = []
+    broken.push(shp_test_without(box, 5))
+    let why4 = ""
+    let _ = shp_fill(broken, v3(5.0, 5.0, 5.0)) catch { ShpError { msg } => {
+        why4 = msg
+        Solid.new()
+    } }
+    assert why4 == "Fill needs closed shapes"
+}
