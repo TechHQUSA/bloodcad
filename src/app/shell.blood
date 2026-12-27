@@ -142,6 +142,18 @@ pub struct Shell {
     pub drag_y: f32 = 0.0
     pub drag_slot: u64 = 0
     pub drag_on: bool = false
+    /// The folder of the window's own files, and the folder of its journal. "" = no file work of its own.
+    pub home: str = ""
+    pub jdir: str = ""
+    pub j_key: str = ""
+    pub j_at: u64 = 0
+    pub j_due: bool = false
+    pub j_failed: bool = false
+    /// The journal of a crashed window that is offered now, and the project file it belongs to.
+    pub offer: str = ""
+    pub offer_path: str = ""
+    pub recent: Vec<ShellRecent> = []
+    pub recent_path: str = ""
     pub palette: bool = false
     /// The export menu is open.
     pub menu: bool = false
@@ -236,6 +248,9 @@ pub enum ShellMsg {
     /// Opens or closes the export menu.
     Menu { open: bool }
     Confirm { choice: u8 }
+    /// SHELL_CONFIRM_SAVE = recover, _DISCARD = throw away, _CANCEL = ask at the next start.
+    Offer { choice: u8 }
+    Recent { ix: u64 }
     ToastClear
     /// Go to the next theme.
     NextTheme
@@ -491,7 +506,7 @@ fn shell_command(mut s: Shell, id: u64) {
 
 // ---- requests ----------------------------------------------------------------
 
-fn shell_discards(id: u64) -> bool { id == CMD_NEW || id == CMD_OPEN || id == CMD_EXAMPLE }
+fn shell_discards(id: u64) -> bool { id == CMD_NEW || id == CMD_OPEN || id == CMD_EXAMPLE || id == CMD_RECENT }
 
 /// Takes the session's `request` and returns the file action to run now, or 0.
 /// With unsaved changes, New, Open and Example first show the "Save changes?" dialog.
@@ -793,6 +808,22 @@ pub fn shell_on(mut s: Shell, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) 
         .RenameCommit => {
             shell_commit_rename(mut s)
             cmds.focus(shell_vp_id())
+        }
+        .Offer { choice } => {
+            if choice == SHELL_CONFIRM_SAVE {
+                s.todo = CMD_RECOVER
+            } else if choice == SHELL_CONFIRM_DISCARD {
+                s.todo = CMD_RECOVER_DROP
+            } else {
+                s.offer = ""
+            }
+        }
+        .Recent { ix } => {
+            shell_flush(mut s)
+            if ix < s.recent.len() {
+                s.recent_path = s.recent[ix].path.clone()
+                s.ses.request = CMD_RECENT
+            }
         }
         .RenameCancel => {
             s.rename_kind = SHELL_RENAME_NONE
@@ -2156,7 +2187,7 @@ pub fn shell_draw(s: Shell, mut v: ui.View<ShellMsg>) {
     v.stack("app", ui.Box { h: .Fill }) { mut v =>
         let root = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.text) })
         v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
-            if !s.palette && s.confirm == 0 { shell_keys(s, mut v) }
+            if !s.palette && s.confirm == 0 && s.offer.is_empty() { shell_keys(s, mut v) }
             shell_draw_top(s, mut v)
             v.row("mid", ui.Box { h: .Fill }) { mut v =>
                 shell_draw_toolbar(mut v, s.view.groups, s.ses.theme)
@@ -2167,9 +2198,11 @@ pub fn shell_draw(s: Shell, mut v: ui.View<ShellMsg>) {
         }
         shell_draw_frame(s, mut v)
         shell_draw_quick(s, mut v)
+        shell_draw_recent(s, mut v)
         shell_draw_menu(s, mut v)
         shell_draw_palette(s, mut v)
         shell_draw_confirm(s, mut v)
+        shell_draw_offer(s, mut v)
         shell_draw_toast(s, mut v)
         shell_draw_tip(s, mut v)
     }
@@ -2352,10 +2385,11 @@ pub fn shell_recover(mut s: Shell, path: str) needs { std.sys.Fs } {
 /// Saves to `path`. Returns true on success.
 fn shell_save_to(mut s: Shell, path: str, recovery: str) -> bool needs { std.sys.Fs } {
     try {
-        doc_save(s.ses.doc, path)?
+        shell_write_project(mut s.ses, path)?
         s.ses.saved(path.clone())
         s.ses.say("Saved ${shell_base_name(path)}")
-        shell_recovery_delete(recovery)
+        shell_forget(mut s, recovery)
+        shell_recent_add(mut s, path)
         true
     } catch {
         DocError { msg } => {
@@ -2388,6 +2422,7 @@ pub fn shell_open_file(mut s: Shell, path: str) -> bool needs { std.sys.Fs } {
         let doc = doc_load(path)?
         s.ses.open_doc(move doc, path.clone())
         s.ses.say("Opened ${shell_base_name(path)}")
+        shell_recent_add(mut s, path)
         true
     } catch {
         DocError { msg } => {
@@ -2401,7 +2436,7 @@ fn shell_open(mut s: Shell, recovery: str) needs { ui.desktop.Host, std.sys.Fs }
     try {
         let picked = shell_ask_open("Open project", ["bwproj"])?
         if picked is .Some(path) {
-            if shell_open_file(mut s, path) { shell_recovery_delete(recovery) }
+            if shell_open_file(mut s, path) { shell_forget(mut s, recovery) }
         }
     } catch {
         ShellDialogError { msg } => s.ses.say("Could not open: $msg")
@@ -2503,10 +2538,17 @@ fn shell_photo_save(mut s: Shell) needs { std.sys.Fs } {
 pub fn shell_run_action(mut s: Shell, id: u64, recovery: str) needs { ui.desktop.Host, std.sys.Fs } {
     if id == CMD_NEW {
         s.ses.reset()
-        shell_recovery_delete(recovery)
+        shell_forget(mut s, recovery)
     } else if id == CMD_EXAMPLE {
         s.ses.open_doc(ses_demo_doc(), "")
-        shell_recovery_delete(recovery)
+        shell_forget(mut s, recovery)
+    } else if id == CMD_RECENT {
+        let path = s.recent_path.clone()
+        if shell_open_file(mut s, path) { shell_forget(mut s, recovery) }
+    } else if id == CMD_RECOVER {
+        shell_journal_recover(mut s)
+    } else if id == CMD_RECOVER_DROP {
+        shell_journal_drop(mut s)
     } else if id == CMD_OPEN {
         shell_open(mut s, recovery)
     } else if id == CMD_SAVE || id == CMD_SAVE_AS {
@@ -2666,6 +2708,7 @@ fn shell_save_png(sh: ui.Window, path: str) -> bool needs { ui.WindowHost, std.s
 ///   `f:i:text`        set field i    `g:i` toggle option i     `k:i:n` choice i, option n
 ///   `i:path`          import a 3D file (only here: the step itself does no file work)
 ///   `o:i:k`           move step i to place k      `h:i:k`  the same, still held
+///   `r:DIR`           the recent projects of DIR      `offer`  the question about unsaved work
 ///   `t:text`          type keys      `b:n` click body n        `e:n` open step n (both count from 0)
 fn shell_script_step(mut s: Shell, text: str) {
     let a = text.split(":")
@@ -2779,6 +2822,16 @@ fn shell_shot(args: [str]) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdi
     for part in o.run.split(",") {
         let text = part.trim()
         if text.is_empty() { continue }
+        if text.starts_with("r:") {
+            // The recent projects listed in a folder, only to show them: nothing is written.
+            shell_recent_load(mut s, text.replace("r:", ""))
+            while shell_recent_step(mut s, mut sh) {}
+            continue
+        }
+        if text == "offer" {
+            s.offer = "-"
+            continue
+        }
         if text.starts_with("i:") {
             shell_import_file(mut s, text.replace("i:", ""))
             continue
@@ -2857,8 +2910,18 @@ fn shell_live(file: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.E
     let ps = sh.pixel_size()
     let scale = ps.w.to_f64() / 1280.0
     s.ses.set_viewport(780.0, 730.0, if scale > 0.0 { scale } else { 1.0 })
-    let recovery = if dir.is_empty() { "" } else { "$dir/recover.bwproj" }
+    s.home = dir.clone()
+    shell_recent_load(mut s, dir)
+    // The locks are held until the window closes.
+    let journals = shell_journals(dir)
+    s.jdir = journals.mine.clone()
+    // An older version kept one copy in this file. With a project to open it waits for the next start.
+    let recovery = if dir.is_empty() || !file.is_empty() { "" } else { "$dir/recover.bwproj" }
     if file.is_empty() { shell_recover(mut s, recovery) } else { let _ = shell_open_file(mut s, file) }
+    if !journals.left.is_empty() && !s.ses.doc.dirty {
+        s.offer = journals.left.clone()
+        s.offer_path = shell_journal_path(s.offer)
+    }
     shell_sync(mut s)
     let w = ui.Scene.open<ShellMsg>(2048, 1280.0, 800.0)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
@@ -2867,8 +2930,6 @@ fn shell_live(file: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.E
     let open = true
     // When the last low-resolution picture was drawn; 0 = the picture is sharp.
     let soft_since: u64 = 0
-    let saved_recovery = std.perf.now_ns()
-    let saved_rev: u64 = 0
     w.invalidate()
     while open {
         // Photo mode works between the events: no wait while passes remain.
@@ -2910,12 +2971,9 @@ fn shell_live(file: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.E
                 changed = true
             }
         }
-        // Unsaved work goes to the recovery file soon after each change, and not at all while idle.
-        if s.ses.doc.dirty && s.ses.doc.rev != saved_rev && now - saved_recovery >= 10_000_000_000 {
-            saved_recovery = now
-            saved_rev = s.ses.doc.rev
-            shell_recovery_write(mut s, dir)
-        }
+        // Unsaved work goes to the journal after each change, when the hand rests.
+        if shell_journal_tick(mut s, now) { shell_recovery_delete(recovery) }
+        if shell_recent_step(mut s, mut sh) { changed = true }
         if shell_tick_toast(mut s, now) { changed = true }
         if shell_hover_tip(mut s, w) { changed = true }
         // A new theme is kept for the next start.
@@ -2938,7 +2996,8 @@ fn shell_live(file: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.E
         }
     }
     // There is no way to ask "save?" while closing, so unsaved work is kept for the next start.
-    if s.ses.doc.dirty { shell_recovery_write(mut s, dir) } else { shell_recovery_delete(recovery) }
+    if s.ses.doc.dirty { shell_journal_write(mut s) } else { shell_forget(mut s, recovery) }
+    shell_journals_close(move journals)
     sh.close()
     0u8
 }

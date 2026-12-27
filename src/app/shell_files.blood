@@ -1,0 +1,332 @@
+/// Files the window keeps by itself: the crash journal, the picture inside a project file, and the list
+/// of recent projects. All of it is under one folder (`~/.bendwright`), or nowhere when the folder is "".
+namespace bw
+
+// ---------------- the picture of a project ----------------
+
+pub const SHELL_THUMB_W: u64 = 320
+pub const SHELL_THUMB_H: u64 = 200
+
+/// The model from the current side, framed, without labels and tools: PNG bytes. Empty when no body shows.
+pub fn shell_thumb(mut s: Session) -> Vec<u8> {
+    let none: Vec<u8> = []
+    if s.doc.bbox().is_empty() { return none }
+    ses_meshes(mut s)
+    // Twice the size, then the mean of four pixels: smooth edges.
+    let cv = Canvas.new(SHELL_THUMB_W * 2, SHELL_THUMB_H * 2)
+    cv.look = thm_look(s.theme)
+    let cam = s.cam.clone()
+    cam.frame(s.doc.bbox())
+    ses_draw_bed(mut cv, cam, s.doc.d.printer, 2.0, s.theme)
+    let tints: Vec<RsTint> = []
+    ses_draw_bodies(mut cv, cam, s.doc.bodies, s.meshes, tints, true, 2.0, s.theme)
+    let out: Vec<u8> = Vec.with_capacity<u8>(SHELL_THUMB_W * SHELL_THUMB_H * 4)
+    let row = SHELL_THUMB_W * 8
+    for y in 0..SHELL_THUMB_H {
+        for x in 0..SHELL_THUMB_W {
+            let at = y * 2 * row + x * 8
+            for c in 0..4u64 {
+                let sum = cv.rgba[at + c].to_u64() + cv.rgba[at + 4 + c].to_u64() + cv.rgba[at + row + c].to_u64() + cv.rgba[at + row + 4 + c].to_u64()
+                out.push((sum / 4).to_u8())
+            }
+        }
+    }
+    png_encode_rgba(out, SHELL_THUMB_W, SHELL_THUMB_H) ?? none
+}
+
+/// Writes the project with its picture.
+pub fn shell_write_project(mut s: Session, path: str) needs { std.sys.Fs } fails { DocError } {
+    let png = shell_thumb(mut s)
+    let bytes = doc_save_bytes_thumb(s.doc, png)?
+    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => fail DocError { msg: "Could not write $path" } }
+}
+
+// ---------------- the crash journal ----------------
+
+/// A change is written when nothing happened for this long: a write takes about 9 ms, and up to half a
+/// second once for a new mesh of millions of triangles, so it must not be between two frames of a drag.
+pub const SHELL_JOURNAL_QUIET_NS: u64 = 250_000_000
+
+/// How many windows can keep a journal at the same time.
+const SHELL_JOURNAL_SLOTS: u64 = 40
+
+/// The folders of the journals, and the locks that keep other windows out of them.
+pub struct ShellJournals {
+    /// The folder this window writes to.
+    pub mine: str
+    /// A folder with the work of a window that did not close well. "" = none.
+    pub left: str
+    pub locks: Vec<std.sys.Fs.Lock>
+}
+
+/// Finds a free journal folder in `dir`, and one that a crashed window left. A folder whose window still
+/// runs is locked, so its work is never offered or overwritten.
+pub fn shell_journals(dir: str) -> ShellJournals needs { std.sys.Fs } {
+    let out = ShellJournals { mine: "", left: "", locks: [] }
+    if dir.is_empty() { return out }
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return out }
+    for n in 1..SHELL_JOURNAL_SLOTS + 1 {
+        if !out.mine.is_empty() && !out.left.is_empty() { break }
+        let at = "$dir/journal-$n"
+        let had = doc_journal_exists(at)
+        if (had && !out.left.is_empty()) || (!had && !out.mine.is_empty()) { continue }
+        let got = std.sys.Fs.try_lock_path("$at.lock") catch { std.sys.IoError { .. } => .None }
+        let .Some(lock) = move got else { continue }
+        // Another window can have closed between the look and the lock.
+        let has = doc_journal_exists(at)
+        if has && out.left.is_empty() { out.left = at.clone() }
+        if !has && out.mine.is_empty() { out.mine = at.clone() }
+        out.locks.push(move lock)
+    }
+    out
+}
+
+/// Gives the folders back when the window closes.
+pub fn shell_journals_close(move j: ShellJournals) needs { std.sys.Fs } {
+    let ShellJournals { mine: _, left: _, locks } = move j
+    for lock in move locks { std.sys.Fs.Lock.release(move lock) }
+}
+
+pub fn shell_journal_clear(dir: str) needs { std.sys.Fs } {
+    if dir.is_empty() { return }
+    if doc_journal_exists(dir) { doc_journal_clear(dir) }
+    shell_recovery_delete("$dir/path.txt")
+}
+
+/// Writes the document and the path of its project file.
+pub fn shell_journal_write(mut s: Shell) needs { std.sys.Fs } {
+    if s.jdir.is_empty() { return }
+    try {
+        doc_journal_write(s.ses.doc, s.jdir)?
+        std.sys.Fs.write("${s.jdir}/path.txt", std.bytes.of_str(s.ses.path))?
+        s.j_failed = false
+    } catch {
+        // One message, not one for each change.
+        DocError { msg } => {
+            if !s.j_failed { s.ses.say(msg) }
+            s.j_failed = true
+        }
+        std.sys.IoError { .. } => {
+            if !s.j_failed { s.ses.say("Could not write the recovery file") }
+            s.j_failed = true
+        }
+    }
+}
+
+/// Call it in every turn of the loop. Writes the journal when there is a change and the hand rests.
+/// True when it wrote.
+pub fn shell_journal_tick(mut s: Shell, now_ns: u64) -> bool needs { std.sys.Fs } {
+    if s.jdir.is_empty() || !s.ses.doc.dirty {
+        s.j_due = false
+        return false
+    }
+    let key = "${s.ses.doc.rev}/${s.ses.doc.undo_stack.len()}/${s.ses.doc.redo_stack.len()}"
+    if key != s.j_key {
+        s.j_key = move key
+        s.j_at = now_ns
+        s.j_due = true
+    }
+    if !s.j_due || s.held || s.drag != SHELL_DRAG_NONE || now_ns < s.j_at + SHELL_JOURNAL_QUIET_NS { return false }
+    s.j_due = false
+    shell_journal_write(mut s)
+    true
+}
+
+/// The work is saved or thrown away: no copy of it stays.
+pub fn shell_forget(mut s: Shell, recovery: str) needs { std.sys.Fs } {
+    shell_recovery_delete(recovery)
+    shell_journal_clear(s.jdir)
+    s.j_due = false
+}
+
+/// The project file the journal in `dir` belongs to, "" when it was never saved.
+pub fn shell_journal_path(dir: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("$dir/path.txt") catch {
+        std.sys.IoError { .. } => ""
+        std.Malformed { .. } => ""
+    }
+}
+
+/// Opens the work that a crashed window left. The journal goes away only after its content is in the
+/// journal of this window. A mesh that is lost is named.
+pub fn shell_journal_recover(mut s: Shell) needs { std.sys.Fs } {
+    let from = s.offer.clone()
+    s.offer = ""
+    if from.is_empty() { return }
+    let lost: Vec<str> = []
+    try {
+        let doc = doc_journal_recover(from, mut lost)?
+        let path = shell_journal_path(from)
+        s.ses.open_doc(move doc, path)
+        s.ses.doc.dirty = true
+        s.j_failed = false
+        shell_journal_write(mut s)
+        if lost.len() == 0 {
+            s.ses.say("Recovered unsaved work")
+            if !s.j_failed && !s.jdir.is_empty() { shell_journal_clear(from) }
+        } else {
+            // The old journal stays: its mesh files are the only other copy.
+            s.ses.say("Recovered unsaved work. ${lost[0]}${if lost.len() > 1 { " (and ${lost.len() - 1} more)" } else { "" }}")
+        }
+    } catch {
+        DocError { msg } => s.ses.say("Could not recover unsaved work: $msg")
+    }
+}
+
+/// Throws the offered work away.
+pub fn shell_journal_drop(mut s: Shell) needs { std.sys.Fs } {
+    shell_journal_clear(s.offer)
+    s.offer = ""
+}
+
+// ---------------- recent projects ----------------
+
+/// The most files in the list, and the most bytes of a project file that is read for its picture.
+const SHELL_RECENT_MAX: u64 = 12
+const SHELL_RECENT_BYTES: u64 = 67108864
+
+@derive(std.Json)
+struct ShellRecentFile { files: Vec<str> }
+
+pub struct ShellRecent {
+    pub path: str
+    pub img: ui.ImageId
+    pub has_img: bool
+    /// The file was looked at.
+    pub seen: bool
+}
+
+fn shell_recent_new(path: str) -> ShellRecent { ShellRecent { path: path.clone(), img: ui.ImageId.none(), has_img: false, seen: false } }
+
+/// Reads the list from `dir`. Files that are not there now do not show.
+pub fn shell_recent_load(mut s: Shell, dir: str) needs { std.sys.Fs } {
+    s.recent.clear()
+    if dir.is_empty() { return }
+    let text = std.sys.Fs.read_text("$dir/recent.json") catch {
+        std.sys.IoError { .. } => return
+        std.Malformed { .. } => return
+    }
+    let got: ShellRecentFile = std.json.decode(text) catch { std.json.Bad { .. } => return }
+    for i in 0..got.files.len() {
+        if s.recent.len() >= SHELL_RECENT_MAX { break }
+        let there = std.sys.Fs.exists(got.files[i]) catch { std.sys.IoError { .. } => false }
+        if there { s.recent.push(shell_recent_new(got.files[i])) }
+    }
+}
+
+/// Puts `path` first in the list and writes the list. A failure is silent: the list is not worth a message.
+pub fn shell_recent_add(mut s: Shell, path: str) needs { std.sys.Fs } {
+    if s.home.is_empty() || path.is_empty() { return }
+    // Two names of one file are one entry.
+    let full = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
+    let next: Vec<ShellRecent> = [shell_recent_new(full)]
+    let files: Vec<str> = [full.clone()]
+    for i in 0..s.recent.len() {
+        if s.recent[i].path == full || next.len() >= SHELL_RECENT_MAX { continue }
+        files.push(s.recent[i].path.clone())
+        next.push(ShellRecent { path: s.recent[i].path.clone(), img: s.recent[i].img, has_img: s.recent[i].has_img, seen: s.recent[i].seen })
+    }
+    s.recent = move next
+    try {
+        std.sys.Fs.make_dir_all(s.home)?
+        std.sys.Fs.write("${s.home}/recent.json", std.bytes.of_str(std.json.encode(ShellRecentFile { files: move files })))?
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+/// The picture inside a project file as RGBA. `.None` when the file has none.
+pub fn shell_recent_picture(path: str) -> Option<image.Image> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    if st.len > SHELL_RECENT_BYTES { return .None }
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    let png = doc_thumb(data)
+    if png.len() == 0 { return .None }
+    let img = image.png_decode(png, image.Caps { max_pixels: 1000000 }, .Libpng) catch { _ => return .None }
+    if img.w == 0u32 || img.h == 0u32 || img.pixels.len() != img.w.to_u64() * img.h.to_u64() * 4 { return .None }
+    .Some(move img)
+}
+
+/// Reads one picture that is still missing. One file in each turn, so the window opens at once.
+pub fn shell_recent_step(mut s: Shell, mut sh: ui.Window) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    if !shell_shows_recent(s) { return false }
+    for i in 0..s.recent.len() {
+        if s.recent[i].seen { continue }
+        s.recent[i].seen = true
+        if shell_recent_picture(s.recent[i].path) is .Some(img) {
+            s.recent[i].img = sh.replace_image(s.recent[i].img, img.pixels.view_of(), img.w.to_u64(), img.h.to_u64())
+            s.recent[i].has_img = true
+        }
+        return true
+    }
+    false
+}
+
+/// The list shows over the empty bed, until the first step or tool.
+pub fn shell_shows_recent(s: Shell) -> bool {
+    s.recent.len() > 0 && s.ses.doc.d.features.len() == 0 && !s.ses.sketching && !s.ses.live.on && s.ses.tool == CMD_SELECT && !s.ses.photo_on()
+}
+
+fn shell_file_stem(path: str) -> str {
+    let name = shell_base_name(path)
+    if doc_path_ends(name, ".bwproj") && name.len() > 7 { name[0..name.len() - 7].clone() } else { name }
+}
+
+pub fn shell_recent_id(i: u64) -> ui.Id { ui.key("app").child("recent").child("box").child("row").child("r").index(i) }
+
+/// The newest projects at the bottom of the view. A click opens one.
+fn shell_draw_recent(s: Shell, mut v: ui.View<ShellMsg>) {
+    if !shell_shows_recent(s) || s.palette || s.confirm != 0 || !s.offer.is_empty() { return }
+    let th = s.ses.theme
+    let room = s.win_w - 210.0 - 290.0 - 60.0
+    let n: u64 = 1
+    while n < 6 && n < s.recent.len() && (n + 1).to_f32() * 158.0 <= room { n += 1 }
+    let left = 210.0 + (s.win_w - 210.0 - 290.0 - n.to_f32() * 158.0 - 14.0) / 2.0
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("recent", ui.Box { w: .Fill, h: .Fill, style: layer, pad: ui.Insets { left, top: s.win_h - 26.0 - 48.0 - 170.0 } }) { mut v =>
+        let box = v.style(ui.Style { bg: .Some(shell_rgb(th.panel)), border: .Some(shell_rgb(th.line)), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(10.0) })
+        v.col("box", ui.Box { w: .Hug, h: .Hug, gap: 8.0, style: box }) { mut v =>
+            shell_caps(mut v, "h", "Recent projects", 10.0, shell_rgb(th.dim))
+            v.row("row", ui.Box { gap: 8.0 }) { mut v =>
+                for i in 0..n {
+                    let st = v.style(ui.Style {
+                        radius: 5.0,
+                        bg: .Some(shell_rgb(th.raised)),
+                        hover_bg: .Some(shell_rgb(thm_lit(th))),
+                        border: .Some(shell_rgb(th.line)),
+                        hover_border: .Some(shell_rgb(th.accent)),
+                        border_w: 1.0,
+                        clip_children: true,
+                    })
+                    v.col_at("r", i, ui.Box { w: .Fixed { pt: 150.0 }, h: .Fixed { pt: 120.0 }, style: st }) { mut v =>
+                        v.on_click(ShellMsg.Recent { ix: i })
+                        if s.recent[i].has_img {
+                            v.image("p", ui.Size { w: 150.0, h: 94.0 }, s.recent[i].img)
+                        } else {
+                            v.col("p", ui.Box { w: .Fill, h: .Fixed { pt: 94.0 }, align: .Center, justify: .Center }) { mut v =>
+                                shell_symbol(mut v, "i", "cube", 22.0, shell_rgb(th.faint))
+                            }
+                        }
+                        v.row("n", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                            shell_line(mut v, "t", shell_file_stem(s.recent[i].path), 11.5, ui.FACE_MEDIUM, shell_rgb(th.text), 138.0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Asks what to do with the work that a crashed window left. Nothing is lost without a click on Discard.
+fn shell_draw_offer(s: Shell, mut v: ui.View<ShellMsg>) {
+    shell_dialog(mut v, "offer", !s.offer.is_empty(), "Unsaved work found", s.ses.theme, ShellMsg.Offer { choice: SHELL_CONFIRM_CANCEL }) { mut v =>
+        let what = if s.offer_path.is_empty() { "your work from last time. It was never saved as a project." } else { "changes to ${shell_base_name(s.offer_path)} from last time that are not saved." }
+        shell_text(mut v, "why", "Bendwright kept $what", 13.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.dim))
+        v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+            shell_button(mut v, "discard", "Discard", false, .Hug, ShellMsg.Offer { choice: SHELL_CONFIRM_DISCARD }, s.ses.theme)
+            v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+            shell_button(mut v, "later", "Ask next time", false, .Hug, ShellMsg.Offer { choice: SHELL_CONFIRM_CANCEL }, s.ses.theme)
+            shell_button(mut v, "open", "Recover", true, .Hug, ShellMsg.Offer { choice: SHELL_CONFIRM_SAVE }, s.ses.theme)
+        }
+    }
+}
