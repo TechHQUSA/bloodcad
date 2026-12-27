@@ -202,13 +202,28 @@ pub fn shell_forget(mut s: Shell, recovery: str) needs { std.sys.Fs } {
     s.j_due = false
 }
 
-/// The project file the journal in `dir` belongs to, "" when it was never saved.
-pub fn shell_journal_path(dir: str) -> str needs { std.sys.Fs } {
-    std.sys.Fs.read_text("$dir/path.txt") catch {
-        std.sys.IoError { .. } => ""
-        std.Malformed { .. } => ""
-    }
+/// True for a regular file, or a link to one. Reading a FIFO or a device would hold the window for ever.
+pub fn shell_plain_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }
+    st.kind is .File
 }
+
+/// A small text file of the program, "" when it is not there, is no regular file or is too large.
+pub fn shell_small_text(path: str) -> str needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded(path, 1048576) catch { std.sys.IoError { .. } => return "" }
+    std.text.from_utf8(data.into_vec()) catch { std.Malformed { .. } => "" }
+}
+
+/// "" when everything in the journal folder `dir` is a regular file, or what is not.
+pub fn shell_journal_problem(dir: str) -> str needs { std.sys.Fs } {
+    if !shell_plain_file("$dir/doc.json") { return "doc.json is not a file" }
+    let es = std.sys.Fs.list("$dir/assets") catch { std.sys.IoError { .. } => [] }
+    for i in 0..es.len() { if !shell_plain_file("$dir/assets/${es[i].name}") { return "${es[i].name} is not a file" } }
+    ""
+}
+
+/// The project file the journal in `dir` belongs to, "" when it was never saved.
+pub fn shell_journal_path(dir: str) -> str needs { std.sys.Fs } { shell_small_text("$dir/path.txt") }
 
 /// Opens the work that a crashed window left. The journal goes away only after its content is in the
 /// journal of this window. A mesh that is lost is named.
@@ -218,6 +233,8 @@ pub fn shell_journal_recover(mut s: Shell) needs { std.sys.Fs } {
     if from.is_empty() { return }
     let lost: Vec<str> = []
     try {
+        let odd = shell_journal_problem(from)
+        if odd != "" { fail DocError { msg: move odd } }
         // The session runs the replay.
         let doc = doc_journal_open(from, mut lost)?
         let path = shell_journal_path(from)
@@ -266,15 +283,11 @@ fn shell_recent_new(path: str) -> ShellRecent { ShellRecent { path: path.clone()
 pub fn shell_recent_load(mut s: Shell, dir: str) needs { std.sys.Fs } {
     s.recent.clear()
     if dir.is_empty() { return }
-    let text = std.sys.Fs.read_text("$dir/recent.json") catch {
-        std.sys.IoError { .. } => return
-        std.Malformed { .. } => return
-    }
+    let text = shell_small_text("$dir/recent.json")
     let got: ShellRecentFile = std.json.decode(text) catch { std.json.Bad { .. } => return }
     for i in 0..got.files.len() {
         if s.recent.len() >= SHELL_RECENT_MAX { break }
-        let there = std.sys.Fs.exists(got.files[i]) catch { std.sys.IoError { .. } => false }
-        if there { s.recent.push(shell_recent_new(got.files[i])) }
+        if shell_plain_file(got.files[i]) { s.recent.push(shell_recent_new(got.files[i])) }
     }
 }
 
@@ -301,10 +314,9 @@ pub fn shell_recent_add(mut s: Shell, path: str) needs { std.sys.Fs } {
 
 /// The picture inside a project file as RGBA. `.None` when the file has none.
 pub fn shell_recent_picture(path: str) -> Option<image.Image> needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
-    if st.len > SHELL_RECENT_BYTES { return .None }
-    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
-    let png = doc_thumb(data)
+    // The file is opened without waiting for a writer, and must be a regular file of a fair size.
+    let data = std.sys.Fs.read_regular_bounded(path, SHELL_RECENT_BYTES) catch { std.sys.IoError { .. } => return .None }
+    let png = doc_thumb(data.into_vec())
     if png.len() == 0 { return .None }
     let img = image.png_decode(png, image.Caps { max_pixels: 1000000 }, .Libpng) catch { _ => return .None }
     if img.w == 0u32 || img.h == 0u32 || img.pixels.len() != img.w.to_u64() * img.h.to_u64() * 4 { return .None }
