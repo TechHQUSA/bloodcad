@@ -1,0 +1,1735 @@
+/// Shapes from profiles and from other solids: offset of a loop, drafted extrude, sweep, loft,
+/// guided loft, taper, separate, open edges, patch, sew and fill.
+///
+/// Face tags follow `prim.blood`: `local` 0 and 1 are the caps, and a side keeps the `id` of its
+/// profile edge, so callers give profile edges ids from 2 up. A loft takes its side ids from the
+/// first section. A sweep with sharp corners gives each straight leg its own face entry; the legs
+/// of one profile edge share the tag.
+namespace bw
+
+pub struct ShpError { pub msg: str }
+
+/// One section of a loft: a loop drawn in `frame`.
+pub struct ShpSection { pub ring: Loop2, pub frame: Frame }
+
+/// Most points of one loop or path.
+priv const SHP_MAX_RING: u64 = 20000
+/// Most vertices or triangles of one result.
+priv const SHP_MAX_VERTS: u64 = 3000000
+/// Coordinates stay inside 1 km.
+priv const SHP_FAR: f64 = 1000000.0
+priv const SHP_SAME: f64 = 0.000000001
+/// Two places on a loop closer than this share of its length are one place.
+priv const SHP_PARAM: f64 = 0.00001
+priv const SHP_MAX_SECTIONS: u64 = 256
+priv const SHP_MAX_TOOLS: u64 = 64
+priv const SHP_BIG_ID: u64 = 4000000000000000000
+
+priv fn shp_num(x: f64) -> bool { std.f64.is_finite(x) }
+priv fn shp_ok2(p: V2) -> bool { shp_num(p.x) && shp_num(p.y) && absf(p.x) <= SHP_FAR && absf(p.y) <= SHP_FAR }
+priv fn shp_ok3(p: V3) -> bool {
+    shp_num(p.x) && shp_num(p.y) && shp_num(p.z) && absf(p.x) <= SHP_FAR && absf(p.y) <= SHP_FAR && absf(p.z) <= SHP_FAR
+}
+priv fn shp_unit(a: V3) -> bool { shp_num(a.x) && shp_num(a.y) && shp_num(a.z) && absf(a.len() - 1.0) < 0.001 }
+priv fn shp_frame_ok(f: Frame) -> bool { shp_ok3(f.o) && shp_unit(f.x) && shp_unit(f.y) && shp_unit(f.z) }
+
+/// Fails unless `s` is a valid solid.
+priv fn shp_must(s: Solid, what: str) fails { ShpError } {
+    let why = s.problem()
+    if why != "" { fail ShpError { msg: "$what ($why)" } }
+}
+
+/// True when every index of the mesh is in range.
+priv fn shp_mesh_ok(s: Solid) -> bool {
+    let nt = s.tface.len()
+    if s.tri.len() != nt * 3 { return false }
+    let n = s.pos.len()
+    if n > SHP_MAX_VERTS || nt > SHP_MAX_VERTS { return false }
+    for i in 0..s.tri.len() { if s.tri[i] >= n { return false } }
+    for t in 0..nt { if s.tface[t] >= s.faces.len() { return false } }
+    true
+}
+
+// ---------------------------------------------------------------- loops
+
+priv fn shp_push(mut l: Loop2, p: V2, e: PEdge) {
+    let n = l.pts.len()
+    if n > 0 && l.pts[n - 1].dist(p) < SHP_SAME {
+        l.edges[n - 1] = e
+        return
+    }
+    l.pts.push(p)
+    l.edges.push(e)
+}
+
+priv fn shp_close_up(mut l: Loop2) {
+    let n = l.pts.len()
+    if n > 1 && l.pts[n - 1].dist(l.pts[0]) < SHP_SAME {
+        let _ = l.pts.pop() ?? V2 { x: 0.0, y: 0.0 }
+        let _ = l.edges.pop() ?? pedge_line(0)
+    }
+}
+
+/// The loop without repeated points. Fails when it is not a usable outline.
+priv fn shp_clean(l: Loop2) -> Loop2 fails { ShpError } {
+    let n = l.pts.len()
+    if n < 3 || l.edges.len() != n { fail ShpError { msg: "An outline needs at least three points" } }
+    if n > SHP_MAX_RING { fail ShpError { msg: "An outline has too many points" } }
+    let out = Loop2.new()
+    for i in 0..n {
+        let p = l.pts[i]
+        if !shp_ok2(p) { fail ShpError { msg: "An outline has a point that is not a number or is too far away" } }
+        let e = l.edges[i]
+        if e.arc && (!shp_ok2(e.c) || !shp_num(e.r) || e.r <= 0.0) { e = pedge_line(e.id) }
+        shp_push(mut out, p, e)
+    }
+    shp_close_up(mut out)
+    if out.pts.len() < 3 || absf(poly_area(out.pts)) < 0.000000001 { fail ShpError { msg: "An outline has no area" } }
+    out
+}
+
+priv fn shp_orient(a: V2, b: V2, c: V2) -> f64 { b.sub(a).cross(c.sub(a)) }
+
+/// True when the two segments cross at a point inside both.
+priv fn shp_seg_cross(a: V2, b: V2, c: V2, d: V2) -> bool {
+    if maxf(a.x, b.x) < minf(c.x, d.x) || maxf(c.x, d.x) < minf(a.x, b.x) { return false }
+    if maxf(a.y, b.y) < minf(c.y, d.y) || maxf(c.y, d.y) < minf(a.y, b.y) { return false }
+    let e = 0.000000001 * (1.0 + a.dist(b) * c.dist(d))
+    let o1 = shp_orient(a, b, c)
+    let o2 = shp_orient(a, b, d)
+    let o3 = shp_orient(c, d, a)
+    let o4 = shp_orient(c, d, b)
+    let s1 = (o1 > e && o2 < 0.0 - e) || (o1 < 0.0 - e && o2 > e)
+    let s2 = (o3 > e && o4 < 0.0 - e) || (o3 < 0.0 - e && o4 > e)
+    s1 && s2
+}
+
+/// True when two edges of the loops cross. `loops` index into `pts`.
+priv fn shp_crossing(pts: [V2], loops: [Vec<u64>]) -> bool {
+    let sa: Vec<u64> = []
+    let sb: Vec<u64> = []
+    for li in 0..loops.len() {
+        let n = loops[li].len()
+        for i in 0..n {
+            sa.push(loops[li][i])
+            sb.push(loops[li][(i + 1) % n])
+        }
+    }
+    let m = sa.len()
+    for i in 0..m {
+        let a = pts[sa[i]]
+        let b = pts[sb[i]]
+        for j in (i + 1)..m {
+            if sa[j] == sa[i] || sa[j] == sb[i] || sb[j] == sa[i] || sb[j] == sb[i] { continue }
+            if shp_seg_cross(a, b, pts[sa[j]], pts[sb[j]]) { return true }
+        }
+    }
+    false
+}
+
+priv fn shp_seg_dist(p: V2, a: V2, b: V2) -> f64 {
+    let d = b.sub(a)
+    let l2 = d.dot(d)
+    if l2 < 0.000000000000000001 { return p.dist(a) }
+    let t = clampf(p.sub(a).dot(d) / l2, 0.0, 1.0)
+    p.dist(a.add(d.scale(t)))
+}
+
+priv fn shp_loop_dist(pts: [V2], p: V2) -> f64 {
+    let n = pts.len()
+    let best: f64 = 1.0e300
+    for i in 0..n { best = minf(best, shp_seg_dist(p, pts[i], pts[(i + 1) % n])) }
+    best
+}
+
+priv fn shp_dir(l: Loop2, i: u64) -> V2 { l.pts[(i + 1) % l.pts.len()].sub(l.pts[i]).norm() }
+
+/// Where the line through `p` along `d` meets the line through `q` along `e`.
+priv fn shp_line_hit(p: V2, d: V2, q: V2, e: V2) -> Option<V2> {
+    let den = d.cross(e)
+    if absf(den) < 0.000000001 { return .None }
+    let t = q.sub(p).cross(e) / den
+    .Some(p.add(d.scale(t)))
+}
+
+/// True when the edge is a fine enough piece of its circle to be moved as a circle.
+priv fn shp_true_arc(e: PEdge, a: V2, b: V2) -> bool {
+    if !e.arc || e.r <= 0.000001 { return false }
+    if absf(a.dist(e.c) - e.r) > 0.001 || absf(b.dist(e.c) - e.r) > 0.001 { return false }
+    let half = a.dist(b) * 0.5
+    if half >= e.r { return false }
+    e.r - (e.r * e.r - half * half).sqrt() <= CHORD_TOL * 2.0
+}
+
+/// The points that join edge `a` to edge `b` after both moved `d` to their right. One point for a
+/// mitre, several for a round corner. False when the two edges cannot meet.
+priv fn shp_join(l: Loop2, a: u64, b: u64, d: f64, round: bool, mut out: Vec<V2>) -> bool {
+    out.clear()
+    let n = l.pts.len()
+    let ta = shp_dir(l, a)
+    let tb = shp_dir(l, b)
+    let na = V2 { x: ta.y, y: 0.0 - ta.x }
+    let nb = V2 { x: tb.y, y: 0.0 - tb.x }
+    if b != (a + 1) % n {
+        let hit = shp_line_hit(l.pts[a].add(na.scale(d)), ta, l.pts[b].add(nb.scale(d)), tb)
+        if hit is .Some(q) {
+            out.push(q)
+            return true
+        }
+        return false
+    }
+    let v = l.pts[b]
+    let ea = l.edges[a]
+    let eb = l.edges[b]
+    if shp_true_arc(ea, l.pts[a], v) && shp_true_arc(eb, v, l.pts[(b + 1) % n]) && ea.c.dist(eb.c) < 0.000001 && absf(ea.r - eb.r) < 0.000001 {
+        let rad = v.sub(ea.c)
+        let rho = rad.len()
+        let grow = if rad.dot(na.add(nb)) > 0.0 { d } else { 0.0 - d }
+        if rho > 0.000001 && rho + grow > 0.000001 {
+            out.push(ea.c.add(rad.scale((rho + grow) / rho)))
+            return true
+        }
+    }
+    let cr = ta.cross(tb)
+    let dt = ta.dot(tb)
+    let turn = std.f64.atan2(cr, dt)
+    let ad = absf(d)
+    let half_cos = (turn * 0.5).cos()
+    if round && turn * d > 0.0 && (half_cos < 0.000001 || ad * (1.0 / half_cos - 1.0) > CHORD_TOL * 0.25) {
+        let step = TAU / circle_segments(ad, CHORD_TOL).to_f64()
+        let m = maxf(1.0, (absf(turn) / step - 0.000001).ceil()).to_u64()
+        for k in 0..(m + 1) {
+            out.push(v.add(na.rot(turn * k.to_f64() / m.to_f64()).scale(d)))
+        }
+        return true
+    }
+    if 1.0 + dt < 0.000001 { return false }
+    out.push(v.add(na.add(nb).scale(d / (1.0 + dt))))
+    true
+}
+
+/// What edge `i` is after it moved `d` to its right.
+priv fn shp_moved_edge(l: Loop2, i: u64, d: f64) -> PEdge {
+    let e = l.edges[i]
+    if !e.arc { return e }
+    let t = shp_dir(l, i)
+    let nr = V2 { x: t.y, y: 0.0 - t.x }
+    let grow = if l.pts[i].sub(e.c).dot(nr) > 0.0 { d } else { 0.0 - d }
+    if e.r + grow <= 0.000001 { return pedge_line(e.id) }
+    pedge_arc(e.id, e.c, e.r + grow)
+}
+
+priv const SHP_OFF_OK: u8 = 0u8
+priv const SHP_OFF_CLOSED: u8 = 1u8
+priv const SHP_OFF_CROSS: u8 = 2u8
+
+priv struct ShpOff { pub ring: Loop2, pub why: u8 }
+
+priv fn shp_off_fail(why: u8) -> ShpOff { ShpOff { ring: Loop2.new(), why } }
+
+/// Moves every edge of a clean loop `d` to its right (outward for a counter-clockwise loop).
+/// Corners that open get a round join whose edges take the ids `id_base + corner`.
+priv fn shp_offset_right(l: Loop2, d: f64, id_base: u64) -> ShpOff {
+    let n = l.pts.len()
+    let act: Vec<u64> = []
+    for i in 0..n { act.push(i) }
+    let joins: Vec<Vec<V2>> = []
+    for k in 0..n {
+        let j: Vec<V2> = []
+        if !shp_join(l, (k + n - 1) % n, k, d, true, mut j) { return shp_off_fail(SHP_OFF_CLOSED) }
+        joins.push(move j)
+    }
+    // Take away the edges that the move turned around, the worst first.
+    let guard = n
+    while guard > 0 {
+        guard -= 1
+        let m = act.len()
+        let worst = NONE
+        let worst_v: f64 = 0.0 - 0.000000001
+        for k in 0..m {
+            let start = joins[k][joins[k].len() - 1]
+            let end = joins[(k + 1) % m][0]
+            let v = end.sub(start).dot(shp_dir(l, act[k]))
+            if v < worst_v {
+                worst_v = v
+                worst = k
+            }
+        }
+        if worst == NONE { break }
+        if m <= 3 { return shp_off_fail(SHP_OFF_CLOSED) }
+        let _ = act.remove_copy(worst) ?? 0
+        let _gone: Vec<V2> = joins.remove(worst) ?? []
+        let m2 = act.len()
+        let k = worst % m2
+        let j: Vec<V2> = []
+        if !shp_join(l, act[(k + m2 - 1) % m2], act[k], d, true, mut j) { return shp_off_fail(SHP_OFF_CLOSED) }
+        joins[k] = move j
+    }
+    let out = Loop2.new()
+    let m = act.len()
+    for k in 0..m {
+        let e = act[k]
+        let jn = joins[k].len()
+        for q in 0..jn {
+            let pe = if q + 1 < jn { pedge_arc(id_base + e, l.pts[e], absf(d)) } else { shp_moved_edge(l, e, d) }
+            shp_push(mut out, joins[k][q], pe)
+        }
+    }
+    shp_close_up(mut out)
+    if out.pts.len() < 3 { return shp_off_fail(SHP_OFF_CLOSED) }
+    let a0 = poly_area(l.pts)
+    let a1 = poly_area(out.pts)
+    if a0 * a1 <= 0.0 || absf(a1) < 0.000000001 { return shp_off_fail(SHP_OFF_CLOSED) }
+    let ix: Vec<u64> = []
+    for i in 0..out.pts.len() { ix.push(i) }
+    let lp: Vec<Vec<u64>> = []
+    lp.push(move ix)
+    if shp_crossing(out.pts, lp) { return shp_off_fail(SHP_OFF_CROSS) }
+    let need = absf(d) - CHORD_TOL * 2.0 - 0.000001
+    for i in 0..out.pts.len() {
+        if shp_loop_dist(l.pts, out.pts[i]) < need { return shp_off_fail(SHP_OFF_CROSS) }
+    }
+    ShpOff { ring: move out, why: SHP_OFF_OK }
+}
+
+priv fn shp_id_base(l: Loop2, from: u64) -> u64 {
+    let mx = from
+    for e in l.edges {
+        if e.id >= SHP_BIG_ID { return SHP_BIG_ID }
+        if e.id >= mx { mx = e.id + 1 }
+    }
+    if mx > SHP_BIG_ID { SHP_BIG_ID } else { mx }
+}
+
+priv fn shp_check_dist(d: f64) fails { ShpError } {
+    if !shp_num(d) || absf(d) > SHP_FAR { fail ShpError { msg: "The offset distance is not a usable number" } }
+}
+
+/// The loop moved by `d`: a positive `d` makes it larger, whichever way it runs. Corners that
+/// open are rounded; their edges get new ids above the largest id of the loop. Fails when the
+/// loop closes up or crosses itself.
+pub fn shp_offset_loop(l: Loop2, d: f64) -> Loop2 fails { ShpError } {
+    shp_check_dist(d)?
+    let c = shp_clean(l)?
+    if absf(d) < SHP_SAME { return c }
+    let right = if poly_area(c.pts) > 0.0 { d } else { 0.0 - d }
+    let r = shp_offset_right(c, right, shp_id_base(c, 0))
+    if r.why == SHP_OFF_CLOSED { fail ShpError { msg: "The offset closes the shape up" } }
+    if r.why != SHP_OFF_OK { fail ShpError { msg: "The offset makes the outline cross itself" } }
+    std.mem.replace(mut r.ring, Loop2.new())
+}
+
+/// True when no two loops run into each other and every hole lies in an outline.
+priv fn shp_loops_ok(loops: [Loop2]) -> bool {
+    let all: Vec<V2> = []
+    let idx: Vec<Vec<u64>> = []
+    for i in 0..loops.len() {
+        let ix: Vec<u64> = []
+        for p in loops[i].pts {
+            ix.push(all.len())
+            all.push(p)
+        }
+        idx.push(move ix)
+    }
+    if shp_crossing(all, idx) { return false }
+    let outlines: u64 = 0
+    for i in 0..loops.len() {
+        if poly_area(loops[i].pts) > 0.0 {
+            outlines += 1
+            continue
+        }
+        let held = false
+        for j in 0..loops.len() {
+            if j != i && poly_area(loops[j].pts) > 0.0 && poly_contains(loops[j].pts, loops[i].pts[0]) { held = true }
+        }
+        if !held { return false }
+    }
+    outlines > 0
+}
+
+/// The profile with its material grown by `d` (shrunk for a negative `d`): outlines and holes
+/// move opposite ways. A hole that closes up is dropped.
+pub fn shp_offset_profile(p: Profile, d: f64) -> Profile fails { ShpError } {
+    shp_check_dist(d)?
+    let cl: Vec<Loop2> = []
+    let base: u64 = 0
+    for i in 0..p.loops.len() {
+        let c = shp_clean(p.loops[i])?
+        base = shp_id_base(c, base)
+        cl.push(move c)
+    }
+    if cl.len() == 0 { fail ShpError { msg: "The profile is empty" } }
+    if absf(d) < SHP_SAME { return Profile { loops: move cl } }
+    let out = Profile.new()
+    for i in 0..cl.len() {
+        let hole = poly_area(cl[i].pts) < 0.0
+        let r = shp_offset_right(cl[i], d, base)
+        base += cl[i].pts.len()
+        if r.why == SHP_OFF_CLOSED && hole && d > 0.0 { continue }
+        if r.why == SHP_OFF_CLOSED { fail ShpError { msg: "The offset closes the shape up" } }
+        if r.why != SHP_OFF_OK { fail ShpError { msg: "The offset makes an outline cross itself" } }
+        out.add(std.mem.replace(mut r.ring, Loop2.new()))
+    }
+    if !shp_loops_ok(out.loops) { fail ShpError { msg: "The offset makes two outlines run into each other" } }
+    out
+}
+
+// ---------------------------------------------------------------- drafted extrude
+
+/// Every corner moved so that each edge moves `d` to its right. The point count stays.
+/// False when an edge turns around.
+priv fn shp_mitre(l: Loop2, d: f64, mut out: Vec<V2>) -> bool {
+    out.clear()
+    let n = l.pts.len()
+    let j: Vec<V2> = []
+    for b in 0..n {
+        if !shp_join(l, (b + n - 1) % n, b, d, false, mut j) { return false }
+        out.push(j[0])
+    }
+    for i in 0..n {
+        if out[(i + 1) % n].sub(out[i]).dot(shp_dir(l, i)) <= 0.000000001 { return false }
+    }
+    true
+}
+
+/// Extrudes the profile from `z0` to `z1` along the frame's z axis with a draft. The profile is
+/// exact at `z0`. A positive angle makes the shape narrower toward `z1`. Faces: 0 the cap at the
+/// lower z, 1 the cap at the higher z, sides by edge id.
+pub fn shp_extrude_draft(p: Profile, f: Frame, z0: f64, z1: f64, draft_deg: f64) -> Solid fails { ShpError } {
+    if !shp_num(z0) || !shp_num(z1) || !shp_num(draft_deg) || absf(z0) > SHP_FAR || absf(z1) > SHP_FAR || !shp_frame_ok(f) {
+        fail ShpError { msg: "A value of the extrude is not a usable number" }
+    }
+    let h = absf(z1 - z0)
+    if h < 0.000001 { fail ShpError { msg: "The extrude has no height" } }
+    if absf(draft_deg) > 80.0 { fail ShpError { msg: "The draft angle must be between -80 and 80 degrees" } }
+    let d = 0.0 - std.f64.tan(deg(draft_deg)) * h
+    let drafted = absf(d) >= SHP_SAME
+    let cl: Vec<Loop2> = []
+    for i in 0..p.loops.len() { cl.push(shp_clean(p.loops[i])?) }
+    if cl.len() == 0 { fail ShpError { msg: "The profile is empty" } }
+    // a0 is the outline at z0, a1 the outline at z1.
+    let a0: Vec<V2> = []
+    let a1: Vec<V2> = []
+    let idx: Vec<Vec<u64>> = []
+    let far: Vec<Loop2> = []
+    let moved: Vec<V2> = []
+    for i in 0..cl.len() {
+        let n = cl[i].pts.len()
+        if drafted {
+            if !shp_mitre(cl[i], d, mut moved) { fail ShpError { msg: "The draft closes the shape up" } }
+        } else {
+            moved = cl[i].pts.clone()
+        }
+        let ix: Vec<u64> = []
+        for k in 0..n {
+            ix.push(a0.len())
+            a0.push(cl[i].pts[k])
+            a1.push(moved[k])
+        }
+        idx.push(move ix)
+        if a0.len() > SHP_MAX_VERTS { fail ShpError { msg: "The profile has too many points" } }
+        if poly_area(moved) * poly_area(cl[i].pts) <= 0.0 { fail ShpError { msg: "The draft closes the shape up" } }
+        far.push(Loop2 { pts: moved.clone(), edges: cl[i].edges.clone() })
+    }
+    if drafted && !shp_loops_ok(far) { fail ShpError { msg: "The draft closes the shape up" } }
+    let up = z1 > z0
+    let lo = minf(z0, z1)
+    let hi = maxf(z0, z1)
+    let s = Solid.new()
+    let nb = a0.len()
+    for k in 0..nb {
+        let q = if up { a0[k] } else { a1[k] }
+        let _ = s.vert(f.at(q.x, q.y, lo))
+    }
+    for k in 0..nb {
+        let q = if up { a1[k] } else { a0[k] }
+        let _ = s.vert(f.at(q.x, q.y, hi))
+    }
+    let fbot = s.face(face_plane(0, f.at(0.0, 0.0, lo), f.z.neg()))
+    let ftop = s.face(face_plane(1, f.at(0.0, 0.0, hi), f.z))
+    let side: Map<u64, u64> = Map.new()
+    for i in 0..cl.len() {
+        let n = cl[i].pts.len()
+        let base = idx[i][0]
+        for k in 0..n {
+            let j = (k + 1) % n
+            let e = cl[i].edges[k]
+            let fi = side.lookup(e.id) ?? NONE
+            if fi == NONE {
+                let pa = s.pos[base + k]
+                let pb = s.pos[base + j]
+                let pc = s.pos[nb + base + j]
+                let face = if e.arc && !drafted {
+                    face_cyl(e.id, f.at(e.c.x, e.c.y, lo), f.z, e.r)
+                } else if e.arc {
+                    face_free(e.id)
+                } else {
+                    face_plane(e.id, pa, pb.sub(pa).cross(pc.sub(pa)))
+                }
+                fi = s.face(face)
+                side.insert(e.id, fi)
+            }
+            s.add_quad(base + k, base + j, nb + base + j, nb + base + k, fi)
+        }
+    }
+    let vlo: Vec<u64> = []
+    let vhi: Vec<u64> = []
+    for k in 0..nb {
+        vlo.push(k)
+        vhi.push(nb + k)
+    }
+    if up {
+        s.add_cap(a0, idx, vlo, fbot, true)
+        s.add_cap(a1, idx, vhi, ftop, false)
+    } else {
+        s.add_cap(a1, idx, vlo, fbot, true)
+        s.add_cap(a0, idx, vhi, ftop, false)
+    }
+    shp_must(s, "The drafted shape is not a closed solid")?
+    s
+}
+
+// ---------------------------------------------------------------- sweep
+
+/// The path without repeated points. A closed path loses a last point equal to the first.
+priv fn shp_clean_path(path: [V3], closed: bool, what: str) -> Vec<V3> fails { ShpError } {
+    if path.len() > SHP_MAX_RING { fail ShpError { msg: "The $what has too many points" } }
+    let out: Vec<V3> = []
+    for p in path {
+        if !shp_ok3(p) { fail ShpError { msg: "The $what has a point that is not a number or is too far away" } }
+        let m = out.len()
+        if m > 0 && out[m - 1].dist(p) < 0.0000001 { continue }
+        out.push(p)
+    }
+    if closed && out.len() > 1 && out[out.len() - 1].dist(out[0]) < 0.0000001 {
+        let _ = out.pop() ?? zero3()
+    }
+    out
+}
+
+/// The smallest rotation that turns the unit vector `a` into `b`.
+priv fn shp_turn(a: V3, b: V3) -> M4 fails { ShpError } {
+    let ax = a.cross(b)
+    let s = ax.len()
+    let c = a.dot(b)
+    if c < 0.0 - 0.98 { fail ShpError { msg: "The path turns back on itself" } }
+    if s < 0.000000000001 { return M4.identity() }
+    M4.rotate(ax, std.f64.atan2(s, c))
+}
+
+/// One section of a sweep. Each profile offset in `w` is turned by `rot`, twisted by `ang` about
+/// `t`, scaled by `k`, put at `at` and then slid along `t` onto the plane with normal `pn`
+/// through `at + pc`. False when that plane lies along the path.
+priv fn shp_station(w: [V3], rot: M4, t: V3, ang: f64, k: f64, at: V3, pn: V3, pc: V3, mut s: Solid) -> bool {
+    let den = t.dot(pn)
+    if absf(den) < 0.05 { return false }
+    let m = M4.rotate(t, ang).mul(rot)
+    for i in 0..w.len() {
+        let v = m.dir(w[i]).scale(k)
+        let lam = 0.0 - v.sub(pc).dot(pn) / den
+        s.pos.push(at.add(v).madd(t, lam))
+    }
+    true
+}
+
+/// Sweeps the profile along the path. Section i is the profile in `f`, moved by
+/// `path[i] - path[0]` and turned with the path, without a twist of its own. Corners of the path
+/// are mitred. `twist_deg` turns the section about the path from start to end and `end_scale`
+/// scales it; both grow with the length. Faces: 0 the start cap, 1 the end cap (an open path),
+/// sides by edge id. Fails when the path bends tighter than the profile is wide.
+pub fn shp_sweep(p: Profile, f: Frame, path: [V3], closed: bool, twist_deg: f64, end_scale: f64) -> Solid fails { ShpError } {
+    if !shp_num(twist_deg) || !shp_num(end_scale) || !shp_frame_ok(f) { fail ShpError { msg: "A value of the sweep is not a usable number" } }
+    if end_scale < 0.01 || end_scale > 100.0 { fail ShpError { msg: "The end scale must be between 0.01 and 100" } }
+    if absf(twist_deg) > 36000.0 { fail ShpError { msg: "The twist must be at most 100 turns" } }
+    let pp = shp_clean_path(path, closed, "path")?
+    let m = pp.len()
+    if m < 2 || (closed && m < 3) { fail ShpError { msg: "The path needs at least two points (three when it is closed)" } }
+    let plain = absf(twist_deg) < 0.000001 && absf(end_scale - 1.0) < 0.000001
+    if closed {
+        let turns = twist_deg / 360.0
+        if absf(turns - (turns + 0.5).floor()) > 0.000001 || absf(end_scale - 1.0) > 0.000001 {
+            fail ShpError { msg: "A closed path needs a twist of whole turns and an end scale of 1" }
+        }
+    }
+    let cl: Vec<Loop2> = []
+    for i in 0..p.loops.len() { cl.push(shp_clean(p.loops[i])?) }
+    if cl.len() == 0 { fail ShpError { msg: "The profile is empty" } }
+    if !shp_loops_ok(cl) { fail ShpError { msg: "The outlines of the profile cross" } }
+    let all: Vec<V2> = []
+    let idx: Vec<Vec<u64>> = []
+    let w: Vec<V3> = []
+    for i in 0..cl.len() {
+        let ix: Vec<u64> = []
+        for q in cl[i].pts {
+            ix.push(all.len())
+            all.push(q)
+            w.push(f.at2(q).sub(pp[0]))
+        }
+        idx.push(move ix)
+        if all.len() > SHP_MAX_VERTS { fail ShpError { msg: "The sweep would have too many points" } }
+    }
+    let nv = all.len()
+    if nv * m > SHP_MAX_VERTS { fail ShpError { msg: "The sweep would have too many points" } }
+    let nseg = if closed { m } else { m - 1 }
+    let dirs: Vec<V3> = []
+    let cum: Vec<f64> = []
+    let total: f64 = 0.0
+    for j in 0..nseg {
+        let d = pp[(j + 1) % m].sub(pp[j])
+        cum.push(total)
+        total = total + d.len()
+        dirs.push(d.norm())
+    }
+    cum.push(total)
+    // Carry the section along the path without a twist of its own.
+    let rots: Vec<M4> = []
+    rots.push(M4.identity())
+    for j in 1..nseg {
+        let r = shp_turn(dirs[j - 1], dirs[j])?
+        rots.push(r.mul(rots[j - 1]))
+    }
+    let twist = deg(twist_deg)
+    if closed {
+        // Around a path that is not flat the section comes back turned. Spread that turn out.
+        let back = shp_turn(dirs[nseg - 1], dirs[0])?
+        let rc = back.mul(rots[nseg - 1])
+        let u = dirs[0].any_perp()
+        let u2 = rc.dir(u)
+        twist = twist - std.f64.atan2(u.cross(u2).dot(dirs[0]), u.dot(u2))
+    }
+    let s = Solid.new()
+    let nz = if f.z.dot(dirs[0]) >= 0.0 { f.z } else { f.z.neg() }
+    for i in 0..m {
+        let frac = cum[i] / total
+        let ok = true
+        if closed {
+            let pn = dirs[(i + nseg - 1) % nseg].add(dirs[i]).norm()
+            ok = shp_station(w, rots[i], dirs[i], twist * frac, 1.0, pp[i], pn, zero3(), mut s)
+        } else if i == 0 {
+            ok = shp_station(w, rots[0], dirs[0], 0.0, 1.0, pp[0], nz, f.o.sub(pp[0]), mut s)
+        } else if i == m - 1 {
+            let j = nseg - 1
+            let mm = M4.rotate(dirs[j], twist).mul(rots[j])
+            ok = shp_station(w, rots[j], dirs[j], twist, end_scale, pp[i], mm.dir(nz), mm.dir(f.o.sub(pp[0])).scale(end_scale), mut s)
+        } else {
+            let pn = dirs[i - 1].add(dirs[i]).norm()
+            ok = shp_station(w, rots[i], dirs[i], twist * frac, 1.0 + (end_scale - 1.0) * frac, pp[i], pn, zero3(), mut s)
+        }
+        if !ok { fail ShpError { msg: "The profile must face along the path" } }
+    }
+    for j in 0..nseg {
+        let a = j * nv
+        let b = ((j + 1) % m) * nv
+        for k in 0..nv {
+            if s.pos[b + k].sub(s.pos[a + k]).dot(dirs[j]) <= 0.000001 {
+                fail ShpError { msg: "The path bends tighter than the profile is wide" }
+            }
+        }
+    }
+    // A corner of more than 30 degrees starts a new set of side faces.
+    let sharp: Vec<bool> = Vec.filled<bool>(m, false)
+    let first_sharp = NONE
+    for i in 0..m {
+        if !closed && (i == 0 || i == m - 1) { continue }
+        if dirs[(i + nseg - 1) % nseg].dot(dirs[i % nseg]) < 0.866 {
+            sharp[i] = true
+            if first_sharp == NONE { first_sharp = i }
+        }
+    }
+    let f0 = NONE
+    let f1 = NONE
+    if !closed {
+        f0 = s.face(face_plane(0, s.pos[0], nz.neg()))
+        f1 = s.face(face_plane(1, s.pos[(m - 1) * nv], dirs[nseg - 1]))
+    }
+    let square = absf(f.z.dot(dirs[0])) > 0.999999
+    let side: Map<u64, u64> = Map.new()
+    let start = if closed && first_sharp != NONE { first_sharp } else { 0u64 }
+    for jj in 0..nseg {
+        let j = (start + jj) % nseg
+        let j2 = (j + 1) % m
+        if jj == 0 || sharp[j] { side = Map.new() }
+        let from_corner = sharp[j] || (!closed && j == 0)
+        let to_corner = sharp[j2] || (!closed && j == nseg - 1)
+        let flat = plain && from_corner && to_corner
+        let a = j * nv
+        let b = j2 * nv
+        for li in 0..cl.len() {
+            let n = cl[li].pts.len()
+            let base = idx[li][0]
+            for k in 0..n {
+                let k2 = (k + 1) % n
+                let e = cl[li].edges[k]
+                let fi = side.lookup(e.id) ?? NONE
+                if fi == NONE {
+                    let pa = s.pos[a + base + k]
+                    let face = if flat && !e.arc {
+                        face_plane(e.id, pa, s.pos[a + base + k2].sub(pa).cross(s.pos[b + base + k2].sub(pa)))
+                    } else if flat && square {
+                        face_cyl(e.id, pp[j].add(rots[j].dir(f.at2(e.c).sub(pp[0]))), dirs[j], e.r)
+                    } else {
+                        face_free(e.id)
+                    }
+                    fi = s.face(face)
+                    side.insert(e.id, fi)
+                }
+                if plain || jj % 2 == 0 {
+                    s.add_quad(a + base + k, a + base + k2, b + base + k2, b + base + k, fi)
+                } else {
+                    // A twisted side is not flat. Cutting every other quad the other way keeps
+                    // the volume true.
+                    s.add_tri(a + base + k, a + base + k2, b + base + k, fi)
+                    s.add_tri(a + base + k2, b + base + k2, b + base + k, fi)
+                }
+            }
+        }
+    }
+    if !closed {
+        let tris = poly_triangulate(all, idx)
+        let last = (m - 1) * nv
+        for t in 0..(tris.len() / 3) {
+            let a = tris[t * 3]
+            let b = tris[t * 3 + 1]
+            let c = tris[t * 3 + 2]
+            s.add_tri(a, c, b, f0)
+            s.add_tri(last + a, last + b, last + c, f1)
+        }
+    }
+    if s.volume() < 0.0 { s.flip() }
+    s.fix_plane_normals()
+    shp_must(s, "The sweep is not a closed solid")?
+    s
+}
+
+// ---------------------------------------------------------------- rings in space
+
+/// Middle of a closed ring, weighted by edge length.
+priv fn shp_centre(r: [V3]) -> V3 {
+    let n = r.len()
+    let c = zero3()
+    let total: f64 = 0.0
+    for i in 0..n {
+        let a = r[i]
+        let b = r[(i + 1) % n]
+        let l = a.dist(b)
+        c = c.madd(a.add(b), l * 0.5)
+        total = total + l
+    }
+    if total < 0.000000000001 { return r[0] }
+    c.scale(1.0 / total)
+}
+
+/// Length along the closed ring up to each point; the last entry is the whole length.
+priv fn shp_cum(r: [V3]) -> Vec<f64> {
+    let n = r.len()
+    let out: Vec<f64> = Vec.with_capacity<f64>(n + 1)
+    let total: f64 = 0.0
+    for i in 0..n {
+        out.push(total)
+        total = total + r[i].dist(r[(i + 1) % n])
+    }
+    out.push(total)
+    out
+}
+
+/// The edge that holds the share `u` of the ring's length, and how far along that edge (0..1).
+priv fn shp_seg_at(cum: [f64], u: f64) -> (u64, f64) {
+    let n = cum.len() - 1
+    let total = cum[n]
+    let x = (u - u.floor()) * total
+    let lo: u64 = 0
+    let hi = n
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if cum[mid] <= x { lo = mid } else { hi = mid }
+    }
+    let len = cum[lo + 1] - cum[lo]
+    let t = if len > 0.000000000001 { clampf((x - cum[lo]) / len, 0.0, 1.0) } else { 0.0 }
+    (lo, t)
+}
+
+priv fn shp_ring_at(r: [V3], cum: [f64], u: f64) -> V3 {
+    let at = shp_seg_at(cum, u)
+    r[at.0].lerp(r[(at.0 + 1) % r.len()], at.1)
+}
+
+/// Fills the ring `vids` (vertex ids, counter-clockwise seen from outside) with triangles of
+/// `face`. Points on a straight run are joined in afterwards, so no triangle is a sliver. A ring
+/// that is not a simple flat outline gets a fan about its middle.
+priv fn shp_cap_ring(mut s: Solid, vids: [u64], face: u64) {
+    let n = vids.len()
+    if n < 3 { return }
+    let pts: Vec<V3> = []
+    for v in vids { pts.push(s.pos[v]) }
+    let nr = prim_ring_normal(pts)
+    if nr.len() > 0.5 {
+        let fr = Frame.from_normal(pts[0], nr)
+        let p2: Vec<V2> = []
+        for q in pts { p2.push(fr.local2(q)) }
+        let corner: Vec<bool> = Vec.filled<bool>(n, false)
+        let cs: Vec<u64> = []
+        let c2: Vec<V2> = []
+        for k in 0..n {
+            let a = p2[(k + n - 1) % n]
+            let b = p2[k]
+            let c = p2[(k + 1) % n]
+            let cr = absf(b.sub(a).cross(c.sub(b)))
+            if cr > 0.00000000000001 && cr > 0.0000001 * a.dist(b) * b.dist(c) {
+                corner[k] = true
+                cs.push(k)
+                c2.push(b)
+            }
+        }
+        let nc = cs.len()
+        if nc >= 3 {
+            let ix: Vec<u64> = []
+            for k in 0..nc { ix.push(k) }
+            let lp: Vec<Vec<u64>> = []
+            lp.push(move ix)
+            let tris = poly_triangulate(c2, lp)
+            let got: f64 = 0.0
+            for t in 0..(tris.len() / 3) {
+                got = got + shp_orient(c2[tris[t * 3]], c2[tris[t * 3 + 1]], c2[tris[t * 3 + 2]]) * 0.5
+            }
+            let want = poly_area(c2)
+            if tris.len() == (nc - 2) * 3 && want > 0.0 && absf(got - want) <= 0.000001 * want {
+                let work: Vec<u64> = []
+                for i in 0..tris.len() { work.push(cs[tris[i]]) }
+                while work.len() >= 3 {
+                    let z = work.pop() ?? 0
+                    let y = work.pop() ?? 0
+                    let x = work.pop() ?? 0
+                    let cut = false
+                    for e in 0..3u64 {
+                        let a = if e == 0 { x } else if e == 1 { y } else { z }
+                        let b = if e == 0 { y } else if e == 1 { z } else { x }
+                        let c = if e == 0 { z } else if e == 1 { x } else { y }
+                        let gap = (b + n - a) % n
+                        if gap < 2 { continue }
+                        let clear = true
+                        for g in 1..gap { if corner[(a + g) % n] { clear = false } }
+                        if !clear { continue }
+                        for g in 0..gap {
+                            work.push((a + g) % n)
+                            work.push((a + g + 1) % n)
+                            work.push(c)
+                        }
+                        cut = true
+                        break
+                    }
+                    if !cut { s.add_tri(vids[x], vids[y], vids[z], face) }
+                }
+                return
+            }
+        }
+    }
+    let mid = zero3()
+    for q in pts { mid = mid.add(q) }
+    let ci = s.vert(mid.scale(1.0 / n.to_f64()))
+    for k in 0..n { s.add_tri(vids[k], vids[(k + 1) % n], ci, face) }
+}
+
+/// Turns the free faces from index `from` up that are flat into plane faces.
+priv fn shp_flat_faces(mut s: Solid, from: u64) {
+    let nf = s.faces.len()
+    let best: Vec<f64> = Vec.filled<f64>(nf, 0.0)
+    let o: Vec<V3> = Vec.filled<V3>(nf, zero3())
+    let nn: Vec<V3> = Vec.filled<V3>(nf, zero3())
+    for t in 0..s.ntri() {
+        let fi = s.tface[t]
+        if fi < from || s.faces[fi].kind != FREE { continue }
+        let a = s.tri_area(t)
+        if a > best[fi] {
+            best[fi] = a
+            o[fi] = s.pos[s.tri[t * 3]]
+            nn[fi] = s.tri_normal(t)
+        }
+    }
+    let flat: Vec<bool> = Vec.filled<bool>(nf, true)
+    for t in 0..s.ntri() {
+        let fi = s.tface[t]
+        if fi < from || !flat[fi] || s.faces[fi].kind != FREE { continue }
+        for k in 0..3u64 {
+            if absf(s.pos[s.tri[t * 3 + k]].sub(o[fi]).dot(nn[fi])) > 0.000001 { flat[fi] = false }
+        }
+        if s.tri_area(t) > 0.000000000001 && s.tri_normal(t).dot(nn[fi]) < 0.999 { flat[fi] = false }
+    }
+    for fi in from..nf {
+        if s.faces[fi].kind == FREE && flat[fi] && best[fi] > 0.0 {
+            s.faces[fi] = Face { kind: PLANE, o: o[fi], n: nn[fi], ..s.faces[fi] }
+        }
+    }
+}
+
+/// Skins rings of one point count and caps both ends. `ids[k]` is the tag of the side between
+/// point k and the next. Sides that come out flat become plane faces.
+priv fn shp_skin(rings: [Vec<V3>], ids: [u64], what: str) -> Solid fails { ShpError } {
+    let m = rings.len()
+    let n = ids.len()
+    if m < 2 || n < 3 || m * n > SHP_MAX_VERTS { fail ShpError { msg: "The loft would have too many points" } }
+    let s = Solid.new()
+    for r in 0..m {
+        if rings[r].len() != n { fail ShpError { msg: what.clone() } }
+        let _ = s.add_ring(rings[r])
+    }
+    let f0 = s.face(face_plane(0, rings[0][0], prim_ring_normal(rings[0]).neg()))
+    let f1 = s.face(face_plane(1, rings[m - 1][0], prim_ring_normal(rings[m - 1])))
+    let side: Map<u64, u64> = Map.new()
+    let fk: Vec<u64> = []
+    for k in 0..n {
+        let fi = side.lookup(ids[k]) ?? NONE
+        if fi == NONE {
+            fi = s.face(face_free(ids[k]))
+            side.insert(ids[k], fi)
+        }
+        fk.push(fi)
+    }
+    for r in 0..(m - 1) {
+        for k in 0..n {
+            let j = (k + 1) % n
+            s.add_quad(r * n + k, r * n + j, (r + 1) * n + j, (r + 1) * n + k, fk[k])
+        }
+    }
+    let v0: Vec<u64> = []
+    let v1: Vec<u64> = []
+    for k in 0..n {
+        v0.push(n - 1 - k)
+        v1.push((m - 1) * n + k)
+    }
+    shp_cap_ring(mut s, v0, f0)
+    shp_cap_ring(mut s, v1, f1)
+    shp_flat_faces(mut s, 2)
+    s.fix_plane_normals()
+    shp_must(s, what)?
+    s
+}
+
+// ---------------------------------------------------------------- loft
+
+priv struct ShpRings { pub rings: Vec<Vec<V3>>, pub ids: Vec<u64> }
+
+/// Two rising lists as one rising list.
+priv fn shp_merge(a: [f64], b: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity<f64>(a.len() + b.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() || j < b.len() {
+        if j >= b.len() || (i < a.len() && a[i] <= b[j]) {
+            out.push(a[i])
+            i += 1
+        } else {
+            out.push(b[j])
+            j += 1
+        }
+    }
+    out
+}
+
+/// Turns the sections into rings in space that run the same way, start at matching points and
+/// have one point count. Every corner of every section stays a point.
+priv fn shp_loft_prep(sections: [ShpSection]) -> ShpRings fails { ShpError } {
+    let m = sections.len()
+    if m < 2 { fail ShpError { msg: "A loft needs at least two sections" } }
+    if m > SHP_MAX_SECTIONS { fail ShpError { msg: "A loft can have at most 256 sections" } }
+    let raw: Vec<Vec<V3>> = []
+    let ids0: Vec<u64> = []
+    let cen: Vec<V3> = []
+    for i in 0..m {
+        if !shp_frame_ok(sections[i].frame) { fail ShpError { msg: "The plane of a section is not usable" } }
+        let c = shp_clean(sections[i].ring)?
+        let r: Vec<V3> = []
+        for q in c.pts { r.push(sections[i].frame.at2(q)) }
+        if i == 0 { for e in c.edges { ids0.push(e.id) } }
+        cen.push(shp_centre(r))
+        raw.push(move r)
+    }
+    // Make every ring counter-clockwise seen from the next section.
+    let nrm: Vec<V3> = []
+    for i in 0..m {
+        let a = if i == 0 { 0u64 } else { i - 1 }
+        let b = if i + 1 < m { i + 1 } else { i }
+        let dir = cen[b].sub(cen[a])
+        if dir.len() < 0.000001 || cen[b].dist(cen[i]) + cen[a].dist(cen[i]) < 0.000001 { fail ShpError { msg: "Two sections are at the same place" } }
+        let nr = prim_ring_normal(raw[i])
+        let along = nr.dot(dir.norm())
+        if absf(along) < 0.05 { fail ShpError { msg: "A section lies along the loft direction" } }
+        if along < 0.0 {
+            let n = raw[i].len()
+            let back: Vec<V3> = Vec.with_capacity<V3>(n)
+            for k in 0..n { back.push(raw[i][n - 1 - k]) }
+            raw[i] = move back
+            if i == 0 {
+                let ib: Vec<u64> = Vec.with_capacity<u64>(n)
+                for k in 0..n { ib.push(if k == n - 1 { ids0[n - 1] } else { ids0[n - 2 - k] }) }
+                ids0 = move ib
+            }
+            nr = nr.neg()
+        }
+        nrm.push(nr)
+    }
+    for i in 0..(m - 1) {
+        for q in raw[i + 1] {
+            if q.sub(cen[i]).dot(nrm[i]) <= 0.000001 { fail ShpError { msg: "Two sections cross or touch" } }
+        }
+        for q in raw[i] {
+            if q.sub(cen[i + 1]).dot(nrm[i + 1]) >= 0.0 - 0.000001 { fail ShpError { msg: "Two sections cross or touch" } }
+        }
+    }
+    // Start each ring at the corner that gives the least twist against the ring before it.
+    let samples: u64 = 48
+    for i in 1..m {
+        let ca = shp_cum(raw[i - 1])
+        let cb = shp_cum(raw[i])
+        let nb = raw[i].len()
+        let want: Vec<V3> = []
+        for t in 0..samples { want.push(shp_ring_at(raw[i - 1], ca, t.to_f64() / samples.to_f64()).sub(cen[i - 1])) }
+        let best: u64 = 0
+        let best_c: f64 = 1.0e300
+        for j in 0..nb {
+            let u0 = cb[j] / cb[nb]
+            let c: f64 = 0.0
+            for t in 0..samples {
+                let q = shp_ring_at(raw[i], cb, u0 + t.to_f64() / samples.to_f64()).sub(cen[i])
+                c = c + q.sub(want[t]).len2()
+                if c >= best_c { break }
+            }
+            if c < best_c - 0.000000001 {
+                best_c = c
+                best = j
+            }
+        }
+        if best > 0 {
+            let turned: Vec<V3> = Vec.with_capacity<V3>(nb)
+            for k in 0..nb { turned.push(raw[i][(best + k) % nb]) }
+            raw[i] = move turned
+        }
+    }
+    // One list of places along the length that holds every corner of every ring.
+    let every: Vec<f64> = []
+    for i in 0..m {
+        let c = shp_cum(raw[i])
+        let n = raw[i].len()
+        let mine: Vec<f64> = Vec.with_capacity<f64>(n)
+        for k in 0..n { mine.push(c[k] / c[n]) }
+        every = shp_merge(every, mine)
+    }
+    let u: Vec<f64> = []
+    for x in every {
+        if 1.0 - x < SHP_PARAM { continue }
+        if u.len() == 0 || x > u[u.len() - 1] + SHP_PARAM { u.push(x) }
+    }
+    let n = u.len()
+    if n < 3 { fail ShpError { msg: "A section has no area" } }
+    if n > 8192 || n * m > SHP_MAX_VERTS { fail ShpError { msg: "The sections have too many points for a loft" } }
+    let rings: Vec<Vec<V3>> = []
+    let ids: Vec<u64> = []
+    for i in 0..m {
+        let c = shp_cum(raw[i])
+        let nv = raw[i].len()
+        let total = c[nv]
+        let ring: Vec<V3> = Vec.with_capacity<V3>(n)
+        let kv: u64 = 0
+        for k in 0..n {
+            while kv < nv && c[kv] / total < u[k] - 0.000000000001 { kv += 1 }
+            if kv < nv && c[kv] / total <= u[k] + SHP_PARAM {
+                ring.push(raw[i][kv])
+                if i == 0 { ids.push(ids0[kv]) }
+            } else {
+                let at = shp_seg_at(c, u[k])
+                ring.push(raw[i][at.0].lerp(raw[i][(at.0 + 1) % nv], at.1))
+                if i == 0 { ids.push(ids0[at.0]) }
+            }
+        }
+        rings.push(move ring)
+    }
+    ShpRings { rings: move rings, ids: move ids }
+}
+
+/// Puts rings between the given ones so that the skin bends smoothly through them.
+priv fn shp_smooth(rings: [Vec<V3>]) -> Vec<Vec<V3>> {
+    let m = rings.len()
+    let n = rings[0].len()
+    let out: Vec<Vec<V3>> = []
+    for i in 0..(m - 1) {
+        out.push(rings[i].clone())
+        // How far the curve leaves the straight line decides the number of steps.
+        let dev: f64 = 0.0
+        for k in 0..n {
+            let p1 = rings[i][k]
+            let p2 = rings[i + 1][k]
+            let p0 = if i == 0 { p1.scale(2.0).sub(p2) } else { rings[i - 1][k] }
+            let p3 = if i + 2 < m { rings[i + 2][k] } else { p2.scale(2.0).sub(p1) }
+            let mid = p1.add(p2).scale(9.0 / 16.0).sub(p0.add(p3).scale(1.0 / 16.0))
+            dev = maxf(dev, mid.dist(p1.lerp(p2, 0.5)))
+        }
+        let steps = clampf((dev / CHORD_TOL).sqrt().ceil(), 1.0, 24.0).to_u64()
+        if (out.len() + steps + m) * n > SHP_MAX_VERTS { steps = 1 }
+        for st in 1..steps {
+            let t = st.to_f64() / steps.to_f64()
+            let ring: Vec<V3> = Vec.with_capacity<V3>(n)
+            for k in 0..n {
+                let p1 = rings[i][k]
+                let p2 = rings[i + 1][k]
+                let p0 = if i == 0 { p1.scale(2.0).sub(p2) } else { rings[i - 1][k] }
+                let p3 = if i + 2 < m { rings[i + 2][k] } else { p2.scale(2.0).sub(p1) }
+                let a = p1.scale(2.0)
+                let b = p2.sub(p0)
+                let c = p0.scale(2.0).sub(p1.scale(5.0)).add(p2.scale(4.0)).sub(p3)
+                let d = p1.scale(3.0).sub(p0).sub(p2.scale(3.0)).add(p3)
+                ring.push(a.madd(b, t).madd(c, t * t).madd(d, t * t * t).scale(0.5))
+            }
+            out.push(move ring)
+        }
+    }
+    out.push(rings[m - 1].clone())
+    out
+}
+
+/// A solid through the sections, in their order. Each section has one loop. The loops get one
+/// point count (every corner stays) and their start points are lined up for the least twist.
+/// Two sections give straight sides; more give a skin that bends smoothly through them.
+/// Faces: 0 the first cap, 1 the last cap, sides by the edge ids of the first section.
+pub fn shp_loft(sections: [ShpSection]) -> Solid fails { ShpError } {
+    let prep = shp_loft_prep(sections)?
+    if prep.rings.len() > 2 {
+        let fine = shp_smooth(prep.rings)
+        return shp_skin(fine, prep.ids, "The loft is not a closed solid")?
+    }
+    shp_skin(prep.rings, prep.ids, "The loft is not a closed solid")?
+}
+
+/// The place on the ring nearest to `p`: the edge and how far along it (0..1).
+priv fn shp_near_ring(r: [V3], p: V3) -> (u64, f64) {
+    let n = r.len()
+    let best: f64 = 1.0e300
+    let bk: u64 = 0
+    let bt: f64 = 0.0
+    for k in 0..n {
+        let a = r[k]
+        let d = r[(k + 1) % n].sub(a)
+        let l2 = d.len2()
+        let t = if l2 > 0.000000000000000001 { clampf(p.sub(a).dot(d) / l2, 0.0, 1.0) } else { 0.0 }
+        let dist = p.dist(a.madd(d, t))
+        if dist < best {
+            best = dist
+            bk = k
+            bt = t
+        }
+    }
+    (bk, bt)
+}
+
+/// The point at place `x` (point index plus a part of the next edge) of a ring.
+priv fn shp_ring_pos(r: [V3], x: f64) -> V3 {
+    let n = r.len()
+    let nf = n.to_f64()
+    let y = x - (x / nf).floor() * nf
+    if !shp_num(y) || y < 0.0 { return r[0] }
+    let k = y.floor().to_u64() % n
+    r[k].lerp(r[(k + 1) % n], clampf(y - y.floor(), 0.0, 1.0))
+}
+
+/// A loft with straight sides that also follows a guide line. The guide runs from section to
+/// section. At each point of the guide between two sections a ring is added: the blend of the
+/// two sections, moved and scaled about its middle so that it touches the guide.
+pub fn shp_loft_guided(sections: [ShpSection], guide: [V3]) -> Solid fails { ShpError } {
+    let prep = shp_loft_prep(sections)?
+    let g = shp_clean_path(guide, false, "guide")?
+    if g.len() < 2 { fail ShpError { msg: "The guide needs at least two points" } }
+    let m = prep.rings.len()
+    let n = prep.ids.len()
+    let nf = n.to_f64()
+    let cen: Vec<V3> = []
+    let nrm: Vec<V3> = []
+    // Where the guide passes each section: the guide segment, the miss, and the place on the ring.
+    let hseg: Vec<u64> = []
+    let miss: Vec<V3> = []
+    let place: Vec<f64> = []
+    for i in 0..m {
+        let c = shp_centre(prep.rings[i])
+        let nr = prim_ring_normal(prep.rings[i])
+        let seg = NONE
+        let at = zero3()
+        for k in 0..(g.len() - 1) {
+            let da = g[k].sub(c).dot(nr)
+            let db = g[k + 1].sub(c).dot(nr)
+            if (da <= 0.0000001 && db >= 0.0 - 0.0000001) || (da >= 0.0 - 0.0000001 && db <= 0.0000001) {
+                let t = if absf(da - db) > 0.000000000001 { clampf(da / (da - db), 0.0, 1.0) } else { 0.0 }
+                seg = k
+                at = g[k].lerp(g[k + 1], t)
+                break
+            }
+        }
+        if seg == NONE {
+            // A guide that stops just short of the section still counts.
+            let da = absf(g[0].sub(c).dot(nr))
+            let db = absf(g[g.len() - 1].sub(c).dot(nr))
+            if da <= 0.01 && da <= db {
+                seg = 0
+                at = g[0]
+            } else if db <= 0.01 {
+                seg = g.len() - 2
+                at = g[g.len() - 1]
+            }
+        }
+        let near = shp_near_ring(prep.rings[i], at)
+        let x = near.0.to_f64() + near.1
+        cen.push(c)
+        nrm.push(nr)
+        hseg.push(seg)
+        place.push(x)
+        miss.push(at.sub(shp_ring_pos(prep.rings[i], x)))
+    }
+    let out: Vec<Vec<V3>> = []
+    let guided = false
+    for i in 0..(m - 1) {
+        out.push(prep.rings[i].clone())
+        if hseg[i] == NONE || hseg[i + 1] == NONE { continue }
+        guided = true
+        let forward = hseg[i] <= hseg[i + 1]
+        let count = if forward { hseg[i + 1] - hseg[i] } else { hseg[i] - hseg[i + 1] }
+        let dx = place[i + 1] - place[i]
+        if dx > nf * 0.5 { dx = dx - nf }
+        if dx < 0.0 - nf * 0.5 { dx = dx + nf }
+        let last_t: f64 = 0.0
+        for q in 0..count {
+            let gv = if forward { g[hseg[i] + 1 + q] } else { g[hseg[i] - q] }
+            let da = gv.sub(cen[i]).dot(nrm[i])
+            let db = gv.sub(cen[i + 1]).dot(nrm[i + 1])
+            if da <= 0.0 || db >= 0.0 { continue }
+            let t = da / (da - db)
+            if t < 0.02 || t > 0.98 { continue }
+            if t <= last_t { fail ShpError { msg: "The guide turns back between two sections" } }
+            last_t = t
+            let c = cen[i].lerp(cen[i + 1], t)
+            let ring: Vec<V3> = Vec.with_capacity<V3>(n)
+            for k in 0..n { ring.push(prep.rings[i][k].lerp(prep.rings[i + 1][k], t)) }
+            let touch = shp_ring_pos(ring, place[i] + dx * t)
+            let target = gv.sub(miss[i].lerp(miss[i + 1], t))
+            let den = touch.dist(c)
+            if den < 0.000001 { fail ShpError { msg: "A section is too small for the guide" } }
+            let sc = target.dist(c) / den
+            if sc < 0.01 || sc > 100.0 { fail ShpError { msg: "The guide is too far from the sections" } }
+            let shift = target.sub(c).sub(touch.sub(c).scale(sc))
+            for k in 0..n { ring[k] = c.madd(ring[k].sub(c), sc).add(shift) }
+            if (out.len() + m) * n > SHP_MAX_VERTS { fail ShpError { msg: "The guide has too many points" } }
+            out.push(move ring)
+        }
+    }
+    out.push(prep.rings[m - 1].clone())
+    if !guided { fail ShpError { msg: "The guide does not reach from one section to the next" } }
+    shp_skin(out, prep.ids, "The guided loft is not a closed solid")?
+}
+
+// ---------------------------------------------------------------- taper
+
+/// Tapers a solid about the axis through `o` along `axis`. Each level across the axis is scaled
+/// about the axis: the points farthest from the axis move toward it by `tan(angle_deg) * height`
+/// and nearer points move in proportion, so flat walls along the axis stay flat. The height is
+/// measured from `o` along the axis. A negative angle widens. Fails when a part closes up.
+pub fn shp_taper(s: Solid, o: V3, axis: V3, angle_deg: f64) -> Solid fails { ShpError } {
+    if !shp_ok3(o) || !shp_num(axis.x) || !shp_num(axis.y) || !shp_num(axis.z) || !shp_num(angle_deg) {
+        fail ShpError { msg: "A value of the taper is not a usable number" }
+    }
+    if axis.len() < 0.000001 { fail ShpError { msg: "The taper axis has no direction" } }
+    if absf(angle_deg) > 80.0 { fail ShpError { msg: "The taper angle must be between -80 and 80 degrees" } }
+    if s.is_empty() || !shp_mesh_ok(s) { fail ShpError { msg: "There is no shape to taper" } }
+    let a = axis.norm()
+    let k = std.f64.tan(deg(angle_deg))
+    let out = s.clone()
+    if absf(k) < 0.000000000001 { return out }
+    let used: Vec<bool> = Vec.filled<bool>(out.pos.len(), false)
+    for i in 0..out.tri.len() { used[out.tri[i]] = true }
+    let far: f64 = 0.0
+    for i in 0..out.pos.len() {
+        if !used[i] { continue }
+        let p = out.pos[i]
+        if !shp_ok3(p) { fail ShpError { msg: "The shape has a point that is not a number or is too far away" } }
+        let h = p.sub(o).dot(a)
+        far = maxf(far, p.sub(o.madd(a, h)).len())
+    }
+    if far < 0.000001 { fail ShpError { msg: "The shape lies on the taper axis" } }
+    for i in 0..out.pos.len() {
+        if !used[i] { continue }
+        let p = out.pos[i]
+        let h = p.sub(o).dot(a)
+        let foot = o.madd(a, h)
+        let sc = 1.0 - k * h / far
+        if sc < 0.001 { fail ShpError { msg: "The taper closes the shape up" } }
+        out.pos[i] = foot.madd(p.sub(foot), sc)
+    }
+    for fc in mut out.faces { fc = Face { kind: FREE, ..fc } }
+    shp_flat_faces(mut out, 0)
+    if !out.is_closed() { fail ShpError { msg: "The tapered shape is not a closed solid" } }
+    out
+}
+
+// ---------------------------------------------------------------- separate
+
+priv fn shp_find(mut par: Vec<u64>, x: u64) -> u64 {
+    let r = x
+    while par[r] != r {
+        par[r] = par[par[r]]
+        r = par[r]
+    }
+    r
+}
+
+/// For each triangle the number of its part: triangles that share an edge are one part.
+/// Returns the number of parts.
+priv fn shp_parts(s: Solid, mut part: Vec<u64>) -> u64 {
+    let nt = s.ntri()
+    let n = s.pos.len()
+    let par: Vec<u64> = Vec.with_capacity<u64>(nt)
+    for t in 0..nt { par.push(t) }
+    let first: Map<u64, u64> = Map.new()
+    for t in 0..nt {
+        for k in 0..3u64 {
+            let a = s.tri[t * 3 + k]
+            let b = s.tri[t * 3 + (k + 1) % 3]
+            let key = if a < b { a * n + b } else { b * n + a }
+            if first.lookup(key) is .Some(u) {
+                let ra = shp_find(mut par, t)
+                let rb = shp_find(mut par, u)
+                if ra != rb { par[ra] = rb }
+            } else {
+                first.insert(key, t)
+            }
+        }
+    }
+    part.clear()
+    let number: Map<u64, u64> = Map.new()
+    let count: u64 = 0
+    for t in 0..nt {
+        let r = shp_find(mut par, t)
+        let c = number.lookup(r) ?? NONE
+        if c == NONE {
+            c = count
+            number.insert(r, c)
+            count += 1
+        }
+        part.push(c)
+    }
+    count
+}
+
+/// The separate pieces of a solid, in the order of their first triangle. A hollow stays with
+/// the piece around it. Face tags are kept.
+pub fn shp_separate(s: Solid) -> Vec<Solid> {
+    let out: Vec<Solid> = []
+    if s.ntri() == 0 { return out }
+    if !shp_mesh_ok(s) {
+        out.push(s.clone())
+        return out
+    }
+    let part: Vec<u64> = []
+    let count = shp_parts(s, mut part)
+    if count == 1 {
+        out.push(s.clone())
+        return out
+    }
+    let pieces: Vec<Solid> = []
+    let vmaps: Vec<Map<u64, u64>> = []
+    let fmaps: Vec<Map<u64, u64>> = []
+    for c in 0..count {
+        pieces.push(Solid.new())
+        vmaps.push(Map.new())
+        fmaps.push(Map.new())
+    }
+    for t in 0..s.ntri() {
+        let c = part[t]
+        let ids: [u64; 3] = [0u64, 0, 0]
+        for k in 0..3u64 {
+            let v = s.tri[t * 3 + k]
+            let nv = vmaps[c].lookup(v) ?? NONE
+            if nv == NONE {
+                nv = pieces[c].pos.len()
+                pieces[c].pos.push(s.pos[v])
+                vmaps[c].insert(v, nv)
+            }
+            ids[k] = nv
+        }
+        let fo = s.tface[t]
+        let nfi = fmaps[c].lookup(fo) ?? NONE
+        if nfi == NONE {
+            nfi = pieces[c].faces.len()
+            pieces[c].faces.push(s.faces[fo])
+            fmaps[c].insert(fo, nfi)
+        }
+        pieces[c].add_tri(ids[0], ids[1], ids[2], nfi)
+    }
+    // A piece with its inside out is a hollow: give it to the smallest piece around it.
+    let vol: Vec<f64> = []
+    for c in 0..count { vol.push(pieces[c].volume()) }
+    let gone: Vec<bool> = Vec.filled<bool>(count, false)
+    for c in 0..count {
+        if vol[c] >= 0.0 { continue }
+        let p = pieces[c].pos[0]
+        let host = NONE
+        for q in 0..count {
+            if vol[q] <= 0.0 || vol[q] < 0.0 - vol[c] { continue }
+            if host != NONE && vol[q] >= vol[host] { continue }
+            let bx = pieces[q].bbox()
+            if p.x < bx.lo.x || p.x > bx.hi.x || p.y < bx.lo.y || p.y > bx.hi.y || p.z < bx.lo.z || p.z > bx.hi.z { continue }
+            if pieces[q].contains_point(p) { host = q }
+        }
+        if host == NONE { continue }
+        let hollow = std.mem.replace(mut pieces[c], Solid.new())
+        pieces[host].append(hollow)
+        gone[c] = true
+    }
+    for c in 0..count {
+        if gone[c] { continue }
+        out.push(std.mem.replace(mut pieces[c], Solid.new()))
+    }
+    out
+}
+
+// ---------------------------------------------------------------- open edges, patch, sew
+
+/// The number of edges that have a triangle on one side only. 0 for a closed surface.
+pub fn shp_open_edges(s: Solid) -> u64 {
+    let n = s.pos.len()
+    if n > SHP_MAX_VERTS * 100 { return 0 }
+    let net: Map<u64, i64> = Map.new()
+    for t in 0..s.tface.len() {
+        if t * 3 + 2 >= s.tri.len() { break }
+        let a = s.tri[t * 3]
+        let b = s.tri[t * 3 + 1]
+        let c = s.tri[t * 3 + 2]
+        if a >= n || b >= n || c >= n || a == b || b == c || a == c { continue }
+        for k in 0..3u64 {
+            let x = s.tri[t * 3 + k]
+            let y = s.tri[t * 3 + (k + 1) % 3]
+            if x < y {
+                net.insert(x * n + y, (net.lookup(x * n + y) ?? 0) + 1)
+            } else {
+                net.insert(y * n + x, (net.lookup(y * n + x) ?? 0) - 1)
+            }
+        }
+    }
+    let open: u64 = 0
+    for v in net.values_view() {
+        open += if v < 0 { (0 - v).to_u64() } else { v.to_u64() }
+    }
+    open
+}
+
+/// Closes every hole of a surface with a new face. A flat hole gets a plane face. The new faces
+/// have `feat` 0 and locals above the largest local of the shape. Fails when the result is not a
+/// closed solid.
+pub fn shp_patch(s: Solid) -> Solid fails { ShpError } {
+    if s.ntri() == 0 { fail ShpError { msg: "There is nothing to patch" } }
+    if !shp_mesh_ok(s) { fail ShpError { msg: "The mesh is damaged" } }
+    let out = s.clone()
+    let n = out.pos.len()
+    let net: Map<u64, i64> = Map.new()
+    for t in 0..out.ntri() {
+        for k in 0..3u64 {
+            let x = out.tri[t * 3 + k]
+            let y = out.tri[t * 3 + (k + 1) % 3]
+            if x == y { continue }
+            if x < y {
+                net.insert(x * n + y, (net.lookup(x * n + y) ?? 0) + 1)
+            } else {
+                net.insert(y * n + x, (net.lookup(y * n + x) ?? 0) - 1)
+            }
+        }
+    }
+    // The new triangles need each open edge the other way round.
+    let nxt: Map<u64, Vec<u64>> = Map.new()
+    let starts: Vec<u64> = []
+    let edges: u64 = 0
+    let keys: Vec<u64> = []
+    for k in net.keys_view() { keys.push(k) }
+    for key in keys {
+        let v = net.lookup(key) ?? 0
+        if v == 0 { continue }
+        if v > 1 || v < 0 - 1 { fail ShpError { msg: "Parts of the surface face the wrong way: sew it first" } }
+        let lo = key / n
+        let hi = key % n
+        let from = if v > 0 { hi } else { lo }
+        let to = if v > 0 { lo } else { hi }
+        let times = if v < 0 { (0 - v).to_u64() } else { v.to_u64() }
+        let lst: Vec<u64> = nxt.remove(from) ?? []
+        if lst.len() == 0 { starts.push(from) }
+        for q in 0..times { lst.push(to) }
+        nxt.insert(from, move lst)
+        edges += times
+    }
+    if edges == 0 {
+        if !out.is_closed() { fail ShpError { msg: "The shape is inside out or has no volume" } }
+        return out
+    }
+    let top: u64 = 0
+    for fc in out.faces { if fc.local >= top && fc.local < SHP_BIG_ID { top = fc.local + 1 } }
+    let first_new = out.faces.len()
+    let budget = edges * 2 + 16
+    for start in starts {
+        while true {
+            let left: Vec<u64> = nxt.remove(start) ?? []
+            let more = left.len() > 0
+            nxt.insert(start, move left)
+            if !more { break }
+            let path: Vec<u64> = []
+            let seen: Map<u64, u64> = Map.new()
+            path.push(start)
+            seen.insert(start, 0)
+            while true {
+                if budget == 0 { fail ShpError { msg: "The open edges do not form closed rings" } }
+                budget -= 1
+                let cur = path[path.len() - 1]
+                let lst: Vec<u64> = nxt.remove(cur) ?? []
+                if lst.len() == 0 {
+                    nxt.insert(cur, move lst)
+                    fail ShpError { msg: "The open edges do not form closed rings" }
+                }
+                let v = lst.pop() ?? 0
+                nxt.insert(cur, move lst)
+                let back = seen.lookup(v) ?? NONE
+                if back == NONE {
+                    seen.insert(v, path.len())
+                    path.push(v)
+                    continue
+                }
+                // The walk came back to a point it holds: that part is one ring.
+                let ring: Vec<u64> = []
+                for q in back..path.len() { ring.push(path[q]) }
+                for q in (back + 1)..path.len() { let _ = seen.remove(path[q]) }
+                path.truncate(back + 1)
+                if ring.len() >= 3 {
+                    let fi = out.face(face_free(top))
+                    top += 1
+                    shp_cap_ring(mut out, ring, fi)
+                }
+                if back == 0 { break }
+            }
+        }
+    }
+    shp_flat_faces(mut out, first_new)
+    let open = shp_open_edges(out)
+    if open > 0 { fail ShpError { msg: "The holes could not be closed" } }
+    if !out.is_closed() { fail ShpError { msg: "The patched shape is inside out or has no volume" } }
+    out
+}
+
+/// The triangle's corners turned so that the smallest index comes first.
+priv fn shp_canon(s: Solid, t: u64) -> (u64, u64, u64) {
+    let a = s.tri[t * 3]
+    let b = s.tri[t * 3 + 1]
+    let c = s.tri[t * 3 + 2]
+    if a <= b && a <= c { return (a, b, c) }
+    if b <= a && b <= c { return (b, c, a) }
+    (c, a, b)
+}
+
+priv fn shp_flip_tri(mut s: Solid, t: u64) {
+    let b = s.tri[t * 3 + 1]
+    s.tri[t * 3 + 1] = s.tri[t * 3 + 2]
+    s.tri[t * 3 + 2] = b
+}
+
+/// True when the triangle walks from `a` to `b` along one of its edges.
+priv fn shp_walks(s: Solid, t: u64, a: u64, b: u64) -> bool {
+    for k in 0..3u64 {
+        if s.tri[t * 3 + k] == a && s.tri[t * 3 + (k + 1) % 3] == b { return true }
+    }
+    false
+}
+
+/// Joins surface parts into one closed solid. Points closer than `tol` become one point; a
+/// triangle that is there twice is dropped (both copies when they face opposite ways); parts
+/// that face the wrong way are turned. Fails when open edges are left.
+pub fn shp_sew(parts: [Solid], tol: f64) -> Solid fails { ShpError } {
+    if !shp_num(tol) || tol < 0.0 || tol > 10.0 { fail ShpError { msg: "The sew tolerance must be between 0 and 10 mm" } }
+    let all = Solid.new()
+    for i in 0..parts.len() {
+        if !shp_mesh_ok(parts[i]) { fail ShpError { msg: "A part has a damaged mesh" } }
+        if all.ntri() + parts[i].ntri() > SHP_MAX_VERTS || all.pos.len() + parts[i].pos.len() > SHP_MAX_VERTS {
+            fail ShpError { msg: "The parts have too many triangles to sew" }
+        }
+        all.append(parts[i])
+    }
+    if all.ntri() == 0 { fail ShpError { msg: "There is nothing to sew" } }
+    for p in all.pos { if !shp_ok3(p) { fail ShpError { msg: "A part has a point that is not a number or is too far away" } } }
+    all.weld(maxf(tol, 0.000001))
+    let n = all.pos.len()
+    // Drop triangles that are there twice.
+    let nt = all.ntri()
+    let alive: Vec<bool> = Vec.filled<bool>(nt, true)
+    let seen: Map<u64, Vec<u64>> = Map.new()
+    for t in 0..nt {
+        let c = shp_canon(all, t)
+        let h = hash3(c.0.to_i64(), minf(c.1.to_f64(), c.2.to_f64()).to_i64(), maxf(c.1.to_f64(), c.2.to_f64()).to_i64())
+        let lst: Vec<u64> = seen.remove(h) ?? []
+        let hit = NONE
+        let same = false
+        for q in 0..lst.len() {
+            let u = lst[q]
+            if !alive[u] { continue }
+            let d = shp_canon(all, u)
+            if d.0 != c.0 { continue }
+            if d.1 == c.1 && d.2 == c.2 {
+                hit = u
+                same = true
+            } else if d.1 == c.2 && d.2 == c.1 {
+                hit = u
+                same = false
+            }
+        }
+        if hit == NONE {
+            lst.push(t)
+        } else {
+            alive[t] = false
+            if !same { alive[hit] = false }
+        }
+        seen.insert(h, move lst)
+    }
+    let ntri: Vec<u64> = []
+    let ntf: Vec<u64> = []
+    for t in 0..nt {
+        if !alive[t] { continue }
+        ntri.push(all.tri[t * 3])
+        ntri.push(all.tri[t * 3 + 1])
+        ntri.push(all.tri[t * 3 + 2])
+        ntf.push(all.tface[t])
+    }
+    all.tri = move ntri
+    all.tface = move ntf
+    if all.ntri() == 0 { fail ShpError { msg: "Nothing is left after sewing: the parts cancel each other" } }
+    // The two triangles at each edge, and whether any pair walks its edge the same way.
+    let nt2 = all.ntri()
+    let e1: Map<u64, u64> = Map.new()
+    let e2: Map<u64, u64> = Map.new()
+    let crowd: Map<u64, bool> = Map.new()
+    let mixed = false
+    for t in 0..nt2 {
+        for k in 0..3u64 {
+            let a = all.tri[t * 3 + k]
+            let b = all.tri[t * 3 + (k + 1) % 3]
+            let key = if a < b { a * n + b } else { b * n + a }
+            if e1.lookup(key) is .Some(u) {
+                if e2.contains(key) {
+                    crowd.insert(key, true)
+                } else {
+                    e2.insert(key, t)
+                    if shp_walks(all, u, a, b) { mixed = true }
+                }
+            } else {
+                e1.insert(key, t)
+            }
+        }
+    }
+    if mixed {
+        // Turn triangles until neighbours agree, part by part; then turn a part that is inside out.
+        let done: Vec<bool> = Vec.filled<bool>(nt2, false)
+        for seed in 0..nt2 {
+            if done[seed] { continue }
+            let members: Vec<u64> = []
+            let work: Vec<u64> = []
+            work.push(seed)
+            done[seed] = true
+            while work.len() > 0 {
+                let t = work.pop() ?? 0
+                members.push(t)
+                for k in 0..3u64 {
+                    let a = all.tri[t * 3 + k]
+                    let b = all.tri[t * 3 + (k + 1) % 3]
+                    let key = if a < b { a * n + b } else { b * n + a }
+                    if crowd.contains(key) { continue }
+                    let t1 = e1.lookup(key) ?? NONE
+                    let t2 = e2.lookup(key) ?? NONE
+                    let u = if t1 == t { t2 } else { t1 }
+                    if u == NONE || done[u] { continue }
+                    if shp_walks(all, u, a, b) { shp_flip_tri(mut all, u) }
+                    done[u] = true
+                    work.push(u)
+                }
+            }
+            let v: f64 = 0.0
+            for t in members {
+                v = v + all.pos[all.tri[t * 3]].dot(all.pos[all.tri[t * 3 + 1]].cross(all.pos[all.tri[t * 3 + 2]]))
+            }
+            if v < 0.0 { for t in members { shp_flip_tri(mut all, t) } }
+        }
+    } else if all.volume() < 0.0 {
+        all.flip()
+    }
+    all.compact()
+    let open = shp_open_edges(all)
+    if open > 0 { fail ShpError { msg: "The parts do not close up: $open open edges are left" } }
+    if !all.is_closed() { fail ShpError { msg: "The sewn shape has no volume" } }
+    all.fix_plane_normals()
+    all
+}
+
+// ---------------------------------------------------------------- fill
+
+priv fn shp_bool(a: Solid, b: Solid, op: u8) -> Solid fails { ShpError } {
+    csg_boolean(a, b, op) catch { CsgError { msg } => fail ShpError { msg: msg.clone() } }
+}
+
+/// The piece of `s` that holds `at`. Empty when no piece does.
+priv fn shp_piece_at(s: Solid, at: V3) -> Solid {
+    let parts = shp_separate(s)
+    for i in 0..parts.len() {
+        if parts[i].contains_point(at) { return parts[i].clone() }
+    }
+    Solid.new()
+}
+
+/// The cell of space at `at` that the tools cut out. When `at` is inside some tools: their
+/// common part minus the other tools. When it is inside none: the hollow that the tools enclose
+/// around `at`; fails when that space is open to the outside.
+pub fn shp_fill(tools: [Solid], at: V3) -> Solid fails { ShpError } {
+    if tools.len() == 0 { fail ShpError { msg: "Fill needs at least one shape" } }
+    if tools.len() > SHP_MAX_TOOLS { fail ShpError { msg: "Fill takes at most 64 shapes" } }
+    if !shp_ok3(at) { fail ShpError { msg: "The fill point is not a usable number" } }
+    let inside: Vec<bool> = []
+    let any = false
+    let box = Aabb.empty()
+    for i in 0..tools.len() {
+        if !shp_mesh_ok(tools[i]) || !tools[i].is_closed() { fail ShpError { msg: "Fill needs closed shapes" } }
+        let bx = tools[i].bbox()
+        if !shp_ok3(bx.lo) || !shp_ok3(bx.hi) { fail ShpError { msg: "A shape has a point that is not a number or is too far away" } }
+        box = box.join(bx)
+        let hit = tools[i].contains_point(at)
+        inside.push(hit)
+        if hit { any = true }
+    }
+    if any {
+        let cell = Solid.new()
+        let first = true
+        for i in 0..tools.len() {
+            if !inside[i] { continue }
+            if first {
+                cell = tools[i].clone()
+                first = false
+            } else {
+                cell = shp_bool(cell, tools[i], CSG_INTERSECT)?
+            }
+        }
+        for i in 0..tools.len() {
+            if inside[i] || cell.is_empty() || !cell.bbox().overlaps(tools[i].bbox()) { continue }
+            cell = shp_bool(cell, tools[i], CSG_SUBTRACT)?
+        }
+        let piece = shp_piece_at(cell, at)
+        if piece.is_empty() || !piece.is_closed() { fail ShpError { msg: "Nothing is left at that point" } }
+        return piece
+    }
+    let open = "The point is not enclosed by the shapes"
+    if at.x <= box.lo.x || at.x >= box.hi.x || at.y <= box.lo.y || at.y >= box.hi.y || at.z <= box.lo.z || at.z >= box.hi.z {
+        fail ShpError { msg: open.clone() }
+    }
+    let g = box.grow(1.0 + box.diag() * 0.01)
+    let cell = prim_box(g.lo, g.hi)
+    for i in 0..tools.len() { cell = shp_bool(cell, tools[i], CSG_SUBTRACT)? }
+    let piece = shp_piece_at(cell, at)
+    if piece.is_empty() || !piece.is_closed() { fail ShpError { msg: open.clone() } }
+    let pb = piece.bbox()
+    let e = 0.000001
+    if pb.lo.x <= g.lo.x + e || pb.lo.y <= g.lo.y + e || pb.lo.z <= g.lo.z + e || pb.hi.x >= g.hi.x - e || pb.hi.y >= g.hi.y - e || pb.hi.z >= g.hi.z - e {
+        fail ShpError { msg: open.clone() }
+    }
+    piece
+}

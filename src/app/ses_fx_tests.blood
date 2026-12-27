@@ -1,0 +1,240 @@
+/// Tests of the still view (settle) and of Photo mode.
+namespace bw
+
+/// A box of 30 x 20 x 15 mm on the bed, in a small view.
+priv fn ses_fx_t_box() -> Session {
+    let s = Session.new()
+    s.set_viewport(240.0, 160.0, 1.0)
+    s.command(CMD_BOX)
+    s.command(CMD_ACCEPT)
+    s.command(CMD_FIT)
+    let _ = s.render(false)
+    s
+}
+
+priv fn ses_fx_t_darkest(mask: [u8]) -> u8 {
+    let low: u8 = 255
+    for m in mask { if m < low { low = m } }
+    low
+}
+
+test "look: the commands are in the table and the theme goes round" {
+    let all = ses_commands()
+    for id in [CMD_THEME, CMD_PHOTO, CMD_PHOTO_SAVE, CMD_STUDIO, CMD_PRINTED, CMD_FINISH] {
+        let found = false
+        for i in 0..all.len() { if all[i].id == id { found = true } }
+        assert found
+    }
+    assert CMD_THEME == 140 && CMD_PHOTO == 141 && CMD_PHOTO_SAVE == 142 && CMD_STUDIO == 143 && CMD_PRINTED == 144 && CMD_FINISH == 145
+    let s = Session.new()
+    let names: Vec<str> = []
+    for i in 0..thm_list().len() {
+        names.push(s.theme.name.clone())
+        s.command(CMD_THEME)
+        assert s.view_dirty
+    }
+    assert s.theme.name == "Blood"
+    assert names.len() == 4 && names[1] != names[0]
+}
+
+test "look: settle makes the masks once and keeps them until camera or geometry change" {
+    let s = ses_fx_t_box()
+    assert s.fx.mask_key == ""
+    assert s.settle()
+    assert s.fx.mask_key != "" && s.fx.mask.len() == s.canvas.w * s.canvas.h
+    // The box throws a shadow or has a shaded crease somewhere.
+    assert ses_fx_t_darkest(s.fx.mask) < 250
+    assert s.fx.smoothed
+    assert !s.settle()
+    // A hover redraw keeps the masks: the key does not change.
+    let key = s.fx.mask_key.clone()
+    s.view_dirty = true
+    assert s.render(false)
+    assert s.fx.mask_key == key
+    // The camera moves: the picture is drawn without the masks, and the next settle makes new ones.
+    s.cam.orbit(20.0, 5.0)
+    s.view_dirty = true
+    assert s.render(false)
+    assert !s.fx.smoothed
+    assert s.settle()
+    assert s.fx.mask_key != key
+    // New geometry does the same.
+    let key2 = s.fx.mask_key.clone()
+    s.command(CMD_CYLINDER)
+    s.command(CMD_ACCEPT)
+    let _ = s.render(false)
+    assert s.settle()
+    assert s.fx.mask_key != key2
+}
+
+test "look: settle and the view passes do not trap on an empty or a tiny view" {
+    let s = Session.new()
+    assert s.settle()
+    s.set_viewport(1.0, 1.0, 1.0)
+    let _ = s.settle()
+    s.set_viewport(3.0, 900.0, 4.0)
+    let _ = s.settle()
+    let t = ses_fx_t_box()
+    assert t.settle()
+    // A picture at half the scale uses the mask of the full picture.
+    t.scale = 2.0
+    let _ = t.settle()
+    t.view_dirty = true
+    assert t.render(false)
+    assert t.canvas.w * 2 == t.fx.mask_w
+}
+
+test "photo: a preview comes first, then passes; a change starts again" {
+    provide { std.tasks.PoolTasks } {
+        let s = ses_fx_t_box()
+        assert !s.photo_step(1000000)
+        s.command(CMD_PHOTO)
+        assert s.photo_on() && s.photo_busy()
+        assert !s.render(false) && !s.settle()
+        // The first step gives the preview film one whole pass.
+        assert s.photo_step(1)
+        assert s.fx.pre.passes == 1 && s.photo_passes() == 0
+        assert s.canvas.w == s.fx.film.w && s.canvas.h == s.fx.film.h
+        assert ses_photo_note(s) == "Photo preview"
+        let guard: u64 = 0
+        while s.photo_passes() < 3 && guard < 100000 {
+            let _ = s.photo_step(2000000)
+            guard += 1
+        }
+        assert s.photo_passes() >= 3
+        assert ses_hud_info(s).note.starts_with("Photo ")
+        // The same key: the film goes on.
+        let _ = s.photo_step(1)
+        assert s.photo_passes() >= 3
+        // Camera, studio, finish, printed look, colour and geometry each start the film again.
+        s.cam.orbit(10.0, 0.0)
+        assert s.photo_step(1) && s.photo_passes() == 0
+        for cmd in [CMD_STUDIO, CMD_FINISH, CMD_PRINTED] {
+            while s.photo_passes() < 1 { let _ = s.photo_step(2000000) }
+            s.command(cmd)
+            assert s.photo_on()
+            assert s.photo_step(1) && s.photo_passes() == 0
+        }
+        while s.photo_passes() < 1 { let _ = s.photo_step(2000000) }
+        s.set_body_color(s.doc.bodies[0].id, 0x00FF00)
+        assert s.photo_step(1) && s.photo_passes() == 0
+        while s.photo_passes() < 1 { let _ = s.photo_step(2000000) }
+        // Undo takes the colour back, then the box: both stay in Photo mode and start again.
+        s.command(CMD_UNDO)
+        assert s.photo_on()
+        assert s.photo_step(1) && s.photo_passes() == 0
+        while s.photo_passes() < 1 { let _ = s.photo_step(2000000) }
+        s.command(CMD_UNDO)
+        assert s.photo_on() && s.doc.bodies.len() == 0
+        assert s.photo_step(1) && s.photo_passes() == 0
+        assert s.fx.scene_bodies.len() == s.doc.bodies.len()
+    }
+}
+
+test "photo: the work stops at the last pass, the picture saves, tools leave the mode" {
+    provide { std.tasks.PoolTasks } {
+        let s = ses_fx_t_box()
+        s.command(CMD_PHOTO_SAVE)
+        assert s.request == 0 && s.toast.contains("Photo mode")
+        s.command(CMD_PHOTO)
+        assert s.photo_png().len() == 0
+        while s.photo_passes() < 2 { let _ = s.photo_step(2000000) }
+        let png = s.photo_png()
+        assert png.len() > 100 && png[0] == 137u8 && png[1] == 80u8
+        s.command(CMD_PHOTO_SAVE)
+        assert s.request == CMD_PHOTO_SAVE
+        s.request = 0
+        // Pretend the film is full: no more work, and the loop may sleep.
+        s.fx.film.passes = SES_PHOTO_PASSES
+        s.fx.film.next_row = 0
+        let _ = s.photo_step(1000000)
+        assert s.photo_passes() == SES_PHOTO_PASSES
+        assert !s.photo_busy()
+        assert !s.photo_step(1000000)
+        // View commands stay in Photo mode; a click selects nothing; a tool leaves.
+        s.command(CMD_VIEW_TOP)
+        assert s.photo_on()
+        let picked = s.sel.len()
+        s.pointer_move(1.0, 1.0)
+        s.pointer_down(1.0, 1.0, SesMods.none(), 1)
+        s.pointer_up(1.0, 1.0)
+        assert s.sel.len() == picked && s.photo_on()
+        s.command(CMD_CANCEL)
+        assert !s.photo_on() && s.fx.film.w == 0
+        assert s.render(false)
+        s.command(CMD_PHOTO)
+        s.command(CMD_BOX)
+        assert !s.photo_on() && s.live.on
+    }
+}
+
+test "photo: the panel sets studio, finish and printed look" {
+    let s = ses_fx_t_box()
+    s.command(CMD_PHOTO)
+    let p = s.panel()
+    assert p.title == "Photo" && p.choices.len() == 2 && p.flags.len() == 1 && p.buttons.len() == 2
+    assert p.choices[0].options.len() == rt_studio_names().len()
+    s.choose(0, 2)
+    assert ses_fx_studio_name(s) == "Neon"
+    s.choose(1, 3)
+    assert ses_fx_finish_name(s) == "Metal"
+    s.choose(1, 99)
+    s.choose(7, 0)
+    assert ses_fx_finish_name(s) == "Metal"
+    s.toggle_flag(0)
+    assert s.fx.printed && s.panel().flags[0].on
+    s.toggle_flag(5)
+    s.set_studio("daylight")
+    assert s.fx.studio == 1
+    s.set_studio("no such studio")
+    s.set_finish("GLOSS")
+    assert s.fx.studio == 1 && ses_fx_finish_name(s) == "Gloss"
+    s.set_printed(false)
+    assert !s.fx.printed
+}
+
+test "photo: no trap on an empty bed, a tiny view or a huge budget" {
+    provide { std.tasks.PoolTasks } {
+        let s = Session.new()
+        s.command(CMD_PHOTO)
+        assert s.photo_step(1)
+        let _ = s.photo_step(std.u64.MAX)
+        s.set_viewport(1.0, 1.0, 1.0)
+        let _ = s.photo_step(1)
+        let _ = s.photo_step(std.u64.MAX)
+        s.set_viewport(20000.0, 3.0, 4.0)
+        let _ = s.photo_step(1)
+        // Every body hidden.
+        let t = ses_fx_t_box()
+        t.toggle_body_hidden(t.doc.bodies[0].id)
+        t.command(CMD_PHOTO)
+        assert t.photo_step(1)
+        assert t.fx.scene_bodies.len() == 0
+    }
+}
+
+test "photo: screenshot arguments" {
+    let o = shell_shot_args(["--shot", "a.png", "--demo", "--photo", "16", "--studio", "Neon", "--finish", "Gloss", "--printed", "--theme", "bone"])
+    assert o.photo == 16 && o.studio == "Neon" && o.finish == "Gloss" && o.printed && o.demo && o.theme == "Bone"
+    let p = shell_shot_args(["--shot", "a.png", "--photo", "--demo"])
+    assert p.photo == 16 && p.demo && !p.printed
+    assert shell_shot_args(["--shot", "a.png"]).photo == 0
+    assert shell_shot_args(["--shot", "a.png", "--photo", "999999"]).photo == 4096
+}
+
+test "photo: the saved file goes beside the project with the first free number" {
+    provide { ui.desktop.Host.Memory, std.sys.MemFs, std.tasks.PoolTasks } {
+        let sh = shell_new(ses_fx_t_box())
+        sh.ses.path = "/work/lid.bwproj"
+        std.sys.Fs.make_dir_all("/work")?
+        shell_run_action(mut sh, CMD_PHOTO_SAVE, "")
+        assert sh.ses.toast.contains("not ready")
+        sh.ses.command(CMD_PHOTO)
+        while sh.ses.photo_passes() < 1 { let _ = sh.ses.photo_step(2000000) }
+        shell_run_action(mut sh, CMD_PHOTO_SAVE, "")
+        assert sh.ses.toast == "Saved photo: /work/lid-photo-1.png"
+        shell_run_action(mut sh, CMD_PHOTO_SAVE, "")
+        assert sh.ses.toast == "Saved photo: /work/lid-photo-2.png"
+        assert std.sys.Fs.read("/work/lid-photo-2.png")?.len() > 100
+    }
+}

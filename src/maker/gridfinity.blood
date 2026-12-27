@@ -6,7 +6,7 @@
 ///
 /// Bin face locals: 0 foot bottoms, 1 top, 2 outer wall, 3 foot sides, 4 underside between feet,
 /// 5 cavity wall, 6 cavity floor, 7 lip, 8 magnet walls, 9 magnet ceilings, 10 ledge under the lip
-/// (only when `wall` > 2.6).
+/// (only when `wall` > 2.6), 11 pocket walls, 12 pocket floors (`gf_bin_opt`).
 /// Baseplate face locals: 0 bottom, 1 top, 2 outer wall, 3 pocket walls, 4 pocket floors.
 namespace bw
 
@@ -23,6 +23,12 @@ priv const GF_DIV_T: f64 = 1.2
 priv const GF_MAG_R: f64 = 3.25
 priv const GF_MAG_DEPTH: f64 = 2.4
 priv const GF_MAG_SEG: u64 = 24
+/// Least material between the floor of a pocket and the underside of the body.
+priv const GF_POCKET_FLOOR: f64 = 0.6
+/// How far a pocket's tool stands out of the surface it cuts.
+priv const GF_POCKET_OVER: f64 = 0.2
+pub const GF_MAX_POCKETS: u64 = 64
+pub const GF_MAX_POCKET_POINTS: u64 = 512
 
 @derive(Copy, std.Json)
 pub struct GfBin {
@@ -39,6 +45,20 @@ pub struct GfBin {
     /// Compartments along Y; 1 means no dividers.
     pub div_y: u64,
 }
+
+/// A pocket cut down from the flat top of a solid bin (or from the floor of a hollow one), for
+/// one tool or part. `outline` is in the bin's own millimetres (the origin is the middle of the
+/// bin), `depth` goes down from that surface. `finger` > 0 adds a round finger scoop of that
+/// diameter, as deep as the pocket, at the middle of the outline's longest side.
+pub struct GfPocket { pub outline: Vec<V2>, pub depth: f64, pub finger: f64 }
+
+/// What `gf_bin_opt` takes beyond `GfBin`. `clearance` is the gap on each side to the 42 mm
+/// grid (0 to 1). `depth` is the depth of the cavity under the top of the body (the plane the
+/// lip stands on); 0 hollows the bin down to its floor.
+pub struct GfOpt { pub clearance: f64, pub depth: f64, pub pockets: Vec<GfPocket> }
+
+/// Clearance 0.25, full depth, no pockets: `gf_bin_opt` then gives the bin of `gf_bin`.
+pub fn gf_opt_default() -> GfOpt { GfOpt { clearance: 0.25, depth: 0.0, pockets: [] } }
 
 /// 1 x 1 x 3, stacking lip, no magnets, hollow.
 pub fn gf_bin_default() -> GfBin {
@@ -64,35 +84,49 @@ priv struct GfPlan {
     chamfer: f64
     hollow: bool
     lip: bool
+    /// Gap per side to the grid, and the corner radius of the outline that follows from it.
+    clearance: f64
+    corner: f64
 }
 
-priv fn gf_plan(spec: GfBin) -> GfPlan {
+priv fn gf_num(x: f64, fallback: f64) -> f64 { if x == x && absf(x) < 1000000000.0 { x } else { fallback } }
+
+priv fn gf_plan(spec: GfBin) -> GfPlan { gf_plan_opt(spec, 0.25, 0.0) }
+
+priv fn gf_plan_opt(spec: GfBin, clearance: f64, depth: f64) -> GfPlan {
     let c = GfBin {
         nx: gf_count(spec.nx, 1, 12),
         ny: gf_count(spec.ny, 1, 12),
         u: gf_count(spec.u, 1, 30),
-        wall: clampf(spec.wall, 0.6, 5.0),
-        floor: clampf(spec.floor, 0.6, 20.0),
+        wall: clampf(gf_num(spec.wall, 0.95), 0.6, 5.0),
+        floor: clampf(gf_num(spec.floor, 2.25), 0.6, 20.0),
         div_x: gf_count(spec.div_x, 1, 12),
         div_y: gf_count(spec.div_y, 1, 12),
         ..spec
     }
     let z_body = 7.0 * c.u.to_f64()
-    let z_floor = GF_FOOT + c.floor
+    let clr = clampf(gf_num(clearance, 0.25), 0.0, 1.0)
+    let dep = gf_num(depth, 0.0)
+    let full_floor = GF_FOOT + c.floor
+    let z_floor = if dep > 0.0 { maxf(full_floor, z_body - dep) } else { full_floor }
     let chamfer = if c.lip { maxf(0.0, GF_LIP_INSET - c.wall) } else { 0.0 }
     let short = z_body - chamfer <= z_floor + 0.5
+    // A cavity depth too small to hollow gives a solid block (the bin itself is high enough).
+    let solid = c.solid || (short && z_body - chamfer > full_floor + 0.5)
     // A bin too short to hollow loses its lip, unless a solid block was asked for.
-    let lip = c.lip && (c.solid || !short)
+    let lip = c.lip && (solid || !short)
     GfPlan {
         spec: c,
-        hw: c.nx.to_f64() * GF_PITCH * 0.5 - 0.25,
-        hh: c.ny.to_f64() * GF_PITCH * 0.5 - 0.25,
+        hw: c.nx.to_f64() * GF_PITCH * 0.5 - clr,
+        hh: c.ny.to_f64() * GF_PITCH * 0.5 - clr,
         z_body,
         z_floor,
         z_top: if lip { z_body + GF_LIP } else { z_body },
         chamfer,
-        hollow: !c.solid && !short,
+        hollow: !solid && !short,
         lip,
+        clearance: clr,
+        corner: 4.0 - clr,
     }
 }
 
@@ -161,17 +195,18 @@ priv fn gf_flat(mut s: Solid, local: u64, z: f64, up: bool) -> u64 {
 
 /// The bin outline inset by `d`.
 priv fn gf_outline(mut s: Solid, p: GfPlan, d: f64, z: f64) -> GfRing {
-    gf_put(mut s, gf_ring(0.0, 0.0, p.hw - d, p.hh - d, maxf(GF_CORNER - d, 0.5), GF_SEG), z)
+    gf_put(mut s, gf_ring(0.0, 0.0, p.hw - d, p.hh - d, maxf(p.corner - d, 0.5), GF_SEG), z)
 }
 
 /// Everything below z = 4.75: one foot per cell, the underside, and returns the body's bottom ring.
 priv fn gf_feet(mut s: Solid, p: GfPlan) -> GfRing {
     let nx = p.spec.nx
     let ny = p.spec.ny
-    let single = nx == 1 && ny == 1
-    // With several cells the foot tops stop 0.1 mm inside the 41.5 mm cell outline (half 20.65,
-    // not 20.75), so that no hole in the underside touches the body outline.
-    let top_half = if single { 20.75 } else { 20.65 }
+    // One cell at the usual clearance: the top of the foot is the bottom of the body.
+    let single = nx == 1 && ny == 1 && p.hw == 20.75 && p.hh == 20.75
+    // Otherwise the foot tops stop 0.1 mm inside the body outline (half 20.65, not 20.75, at the
+    // usual clearance), so that no hole in the underside touches the body outline.
+    let top_half = if single { 20.75 } else { minf(20.65, 20.9 - p.clearance) }
     let top_r = if single { GF_CORNER } else { 3.65 }
     let fbot = gf_flat(mut s, 0, 0.0, false)
     let fside = s.face(face_free(3))
@@ -213,8 +248,9 @@ priv fn gf_feet(mut s: Solid, p: GfPlan) -> GfRing {
 }
 
 /// One Gridfinity bin standing on z = 0, centred in X and Y. Out-of-range sizes are clamped.
-pub fn gf_bin(spec: GfBin) -> Solid {
-    let p = gf_plan(spec)
+pub fn gf_bin(spec: GfBin) -> Solid { gf_shell(gf_plan(spec)) }
+
+priv fn gf_shell(p: GfPlan) -> Solid {
     let s = Solid.new()
     let body = gf_feet(mut s, p)
     let fwall = s.face(face_free(2))
@@ -269,8 +305,12 @@ pub fn gf_bin(spec: GfBin) -> Solid {
 
 /// Divider walls as separate boxes, sunk 0.3 mm into the floor and side walls so a boolean union
 /// can join them to the bin. Empty when the bin has no cavity.
-pub fn gf_dividers(spec: GfBin) -> Vec<Solid> {
-    let p = gf_plan(spec)
+pub fn gf_dividers(spec: GfBin) -> Vec<Solid> { gf_divider_walls(gf_plan(spec)) }
+
+/// The divider walls of the bin that `gf_bin_opt` makes with the same arguments.
+pub fn gf_dividers_opt(spec: GfBin, opt: GfOpt) -> Vec<Solid> { gf_divider_walls(gf_plan_opt(spec, opt.clearance, opt.depth)) }
+
+priv fn gf_divider_walls(p: GfPlan) -> Vec<Solid> {
     let out: Vec<Solid> = []
     if !p.hollow { return out }
     let iw = p.hw - p.spec.wall
@@ -287,6 +327,142 @@ pub fn gf_dividers(spec: GfBin) -> Vec<Solid> {
         out.push(prim_box(v3(0.0 - iw - 0.3, y - half, lo), v3(iw + 0.3, y + half, hi)))
     }
     out
+}
+
+/// A rectangle of width `w` and height `h` around `c` with corners of radius `r` (0 for sharp).
+pub fn gf_pocket_rect(c: V2, w: f64, h: f64, r: f64) -> Vec<V2> {
+    let hw = maxf(gf_num(w, 0.0), 0.2) * 0.5
+    let hh = maxf(gf_num(h, 0.0), 0.2) * 0.5
+    let rr = minf(gf_num(r, 0.0), minf(hw, hh) - 0.01)
+    let lo = v2(c.x - hw, c.y - hh)
+    let hi = v2(c.x + hw, c.y + hh)
+    if rr < 0.05 { return loop_rect(lo, hi, 0).pts.clone() }
+    loop_rounded_rect(lo, hi, rr, 0).pts.clone()
+}
+
+/// A circle of diameter `d` around `c`.
+pub fn gf_pocket_round(c: V2, d: f64) -> Vec<V2> { loop_circle(c, maxf(gf_num(d, 0.0), 0.2) * 0.5, 0).pts.clone() }
+
+/// A slot of width `w` with round ends around `a` and `b`.
+pub fn gf_pocket_slot(a: V2, b: V2, w: f64) -> Vec<V2> { loop_slot(a, b, maxf(gf_num(w, 0.0), 0.2) * 0.5, 0).pts.clone() }
+
+/// True when `q` is inside the rounded rectangle of half sizes `hw`, `hh` and corner radius `r` around the origin.
+priv fn gf_inside(q: V2, hw: f64, hh: f64, r: f64) -> bool {
+    let x = absf(q.x)
+    let y = absf(q.y)
+    if !(x <= hw && y <= hh) { return false }
+    if x > hw - r && y > hh - r { return v2(x - (hw - r), y - (hh - r)).len() <= r }
+    true
+}
+
+priv fn gf_segments_cross(a: V2, b: V2, c: V2, d: V2) -> bool {
+    let d1 = b.sub(a).cross(c.sub(a))
+    let d2 = b.sub(a).cross(d.sub(a))
+    let d3 = d.sub(c).cross(a.sub(c))
+    let d4 = d.sub(c).cross(b.sub(c))
+    d1 * d2 < 0.0 && d3 * d4 < 0.0
+}
+
+/// True when no two sides of the outline cross.
+priv fn gf_simple(pts: [V2]) -> bool {
+    let n = pts.len()
+    for i in 0..n {
+        for j in (i + 2)..n {
+            if i == 0 && j + 1 == n { continue }
+            if gf_segments_cross(pts[i], pts[(i + 1) % n], pts[j], pts[(j + 1) % n]) { return false }
+        }
+    }
+    true
+}
+
+/// The outline of a pocket, checked, without doubled points and counter-clockwise.
+priv fn gf_pocket_outline(k: GfPocket, hw: f64, hh: f64, r: f64) -> Vec<V2> fails { CsgError } {
+    if k.outline.len() > GF_MAX_POCKET_POINTS { fail CsgError { msg: "A pocket outline has too many points (the limit is 512)" } }
+    let pts: Vec<V2> = []
+    for q in k.outline {
+        if !(q.x == q.x && q.y == q.y) { fail CsgError { msg: "A pocket outline has a point that is not a number" } }
+        if !gf_inside(q, hw, hh, r) { fail CsgError { msg: "A pocket goes outside the flat top of the bin. Make it smaller or move it." } }
+        if pts.len() > 0 && pts[pts.len() - 1].dist(q) < 0.001 { continue }
+        pts.push(q)
+    }
+    if pts.len() > 1 && pts[0].dist(pts[pts.len() - 1]) < 0.001 { let _ = pts.pop() ?? v2(0.0, 0.0) }
+    if pts.len() < 3 { fail CsgError { msg: "A pocket outline needs at least 3 points" } }
+    if !gf_simple(pts) { fail CsgError { msg: "A pocket outline crosses itself" } }
+    let area = poly_area(pts)
+    if absf(area) < 0.01 { fail CsgError { msg: "A pocket outline has no area" } }
+    if area < 0.0 {
+        let back: Vec<V2> = []
+        for i in 0..pts.len() { back.push(pts[pts.len() - 1 - i]) }
+        return back
+    }
+    pts
+}
+
+/// The middle of the longest side of an outline.
+priv fn gf_longest_mid(pts: [V2]) -> V2 {
+    let best: f64 = 0.0 - 1.0
+    let mid = v2(0.0, 0.0)
+    for i in 0..pts.len() {
+        let a = pts[i]
+        let b = pts[(i + 1) % pts.len()]
+        // The first of equal sides wins, also when they differ by rounding only.
+        if a.dist(b) > best + 0.000001 {
+            best = a.dist(b)
+            mid = a.add(b).scale(0.5)
+        }
+    }
+    mid
+}
+
+/// Gives the faces of a cutting tool the pocket locals: 12 for its bottom (the floor it leaves), 11 for the rest.
+priv fn gf_pocket_tags(mut tool: Solid) {
+    for f in mut tool.faces {
+        let floor = f.kind == PLANE && f.n.z < 0.0 - 0.5
+        f = Face { local: if floor { 12u64 } else { 11u64 }, ..f }
+    }
+}
+
+/// A bin like `gf_bin`, with the clearance, cavity depth and pockets of `opt`. With
+/// `gf_opt_default()` it is the bin of `gf_bin`. Pockets are cut from the flat top of a solid bin
+/// (`spec.solid`, or a cavity depth that leaves a block) or from the floor of the cavity. A pocket
+/// deeper than the bin allows stops 0.6 mm above the underside of the body. Fails with a reason
+/// when a pocket does not fit.
+pub fn gf_bin_opt(spec: GfBin, opt: GfOpt) -> Solid fails { CsgError } {
+    let p = gf_plan_opt(spec, opt.clearance, opt.depth)
+    let s = gf_shell(p)
+    if opt.pockets.len() == 0 { return s }
+    if opt.pockets.len() > GF_MAX_POCKETS { fail CsgError { msg: "Too many pockets (the limit is 64)" } }
+    let z_s = if p.hollow { p.z_floor } else { p.z_body }
+    let room = z_s - GF_FOOT - GF_POCKET_FLOOR
+    if room < 0.2 { fail CsgError { msg: "The bin has no material for a pocket. Make it solid or higher." } }
+    // The flat surface ends at the cavity wall, at the foot of the lip, or near the outer wall.
+    let inset = if p.hollow { p.spec.wall + 0.01 } else if p.lip { GF_LIP_INSET + 0.01 } else { 0.4 }
+    let hw = p.hw - inset
+    let hh = p.hh - inset
+    let r = maxf(p.corner - inset, 0.5)
+    for i in 0..opt.pockets.len() {
+        let pts = gf_pocket_outline(opt.pockets[i], hw, hh, r)?
+        let want = gf_num(opt.pockets[i].depth, 0.0)
+        if want <= 0.0 { fail CsgError { msg: "A pocket needs a depth above 0" } }
+        let deep = clampf(want, 0.2, room)
+        let finger = gf_num(opt.pockets[i].finger, 0.0)
+        let mid = gf_longest_mid(pts)
+        let tool = prim_extrude(Profile.of(loop_points(pts, 0)), Frame.world(), z_s - deep, z_s + GF_POCKET_OVER)
+        if finger > 0.0 {
+            let fr = maxf(finger, 1.0) * 0.5
+            for k in 0..16u64 {
+                let a = TAU * k.to_f64() / 16.0
+                if !gf_inside(v2(mid.x + fr * a.cos(), mid.y + fr * a.sin()), hw, hh, r) {
+                    fail CsgError { msg: "A finger scoop goes outside the flat top of the bin. Make it smaller or move the pocket." }
+                }
+            }
+            let at = Frame { o: v3(mid.x, mid.y, z_s - deep), ..Frame.world() }
+            tool = csg_union(tool, prim_cylinder(at, fr, deep + GF_POCKET_OVER))?
+        }
+        gf_pocket_tags(mut tool)
+        s = csg_subtract(s, tool)?
+    }
+    s
 }
 
 /// A baseplate of `nx` by `ny` cells standing on z = 0. `base` is the thickness under the pockets;

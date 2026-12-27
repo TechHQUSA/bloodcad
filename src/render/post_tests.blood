@@ -1,0 +1,384 @@
+/// Tests of the view quality passes, and the pictures used to tune them.
+namespace bw
+
+/// One body of the test scene.
+priv struct PostTestBody { mesh: RenderMesh, color: u32 }
+
+/// A bin, a box, a ball, a post and a low plate with a wall, all standing on z = 0.
+priv fn post_test_scene() -> Vec<PostTestBody> {
+    let out: Vec<PostTestBody> = []
+    out.push(PostTestBody { mesh: RenderMesh.build(gf_bin(gf_bin_default())), color: 0x4C9BE8 })
+    out.push(PostTestBody { mesh: RenderMesh.build(prim_box(v3(0.0 - 70.0, 0.0 - 20.0, 0.0), v3(0.0 - 36.0, 14.0, 22.0))), color: 0xE8894C })
+    out.push(PostTestBody { mesh: RenderMesh.build(prim_sphere(v3(48.0, 0.0 - 22.0, 14.0), 14.0)), color: 0x5CC98A })
+    let f = Frame.world()
+    f.o = v3(46.0, 26.0, 0.0)
+    out.push(PostTestBody { mesh: RenderMesh.build(prim_cylinder(f, 9.0, 36.0)), color: 0xD86A8A })
+    out.push(PostTestBody { mesh: RenderMesh.build(prim_box(v3(0.0 - 30.0, 34.0, 0.0), v3(24.0, 62.0, 4.0))), color: 0xB0B6BE })
+    out.push(PostTestBody { mesh: RenderMesh.build(prim_box(v3(0.0 - 30.0, 56.0, 4.0), v3(24.0, 62.0, 30.0))), color: 0xB0B6BE })
+    out
+}
+
+priv fn post_test_box(bodies: [PostTestBody]) -> Aabb {
+    let b = Aabb.empty()
+    for i in 0..bodies.len() { b = b.join(bodies[i].mesh.bbox) }
+    b
+}
+
+/// The floor as the session draws it: a flat quad without depth, and a 10 mm grid.
+priv fn post_test_floor(mut cv: Canvas, cam: Camera, top: u32, bottom: u32, bed: u32, line: u32) {
+    cv.clear(top, bottom)
+    let h = 110.0
+    let a = v3(0.0 - h, 0.0 - h, 0.0)
+    let b = v3(h, 0.0 - h, 0.0)
+    let c = v3(h, h, 0.0)
+    let d = v3(0.0 - h, h, 0.0)
+    cv.tri3(cam, a, b, c, bed, 255)
+    cv.tri3(cam, a, c, d, bed, 255)
+    for i in 0..23u64 {
+        let x = i.to_f64() * 10.0 - h
+        cv.line3(cam, v3(x, 0.0 - h, 0.0), v3(x, h, 0.0), line, 255, 1.0, false)
+        cv.line3(cam, v3(0.0 - h, x, 0.0), v3(h, x, 0.0), line, 255, 1.0, false)
+    }
+}
+
+priv fn post_test_save(cv: Canvas, path: str) needs { std.sys.Fs } {
+    let bytes = png_encode_rgba(cv.rgba, cv.w, cv.h) catch { IoError { .. } => [] }
+    // A picture that cannot be written is not a failed test.
+    let _ = (try std.sys.Fs.write(path, bytes)).is_ok()
+}
+
+priv fn post_test_camera(bodies: [PostTestBody]) -> Camera {
+    let cam = Camera.default()
+    cam.frame(post_test_box(bodies))
+    cam.dist = cam.dist * 0.8
+    cam
+}
+
+/// Draws the scene with the passes that `steps` names: 1 ambient occlusion, 2 floor shadow,
+/// 4 smoothing, 8 vignette. `dark` picks the near-black ground of the Blood theme.
+priv fn post_test_draw(mut cv: Canvas, bodies: [PostTestBody], cam: Camera, steps: u64, dark: bool) {
+    cv.look.gloss = 0.35
+    if dark {
+        post_test_floor(mut cv, cam, 0x0B0709, 0x1C0D10, 0x1A1114, 0x33191D)
+    } else {
+        post_test_floor(mut cv, cam, 0x1A1E26, 0x2C333F, 0x343D4A, 0x48525F)
+    }
+    for i in 0..bodies.len() { cv.draw_mesh(bodies[i].mesh, M4.identity(), cam, bodies[i].color, i, RsTint.none()) }
+    let mask: Vec<u8> = []
+    if (steps & 1) != 0 { post_ao_mask(cv, cam, 0.8, mut mask) }
+    if (steps & 2) != 0 {
+        let sh = post_shadow_begin(cv, cam, 0.0)
+        for i in 0..bodies.len() { sh.add(bodies[i].mesh, M4.identity()) }
+        let floor: Vec<u8> = []
+        sh.finish(cv, cam, 0.8, mut floor)
+        if (steps & 1) != 0 { post_mask_join(mut mask, floor) } else { mask = move floor }
+    }
+    post_apply(mut cv, mask)
+    if (steps & 4) != 0 { post_smooth(mut cv) }
+    for i in 0..bodies.len() { cv.draw_edges(bodies[i].mesh, M4.identity(), cam, if dark { 0x050304 } else { 0x0E1116 }, 1.0) }
+    if (steps & 8) != 0 { post_vignette(mut cv, 0.35) }
+}
+
+test "picture: the scene with each pass" {
+    let bodies = post_test_scene()
+    let cam = post_test_camera(bodies)
+    let cv = Canvas.new(1280, 800)
+    provide { std.sys.Host } {
+        post_test_draw(mut cv, bodies, cam, 0, false)
+        post_test_save(cv, "out/post_light.png")
+        post_test_draw(mut cv, bodies, cam, 1, false)
+        post_test_save(cv, "out/post_ao.png")
+        post_test_draw(mut cv, bodies, cam, 2, false)
+        post_test_save(cv, "out/post_shadow.png")
+        post_test_draw(mut cv, bodies, cam, 15, false)
+        post_test_save(cv, "out/post_scene.png")
+        post_test_draw(mut cv, bodies, cam, 15, true)
+        post_test_save(cv, "out/post_scene_blood.png")
+    }
+    assert cv.id_at(640.0, 400.0) != 0
+}
+
+/// A wavy sheet of `n` x `n` quads facing up: one free face, so every corner is lit.
+priv fn post_test_sheet(n: u64) -> RenderMesh {
+    let s = Solid.new()
+    for j in 0..n + 1 {
+        for i in 0..n + 1 {
+            let x = (i.to_f64() - n.to_f64() * 0.5) * 0.4
+            let y = (j.to_f64() - n.to_f64() * 0.5) * 0.4
+            let _ = s.vert(v3(x, y, 3.0 * (x * 0.2).sin() * (y * 0.2).cos()))
+        }
+    }
+    let f = s.face(face_free(0))
+    for j in 0..n {
+        for i in 0..n {
+            let a = j * (n + 1) + i
+            s.add_quad(a, a + 1, a + n + 2, a + n + 1, f)
+        }
+    }
+    RenderMesh.build(s)
+}
+
+/// A plate with a wall on it, seen from the front and above, with its camera.
+priv fn post_test_corner(mut cv: Canvas) -> Camera {
+    let plate = RenderMesh.build(prim_box(v3(0.0 - 40.0, 0.0 - 40.0, 0.0), v3(40.0, 40.0, 4.0)))
+    let wall = RenderMesh.build(prim_box(v3(0.0 - 40.0, 30.0, 4.0), v3(40.0, 40.0, 60.0)))
+    let cam = Camera.default()
+    cam.yaw = 0.0
+    cam.frame(plate.bbox.join(wall.bbox))
+    cv.clear(0x202830, 0x101418)
+    cv.draw_mesh(plate, M4.identity(), cam, 0xB0B8C0, 0, RsTint.none())
+    cv.draw_mesh(wall, M4.identity(), cam, 0xB0B8C0, 1, RsTint.none())
+    cam
+}
+
+priv fn post_test_at(cv: Canvas, cam: Camera, p: V3) -> u64 {
+    let s = cam.project(p, cv.w.to_f64(), cv.h.to_f64())
+    s.y.to_u64() * cv.w + s.x.to_u64()
+}
+
+test "ambient occlusion darkens a concave corner and leaves an open face alone" {
+    let cv = Canvas.new(640, 400)
+    let cam = post_test_corner(mut cv)
+    let mask: Vec<u8> = []
+    post_ao_mask(cv, cam, 1.0, mut mask)
+    assert mask.len() == 640 * 400
+    // On the plate just in front of the wall, on the wall just above the plate, and far from both.
+    let crease = post_test_at(cv, cam, v3(0.0, 28.5, 4.0))
+    let low = post_test_at(cv, cam, v3(0.0, 30.0, 6.0))
+    let open = post_test_at(cv, cam, v3(0.0, 0.0 - 5.0, 4.0))
+    let high = post_test_at(cv, cam, v3(0.0, 30.0, 40.0))
+    assert cv.id[crease] != 0 && cv.id[open] != 0 && cv.id[high] != 0
+    assert mask[open] == 255 && mask[high] == 255
+    assert mask[crease] < 215 && mask[low] < 215
+    // Nothing outside the bodies, and a weaker pass is lighter.
+    for i in 0..mask.len() { if cv.id[i] == 0 { assert mask[i] == 255 } }
+    let weak: Vec<u8> = []
+    post_ao_mask(cv, cam, 0.3, mut weak)
+    assert weak[crease] > mask[crease] && weak[crease] < 255
+    let ortho = Camera { ortho: true, ..cam }
+    cv.clear(0, 0)
+    let _ = post_test_corner(mut cv)
+    let cv2 = Canvas.new(640, 400)
+    cv2.clear(0, 0)
+    let plate = RenderMesh.build(prim_box(v3(0.0 - 40.0, 0.0 - 40.0, 0.0), v3(40.0, 40.0, 4.0)))
+    let wall = RenderMesh.build(prim_box(v3(0.0 - 40.0, 30.0, 4.0), v3(40.0, 40.0, 60.0)))
+    cv2.draw_mesh(plate, M4.identity(), ortho, 0xB0B8C0, 0, RsTint.none())
+    cv2.draw_mesh(wall, M4.identity(), ortho, 0xB0B8C0, 1, RsTint.none())
+    post_ao_mask(cv2, ortho, 1.0, mut weak)
+    assert weak[post_test_at(cv2, ortho, v3(0.0, 28.5, 4.0))] < 215
+    assert weak[post_test_at(cv2, ortho, v3(0.0, 0.0 - 5.0, 4.0))] == 255
+}
+
+test "the floor under a box is darker than the floor away from it" {
+    let m = RenderMesh.build(prim_box(v3(0.0 - 15.0, 0.0 - 15.0, 0.0), v3(15.0, 15.0, 30.0)))
+    for mode in 0..2u64 {
+        let cam = Camera.default()
+        cam.ortho = mode == 1
+        cam.frame(m.bbox)
+        cam.dist = cam.dist * 2.0
+        let cv = Canvas.new(640, 400)
+        cv.clear(0x202830, 0x101418)
+        cv.draw_mesh(m, M4.identity(), cam, 0xB0B8C0, 0, RsTint.none())
+        let sh = post_shadow_begin(cv, cam, 0.0)
+        sh.add(m, M4.identity())
+        let mask: Vec<u8> = []
+        sh.finish(cv, cam, 1.0, mut mask)
+        assert mask.len() == 640 * 400
+        // Just in front of the box (toward the eye), and far away on the floor.
+        let e = cam.eye()
+        let dir = v3(e.x, e.y, 0.0).norm()
+        let near = post_test_at(cv, cam, dir.scale(24.0))
+        let far = post_test_at(cv, cam, dir.scale(24.0).add(v3(0.0 - dir.y, dir.x, 0.0).scale(90.0)))
+        assert cv.id[near] == 0 && cv.id[far] == 0
+        assert mask[far] == 255
+        assert mask[near] < 200
+        for i in 0..mask.len() { if cv.id[i] != 0 { assert mask[i] == 255 } }
+        // A lifted box casts a weaker shadow; an eye under the floor sees none.
+        let up = post_shadow_begin(cv, cam, 0.0)
+        up.add(m, M4.translate(v3(0.0, 0.0, 40.0)))
+        let lifted: Vec<u8> = []
+        up.finish(cv, cam, 1.0, mut lifted)
+        assert lifted[near] > mask[near]
+        let under = post_shadow_begin(cv, cam, 500.0)
+        under.add(m, M4.identity())
+        under.finish(cv, cam, 1.0, mut lifted)
+        for i in 0..lifted.len() { assert lifted[i] == 255 }
+    }
+}
+
+test "post_apply multiplies, and joined masks keep the darker byte" {
+    let cv = Canvas.new(4, 2)
+    cv.clear(0xC86432, 0xC86432)
+    let a: Vec<u8> = [255, 128, 0, 255, 255, 255, 255, 255]
+    let b: Vec<u8> = [255, 255, 255, 64, 255, 255, 255, 255]
+    post_mask_join(mut a, b)
+    assert a[1] == 128 && a[3] == 64 && a[0] == 255
+    post_apply(mut cv, a)
+    assert cv.rgba[0] == 0xC8 && cv.rgba[1] == 0x64 && cv.rgba[2] == 0x32 && cv.rgba[3] == 255
+    assert cv.rgba[4] == 100 && cv.rgba[5] == 50 && cv.rgba[6] == 25
+    assert cv.rgba[8] == 0 && cv.rgba[9] == 0 && cv.rgba[10] == 0 && cv.rgba[11] == 255
+    assert cv.rgba[12] == 50
+    let short: Vec<u8> = [0, 0, 0]
+    post_mask_join(mut a, short)
+    assert a[0] == 255
+}
+
+test "no pass changes depth or id" {
+    let bodies = post_test_scene()
+    let cam = post_test_camera(bodies)
+    let cv = Canvas.new(320, 200)
+    post_test_draw(mut cv, bodies, cam, 0, false)
+    let depth = cv.depth.clone()
+    let id = cv.id.clone()
+    let plain = cv.rgba.clone()
+    post_test_draw(mut cv, bodies, cam, 15, false)
+    assert cv.depth.len() == depth.len() && cv.id.len() == id.len()
+    let changed: u64 = 0
+    for i in 0..id.len() {
+        assert cv.id[i] == id[i] && cv.depth[i] == depth[i]
+        assert cv.rgba[i * 4 + 3] == 255
+        if cv.rgba[i * 4] != plain[i * 4] { changed += 1 }
+    }
+    assert changed > 100
+}
+
+test "an empty canvas and a mask of the wrong size do nothing" {
+    let cam = Camera.default()
+    let none = Canvas.new(0, 0)
+    let mask: Vec<u8> = [7, 7]
+    post_ao_mask(none, cam, 1.0, mut mask)
+    assert mask.len() == 0
+    let sh = post_shadow_begin(none, cam, 0.0)
+    sh.add(RenderMesh.build(prim_box(zero3(), v3(1.0, 1.0, 1.0))), M4.identity())
+    mask = [7, 7]
+    sh.finish(none, cam, 1.0, mut mask)
+    assert mask.len() == 0
+    post_apply(mut none, mask)
+    post_smooth(mut none)
+    post_vignette(mut none, 0.5)
+    assert none.rgba.len() == 0
+    let cv = Canvas.new(8, 8)
+    cv.clear(0x808080, 0x808080)
+    let before = cv.rgba.clone()
+    let wrong: Vec<u8> = Vec.filled<u8>(63, 0u8)
+    post_apply(mut cv, wrong)
+    post_smooth(mut cv)
+    post_vignette(mut cv, 0.0)
+    for i in 0..before.len() { assert cv.rgba[i] == before[i] }
+    // A canvas with no body gives masks of 255, also for a shadow with no body.
+    post_ao_mask(cv, cam, 1.0, mut mask)
+    assert mask.len() == 64
+    let empty = post_shadow_begin(cv, cam, 0.0)
+    let floor: Vec<u8> = []
+    empty.finish(cv, cam, 1.0, mut floor)
+    for i in 0..64u64 { assert mask[i] == 255 && floor[i] == 255 }
+    // A mesh at a wild place does not trap.
+    let far = post_shadow_begin(cv, cam, 0.0)
+    far.add(RenderMesh.build(prim_box(zero3(), v3(1.0, 1.0, 1.0))), M4.translate(v3(1000000000000.0, 0.0, 0.0)))
+    far.add(RenderMesh.build(prim_box(zero3(), v3(1.0, 1.0, 1.0))), M4.scale(v3(0.0, 0.0, 0.0)))
+    far.finish(cv, cam, 1.0, mut floor)
+    assert floor.len() == 64
+}
+
+test "both triangles of a flat quad get one colour, and the lit side is brighter" {
+    let m = RenderMesh.build(prim_box(v3(0.0 - 10.0, 0.0 - 10.0, 0.0 - 10.0), v3(10.0, 10.0, 10.0)))
+    let cam = Camera.default()
+    cam.frame(m.bbox)
+    let cv = Canvas.new(400, 300)
+    cv.look.gloss = 0.5
+    cv.clear(0, 0)
+    cv.draw_mesh(m, M4.identity(), cam, 0xB0B8C0, 0, RsTint.none())
+    // One colour per face id.
+    let seen: Map<u64, u32> = Map.new()
+    for i in 0..cv.id.len() {
+        if cv.id[i] == 0 { continue }
+        let f = rs_id_face(cv.id[i])
+        let c = (cv.rgba[i * 4].to_u32() << 16) | (cv.rgba[i * 4 + 1].to_u32() << 8) | cv.rgba[i * 4 + 2].to_u32()
+        if seen.lookup(f) is .Some(old) { assert old == c } else { seen.insert(f, c) }
+    }
+    assert seen.len() == 3
+    // Top (5) is the brightest; the two walls differ, and none is black.
+    let top = (seen.lookup(5) ?? 0) & 0xFF
+    let front = (seen.lookup(2) ?? 0) & 0xFF
+    let side = ((seen.lookup(0) ?? 0) | (seen.lookup(1) ?? 0)) & 0xFF
+    assert top > front && top > side && front != side && front > 40 && side > 40
+}
+
+test "smoothing softens a slanted outline and keeps flat areas" {
+    let m = RenderMesh.build(prim_box(v3(0.0 - 10.0, 0.0 - 10.0, 0.0 - 10.0), v3(10.0, 10.0, 10.0)))
+    let cam = Camera.default()
+    cam.frame(m.bbox)
+    let cv = Canvas.new(400, 300)
+    cv.clear(0x101010, 0x101010)
+    cv.draw_mesh(m, M4.identity(), cam, 0xB0B8C0, 0, RsTint.none())
+    let before = cv.rgba.clone()
+    post_smooth(mut cv)
+    let changed: u64 = 0
+    for y in 1..299u64 {
+        for x in 1..399u64 {
+            let i = y * 400 + x
+            if cv.rgba[i * 4] == before[i * 4] { continue }
+            changed += 1
+            // Only a pixel on an outline changes, and it lands between its old value and a neighbour's.
+            let a = cv.id[i]
+            assert a != cv.id[i - 1] || a != cv.id[i + 1] || a != cv.id[i - 400] || a != cv.id[i + 400]
+            let lo = std.num.min(std.num.min(before[(i - 1) * 4], before[(i + 1) * 4]), std.num.min(before[(i - 400) * 4], before[(i + 400) * 4]))
+            let hi = std.num.max(std.num.max(before[(i - 1) * 4], before[(i + 1) * 4]), std.num.max(before[(i - 400) * 4], before[(i + 400) * 4]))
+            assert cv.rgba[i * 4] >= std.num.min(lo, before[i * 4]) && cv.rgba[i * 4] <= std.num.max(hi, before[i * 4])
+        }
+    }
+    assert changed > 100
+    // An upright rectangle has no stair-steps: nothing changes.
+    let front = Camera.default()
+    front.set_view(0)
+    front.dist = 80.0
+    front.ortho = true
+    cv.clear(0x101010, 0x101010)
+    cv.draw_mesh(m, M4.identity(), front, 0xB0B8C0, 0, RsTint.none())
+    let flat = cv.rgba.clone()
+    post_smooth(mut cv)
+    for i in 0..flat.len() { assert cv.rgba[i] == flat[i] }
+}
+
+test "the vignette darkens the corners and keeps the middle" {
+    let cv = Canvas.new(64, 40)
+    cv.clear(0x808080, 0x808080)
+    post_vignette(mut cv, 0.5)
+    assert cv.rgba[(20 * 64 + 32) * 4] == 0x80
+    assert cv.rgba[0] < 0x50 && cv.rgba[0] > 0x30 && cv.rgba[3] == 255
+    assert cv.rgba[(39 * 64 + 63) * 4] < 0x50
+}
+
+test "draw_mesh gives one picture for a body and for the same body moved by its model" {
+    let s = prim_sphere(zero3(), 10.0)
+    let m = RenderMesh.build(s)
+    let moved = prim_sphere(v3(5.0, 0.0, 0.0), 10.0)
+    let mm = RenderMesh.build(moved)
+    let cam = Camera.default()
+    cam.dist = 80.0
+    let a = Canvas.new(200, 150)
+    let b = Canvas.new(200, 150)
+    a.look.gloss = 0.4
+    b.look.gloss = 0.4
+    a.clear(0, 0)
+    b.clear(0, 0)
+    a.draw_mesh(mm, M4.identity(), cam, 0x4C9BE8, 0, RsTint.none())
+    b.draw_mesh(m, M4.translate(v3(5.0, 0.0, 0.0)), cam, 0x4C9BE8, 0, RsTint.none())
+    let off: u64 = 0
+    for i in 0..a.rgba.len() {
+        let d = if a.rgba[i] > b.rgba[i] { a.rgba[i] - b.rgba[i] } else { b.rgba[i] - a.rgba[i] }
+        if d > 2 { off += 1 }
+    }
+    assert off < 40
+    // The highlight makes the brightest pixel brighter.
+    let dull = Canvas.new(200, 150)
+    dull.clear(0, 0)
+    dull.draw_mesh(mm, M4.identity(), cam, 0x4C9BE8, 0, RsTint.none())
+    let top_a: u8 = 0
+    let top_d: u8 = 0
+    for i in 0..a.id.len() {
+        if a.rgba[i * 4] > top_a { top_a = a.rgba[i * 4] }
+        if dull.rgba[i * 4] > top_d { top_d = dull.rgba[i * 4] }
+    }
+    assert top_a > top_d
+}

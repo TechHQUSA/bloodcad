@@ -1,0 +1,159 @@
+/// What a step reads (the base of the partial replay), and the frames of Plane and Axis steps.
+namespace bw
+
+/// True for a step kind whose reads are known. A kind that is not known reads every body.
+pub fn doc_kind_known(kind: u64) -> bool {
+    if kind >= FK_BOX && kind <= FK_TORUS { return true }
+    if kind == FK_EXTRUDE || kind == FK_REVOLVE { return true }
+    if kind >= FK_FILLET && kind <= FK_OFFSET { return true }
+    if kind >= FK_COMBINE && kind <= FK_DELETE { return true }
+    if kind >= FK_GF_BIN && kind <= FK_THREAD_HOLE { return true }
+    kind == FK_IMPORT || kind == FK_PLANE || kind == FK_AXIS
+}
+
+/// True when a step of this kind reads every body.
+pub fn feat_reads_all(kind: u64) -> bool { !doc_kind_known(kind) }
+
+priv fn doc_graph_add(mut out: Vec<u64>, id: u64) {
+    if id == 0 { return }
+    for i in 0..out.len() { if out[i] == id { return } }
+    out.push(id)
+}
+
+/// The ids a step reads: `body`, `tool`, the bodies of `faces` and `edges`, `bodies`, and the
+/// Plane or Axis step in `plane`. No id is listed twice.
+pub fn feat_reads(f: Feature) -> Vec<u64> {
+    let out: Vec<u64> = []
+    doc_graph_add(mut out, f.body)
+    doc_graph_add(mut out, f.tool)
+    for i in 0..f.faces.len() { doc_graph_add(mut out, f.faces[i].body) }
+    for i in 0..f.edges.len() { doc_graph_add(mut out, f.edges[i].body) }
+    if f.bodies is .Some(bs) {
+        for i in 0..bs.len() { doc_graph_add(mut out, bs[i]) }
+    }
+    if f.plane is .Some(pid) { doc_graph_add(mut out, pid) }
+    out
+}
+
+/// True when the step would change a reference body. Copy and Delete may name one; a step that
+/// starts a new body does not change the body it names.
+pub fn doc_ref_block(f: Feature, refs: [u64]) -> bool {
+    if refs.len() == 0 || f.body == 0 { return false }
+    if f.kind == FK_COPY || f.kind == FK_DELETE || f.kind == FK_PLANE || f.kind == FK_AXIS { return false }
+    if feat_makes_shape(f.kind) && f.op == FOP_NEW { return false }
+    for i in 0..refs.len() { if refs[i] == f.body { return true } }
+    false
+}
+
+/// The frame `inner`, measured in `base`, in world coordinates.
+pub fn doc_frame_in(base: Frame, inner: Frame) -> Frame {
+    let m = base.matrix()
+    Frame { o: m.point(inner.o), x: m.dir(inner.x), y: m.dir(inner.y), z: m.dir(inner.z) }
+}
+
+/// A frame through three points: `a` is the origin, `b` gives x, `c` gives the side of y. `.None`
+/// when the points are on one line.
+pub fn doc_frame_3pt(a: V3, b: V3, c: V3) -> Option<Frame> {
+    let x = b.sub(a)
+    let n = x.cross(c.sub(a))
+    if x.len() < 0.000001 || n.len() < 0.000000001 { return .None }
+    let xx = x.norm()
+    let z = n.norm()
+    .Some(Frame { o: a, x: xx, y: z.cross(xx), z })
+}
+
+/// An axis frame through two points: the origin is `a`, z runs to `b`. `.None` when they are the same point.
+pub fn doc_frame_2pt(a: V3, b: V3) -> Option<Frame> {
+    let d = b.sub(a)
+    if d.len() < 0.000001 { return .None }
+    .Some(Frame.from_normal(a, d))
+}
+
+priv fn doc_graph_body(bodies: [Body], id: u64, what: str) -> u64 fails { DocError } {
+    for i in 0..bodies.len() { if bodies[i].id == id { return i } }
+    fail DocError { msg: "The body this $what sits on is gone" }
+}
+
+/// The frame of a Plane or Axis step. `v` holds the values of its slots.
+///
+/// Plane: the start is the other plane (`has_base`), or the flat face in `faces[0]`, or `frame`
+/// (three points). It is turned by Angle about its x axis and then moved by Offset along its normal.
+///
+/// Axis: through the cylinder face in `faces[0]`, along the straight edge in `edges[0]`, or `frame`
+/// (two points: its origin and its z).
+pub fn doc_plane_frame(f: Feature, v: [f64], bodies: [Body], has_base: bool, base: Frame) -> Frame fails { DocError } {
+    if !doc_in_reach(f) { fail DocError { msg: "This step holds a position that is not a number or is too far away" } }
+    let own = doc_square_frame(f.frame)
+    if f.kind == FK_AXIS {
+        if f.faces.len() > 0 {
+            let r = f.faces[0]
+            let bi = doc_graph_body(bodies, r.body, "axis")?
+            if doc_find_face(bodies[bi].solid, r) is .Some(fi) {
+                let face = bodies[bi].solid.faces[fi]
+                if face.kind != CYL { fail DocError { msg: "An axis needs a round face (a cylinder)" } }
+                return Frame.from_normal(face.o, face.n)
+            }
+            fail DocError { msg: "The face this axis runs through is gone" }
+        }
+        if f.edges.len() > 0 {
+            let r = f.edges[0]
+            let bi = doc_graph_body(bodies, r.body, "axis")?
+            let es = bodies[bi].solid.feature_edges()
+            let found = false
+            let best = Frame.world()
+            let bd = 1000000000000000000.0
+            for i in 0..es.len() {
+                let a = bodies[bi].solid.faces[es[i].f]
+                let c = bodies[bi].solid.faces[es[i].g]
+                let ok1 = a.feat == r.fa && a.local == r.la && c.feat == r.fb && c.local == r.lb
+                let ok2 = a.feat == r.fb && a.local == r.lb && c.feat == r.fa && c.local == r.la
+                if !ok1 && !ok2 { continue }
+                let p = bodies[bi].solid.pos[es[i].a]
+                let q = bodies[bi].solid.pos[es[i].b]
+                if q.sub(p).len() < 0.000001 { continue }
+                let d = p.lerp(q, 0.5).dist(r.p)
+                if d < bd {
+                    bd = d
+                    best = Frame.from_normal(p, q.sub(p))
+                    found = true
+                }
+            }
+            if !found { fail DocError { msg: "The edge this axis runs along is gone" } }
+            return best
+        }
+        if has_base { return doc_frame_in(base, own) }
+        return own
+    }
+    let start = own
+    if has_base {
+        start = doc_frame_in(base, own)
+    } else if f.faces.len() > 0 {
+        let r = f.faces[0]
+        let bi = doc_graph_body(bodies, r.body, "plane")?
+        if doc_find_face(bodies[bi].solid, r) is .Some(fi) {
+            if bodies[bi].solid.faces[fi].kind != PLANE { fail DocError { msg: "A plane needs a flat face" } }
+        } else {
+            fail DocError { msg: "The face this plane sits on is gone" }
+        }
+        start = doc_frame(f, bodies)
+    }
+    let ang = if v.len() > 1 { deg(v[1]) } else { 0.0 }
+    let off = if v.len() > 0 { v[0] } else { 0.0 }
+    let m = M4.rotate(start.x, ang)
+    let y = m.dir(start.y)
+    let z = m.dir(start.z)
+    Frame { o: start.o.madd(z, off), x: start.x, y, z }
+}
+
+/// The planes and axes of the last replay, for the window.
+pub fn Doc.frames(doc: Doc) -> Vec<DocFrame> {
+    let out: Vec<DocFrame> = []
+    for i in 0..doc.planes.len() { out.push(doc.planes[i]) }
+    out
+}
+
+/// The frame of the Plane or Axis step `id` in the last replay.
+pub fn Doc.frame_of(doc: Doc, id: u64) -> Option<Frame> {
+    for i in 0..doc.planes.len() { if doc.planes[i].id == id { return .Some(doc.planes[i].frame) } }
+    .None
+}
