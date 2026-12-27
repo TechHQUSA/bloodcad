@@ -9,6 +9,11 @@ namespace bw
 priv const SESC_REACH: f64 = 10.0
 /// A click farther from the middle than this is a mistake: the plane is seen almost from its edge.
 priv const SESC_FAR: f64 = 10000.0
+/// A plane seen flatter than this (the sine of the angle, about 3 degrees) is seen from its edge.
+priv const SESC_EDGE: f64 = 0.05
+/// The normal of the plane must be this far from the line of sight (the square of the sine, about 14 degrees)
+/// for a drag along it: nearer than that, a few pixels are many millimetres.
+priv const SESC_STEEP: f64 = 0.06
 /// Rebuild: how far the new curve may be from the old one (mm), and the most spans.
 priv const SESC_REBUILD_TOL: f64 = 0.001
 priv const SESC_MAX_SPANS: f64 = 64.0
@@ -160,6 +165,17 @@ priv fn sesc_snap(s: Session, x: f64) -> f64 {
     std.f64.round(x / g) * g
 }
 
+/// The place under the pointer on the plane through `o` with the normal `n`. Nothing when the plane is seen
+/// from its edge, or when the place is at the eye: then the eye is in the plane.
+priv fn sesc_on_plane(s: Session, x: f64, y: f64, o: V3, n: V3) -> Option<V3> {
+    let (ro, rd) = s.cam.ray(x, y, s.vw, s.vh)
+    if absf(rd.norm().dot(n)) < SESC_EDGE { return .None }
+    if rs_ray_plane(ro, rd, o, n) is .Some(p) {
+        if p.dist(ro) > s.cam.dist * SESC_EDGE && sesc_near(p) { return .Some(p) }
+    }
+    .None
+}
+
 /// Where a click puts a point: on the face under the pointer, else on the work plane.
 priv fn sesc_spot(s: Session, x: f64, y: f64) -> Option<V3> {
     if ses_pick_face(s.live.base, s.cam, s.vw, s.vh, x, y) is .Some(hit) {
@@ -173,8 +189,7 @@ priv fn sesc_spot(s: Session, x: f64, y: f64) -> Option<V3> {
         return .Some(s.live.base[hit.bi].to_shown(p))
     }
     let fr = sesc_frame(s)
-    let (ro, rd) = s.cam.ray(x, y, s.vw, s.vh)
-    if rs_ray_plane(ro, rd, fr.o, fr.z) is .Some(p) {
+    if sesc_on_plane(s, x, y, fr.o, fr.z) is .Some(p) {
         let q = fr.local2(p)
         let at = fr.at(sesc_snap(s, q.x), sesc_snap(s, q.y), 0.0)
         if sesc_near(at) { return .Some(at) }
@@ -256,6 +271,16 @@ pub fn sesc_not_yet(mut s: Session) -> bool {
     true
 }
 
+/// Undo while only the first point or the first end is there: that goes, and nothing else. False when
+/// nothing waits.
+pub fn sesc_undo(mut s: Session) -> bool {
+    if !s.live.on || s.live.step != 0 || !(s.live.curve.has_point || s.live.curve.has_end) { return false }
+    s.live.curve.has_point = false
+    s.live.curve.has_end = false
+    s.view_dirty = true
+    true
+}
+
 /// Delete or Backspace while a curve tool is open: takes the last point (or the first end) back. False when
 /// the key does what it does for every other step.
 pub fn sesc_delete(mut s: Session) -> bool {
@@ -304,26 +329,34 @@ priv fn sesc_on_line(s: Session, x: f64, y: f64, o: V3, n: V3) -> Option<V3> {
     let rd = look.norm()
     let b = n.dot(rd)
     let den = 1.0 - b * b
-    if !(den > 0.0001) { return .None }
+    if !(den > SESC_STEEP) { return .None }
     let w = o.sub(ro)
     .Some(o.madd(n, (b * w.dot(rd) - w.dot(n)) / den))
 }
 
+/// The direction from the eye to `p`.
+priv fn sesc_look(s: Session, p: V3) -> V3 { if s.cam.ortho { s.cam.forward() } else { p.sub(s.cam.eye()).norm() } }
+
 /// Moves point `k`, which was at `from`: in the plane of the curve, or along its normal. Seen from the edge
-/// of the plane it always goes along the normal.
+/// of the plane it always goes along the normal. The view and the point decide, not the place of the
+/// pointer, so one drag never changes from one way to the other.
 pub fn sesc_drag(mut s: Session, k: u64, from: V3, along: bool, x: f64, y: f64) {
     let ps = sesc_points(s)
     if k >= ps.len() { return }
     let fr = sesc_frame(s)
-    let (ro, rd) = s.cam.ray(x, y, s.vw, s.vh)
     let old = fr.local(from)
     let q = old
-    if along || absf(rd.norm().dot(fr.z)) < 0.05 {
-        let hit = sesc_on_line(s, x, y, from, fr.z)
-        let .Some(p) = hit else { return }
+    let side = sesc_look(s, from).dot(fr.z)
+    let mid = s.cam.forward().dot(fr.z)
+    if along || absf(side) < SESC_EDGE || absf(mid) < SESC_EDGE {
+        let hit: Option<V3> = if 1.0 - side * side > SESC_STEEP && 1.0 - mid * mid > SESC_STEEP { sesc_on_line(s, x, y, from, fr.z) } else { .None }
+        let .Some(p) = hit else {
+            s.say("Turn the view to move a point off the plane")
+            return
+        }
         q = v3(old.x, old.y, sesc_snap(s, fr.local(p).z))
     } else {
-        let hit = rs_ray_plane(ro, rd, from, fr.z)
+        let hit = sesc_on_plane(s, x, y, from, fr.z)
         let .Some(p) = hit else { return }
         let l = fr.local(p)
         q = v3(sesc_snap(s, l.x), sesc_snap(s, l.y), old.z)
@@ -426,9 +459,9 @@ pub fn sesc_hover(mut s: Session, x: f64, y: f64) {
 pub fn sesc_hint(s: Session) -> str {
     if sesc_step(s) is .Some(i) {
         if sesc_is_bridge(s.doc.d.features[i]) { return "Choose how each end joins, set the tension, then press OK" }
-        return "Click to add, drag to move, Option+drag to leave the plane, Backspace to remove"
+        return "Click adds, drag moves, Option+drag lifts, Enter finishes"
     }
-    if s.live.tool == CMD_BRIDGE3 { return if s.live.curve.has_end { "Now click an end of another 3D curve" } else { "Click an end of a 3D curve" } }
+    if s.live.tool == CMD_BRIDGE3 { return if s.live.curve.has_end { "Now click another end, of this 3D curve or another one" } else { "Click an end of a 3D curve" } }
     if s.live.curve.has_point { "Click the next point" } else { "Click the first point, on the work plane or on a face" }
 }
 
@@ -721,7 +754,7 @@ pub fn sesc_sk_doubled(sh: SkShape) -> bool {
 }
 
 /// Puts another curve in the place of shape `i`, as one undo step. A constraint on the last point goes to
-/// the new last point; on a point between the ends it stops the change. True when it is done.
+/// the new last point; on a point between the ends that would move or go it stops the change. True when it is done.
 priv fn sesc_sk_replace(mut s: Session, i: u64, move sh: SkShape) -> bool {
     let g = move sh
     if !sk_valid(g) || g.pts.len() > SK_MAX_POINTS {
@@ -731,6 +764,17 @@ priv fn sesc_sk_replace(mut s: Session, i: u64, move sh: SkShape) -> bool {
     let next = s.sk.sk.clone()
     let was = next.shapes[i].pts.len()
     let now = g.pts.len()
+    if was == now {
+        // The solver would bend the new curve until the old size fits again.
+        for c in sk_cons(next) {
+            for r in [c.a, c.b] {
+                if r.shape == i + 1 && r.kind == SKR_POINT && r.index < now && g.pts[r.index].dist(next.shapes[i].pts[r.index]) > 0.000001 {
+                    s.say("A constraint holds a point of this curve. Remove that constraint first")
+                    return false
+                }
+            }
+        }
+    }
     next.shapes[i] = move g
     if was != now {
         let cs = sk_cons(next)
