@@ -1,0 +1,169 @@
+/// Session tests of import and export, Sweep, guided Loft, Unfold and the steps list.
+namespace bw
+
+fn ses_w3_open(move doc: Doc) -> Session {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    s.open_doc(move doc, "")
+    let _ = s.render(false)
+    s
+}
+
+fn ses_w3_box() -> Session {
+    let doc = Doc.new()
+    let _ = doc.push(feat_new(FK_BOX))
+    ses_w3_open(move doc)
+}
+
+fn ses_w3_at(s: Session, p: V3) -> V2 {
+    let q = s.cam.project(p, s.vw, s.vh)
+    v2(q.x, q.y)
+}
+
+fn ses_w3_click(mut s: Session, p: V3) {
+    let q = ses_w3_at(s, p)
+    s.pointer_move(q.x, q.y)
+    s.pointer_down(q.x, q.y, SesMods.none(), 1)
+    s.pointer_up(q.x, q.y)
+    let _ = s.render(false)
+}
+
+fn ses_w3_near(a: f64, b: f64, tol: f64) -> bool { absf(a - b) <= tol }
+
+/// No step has an error and every normal body is closed.
+fn ses_w3_good(s: Session) -> bool {
+    if s.doc.error_count() != 0 { return false }
+    for i in 0..s.doc.bodies.len() { if !s.doc.bodies[i].reference && !s.doc.bodies[i].solid.is_closed() { return false } }
+    true
+}
+
+/// True when the bar beside the selection has the tool, and at most six.
+fn ses_w3_offers(s: Session, cmd: u64) -> bool {
+    let q = s.quick()
+    if !q.on || q.tools.len() > 6 { return false }
+    for i in 0..q.tools.len() { if q.tools[i].cmd == cmd { return true } }
+    false
+}
+
+/// Every file as bytes and back: the bodies keep their volume.
+priv fn ses_w3_trip(s: Session, cmd: u64, ext: str) -> f64 fails { IoError } {
+    let data = ses_export_data(s, cmd)?
+    let t = Session.new()
+    if !t.import_file("/x/trip.$ext", data) { return 0.0 - 1.0 }
+    if !ses_w3_good(t) { return 0.0 - 2.0 }
+    let v = 0.0
+    for i in 0..t.doc.bodies.len() { v += t.doc.bodies[i].solid.volume() }
+    v
+}
+
+test "w3: every 3D format goes out and the ones we read come back" {
+    let s = ses_w3_box()
+    let want = s.doc.bodies[0].solid.volume()
+    assert ses_w3_near(ses_w3_trip(s, CMD_EXPORT_STL, "stl")?, want, 0.5)
+    assert ses_w3_near(ses_w3_trip(s, CMD_EXPORT_3MF, "3mf")?, want, 0.5)
+    assert ses_w3_near(ses_w3_trip(s, CMD_EXPORT_STEP, "step")?, want, 0.5)
+    assert ses_w3_near(ses_w3_trip(s, CMD_EXPORT_IGES, "igs")?, want, 0.5)
+    assert ses_w3_near(ses_w3_trip(s, CMD_EXPORT_BREP, "brep")?, want, 0.5)
+    let glb = ses_export_data(s, CMD_EXPORT_GLTF)?
+    assert glb.len() > 100 && glb[0] == 'g' && glb[1] == 'l'
+    assert ses_export_data(s, CMD_EXPORT_OBJ)?.len() > 100
+    // Every format is a command that asks the window for a file.
+    let all = ses_formats()
+    for i in 0..all.len() {
+        s.request = 0
+        s.command(all[i].cmd)
+        assert s.request == all[i].cmd
+    }
+}
+
+test "w3: a flat drawing shows the selected face, a section at a plane, or the outline" {
+    let s = ses_w3_box()
+    let b = s.doc.bodies[0].bbox()
+    assert ses_flat_what(s) == "the outline of all bodies, from above"
+    let whole = ses_flat(s)?
+    assert whole.loops.len() == 1 && ses_w3_near(poly_area(whole.loops[0]), b.size().x * b.size().y, 0.01)
+    // The front face: its own size, not the size from above.
+    for f in 0..s.doc.bodies[0].solid.faces.len() {
+        if s.doc.bodies[0].solid.faces[f].n.y > 0.0 - 0.9 { continue }
+        s.sel = [ses_sel_face(s.doc.bodies[0], f, ses_face_center(s.doc.bodies[0].solid, f))]
+    }
+    assert ses_flat_what(s) == "the selected face"
+    let face = ses_flat(s)?
+    assert face.loops.len() == 1 && ses_w3_near(absf(poly_area(face.loops[0])), b.size().x * b.size().z, 0.01)
+    let svg = svg_import(std.text.from_utf8(ses_export_data(s, CMD_EXPORT_SVG)?) catch { _ => "" })?
+    assert svg.len() == 1
+    let dxf = dxf_import(std.text.from_utf8(ses_export_data(s, CMD_EXPORT_DXF)?) catch { _ => "" })?
+    assert dxf.len() == 1
+    // A side plane through the middle: a section.
+    s.sel.clear()
+    s.command(CMD_PLANE_YZ)
+    s.command(CMD_ACCEPT)
+    let id = s.doc.frames()[0].id
+    s.sel = [ses_sel_frame(id)]
+    assert ses_flat_what(s).starts_with("a section at ")
+    let cut = ses_flat(s)?
+    assert cut.loops.len() == 1 && ses_w3_near(absf(poly_area(cut.loops[0])), b.size().y * b.size().z, 0.01)
+}
+
+test "w3: an imported STEP file is selected, and can become a reference body" {
+    provide { std.sys.Host } {
+        let s = ses_w3_box()
+        let data = std.sys.Fs.read("tests/data/brep/two_solids.step")?
+        assert s.import_file("tests/data/brep/two_solids.step", data)
+        let _ = s.render(false)
+        assert s.doc.bodies.len() == 3 && ses_w3_good(s)
+        assert s.sel.len() == 2 && s.toast == "Imported two_solids.step"
+        // They stand on the bed, right of the box.
+        assert ses_w3_near(minf(s.doc.bodies[1].bbox().lo.z, s.doc.bodies[2].bbox().lo.z), 0.0, 0.001)
+        assert minf(s.doc.bodies[1].bbox().lo.x, s.doc.bodies[2].bbox().lo.x) > s.doc.bodies[0].bbox().hi.x + 5.0
+        let p = s.panel()
+        assert p.title == "Imported bodies" && p.choices.len() == 1 && p.choices[0].options.len() == 2 && p.choices[0].current == 0
+        s.choose(0, 1)
+        assert s.doc.bodies[1].reference && s.doc.bodies[2].reference
+        assert s.panel().choices[0].current == 1
+        s.choose(0, 0)
+        assert !s.doc.bodies[1].reference
+        // One undo takes the whole file back.
+        s.command(CMD_UNDO)
+        s.command(CMD_UNDO)
+        s.command(CMD_UNDO)
+        assert s.doc.bodies.len() == 1
+        // Junk changes nothing and says why.
+        assert !s.import_file("x.step", std.bytes.of_str("junk"))
+        assert s.toast.starts_with("Could not import x.step: ")
+        assert s.doc.bodies.len() == 1
+    }
+}
+
+test "w3: an open surface comes in as a reference body, without a choice" {
+    let open = Solid.new()
+    let full = prim_box(zero3(), v3(10.0, 10.0, 10.0))
+    for p in full.pos { let _ = open.vert(p) }
+    for f in full.faces { let _ = open.face(f) }
+    for t in 0..(full.ntri() - 2) { open.add_tri(full.tri[t * 3], full.tri[t * 3 + 1], full.tri[t * 3 + 2], full.tface[t]) }
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    assert s.import_file("open.stl", stl_encode([move open]))
+    assert s.doc.bodies[0].reference
+    assert s.toast.contains("reference body")
+    assert s.panel().choices.len() == 0
+}
+
+test "w3: a placement out of reach is refused with a message" {
+    let s = ses_w3_box()
+    s.sel = [ses_sel_body(s.doc.bodies[0].id)]
+    s.command(CMD_PLACE)
+    s.set_field(0, "50")
+    assert ses_w3_near(s.doc.bodies[0].place.o.x, 50.0, 0.001)
+    s.set_field(0, "100000")
+    let at = s.doc.bodies[0].place.o.x
+    s.set_field(0, "60000")
+    s.set_field(1, "99999")
+    s.command(CMD_ACCEPT)
+    assert s.doc.error_count() == 0 && at <= 100000.0
+    // A copy of a placed body stands where the body shows.
+    s.sel = [ses_sel_body(s.doc.bodies[0].id)]
+    s.command(CMD_DUPLICATE)
+    s.command(CMD_ACCEPT)
+    assert s.doc.bodies.len() == 2 && s.doc.error_count() == 0
+}

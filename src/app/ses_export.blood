@@ -1,0 +1,200 @@
+/// Files in and out: the export formats, what a flat drawing shows, and the import of 3D files.
+namespace bw
+
+/// One export format. `flat` = a drawing (DXF, SVG), else the visible bodies.
+pub struct SesFormat { pub cmd: u64, pub ext: str, pub name: str, pub what: str, pub flat: bool = false }
+
+/// The formats, most used first.
+pub fn ses_formats() -> Vec<SesFormat> {
+    [
+        SesFormat { cmd: CMD_EXPORT_STL, ext: "stl", name: "STL", what: "3D print, most slicers" },
+        SesFormat { cmd: CMD_EXPORT_3MF, ext: "3mf", name: "3MF", what: "3D print, with names and colours" },
+        SesFormat { cmd: CMD_EXPORT_STEP, ext: "step", name: "STEP", what: "other CAD programs" },
+        SesFormat { cmd: CMD_EXPORT_IGES, ext: "igs", name: "IGES", what: "older CAD programs" },
+        SesFormat { cmd: CMD_EXPORT_BREP, ext: "brep", name: "BREP", what: "OpenCascade, FreeCAD" },
+        SesFormat { cmd: CMD_EXPORT_GLTF, ext: "glb", name: "glTF", what: "web pages and 3D viewers" },
+        SesFormat { cmd: CMD_EXPORT_OBJ, ext: "obj", name: "OBJ", what: "rendering programs" },
+        SesFormat { cmd: CMD_EXPORT_DXF, ext: "dxf", name: "DXF", what: "laser and CNC cutters", flat: true },
+        SesFormat { cmd: CMD_EXPORT_SVG, ext: "svg", name: "SVG", what: "drawing programs", flat: true },
+    ]
+}
+
+pub fn ses_format(cmd: u64) -> Option<SesFormat> {
+    let all = ses_formats()
+    for i in 0..all.len() { if all[i].cmd == cmd { return .Some(all[i].clone()) } }
+    .None
+}
+
+/// A flat drawing: closed loops in millimetres, and what they show.
+pub struct SesFlat { pub loops: Vec<Vec<V2>>, pub what: str }
+
+/// The selected flat face where it shows: the body and the face.
+priv fn ses_flat_face(s: Session) -> Option<(u64, u64)> {
+    for i in 0..s.sel.len() {
+        if s.sel[i].kind != SES_FACE { continue }
+        if ses_resolve_face(s.doc.bodies, s.sel[i].fr) is .Some(r) {
+            if s.doc.bodies[r.0].solid.faces[r.1].kind == PLANE { return .Some(r) }
+        }
+    }
+    .None
+}
+
+/// What a DXF or SVG file would show now, in a few words.
+pub fn ses_flat_what(s: Session) -> str {
+    if ses_flat_face(s) is .Some(_) { return "the selected face" }
+    if ses_selected_frame(s, false) is .Some(id) {
+        if s.doc.index_of(id) is .Some(i) { return "a section at ${s.doc.d.features[i].name}" }
+    }
+    if ses_selected_bodies(s).len() > 0 { "the outline of the selection, from above" } else { "the outline of all bodies, from above" }
+}
+
+/// The drawing of the selection: a flat face, the section at a construction plane, or the outline
+/// of the bodies from above.
+pub fn ses_flat(s: Session) -> SesFlat fails { IoError } {
+    let out = SesFlat { loops: [], what: ses_flat_what(s) }
+    if ses_flat_face(s) is .Some(r) {
+        let shape = ops_face_shape(s.doc.bodies[r.0].solid, r.1) catch { OpsError { msg } => fail IoError { msg } }
+        for i in 0..shape.profile.loops.len() { out.loops.push(shape.profile.loops[i].pts.clone()) }
+    } else {
+        let plane = ses_selected_frame(s, false)
+        let cut = Frame.world()
+        if plane is .Some(id) { cut = s.doc.frame_of(id) ?? Frame.world() }
+        let ids = ses_selected_bodies(s)
+        for i in 0..s.doc.bodies.len() {
+            let use_it = if ids.len() > 0 { ids.contains(s.doc.bodies[i].id) } else { !s.doc.bodies[i].hidden && !s.doc.bodies[i].reference }
+            if !use_it { continue }
+            let solid = s.doc.bodies[i].placed()
+            let loops = if plane is .Some(_) { sec_cut(solid, cut) } else { sec_outline(solid, cut) }
+            for k in 0..loops.len() { out.loops.push(loops[k].clone()) }
+        }
+    }
+    if out.loops.len() == 0 { fail IoError { msg: "${out.what} has no lines" } }
+    out
+}
+
+/// The bytes of an export file.
+pub fn ses_export_data(s: Session, cmd: u64) -> Vec<u8> fails { IoError } {
+    if cmd == CMD_EXPORT_DXF { return std.bytes.of_str(dxf_export(ses_flat(s)?.loops, [])) }
+    if cmd == CMD_EXPORT_SVG { return std.bytes.of_str(svg_export(ses_flat(s)?.loops, [])) }
+    let parts = ses_parts(s)
+    if parts.is_empty() { fail IoError { msg: "there is no visible body" } }
+    if cmd == CMD_EXPORT_3MF { return tmf_encode(parts, s.title())? }
+    if cmd == CMD_EXPORT_STL || cmd == CMD_EXPORT_OBJ {
+        let solids: Vec<Solid> = []
+        let names: Vec<str> = []
+        for i in 0..parts.len() {
+            solids.push(parts[i].solid.clone())
+            names.push(parts[i].name.clone())
+        }
+        return if cmd == CMD_EXPORT_OBJ { obj_encode(solids, names) } else { stl_encode(solids) }
+    }
+    let all: Vec<XPart> = []
+    for i in 0..parts.len() { all.push(XPart { name: parts[i].name.clone(), color: parts[i].color, solid: parts[i].solid.clone() }) }
+    if cmd == CMD_EXPORT_GLTF { return gltf_encode(all) }
+    let text = if cmd == CMD_EXPORT_STEP { stpo_encode(all) } else if cmd == CMD_EXPORT_IGES { igso_encode(all) } else { brpo_encode(all) }
+    std.bytes.of_str(text)
+}
+
+// ---------------- import ----------------
+
+/// A mesh file with more objects than this comes in as one body.
+pub const SES_IMPORT_MAX: u64 = 24
+
+/// Reads a 3D file (STEP, IGES, BREP, STL, 3MF) and adds its bodies. True when they are in; a message says
+/// what happened. The new bodies are selected and the panel offers "Solid / Reference" for them.
+pub fn Session.import_file(mut s: Session, path: str, data: [u8]) -> bool {
+    let name = shell_base_name(path)
+    let m = doc_read_meshes(path, data) catch {
+        DocError { msg } => {
+            s.say("Could not import $name: $msg")
+            return false
+        }
+    }
+    let ok = ses_import_all(mut s, move m)
+    if ok && s.import_note == "" { s.say("Imported $name") }
+    if ok && s.import_note != "" { s.say("Imported $name. ${s.import_note}") }
+    ses_sync(mut s)
+    ok
+}
+
+/// Adds the meshes of one file as bodies, in one step of undo. They keep their places next to each other. The
+/// group stands on the bed, in the middle, or to the right of the bodies that are already there.
+pub fn ses_import_all(mut s: Session, move m: DocMeshes) -> bool {
+    let mesh = move m
+    let box = Aabb.empty()
+    let count: u64 = 0
+    for i in 0..mesh.solids.len() {
+        if mesh.solids[i].is_empty() { continue }
+        box = box.join(mesh.solids[i].bbox())
+        count += 1
+    }
+    s.import_note = ""
+    if box.is_empty() {
+        s.say("That file has no shape in it")
+        return false
+    }
+    if s.sketching {
+        if !s.sk.sk.is_empty() || s.sk.pts.len() > 0 {
+            s.say("Finish or cancel the sketch first")
+            return false
+        }
+        ses_sketch_leave(mut s)
+    }
+    ses_accept(mut s)
+    let notes: Vec<str> = []
+    if count > SES_IMPORT_MAX && !mesh.exact {
+        // One step per object would be slow with hundreds of objects: they come in as one body.
+        let one = Solid.new()
+        for i in 0..mesh.solids.len() { if !mesh.solids[i].is_empty() { one.append(mesh.solids[i]) } }
+        mesh.solids = [move one]
+        let name = if mesh.names.len() > 0 { mesh.names[0].clone() } else { "Import" }
+        mesh.names = [move name]
+        notes.push("That file has $count objects: they are now one body")
+    }
+    let others = Aabb.empty()
+    for i in 0..s.doc.bodies.len() { if !s.doc.bodies[i].hidden { others = others.join(s.doc.bodies[i].bbox()) } }
+    let c = box.center()
+    let dx = if others.is_empty() { 0.0 } else { (others.hi.x + 10.0 + box.size().x * 0.5).ceil() }
+    // The move is part of the stored mesh, so a click can place the body by its middle.
+    let shift = M4.translate(v3(dx - c.x, 0.0 - c.y, 0.0 - box.lo.z))
+    for i in 0..mesh.solids.len() { mesh.solids[i].transform(shift) }
+    let r = s.doc.import_meshes(move mesh, DOC_IN_AUTO)
+    s.view_dirty = true
+    if r.err != "" {
+        s.say("Could not import: ${r.err}")
+        return false
+    }
+    for i in 0..r.notes.len() { notes.push(r.notes[i].clone()) }
+    s.import_note = if notes.len() == 0 { "" } else if notes.len() == 1 { notes[0].clone() } else { "${notes[0]} (and ${notes.len() - 1} more notes)" }
+    if s.import_note != "" { s.say(s.import_note) }
+    s.sel.clear()
+    for i in 0..r.ids.len() { s.sel.push(ses_sel_body(r.ids[i])) }
+    s.check_key = ""
+    ses_meshes(mut s)
+    true
+}
+
+/// The bodies that "Solid / Reference" is about: the selected ones, when all came from a file. Empty when
+/// one of them is an open surface: that one can only be a reference.
+pub fn ses_import_picked(s: Session) -> Vec<u64> {
+    if s.live.on || s.sketching || s.tool != CMD_SELECT { return [] }
+    let ids = ses_selected_bodies(s)
+    if ids.len() == 0 { return [] }
+    for i in 0..ids.len() {
+        if s.doc.index_of(ids[i]) is .Some(at) { if s.doc.d.features[at].kind != FK_IMPORT { return [] } } else { return [] }
+        if ses_find_body(s.doc.bodies, ids[i]) is .Some(b) { if !s.doc.bodies[b].solid.is_closed() { return [] } }
+    }
+    ids
+}
+
+/// Sets whether bodies are solids (0) or reference bodies (1).
+pub fn ses_import_as(mut s: Session, ids: [u64], reference: bool) {
+    let change = false
+    for i in 0..ids.len() { if s.doc.is_reference(ids[i]) != reference { change = true } }
+    if !change { return }
+    s.doc.checkpoint()
+    for i in 0..ids.len() { s.doc.set_body_reference(ids[i], reference) }
+    s.doc.regen()
+    s.check_key = ""
+    s.view_dirty = true
+}
