@@ -15,6 +15,10 @@ faces. A round that ends at a corner ball, a ring or another curved face is stil
 | Box with one round (`box_round`) | not in the set | 7 | one valid solid, volume 23931.3274 mm3, exact |
 | Box with four rounds (`box_fillet`) | 70 | 10 | one valid solid, volume 23725.3096 mm3, exact |
 | Box with a pocket with four hollow rounds (`pocket`) | not in the set | 15 | one valid solid, volume 18908.7080 mm3, exact |
+| The rounded box cut in two by a groove (`groove`) | not in the set | 14 | two valid solids, volume 19145.0619 mm3, exact |
+| Half of a rod, an arc of 180 degrees (`half`) | not in the set | 4 | one valid solid, volume 2356.1945 mm3, exact |
+| A rod without a quarter, an arc of 270 degrees (`pie`) | not in the set | 5 | one valid solid, volume 3534.2917 mm3, exact |
+| The rounded box, tilted (`tilted`) | not in the set | 7 | one valid solid, volume 23931.3274 mm3, exact |
 
 The files of the other ten cases of `x3d_tests.blood` did not change by a byte.
 
@@ -35,12 +39,12 @@ cache. The time of each step is in `tools/check/baseline.json`.
 | m6-nut | 1 | 0.051 | Nut, 0.046 ms |
 | demo | 6 | 4.481 | Round edge, 3.471 ms |
 
-Six compare runs just after it gave 0.86 to 1.09 times the baseline.
+Eleven compare runs after it, three of them the first run of a new program file, gave 0.86 to 1.12 times the
+baseline.
 
-Goal 9 has no smallest time for a whole replay. Four of the five projects take less than 0.25 ms, so other
-work on the Mac can push them past 2 times the baseline. An earlier trial run measured 0.55 ms for the
-baseplate, which is 2.5 times the baseline. When only these small projects fail, run the check again on a
-quiet Mac first.
+Goal 9 has no smallest time for a whole replay, and four of the five projects take less than 0.25 ms. One
+trial run before the baseline measured 0.55 ms for the baseplate, 2.5 times the baseline. The cause is not
+known, and it did not come back. When only these small projects fail, run the check again first.
 
 ### Fixed set of old projects
 
