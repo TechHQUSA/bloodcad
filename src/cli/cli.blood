@@ -32,10 +32,13 @@ pub fn cli_help() -> str {
       bendwright info FILE [--faces]  bodies, groups, reference bodies, sizes, volume,
                                       triangles, steps, planes, axes and named values;
                                       --faces lists the faces of each body with numbers
-      bendwright import FILE -o OUT.bwproj [--reference]
+      bendwright import FILE -o OUT.bwproj [--reference] [--tolerance 0.02]
                                       a project with the bodies of a .step, .iges, .brep,
                                       .stl or .3mf file; an open surface, and every body
-                                      with --reference, is a reference body
+                                      with --reference, is a reference body;
+                                      --tolerance (0.005 to 2 mm) is how far the triangles
+                                      may be from a round face of a .step, .iges or .brep
+                                      file: a larger value makes a heavy file lighter
       bendwright export FILE -o OUT   convert to .stl, .3mf, .obj, .step, .iges, .brep
                                       or .glb
       bendwright export FILE -o OUT.dxf [--section z=5 | --outline]
@@ -288,7 +291,9 @@ priv fn cli_load_parts(path: str, refs: bool, mut notes: Vec<str>) -> Vec<TmfPar
     if !cli_is_exact(path) && !doc_path_ends(path, ".stl") && !doc_path_ends(path, ".3mf") {
         fail DocError { msg: "$path is not a .bwproj, .stl, .3mf, .step, .iges or .brep file" }
     }
-    let got = doc_read_meshes(path, cli_read(path)?)?
+    let got = doc_read_meshes(path, cli_read(path)?) catch {
+        DocError { msg } => fail DocError { msg: doc_heavy_advice(msg, "Make a project of it first with 'bendwright import' and a larger --tolerance (up to 2 mm).") }
+    }
     for i in 0..got.notes.len() { notes.push(got.notes[i].clone()) }
     let parts: Vec<TmfPart> = []
     for i in 0..got.solids.len() {
@@ -568,17 +573,24 @@ priv fn cli_export_flat(a: CliArgs, to: str, mut out: str) -> u8 needs { std.sys
 
 /// `import`: a project with one Import step per body of the file.
 priv fn cli_cmd_import(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
-    let a = cli_parse(args, 2, ["-o"], ["--reference"])?
+    let a = cli_parse(args, 2, ["-o", "--tolerance"], ["--reference"])?
     cli_need(a, 1, "FILE")?
     let path = a.pos[0].clone()
     let to = cli_out_path(a)?
     if !doc_path_ends(to, ".bwproj") { fail cli_usage("'import' writes a .bwproj project, not '$to' (use 'export' to convert a file)") }
     if doc_path_ends(path, ".bwproj") { fail cli_usage("$path is a project already") }
     if !cli_is_exact(path) && !doc_path_ends(path, ".stl") && !doc_path_ends(path, ".3mf") { fail cli_usage("'import' reads $DOC_IN_EXTS files, not '$path'") }
+    let tol: Option<f64> = .None
+    if a.value("--tolerance") is .Some(text) {
+        if !cli_is_exact(path) { fail cli_usage("--tolerance is for .step, .iges and .brep files: $path holds triangles already") }
+        let t = std.num.parse_f64(text) catch { _ => fail cli_usage("--tolerance must be a number, not '$text'") }
+        if !(t >= DOC_TOL_MIN && t <= DOC_TOL_MAX) { fail cli_usage("--tolerance must be from 0.005 to 2 (mm), not '$text'") }
+        tol = .Some(t)
+    }
     let data = cli_read(path) catch { DocError { msg } => fail cli_failed(msg) }
     let doc = Doc.new()
-    let got = doc.import_file(path, data, if a.has("--reference") { DOC_IN_REF } else { DOC_IN_AUTO })
-    if got.err != "" { fail cli_failed("$path: ${got.err}") }
+    let got = doc.import_file_at(path, data, if a.has("--reference") { DOC_IN_REF } else { DOC_IN_AUTO }, tol)
+    if got.err != "" { fail cli_failed("$path: ${doc_heavy_advice(got.err, "Use a larger --tolerance (up to 2 mm).")}") }
     for i in 0..got.notes.len() { cli_line(mut out, "Note: ${got.notes[i]}") }
     let bytes = doc_save_bytes(doc) catch { DocError { msg } => fail cli_failed(msg) }
     cli_write(to, bytes)?
@@ -1646,6 +1658,32 @@ test "cli export and import: STEP, IGES, BREP and glb" {
         std.sys.Fs.write("/junk.step", std.bytes.of_str("junk"))?
         let junk = cli_t(["bendwright", "import", "/junk.step", "-o", "/x.bwproj"])
         assert junk.0 == 1u8 && junk.1.contains("/junk.step: STEP: this is not a STEP file")
+        assert !std.sys.Fs.exists("/x.bwproj")?
+    }
+}
+
+test "cli import --tolerance" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // A cylinder is written with its round face, so its mesh follows the tolerance.
+        let rod = Doc.new()
+        let _ = rod.push(feat_new(FK_CYLINDER))
+        doc_save(rod, "/rod.bwproj")?
+        assert cli_t(["bendwright", "export", "/rod.bwproj", "-o", "/rod.step"]).0 == 0u8
+        assert cli_t(["bendwright", "import", "/rod.step", "-o", "/fine.bwproj"]).0 == 0u8
+        let c = cli_t(["bendwright", "import", "/rod.step", "--tolerance", "0.2", "-o", "/coarse.bwproj"])
+        assert c.0 == 0u8 && c.1 == "Wrote /coarse.bwproj (1 body)\n"
+        let fine = doc_load("/fine.bwproj")?
+        let coarse = doc_load("/coarse.bwproj")?
+        assert fine.d.features[0].tol.is_none() && (coarse.d.features[0].tol ?? 0.0) == 0.2
+        assert coarse.bodies[0].solid.ntri() * 2 < fine.bodies[0].solid.ntri()
+        for bad in ["0.004", "2.5", "0", "-1", "nan"] {
+            let r = cli_t(["bendwright", "import", "/rod.step", "--tolerance", bad.clone(), "-o", "/x.bwproj"])
+            assert r.0 == 2u8 && r.1.contains("--tolerance must be ")
+        }
+        assert cli_t(["bendwright", "import", "/rod.step", "--tolerance", "0.004", "-o", "/x.bwproj"]).1.contains("--tolerance must be from 0.005 to 2 (mm), not '0.004'")
+        assert cli_t(["bendwright", "import", "/rod.step", "--tolerance", "fine", "-o", "/x.bwproj"]).1.contains("must be a number, not 'fine'")
+        let stl = cli_t(["bendwright", "import", "/a.stl", "--tolerance", "0.1", "-o", "/x.bwproj"])
+        assert stl.0 == 2u8 && stl.1.contains("holds triangles already")
         assert !std.sys.Fs.exists("/x.bwproj")?
     }
 }

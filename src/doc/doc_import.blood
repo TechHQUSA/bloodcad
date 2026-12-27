@@ -16,9 +16,27 @@ pub const DOC_IN_MAX: u64 = 200
 /// The file names that `doc_read_meshes` takes, for messages.
 pub const DOC_IN_EXTS: str = ".stl, .3mf, .step, .iges or .brep"
 
+/// The tolerances (mm) a STEP, IGES or BREP file can be meshed at. The default is `CHORD_TOL`.
+pub const DOC_TOL_MIN: f64 = 0.005
+pub const DOC_TOL_MAX: f64 = 2.0
+/// A file that is too heavy at the default tolerance is tried once more at this many times the default.
+pub const DOC_TOL_RETRY: f64 = 4.0
+/// The end of the message about a file that is too heavy at its tolerance. `doc_heavy_advice` puts the
+/// words of the place (an option, a field) there.
+pub const DOC_HEAVY_HINT: str = "Import it with a larger tolerance (up to 2 mm)."
+
 /// The meshes of a file. `names` has one name per solid. `exact` is true when the face table comes
 /// from the file (STEP, IGES, BREP). `notes` says what the reader left out, one sentence each.
-pub struct DocMeshes { pub names: Vec<str>, pub solids: Vec<Solid>, pub exact: bool, pub notes: Vec<str> }
+/// `cut` has the number of left out faces per solid (no entry means 0). `tol` is the tolerance of the
+/// meshes when it is not the default.
+pub struct DocMeshes {
+    pub names: Vec<str>
+    pub solids: Vec<Solid>
+    pub exact: bool
+    pub notes: Vec<str>
+    pub cut: Vec<u64>
+    pub tol: Option<f64>
+}
 
 /// What an import did. `err` is "" or why the document is as it was. `ids` are the new bodies.
 pub struct DocImported { pub err: str, pub ids: Vec<u64>, pub notes: Vec<str> }
@@ -50,9 +68,152 @@ pub fn doc_path_stem(path: str) -> str {
     s.to_owned()
 }
 
+priv fn doc_tol_text(t: f64) -> str {
+    let s = ""
+    std.text.push_f64_trimmed(mut s, t, 6u8)
+    s
+}
+
+/// True for the messages of `brl_mesh` that a larger tolerance can cure: the work budget and the
+/// limit on triangles.
+priv fn doc_mesh_heavy(msg: str) -> bool { msg.starts_with("the model needs ") && msg.ends_with(": raise the tolerance") }
+
+/// The message for the user about a mesh that failed at the tolerance `tol`.
+priv fn doc_mesh_failed(msg: str, tol: f64) -> DocError {
+    if !doc_mesh_heavy(msg) { return DocError { msg: msg.clone() } }
+    let end = msg.len() - ": raise the tolerance".len()
+    let t = "T"
+    t.push(msg[1..end])
+    t.push(". ")
+    t.push(if tol < DOC_TOL_MAX { DOC_HEAVY_HINT } else { "It is too large to import: split it in the program it comes from." })
+    DocError { msg: t }
+}
+
+/// `msg` with `advice` in the place of `DOC_HEAVY_HINT`. Any other message stays as it is.
+pub fn doc_heavy_advice(msg: str, advice: str) -> str {
+    if !msg.ends_with(DOC_HEAVY_HINT) { return msg.clone() }
+    let out = msg[0..(msg.len() - DOC_HEAVY_HINT.len())].clone()
+    out.push(advice)
+    out
+}
+
+/// The place in the model of the face that a note of `brl_mesh` names, or `NONE`.
+priv fn doc_note_face(note: str) -> u64 {
+    if !note.starts_with("face ") || !note.contains(" is left out: ") { return NONE }
+    let n: u64 = 0
+    let i: u64 = 5
+    while i < note.len() && i < 15 && note.byte(i) >= '0' && note.byte(i) <= '9' {
+        n = n * 10 + (note.byte(i) - '0').to_u64()
+        i += 1
+    }
+    if n == 0 { NONE } else { n - 1 }
+}
+
+/// For each solid, how many faces of its body the mesher left out. A solid is found again by its
+/// faces: the mesher leaves out empty bodies and joins hollows, so places in the lists do not match.
+priv fn doc_cut_faces(m: BrlModel, got: BrlMeshed) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled<u64>(got.solids.len(), 0)
+    let gone: Vec<bool> = Vec.filled<bool>(m.faces.len(), false)
+    let any = false
+    // The notes of the reader come first; the mesher adds its own after them.
+    for i in m.skipped.len()..got.skipped.len() {
+        let f = doc_note_face(got.skipped[i])
+        if f < gone.len() {
+            gone[f] = true
+            any = true
+        }
+    }
+    // The list of notes holds 200. When it is full, a face without a triangle counts as left out.
+    if got.skipped.len() >= 200 {
+        let there: Vec<bool> = Vec.filled<bool>(m.faces.len(), false)
+        for i in 0..got.solids.len() {
+            for k in 0..got.solids[i].faces.len() {
+                let f = got.solids[i].faces[k].local
+                if f < there.len() { there[f] = true }
+            }
+        }
+        for b in 0..m.bodies.len() {
+            for sh in 0..m.bodies[b].shells.len() {
+                for k in 0..m.bodies[b].shells[sh].len() {
+                    let f = m.bodies[b].shells[sh][k]
+                    if !there[f] {
+                        gone[f] = true
+                        any = true
+                    }
+                }
+            }
+        }
+    }
+    if !any { return out }
+    let home: Vec<u64> = Vec.filled<u64>(m.faces.len(), NONE)
+    let lost: Vec<u64> = Vec.filled<u64>(m.bodies.len(), 0)
+    for b in 0..m.bodies.len() {
+        for sh in 0..m.bodies[b].shells.len() {
+            for k in 0..m.bodies[b].shells[sh].len() {
+                let f = m.bodies[b].shells[sh][k]
+                home[f] = b
+                if gone[f] { lost[b] = lost[b] + 1 }
+            }
+        }
+    }
+    for i in 0..got.solids.len() {
+        let last = NONE
+        for k in 0..got.solids[i].faces.len() {
+            let f = got.solids[i].faces[k].local
+            if f >= home.len() || home[f] == NONE || home[f] == last { continue }
+            last = home[f]
+            if lost[last] > out[i] { out[i] = lost[last] }
+        }
+    }
+    out
+}
+
+/// Meshes a model of a STEP, IGES or BREP file. Without `tol` it takes the default tolerance, and once
+/// more a coarser one when the model is too heavy. `work` is the budget of each try.
+priv fn doc_mesh_model(model: BrlModel, stem: str, tol: Option<f64>, work: u64) -> DocMeshes fails { DocError } {
+    let out = DocMeshes { names: [], solids: [], exact: true, notes: [], cut: [], tol }
+    let at = tol ?? CHORD_TOL
+    let left = work
+    let why = ""
+    let got = brl_mesh_in(model, at, mut left) catch {
+        IoError { msg } => {
+            why = msg
+            BrlMeshed { solids: [], skipped: [] }
+        }
+    }
+    if why != "" {
+        if tol.is_some() || !doc_mesh_heavy(why) { fail doc_mesh_failed(why, at) }
+        at = CHORD_TOL * DOC_TOL_RETRY
+        left = work
+        got = brl_mesh_in(model, at, mut left) catch { IoError { msg } => fail doc_mesh_failed(msg, at) }
+        out.tol = .Some(at)
+        out.notes.push("Imported at a coarser tolerance of ${doc_tol_text(at)} mm")
+    }
+    for i in 0..got.skipped.len() { out.notes.push(got.skipped[i].clone()) }
+    out.cut = doc_cut_faces(model, got)
+    out.solids = std.mem.replace(mut got.solids, [])
+    if out.solids.len() == 0 {
+        let t = "That file has no shape that can be read"
+        if got.skipped.len() > 0 { t.push(": ${got.skipped[0]}") }
+        fail DocError { msg: t }
+    }
+    for i in 0..out.solids.len() { out.names.push(if out.solids.len() == 1 { stem.clone() } else { "$stem ${i + 1}" }) }
+    out
+}
+
 /// Reads the bodies of a 3D file. The end of `path` says which format it is.
-pub fn doc_read_meshes(path: str, data: [u8]) -> DocMeshes fails { DocError } {
-    let out = DocMeshes { names: [], solids: [], exact: false, notes: [] }
+pub fn doc_read_meshes(path: str, data: [u8]) -> DocMeshes fails { DocError } { doc_read_meshes_at(path, data, .None)? }
+
+/// The same with the tolerance (mm) for the meshes of a STEP, IGES or BREP file, from `DOC_TOL_MIN` to
+/// `DOC_TOL_MAX`. `.None` is the default, with a coarser second try. STL and 3MF hold meshes already:
+/// the tolerance does nothing there.
+pub fn doc_read_meshes_at(path: str, data: [u8], tol: Option<f64>) -> DocMeshes fails { DocError } {
+    if tol is .Some(t) {
+        if !(t >= DOC_TOL_MIN && t <= DOC_TOL_MAX) {
+            fail DocError { msg: "The tolerance must be from ${doc_tol_text(DOC_TOL_MIN)} to ${doc_tol_text(DOC_TOL_MAX)} mm" }
+        }
+    }
+    let out = DocMeshes { names: [], solids: [], exact: false, notes: [], cut: [], tol: .None }
     let stem = doc_path_stem(path)
     if doc_path_ends(path, ".stl") {
         out.solids.push(stl_decode(data) catch { IoError { msg } => fail DocError { msg } })
@@ -74,13 +235,7 @@ pub fn doc_read_meshes(path: str, data: [u8]) -> DocMeshes fails { DocError } {
     } else {
         fail DocError { msg: "$path is not a $DOC_IN_EXTS file" }
     }
-    let got = brl_mesh(model, CHORD_TOL) catch { IoError { msg } => fail DocError { msg } }
-    out.exact = true
-    for i in 0..got.skipped.len() { out.notes.push(got.skipped[i].clone()) }
-    out.solids = std.mem.replace(mut got.solids, [])
-    if out.solids.len() == 0 { fail DocError { msg: "That file has no shape that can be read" } }
-    for i in 0..out.solids.len() { out.names.push(if out.solids.len() == 1 { stem.clone() } else { "$stem ${i + 1}" }) }
-    out
+    doc_mesh_model(model, stem, tol, BRL_MAX_WORK)?
 }
 
 /// Stores a mesh with its face table. Returns its key.
@@ -100,10 +255,12 @@ pub fn Doc.import_meshes(mut doc: Doc, move m: DocMeshes, how: u8) -> DocImporte
     let out = DocImported { err: "", ids: [], notes: mesh.notes.clone() }
     let solids: Vec<Solid> = []
     let names: Vec<str> = []
+    let cut: Vec<u64> = []
     for i in 0..mesh.solids.len() {
         if mesh.solids[i].is_empty() { continue }
         solids.push(std.mem.replace(mut mesh.solids[i], Solid.new()))
         names.push(if i < mesh.names.len() { mesh.names[i].clone() } else { "Import" })
+        cut.push(if i < mesh.cut.len() { mesh.cut[i] } else { 0 })
     }
     if solids.len() == 0 {
         out.err = "That file has no shape in it"
@@ -114,15 +271,20 @@ pub fn Doc.import_meshes(mut doc: Doc, move m: DocMeshes, how: u8) -> DocImporte
         let one = Solid.new()
         for i in 0..solids.len() { one.append(solids[i]) }
         solids = [move one]
+        let all: u64 = 0
+        for i in 0..cut.len() { all += cut[i] }
+        cut = [all]
     }
     let open: Vec<bool> = []
     for i in 0..solids.len() {
-        let o = !solids[i].is_closed()
+        // A body can be closed without a face (a hollow of one face): it is not the body of the file.
+        let o = cut[i] > 0 || !solids[i].is_closed()
+        let what = if cut[i] > 0 { "is not a solid, because ${cut[i]} ${if cut[i] == 1 { "face is" } else { "faces are" }} left out" } else { "is an open surface" }
         if o && how == DOC_IN_SOLID {
-            out.err = "${names[i]} is an open surface. Import it as a reference body."
+            out.err = "${names[i]} $what. Import it as a reference body."
             return out
         }
-        if o { out.notes.push("${names[i]} is an open surface: it is a reference body") }
+        if o { out.notes.push("${names[i]} $what: it is a reference body") }
         open.push(o)
     }
     let was_dirty = doc.dirty
@@ -135,6 +297,7 @@ pub fn Doc.import_meshes(mut doc: Doc, move m: DocMeshes, how: u8) -> DocImporte
         let f = feat_new(FK_IMPORT)
         f.name = names[i].clone()
         f.text = if mesh.exact { doc_add_exact(mut doc, names[i], move s) } else { doc.add_asset(names[i], move s) }
+        f.tol = mesh.tol
         let id = doc.add(move f)
         if open[i] || how == DOC_IN_REF { doc.set_body_reference(id, true) }
         out.ids.push(id)
@@ -154,8 +317,11 @@ pub fn Doc.import_meshes(mut doc: Doc, move m: DocMeshes, how: u8) -> DocImporte
 }
 
 /// Reads a 3D file and adds its bodies.
-pub fn Doc.import_file(mut doc: Doc, path: str, data: [u8], how: u8) -> DocImported {
-    let m = doc_read_meshes(path, data) catch { DocError { msg } => return DocImported { err: msg, ids: [], notes: [] } }
+pub fn Doc.import_file(mut doc: Doc, path: str, data: [u8], how: u8) -> DocImported { doc.import_file_at(path, data, how, .None) }
+
+/// The same with a tolerance: see `doc_read_meshes_at`.
+pub fn Doc.import_file_at(mut doc: Doc, path: str, data: [u8], how: u8, tol: Option<f64>) -> DocImported {
+    let m = doc_read_meshes_at(path, data, tol) catch { DocError { msg } => return DocImported { err: msg, ids: [], notes: [] } }
     doc.import_meshes(move m, how)
 }
 
@@ -291,11 +457,152 @@ test "import: a body that the replay refuses leaves the document as it was" {
     let second = doc.push(feat_new(FK_SPHERE))
     let last = doc.last_id
     let far = prim_box(v3(1.0e9, 0.0, 0.0), v3(1.0e9 + 1000.0, 1000.0, 1000.0))
-    let r = doc.import_meshes(DocMeshes { names: ["near", "far"], solids: [prim_box(zero3(), v3(5.0, 5.0, 5.0)), move far], exact: true, notes: [] }, DOC_IN_AUTO)
+    let r = doc.import_meshes(DocMeshes { names: ["near", "far"], solids: [prim_box(zero3(), v3(5.0, 5.0, 5.0)), move far], exact: true, notes: [], cut: [], tol: .None }, DOC_IN_AUTO)
     assert r.err != "" && r.ids.len() == 0
     assert doc.d.features.len() == 2 && doc.bodies.len() == 2 && doc.assets.len() == 0
     assert doc.error_count() == 0 && doc.last_id == last
     // The next undo is the one from before the import.
     assert doc.undo()
     assert doc.d.features.len() == 1 && doc.index_of(second).is_none()
+}
+
+/// A model with one ball of 15 mm radius.
+priv fn doc_in_ball() -> BrlModel {
+    let m = brl_model_new()
+    m.surfs.push(brl_surf_frame(BRL_SPHERE, zero3(), V3.axis(0), V3.axis(1), V3.axis(2), 15.0, 0.0))
+    m.faces.push(BrlFace { surf: 0, sense: 1u8, loops: [] })
+    let body = BrlBody { shells: [] }
+    body.shells.push([0u64])
+    m.bodies.push(move body)
+    m
+}
+
+test "import tolerance: a heavy model is tried once more at 4 times the default" {
+    let m = doc_in_ball()
+    let fine = BRL_MAX_WORK
+    let _ = brl_mesh_in(m, 0.02, mut fine)?
+    let coarse = BRL_MAX_WORK
+    let _ = brl_mesh_in(m, 0.08, mut coarse)?
+    let need_fine = BRL_MAX_WORK - fine
+    let need_coarse = BRL_MAX_WORK - coarse
+    assert need_coarse * 2 < need_fine
+    // Enough work for the default: no note, and no tolerance on the step.
+    let a = doc_mesh_model(m, "ball", .None, need_fine + 1000)?
+    assert a.notes.len() == 0 && a.tol.is_none()
+    // Enough for the coarser one only.
+    let mid = (need_fine + need_coarse) / 2
+    let b = doc_mesh_model(m, "ball", .None, mid)?
+    assert b.notes.len() == 1 && b.notes[0] == "Imported at a coarser tolerance of 0.08 mm"
+    assert b.solids[0].ntri() < a.solids[0].ntri() && b.solids[0].is_closed()
+    let doc = Doc.new()
+    let r = doc.import_meshes(move b, DOC_IN_SOLID)
+    assert r.err == "" && r.notes.len() == 1
+    assert (doc.d.features[0].tol ?? 0.0) == 0.08
+    // A tolerance the user chose is not changed.
+    let own = doc_mesh_model(m, "ball", .Some(0.02), mid) catch { DocError { msg } => DocMeshes { names: [msg], solids: [], exact: true, notes: [], cut: [], tol: .None } }
+    assert own.names[0] == "The model needs too much work at the tolerance of 0.02 mm. Import it with a larger tolerance (up to 2 mm)."
+    assert doc_heavy_advice(own.names[0], "Use X.") == "The model needs too much work at the tolerance of 0.02 mm. Use X."
+    // Too heavy at both: the message names the second one.
+    let two = doc_mesh_model(m, "ball", .None, need_coarse / 2) catch { DocError { msg } => DocMeshes { names: [msg], solids: [], exact: true, notes: [], cut: [], tol: .None } }
+    assert two.names[0].starts_with("The model needs too much work at the tolerance of 0.08 mm. Import it")
+    // At the largest tolerance there is no larger one to advise.
+    let top = doc_mesh_model(m, "ball", .Some(2.0), 1000) catch { DocError { msg } => DocMeshes { names: [msg], solids: [], exact: true, notes: [], cut: [], tol: .None } }
+    assert top.names[0].ends_with("split it in the program it comes from.")
+}
+
+test "import tolerance: only the messages a larger tolerance cures count as heavy" {
+    assert doc_mesh_heavy("the model needs more than 5,000,000 triangles at the tolerance of 0.02 mm: raise the tolerance")
+    assert !doc_mesh_heavy("This file needs too much work to read: its curves have too many points or too many edges")
+    assert !doc_mesh_heavy("a surface is not finite or leaves the 1 km range")
+    assert doc_heavy_advice("Other", "Use X.") == "Other"
+}
+
+test "import tolerance: the step keeps it, and it changes the mesh" {
+    provide { std.sys.Host } {
+        for ext in ["step", "igs", "brep"] {
+            let data = doc_in_sample("sphere.$ext")
+            let doc = Doc.new()
+            let a = doc.import_file("sphere.$ext", data, DOC_IN_AUTO)
+            let b = doc.import_file_at("sphere.$ext", data, DOC_IN_AUTO, .Some(0.2))
+            assert a.err == "" && b.err == "" && doc.bodies.len() == 2
+            assert doc.d.features[0].tol.is_none() && (doc.d.features[1].tol ?? 0.0) == 0.2
+            assert doc.bodies[1].solid.ntri() * 3 < doc.bodies[0].solid.ntri()
+            assert doc.bodies[1].solid.is_closed()
+            let back = doc_load_bytes(doc_save_bytes(doc)?)?
+            assert back.d.features[0].tol.is_none() && (back.d.features[1].tol ?? 0.0) == 0.2
+            assert back.bodies[1].solid.ntri() == doc.bodies[1].solid.ntri()
+        }
+        let doc = Doc.new()
+        let nan: f64 = std.f64.from_bits(9221120237041090560)
+        for t in [0.0049f64, 2.01, 0.0, nan] {
+            let r = doc.import_file_at("box.step", doc_in_sample("box.step"), DOC_IN_AUTO, .Some(t))
+            assert r.err == "The tolerance must be from 0.005 to 2 mm" && doc.d.features.len() == 0
+        }
+        for t in [0.005f64, 2.0] { assert doc.import_file_at("box.step", doc_in_sample("box.step"), DOC_IN_SOLID, .Some(t)).err == "" }
+    }
+}
+
+/// Adds a flat face with one loop through the points `from..from + n`.
+priv fn doc_in_flat(mut m: BrlModel, from: u64, n: u64) -> u64 {
+    let edge = m.edges.len()
+    let uses: Vec<BrlUse> = []
+    for i in 0..n {
+        m.edges.push(BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a: from + i, b: from + (i + 1) % n })
+        uses.push(BrlUse { edge: edge + i, rev: false })
+    }
+    let loops: Vec<Vec<BrlUse>> = []
+    loops.push(move uses)
+    m.faces.push(BrlFace { surf: 0, sense: 0u8, loops: move loops })
+    m.faces.len() - 1
+}
+
+test "import: a body with a face of more than 60,000 points is a reference body" {
+    // Body 1 is a ball and a flat face that is too long. Body 2 is a ball. Without the flat face
+    // both meshes are closed, so only the note of the mesher tells that body 1 is not whole.
+    let m = doc_in_ball()
+    m.surfs.insert(0, brl_surf_frame(BRL_PLANE, zero3(), V3.axis(0), V3.axis(1), V3.axis(2), 0.0, 0.0))?
+    m.faces[0].surf = 1
+    let n = BRL_MAX_OUTLINE + 1
+    for i in 0..n {
+        let a = TAU * i.to_f64() / n.to_f64()
+        m.points.push(v3(50.0 * a.cos(), 50.0 * a.sin(), 0.0))
+    }
+    let long = doc_in_flat(mut m, 0, n)
+    m.bodies[0].shells[0].push(long)
+    m.surfs.push(brl_surf_frame(BRL_SPHERE, v3(100.0, 0.0, 0.0), V3.axis(0), V3.axis(1), V3.axis(2), 5.0, 0.0))
+    m.faces.push(BrlFace { surf: 2, sense: 1u8, loops: [] })
+    let body = BrlBody { shells: [] }
+    body.shells.push([2u64])
+    m.bodies.push(move body)
+    let got = doc_mesh_model(m, "part", .None, BRL_MAX_WORK)?
+    assert got.solids.len() == 2 && got.solids[0].is_closed()
+    assert got.cut[0] == 1 && got.cut[1] == 0
+    let doc = Doc.new()
+    let no = doc.import_meshes(got.clone(), DOC_IN_SOLID)
+    assert no.err == "part 1 is not a solid, because 1 face is left out. Import it as a reference body."
+    assert doc.d.features.len() == 0
+    let r = doc.import_meshes(move got, DOC_IN_AUTO)
+    assert r.err == "" && doc.bodies[0].reference && !doc.bodies[1].reference
+    assert r.notes.len() == 2
+    assert r.notes[0] == "face 2 is left out: its outline has more than 60,000 points"
+    assert r.notes[1] == "part 1 is not a solid, because 1 face is left out: it is a reference body"
+    // A file with that face only.
+    m.bodies.truncate(1)
+    m.bodies[0].shells[0] = [long]
+    let none = doc_mesh_model(m, "part", .None, BRL_MAX_WORK) catch { DocError { msg } => DocMeshes { names: [msg], solids: [], exact: true, notes: [], cut: [], tol: .None } }
+    assert none.names[0] == "That file has no shape that can be read: face 2 is left out: its outline has more than 60,000 points"
+}
+
+test "import: with 200 notes the left out faces are still counted" {
+    let m = doc_in_ball()
+    m.surfs.push(brl_surf_frame(BRL_PLANE, zero3(), V3.axis(0), V3.axis(1), V3.axis(2), 0.0, 0.0))
+    for i in 0..200u64 { brl_skip(mut m, "remark $i") }
+    // Two points make no outline: the face is left out, and there is no room for its note.
+    m.points.push(zero3())
+    m.points.push(v3(1.0, 0.0, 0.0))
+    let bad = doc_in_flat(mut m, 0, 2)
+    m.faces[bad].surf = 1
+    m.bodies[0].shells[0].push(bad)
+    let got = doc_mesh_model(m, "part", .None, BRL_MAX_WORK)?
+    assert got.notes.len() == 200 && got.cut[0] == 1
 }
