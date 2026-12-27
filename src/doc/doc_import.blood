@@ -1,0 +1,282 @@
+/// Import of 3D files into a project: STL, 3MF, STEP, IGES and BREP. Each body of the file becomes
+/// one Import step; one undo takes them all back.
+///
+/// A mesh from a STEP, IGES or BREP file is stored like a baked body (`.bwm`), so its flat and
+/// round faces come back exactly after a save, and face and edge references keep holding.
+namespace bw
+
+/// A closed body comes in as a solid, an open one as a reference body.
+pub const DOC_IN_AUTO: u8 = 0u8
+/// Every body must be closed.
+pub const DOC_IN_SOLID: u8 = 1u8
+/// Every body comes in as a reference body.
+pub const DOC_IN_REF: u8 = 2u8
+/// The most bodies of one file that get a step each. The bodies of a larger file come in as one.
+pub const DOC_IN_MAX: u64 = 200
+/// The file names that `doc_read_meshes` takes, for messages.
+pub const DOC_IN_EXTS: str = ".stl, .3mf, .step, .iges or .brep"
+
+/// The meshes of a file. `names` has one name per solid. `exact` is true when the face table comes
+/// from the file (STEP, IGES, BREP). `notes` says what the reader left out, one sentence each.
+pub struct DocMeshes { pub names: Vec<str>, pub solids: Vec<Solid>, pub exact: bool, pub notes: Vec<str> }
+
+/// What an import did. `err` is "" or why the document is as it was. `ids` are the new bodies.
+pub struct DocImported { pub err: str, pub ids: Vec<u64>, pub notes: Vec<str> }
+
+/// True when `path` ends with `ext`, ignoring case.
+pub fn doc_path_ends(path: str, ext: str) -> bool {
+    path.len() >= ext.len() && std.bytes.eq_ignore_ascii_case(std.bytes.of_str(path), path.len() - ext.len(), path.len(), ext)
+}
+
+pub fn doc_is_step(path: str) -> bool { doc_path_ends(path, ".step") || doc_path_ends(path, ".stp") }
+pub fn doc_is_iges(path: str) -> bool { doc_path_ends(path, ".iges") || doc_path_ends(path, ".igs") }
+pub fn doc_is_brep(path: str) -> bool { doc_path_ends(path, ".brep") || doc_path_ends(path, ".brp") }
+
+/// The file name without folders and without the extension.
+pub fn doc_path_stem(path: str) -> str {
+    let from: u64 = 0
+    let to = path.len()
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '/' || c == '\\' {
+            from = i + 1
+            to = path.len()
+        } else if c == '.' {
+            to = i
+        }
+    }
+    if to <= from { return "Part" }
+    let s: view str = path[from..to]
+    s.to_owned()
+}
+
+/// Reads the bodies of a 3D file. The end of `path` says which format it is.
+pub fn doc_read_meshes(path: str, data: [u8]) -> DocMeshes fails { DocError } {
+    let out = DocMeshes { names: [], solids: [], exact: false, notes: [] }
+    let stem = doc_path_stem(path)
+    if doc_path_ends(path, ".stl") {
+        out.solids.push(stl_decode(data) catch { IoError { msg } => fail DocError { msg } })
+        out.names.push(stem)
+        return out
+    }
+    if doc_path_ends(path, ".3mf") {
+        out.solids = tmf_decode(data) catch { IoError { msg } => fail DocError { msg } }
+        for i in 0..out.solids.len() { out.names.push("Part ${i + 1}") }
+        return out
+    }
+    let model = brl_model_new()
+    if doc_is_step(path) {
+        model = stpi_decode(data) catch { IoError { msg } => fail DocError { msg } }
+    } else if doc_is_iges(path) {
+        model = igsi_decode(data) catch { IoError { msg } => fail DocError { msg } }
+    } else if doc_is_brep(path) {
+        model = brpi_decode(data) catch { IoError { msg } => fail DocError { msg } }
+    } else {
+        fail DocError { msg: "$path is not a $DOC_IN_EXTS file" }
+    }
+    let got = brl_mesh(model, CHORD_TOL) catch { IoError { msg } => fail DocError { msg } }
+    out.exact = true
+    for i in 0..got.skipped.len() { out.notes.push(got.skipped[i].clone()) }
+    out.solids = std.mem.replace(mut got.solids, [])
+    if out.solids.len() == 0 { fail DocError { msg: "That file has no shape that can be read" } }
+    for i in 0..out.solids.len() { out.names.push(if out.solids.len() == 1 { stem.clone() } else { "$stem ${i + 1}" }) }
+    out
+}
+
+/// Stores a mesh with its face table. Returns its key.
+priv fn doc_add_exact(mut doc: Doc, name: str, move solid: Solid) -> str {
+    let a = doc_asset_new("", move solid, true)
+    let key = "${doc_safe_name(name)}-x${doc_hex(a.stamp)}"
+    for i in 0..doc.assets.len() { if doc.assets[i].key == key { return key } }
+    a.key = key.clone()
+    doc.assets.push(move a)
+    key
+}
+
+/// Adds one Import step per body, where the file has it, and replays. `how` is `DOC_IN_*`. One undo
+/// takes all back. When a body cannot come in, nothing changes and `err` says why.
+pub fn Doc.import_meshes(mut doc: Doc, move m: DocMeshes, how: u8) -> DocImported {
+    let mesh = move m
+    let out = DocImported { err: "", ids: [], notes: mesh.notes.clone() }
+    let solids: Vec<Solid> = []
+    let names: Vec<str> = []
+    for i in 0..mesh.solids.len() {
+        if mesh.solids[i].is_empty() { continue }
+        solids.push(std.mem.replace(mut mesh.solids[i], Solid.new()))
+        names.push(if i < mesh.names.len() { mesh.names[i].clone() } else { "Import" })
+    }
+    if solids.len() == 0 {
+        out.err = "That file has no shape in it"
+        return out
+    }
+    if solids.len() > DOC_IN_MAX {
+        out.notes.push("The file has ${solids.len()} bodies: they are now one body")
+        let one = Solid.new()
+        for i in 0..solids.len() { one.append(solids[i]) }
+        solids = [move one]
+    }
+    let open: Vec<bool> = []
+    for i in 0..solids.len() {
+        let o = !solids[i].is_closed()
+        if o && how == DOC_IN_SOLID {
+            out.err = "${names[i]} is an open surface. Import it as a reference body."
+            return out
+        }
+        if o { out.notes.push("${names[i]} is an open surface: it is a reference body") }
+        open.push(o)
+    }
+    let was_dirty = doc.dirty
+    let was_last = doc.last_id
+    let had = doc.assets.len()
+    let redo = std.mem.replace(mut doc.redo_stack, [])
+    doc.checkpoint()
+    for i in 0..solids.len() {
+        let s = std.mem.replace(mut solids[i], Solid.new())
+        let f = feat_new(FK_IMPORT)
+        f.name = names[i].clone()
+        f.text = if mesh.exact { doc_add_exact(mut doc, names[i], move s) } else { doc.add_asset(names[i], move s) }
+        let id = doc.add(move f)
+        if open[i] || how == DOC_IN_REF { doc.set_body_reference(id, true) }
+        out.ids.push(id)
+    }
+    doc.regen()
+    for i in 0..out.ids.len() {
+        let at = doc.index_of(out.ids[i]) ?? NONE
+        if at != NONE && at < doc.errors.len() && doc.errors[at] != "" && out.err == "" { out.err = doc.errors[at].clone() }
+    }
+    if out.err != "" {
+        doc_body_restore(mut doc, move redo, was_dirty)
+        doc.last_id = was_last
+        while doc.assets.len() > had { let _ = doc.assets.pop() catch { std.NotFound { .. } => break } }
+        out.ids.clear()
+    }
+    out
+}
+
+/// Reads a 3D file and adds its bodies.
+pub fn Doc.import_file(mut doc: Doc, path: str, data: [u8], how: u8) -> DocImported {
+    let m = doc_read_meshes(path, data) catch { DocError { msg } => return DocImported { err: msg, ids: [], notes: [] } }
+    doc.import_meshes(move m, how)
+}
+
+priv fn doc_in_sample(name: str) -> Vec<u8> needs { std.sys.Fs } {
+    std.sys.Fs.read("tests/data/brep/$name") catch { std.sys.IoError { .. } => [] }
+}
+
+test "import: STEP, IGES and BREP samples become bodies with round faces" {
+    provide { std.sys.Host } {
+        for ext in ["step", "igs", "brep"] {
+            let doc = Doc.new()
+            let r = doc.import_file("/in/box_hole.$ext", doc_in_sample("box_hole.$ext"), DOC_IN_SOLID)
+            assert r.err == ""
+            assert r.ids.len() == 1 && doc.bodies.len() == 1 && doc.error_count() == 0
+            assert doc.bodies[0].name == "box_hole" && !doc.bodies[0].reference
+            let s = doc.bodies[0].solid.clone()
+            assert s.is_closed()
+            assert absf(s.volume() - 22429.2037) < 22429.0 * 0.005
+            let round = NONE
+            for i in 0..s.faces.len() {
+                assert s.faces[i].feat == r.ids[0]
+                if s.faces[i].kind == CYL { round = i }
+            }
+            assert round != NONE
+            // A later step finds the hole by its tag, also after a save and a load.
+            let h = feat_new(FK_RESIZE_CYL)
+            h.body = r.ids[0]
+            h.x[0] = expr_fmt(s.faces[round].r * 2.0 + 1.0)
+            h.faces.push(doc_face_ref(doc.bodies[0], round, s.faces[round].o))
+            let _ = doc.push(move h)
+            assert doc.error_count() == 0
+            assert doc.bodies[0].solid.volume() < s.volume() - 10.0
+            let back = doc_load_bytes(doc_save_bytes(doc)?)?
+            assert back.error_count() == 0 && back.bodies.len() == 1
+            assert back.bodies[0].solid.faces.len() == doc.bodies[0].solid.faces.len()
+            assert absf(back.bodies[0].solid.volume() - doc.bodies[0].solid.volume()) < 0.000001
+        }
+    }
+}
+
+test "import: a file with two bodies, one undo, and a reference import" {
+    provide { std.sys.Host } {
+        let doc = Doc.new()
+        let _ = doc.push(feat_new(FK_BOX))
+        let r = doc.import_file("two_solids.STEP", doc_in_sample("two_solids.step"), DOC_IN_AUTO)
+        assert r.err == "" && r.ids.len() == 2 && doc.bodies.len() == 3
+        assert doc.bodies[1].name == "two_solids 1" && doc.bodies[2].name == "two_solids 2"
+        let vol = doc.bodies[1].solid.volume() + doc.bodies[2].solid.volume()
+        assert absf(vol - 1603.1858) < 1603.0 * 0.005
+        assert doc.undo() && doc.bodies.len() == 1
+        let g = doc.import_file("two_solids.step", doc_in_sample("two_solids.step"), DOC_IN_REF)
+        assert g.err == "" && doc.bodies[1].reference && doc.bodies[2].reference
+        // Unfold may read a reference body.
+        let u = feat_new(FK_UNFOLD)
+        u.body = g.ids[0]
+        u.x[1] = "1"
+        u.faces.push(doc_face_ref(doc.bodies[1], 0, zero3()))
+        let uid = doc.push(move u)
+        if doc.index_of(uid) is .Some(i) { assert doc.errors[i] == "" }
+        assert doc.bodies.len() > 3
+    }
+}
+
+test "import: open surfaces, damaged files and other formats" {
+    provide { std.sys.Host } {
+        let doc = Doc.new()
+        let _ = doc.push(feat_new(FK_BOX))
+        let open = Solid.new()
+        let full = prim_box(zero3(), v3(10.0, 10.0, 10.0))
+        for p in full.pos { let _ = open.vert(p) }
+        for f in full.faces { let _ = open.face(f) }
+        for t in 0..(full.ntri() - 2) { open.add_tri(full.tri[t * 3], full.tri[t * 3 + 1], full.tri[t * 3 + 2], full.tface[t]) }
+        let data = stl_encode([move open])
+        let no = doc.import_file("a/open.stl", data, DOC_IN_SOLID)
+        assert no.err == "open is an open surface. Import it as a reference body." && no.ids.len() == 0
+        assert doc.d.features.len() == 1 && doc.assets.len() == 0
+        let yes = doc.import_file("a/open.stl", data, DOC_IN_AUTO)
+        assert yes.err == "" && doc.bodies[1].reference
+        assert yes.notes.len() == 1 && yes.notes[0] == "open is an open surface: it is a reference body"
+        let n = doc.d.features.len()
+        assert doc.import_file("x.step", std.bytes.of_str("junk"), DOC_IN_AUTO).err == "STEP: this is not a STEP file"
+        assert doc.import_file("x.igs", std.bytes.of_str("junk"), DOC_IN_AUTO).err != ""
+        assert doc.import_file("x.brep", std.bytes.of_str("junk"), DOC_IN_AUTO).err != ""
+        assert doc.import_file("x.dwg", std.bytes.of_str("junk"), DOC_IN_AUTO).err == "x.dwg is not a .stl, .3mf, .step, .iges or .brep file"
+        // A cut file.
+        let cut = doc_in_sample("bracket.step")
+        let half: Vec<u8> = []
+        for i in 0..(cut.len() / 2) { half.push(cut[i]) }
+        assert doc.import_file("x.step", half, DOC_IN_AUTO).err != ""
+        assert doc.d.features.len() == n && doc.error_count() == 0
+    }
+}
+
+test "import: STEP, IGES and BREP written here come back with the same volume" {
+    let doc = Doc.new()
+    let box = doc.push(feat_new(FK_BOX))
+    let h = feat_new(FK_HOLE)
+    h.body = box
+    h.frame = Frame { o: v3(5.0, 5.0, 20.0), ..Frame.world() }
+    h.faces.push(doc_face_ref(doc.bodies[0], doc.bodies[0].solid.faces_tagged(box, 5)[0], v3(5.0, 5.0, 20.0)))
+    let _ = doc.push(move h)
+    let r = feat_new(FK_SWEEP)
+    r.frame = Frame { o: v3(100.0, 0.0, 0.0), x: V3.axis(1), y: V3.axis(2), z: V3.axis(0) }
+    let _ = r.sketch.add(sk_circle(v2(0.0, 0.0), 4.0))
+    let path = Sketch.new()
+    let _ = path.add(sk_open_path([v2(100.0, 0.0), v2(130.0, 0.0), v2(130.0, 40.0)]))
+    r.parts = .Some([FeatPart { frame: Frame.world(), sketch: move path }])
+    let _ = doc.push(move r)
+    assert doc.error_count() == 0 && doc.bodies.len() == 2
+    let parts: Vec<XPart> = []
+    for i in 0..doc.bodies.len() { parts.push(XPart { name: doc.bodies[i].name.clone(), color: doc.bodies[i].color, solid: doc.bodies[i].solid.clone() }) }
+    for ext in ["step", "iges", "brep"] {
+        let text = if ext == "step" { stpo_encode(parts) } else if ext == "iges" { igso_encode(parts) } else { brpo_encode(parts) }
+        let back = Doc.new()
+        let got = back.import_file("trip.$ext", std.bytes.of_str(text), DOC_IN_SOLID)
+        assert got.err == ""
+        assert back.bodies.len() == 2
+        for i in 0..2u64 {
+            let want = doc.bodies[i].solid.volume()
+            let have = back.bodies[i].solid.volume()
+            assert absf(have - want) < want * 0.005
+        }
+    }
+}
