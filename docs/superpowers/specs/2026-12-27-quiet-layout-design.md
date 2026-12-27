@@ -690,12 +690,11 @@ out/bloodcad_next --shot out/gate.png --demo --mac --bench --size WxH --headless
 
 `--headless-daemon` is an argument of the `ui` package. With it no window opens,
 as for the pictures of the pass (`pass.py:994`). Without it `--shot` opens a
-real one. The traces of the table above open no window either, so the numbers
-can be compared.
-
-Nothing else may work on the machine meanwhile. With other builds running, the
-picture alone took 28 ms at 1280x800 on normal cores. The table has 10.6 ms for
-the whole turn.
+real one. The traces of the table above open no window either. Expected: the
+gate gives about the numbers of the table. That is not measured yet, because
+other builds ran on the machine: then the picture alone took 28 ms at 1280x800
+on normal cores, and the table has 10.6 ms for the whole turn. So nothing else
+may work on the machine while the gate runs.
 
 | `--size` | View | Stands for |
 |---|---|---|
@@ -977,10 +976,12 @@ and `gate.sh` stand in `tools/check/pass/`. "In Quiet" means with
 4.  In Quiet at `SIZE=1000x640`, `run.sh` has no finding CUT except user names
     (goal 4), and no finding DISABLED or SILENT that the old layout does not
     have. Expected: it skips only the button 210 (goal 5).
-5.  In Quiet, `run.sh faults:27,31,46,59` says "gone and fixed" four times. (The
-    pass runs fault scripts in Quiet only after #17.)
-6.  `SCRIPTS=tools/check/quiet run.sh` in Quiet: 24 and 22 clicks (goal 3), and
-    the chip (goal 8).
+5.  In Quiet, `run.sh faults:27,31,59` says "gone and fixed" three times. (The
+    pass runs fault scripts in Quiet only after #17.) F46 is not in this list:
+    its script leaves the list of steps closed, so it could not fail there.
+6.  `SCRIPTS=tools/check/quiet run.sh` in Quiet has no finding WANT: 24 and 22
+    clicks (goal 3), the chip (goal 8), and the whole error in the open list of
+    steps (F46).
 7.  `gate.sh quiet`: a turn takes at most 1.05 times the turn of the old layout
     at the same view size (goal 7).
 8.  The find test: 4 of 5.
@@ -1489,25 +1490,42 @@ default, and nobody sees Quiet without the setting.
     *   `run.sh`: only its comment changes. `LAYOUT="--mac --layout quiet"`
         works without new code, because `LAYOUT` is split into arguments.
     *   `tools/check/quiet/twenty.txt`: the 20 commands in both orders, with
-        `presses`. `fail.txt`: a failed step and the text of the chip; then a
-        press on the chip opens the list, and the whole error stands in it
-        (F46). The variable `SCRIPTS` names their folder. Pieces such as `{box}`
-        come from the files of one folder, so they are defined there again. The
-        blocks have `kind = own`, because the pass adds scenarios of its own to
-        the kinds `step`, `draw`, `now` and `mode`.
-    *   `gen/flist.py` is the source of the faults: `gen/mkfaults.py` writes
-        `faults.txt` from it, and `gen/mkdoc.py` writes `docs/click-through.md`.
-        F27 and F46 get a `fixed` for both layouts, because in Quiet `hint_room`
-        is empty and the list of steps starts closed:
+        `presses`. `fail.txt`: a failed step. The variable `SCRIPTS` names their
+        folder. Pieces such as `{box}` come from the files of one folder, so
+        they are defined there again. The blocks have `kind = own`, because the
+        pass adds scenarios of its own to the kinds `step`, `draw`, `now` and
+        `mode`. This is `fail.txt`:
 
         ```text
-        F27  L[-1].hint_len <= min(L[-1].hint_room) if L[-1].hint_room else shows(L[-1], L[-1].hint) >= 1
-        F46  L[-1].doc.steps[0].error != '' and shows(L[-1], L[-1].doc.steps[0].error) == (2 if L[-1].hint_room else 1)
+        @box = 10,113
+        == 23 Round edge
+        kind = own
+        -- the chip | {box},114,at:-:0:-15:20,23,set:Radius:5,113,e:0,set:Height:4,113,look | any(t.text == "Steps 2, 1 failed" for t in seen.texts)
+        == 152 Threaded rod
+        kind = own
+        -- the open list | 152,set:Pitch (0 = auto):20,say:Steps 1\, 1 failed,look | steps[0].error != "" and " ".join(t.text for t in seen.texts if t.cut in ("", "lines")).count(steps[0].error) == 2
         ```
 
-        Tested with the real check: "still there" for today's program, and "gone
-        and fixed" for lines changed to what Quiet will write. F31 and F59 stay
-        as they are.
+        In the second one the error stands in the tool panel and in the list.
+    *   `gen/flist.py` is the source of the faults: `gen/mkfaults.py` writes
+        `faults.txt` from it, and `gen/mkdoc.py` writes `docs/click-through.md`.
+        In Quiet `hint_room` is empty and the list of steps starts closed. So
+        three expressions change, and hold in both layouts then:
+
+        ```text
+        F27, its 6 scripts  L[-1].hint_len > L[-1].hint_room[0] if L[-1].hint_room else shows(L[-1], L[-1].hint) == 0
+        F27, fixed          L[-1].hint_len <= min(L[-1].hint_room) if L[-1].hint_room else shows(L[-1], L[-1].hint) >= 1
+        F46, fixed          L[-1].doc.steps[0].error != '' and shows(L[-1], L[-1].doc.steps[0].error) == (2 if L[-1].hint_room else 1)
+        ```
+
+        In Quiet the two lines of F27 need the hint to stand only in the bottom
+        line: `quiet_hint` takes it out of the panel. F31 and F59 stay as they
+        are.
+
+        All these lines were tried with the real checks of `pass.py`. Today's
+        program gives WANT and "still there". Lines changed to what Quiet will
+        write give no finding and "gone and fixed", and "still there" when the
+        hint is cut.
     *   `gate.sh quiet`: Quiet at 1280x800 and 1000x640 against the old layout
         at 1724x836 and 1444x676. PASS is at most 1.05.
 *   **Tests**: a trace of the old layout against itself gives 0 differences, and

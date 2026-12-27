@@ -86,9 +86,11 @@ document says about them is true for `cfff97f`.
     or Cancel the old camera is back, to 0.000001 in each value, when the user
     did not orbit.
     *   Measure: a session test for each of the 8 places and for the way back,
-        with these limits (items 7 and 8). `run.sh faults:11,14` says "gone and
-        fixed" two times: its scripts do the same in the window for the bed, a
-        side of a body, Edit sketch, Loft, Sweep, its path and the guide.
+        with these limits (items 7 and 8). In the window, `run.sh faults:11,14`
+        says "gone and fixed" two times. The scripts of F11 look at the turn and
+        at the way back for the bed, a side of a body and Edit sketch. Those of
+        F14 (Loft, Sweep, its path and the guide) also accept a message in place
+        of the turn, so they do not prove it.
 4.  **A camera move ends in time.** For every row of frame times, the end
     picture starts at most one turn after 280 ms.
     *   Measure: a unit test with turns of 1, 5, 16, 33, 34, 50, 200 and 1000
@@ -443,11 +445,12 @@ the fix of F12.
     *   `pub fn ses_sketch_blank(mut s: Session)`: the present body of
         `ses_sketch_on_bed`.
 *   **Tests**: in `ses_tests.blood`: one for each "yes" row of the table, and
-    one that `ses_loft_height` leaves the camera alone. No script of the pass
-    looks at the view on a construction plane, at the next section of a loft or
-    at the pockets of a bin. There these tests are the only proof. Tests that
-    open a sketch on the bed and then use a screen position need the point
-    projected again (`ses_curve_tests.blood:115, 136, 715`,
+    one that `ses_loft_height` leaves the camera alone. In the window only the
+    bed, a side of a body and Edit sketch are proven (F11). For the other places
+    these tests are the only proof.
+
+    Tests that open a sketch on the bed and then use a screen position need the
+    point projected again (`ses_curve_tests.blood:115, 136, 715`,
     `ses_w3_sketch_tests.blood:9, 251, 309`).
 
 #### 8. `src/app/session.blood`, `src/app/ses_core.blood`, `src/app/ses_cmds.blood` (Modify)
@@ -464,8 +467,8 @@ the fix of F12.
 *   **Type / Scope**: line 70 of the specification
 *   **Proposed Changes**: "Camera keeps its angle" becomes "The view turns to
     look straight at the plane. It goes back after Finish or Cancel, unless you
-    turned it." No new script file is needed: the scripts of F11 and F14 look at
-    the turn and at the way back.
+    turned it." There is no new script file, for the reason in item 5. The proof
+    for all 8 places is in the tests of items 7 and 8.
 *   **Tests**: `run.sh faults:11,14`.
 
 ### Stage C: camera moves
