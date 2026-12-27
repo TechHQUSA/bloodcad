@@ -1,0 +1,260 @@
+/// `bendwright --geo-check`: tests and measurements with a real geometry process. The unit tests do not
+/// start this program, because it need not be built when they run.
+namespace bw
+
+/// How long the turns of the main loop were, without the waiting for events.
+struct GeoRun { ms: f64, worst: f64, turns: u64, ok: bool }
+
+/// Runs turns of the main loop until the model is up to date: the pump, then the picture.
+fn geo_turns(mut l: GeoLink, mut s: Session, most_ms: f64) -> GeoRun needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let r = GeoRun { ms: 0.0, worst: 0.0, turns: 0, ok: false }
+    let t0 = std.perf.now_ns()
+    while r.ms < most_ms {
+        let a = std.perf.now_ns()
+        let _ = geo_pump(mut l, mut s)
+        let _ = s.render(false)
+        let b = std.perf.now_ns()
+        r.turns += 1
+        r.worst = maxf(r.worst, (b - a).to_f64() / 1000000.0)
+        r.ms = (b - t0).to_f64() / 1000000.0
+        if !geo_wanted(s) && l.flying == 0 {
+            r.ok = true
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+    r
+}
+
+/// Turns until a step runs in the process.
+fn geo_until_step(mut l: GeoLink, mut s: Session) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    for i in 0..2000u64 {
+        let _ = geo_pump(mut l, mut s)
+        if l.flying != 0 && l.step != 0 { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+/// A heavy model: a solid 4 x 4 Gridfinity bin with 49 round pockets, the rims of the pockets rounded,
+/// and a thread cut into it.
+pub fn geo_heavy_doc() -> Doc {
+    let doc = Doc.new()
+    let g = feat_new(FK_GF_BIN)
+    g.x[0] = "4"
+    g.x[1] = "4"
+    g.x[2] = "6"
+    g.flag[0] = false
+    g.flag[2] = true
+    let id = doc.push(move g)
+    if doc.bodies.len() == 0 { return doc }
+    let top = doc.bodies[0].solid.bbox().hi.z
+    let c = feat_new(FK_CYLINDER)
+    c.op = FOP_CUT
+    c.body = id
+    c.x[0] = "8"
+    c.x[1] = "40"
+    c.frame.o = v3(0.0 - 69.0, 0.0 - 69.0, top - 25.0)
+    let first = doc.push(move c)
+    for i in 1..49u64 {
+        let one = feat_new(FK_CYLINDER)
+        one.op = FOP_CUT
+        one.body = id
+        one.x[0] = "8"
+        one.x[1] = "40"
+        one.frame.o = v3((i % 7).to_f64() * 23.0 - 69.0, (i / 7).to_f64() * 23.0 - 69.0, top - 25.0)
+        let _ = doc.add(move one)
+    }
+    doc.regen()
+    let _ = first
+    let round = feat_new(FK_FILLET)
+    round.body = id
+    round.x[0] = "1"
+    let curves = ops_curves(doc.bodies[0].solid)
+    for i in 0..curves.len() {
+        let pts = curves[i].pts.clone()
+        let flat = pts.len() > 12
+        // Not the outline of the bin: only a rim, which is no larger than its pocket.
+        for k in 0..pts.len() { if absf(pts[k].z - top) > 0.001 || pts[k].sub(pts[0]).len() > 16.1 { flat = false } }
+        if flat { round.edges.push(doc_edge_ref(doc.bodies[0], curves[i].f, curves[i].g, pts[0].lerp(pts[1], 0.5))) }
+    }
+    let _ = doc.push(move round)
+    let r = feat_new(FK_THREAD)
+    r.op = FOP_CUT
+    r.body = id
+    r.x[0] = "6"
+    r.frame.o = v3(0.0 - 11.5, 0.0 - 11.5, 0.0 - 1.0)
+    let _ = doc.push(move r)
+    doc.undo_stack.clear()
+    doc
+}
+
+fn geo_fresh(d: DocData, away: bool) -> Session {
+    let s = Session.new()
+    s.set_viewport(1000.0, 700.0, 1.0)
+    s.doc.geo.away = away
+    let doc = Doc.new()
+    doc.d = d.clone()
+    s.open_doc(move doc, "")
+    s
+}
+
+fn geo_line(ok: bool, what: str, mut bad: u64) needs { std.sys.Stdio } {
+    if !ok { bad += 1 }
+    std.sys.Stdio.eprintln("${if ok { "ok  " } else { "FAIL" }} $what")
+}
+
+fn geo_measure(name: str, d: DocData, at: u64, slot: u64, vals: Vec<str>, dir: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    for way in 0..2u64 {
+        let l = geo_link_open(dir)
+        let s = geo_fresh(d, way == 1)
+        let _ = geo_turns(mut l, mut s, 120000.0)
+        let sum: f64 = 0.0
+        let worst: f64 = 0.0
+        let hot: f64 = 0.0
+        for i in 0..vals.len() {
+            let t0 = std.perf.now_ns()
+            s.doc.checkpoint()
+            s.doc.d.features[at].x[slot] = vals[i].clone()
+            s.doc.regen()
+            let edit = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+            let r = geo_turns(mut l, mut s, 120000.0)
+            let all = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+            sum += all
+            // The edit and the first turn are one frame.
+            worst = maxf(worst, maxf(edit, r.worst))
+            hot += s.doc.regen_ms
+        }
+        let n = vals.len().to_f64()
+        std.sys.Stdio.eprintln("$name, ${if way == 0 { "in the window's process" } else { "geometry process" }}: edit to picture ${ses_num(sum / n)} ms, replay ${ses_num(hot / n)} ms, longest block ${ses_num(worst)} ms, unpack ${ses_num(l.take_ms)} ms")
+        geo_link_close(move l)
+    }
+}
+
+/// `dir` is a folder for the messages. 0 when all checks passed.
+pub fn geo_check_main(dir: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let bad: u64 = 0
+    let exe = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" }
+    let heavy = geo_heavy_doc()
+    let tris: u64 = 0
+    for i in 0..heavy.bodies.len() { tris += heavy.bodies[i].solid.ntri() }
+    std.sys.Stdio.eprintln("heavy model: ${heavy.d.features.len()} steps, $tris triangles")
+    for i in 0..heavy.errors.len() { if heavy.errors[i] != "" { geo_line(false, "heavy step $i: ${heavy.errors[i]}", mut bad) } }
+    // The same bodies.
+    {
+        let l = geo_link_open(dir)
+        for p in 0..5u64 {
+            let name = if p == 0 { "demo" } else if p == 1 { "gridfinity-bin-2x1" } else if p == 2 { "m6-nut" } else if p == 3 { "gridfinity-baseplate-3x2" } else { "heavy model" }
+            let doc = if p == 0 { ses_demo_doc() } else if p == 4 { heavy.clone() } else { doc_load("examples/$name.bwproj") catch { DocError { .. } => Doc.new() } }
+            let s = geo_fresh(doc.d, true)
+            let r = geo_turns(mut l, mut s, 60000.0)
+            let same = geo_same(s.doc, doc)
+            s.doc.regen()
+            geo_line(r.ok && doc.bodies.len() > 0 && same == "" && s.doc.regen_ran == 0, "$name: the same bodies from the process (${ses_num(r.ms)} ms) $same", mut bad)
+        }
+        // Killed while idle, some time after its start.
+        let s = geo_fresh(heavy.d, true)
+        let _ = geo_turns(mut l, mut s, 60000.0)
+        std.sys.Clock.sleep(std.time.millis(1100))
+        let was = l.pid()
+        std.sys.Process.kill(was, 9i32) catch { std.os.Errno { .. } => () }
+        std.sys.Clock.sleep(std.time.millis(50))
+        let _ = geo_pump(mut l, mut s)
+        let _ = geo_pump(mut l, mut s)
+        geo_line(l.pid() != 0 && l.pid() != was && s.doc.bodies.len() == heavy.bodies.len(), "killed while idle: process $was, then ${l.pid()}", mut bad)
+        // Killed at a step: the step goes off.
+        s.doc.checkpoint()
+        s.doc.d.features[0].x[2] = "7"
+        s.doc.regen()
+        let on = geo_until_step(mut l, mut s)
+        was = l.pid()
+        let hit = s.doc.index_of(l.step) ?? 0
+        let title = ses_step_title(s, hit)
+        std.sys.Process.kill(was, 9i32) catch { std.os.Errno { .. } => () }
+        std.sys.Clock.sleep(std.time.millis(50))
+        let _ = geo_turns(mut l, mut s, 60000.0)
+        geo_line(on && s.doc.d.features[hit].off && l.pid() != was && s.doc.d.features.len() == heavy.d.features.len(), "killed at '$title': ${s.toast}", mut bad)
+        let _ = s.doc.undo()
+        let _ = geo_turns(mut l, mut s, 60000.0)
+        geo_line(!s.doc.d.features[hit].off && s.doc.bodies.len() == heavy.bodies.len(), "undo turns the step on again", mut bad)
+        // Newer cancels older.
+        s.doc.checkpoint()
+        s.doc.d.features[0].x[2] = "8"
+        s.doc.regen()
+        let _ = geo_until_step(mut l, mut s)
+        let n0 = l.n
+        s.doc.d.features[0].x[2] = "9"
+        s.doc.regen()
+        let _ = geo_turns(mut l, mut s, 60000.0)
+        let want = Doc.new()
+        want.d = s.doc.d.clone()
+        want.regen()
+        geo_line(l.n == n0 + 1 && geo_same(s.doc, want) == "", "a newer request cancels an older one: replay $n0, then ${l.n}", mut bad)
+        // Cancel: the model is as before.
+        s.doc.checkpoint()
+        s.doc.d.features[0].x[2] = "8"
+        s.doc.regen()
+        let _ = geo_until_step(mut l, mut s)
+        s.command(CMD_CANCEL)
+        let _ = geo_turns(mut l, mut s, 60000.0)
+        geo_line(s.doc.d.features[0].x[2] == "9" && geo_same(s.doc, want) == "" && !s.live.on, "cancel: ${s.toast}", mut bad)
+        // A live tool leaves no step after a cancel.
+        let steps = s.doc.d.features.len()
+        s.sel.clear()
+        s.sel.push(ses_sel_body(s.doc.bodies[0].id))
+        s.command(CMD_SHELL)
+        let live = s.live.on && s.doc.d.features.len() == steps + 1
+        if s.doc.geo.waiting { let _ = geo_until_step(mut l, mut s) }
+        s.command(CMD_CANCEL)
+        let _ = geo_turns(mut l, mut s, 60000.0)
+        geo_line(live && !s.live.on && s.doc.d.features.len() == steps && geo_same(s.doc, want) == "", "cancel leaves no live step", mut bad)
+        geo_link_close(move l)
+    }
+    // A step with a fault, and a step that never ends.
+    for k in 0..2u64 {
+        let d = heavy.d.clone()
+        d.features[0].name = "Bad one"
+        let hook = if k == 0 { "trap" } else { "hang" }
+        let l = geo_link_new("/bin/sh", ["-c", "BENDWRIGHT_GEO_TEST='$hook:Bad one' exec \"$0\" --geo-worker \"$1\"", exe.clone(), dir.clone()], dir)
+        l.step_ns = 400_000_000
+        let s = geo_fresh(d, true)
+        let r = geo_turns(mut l, mut s, 20000.0)
+        geo_line(r.ok && s.doc.d.features[0].off && s.doc.d.features.len() == d.features.len() && s.doc.geo.away, "$hook: ${s.toast}", mut bad)
+        geo_link_close(move l)
+    }
+    // The hop: a replay with nothing to do in it.
+    {
+        let l = geo_link_open(dir)
+        let s = geo_fresh(heavy.d, true)
+        let _ = geo_turns(mut l, mut s, 60000.0)
+        let sum: f64 = 0.0
+        for i in 0..50u64 {
+            l.n += 1
+            l.flying = l.n
+            let t = std.perf.now_ns()
+            geo_say(mut l, GEO_REPLAY, geo_req_encode(geo_req_of(s.doc, l.n, 0)))
+            let _ = geo_flush(mut l)
+            while l.flying != 0 && std.perf.now_ns() - t < 1000000000 {
+                let _ = geo_read(mut l, 1000000000)
+                let got = geo_listen(mut l, t) catch { GeoBad { .. } => .None }
+                if got is .Some(_) { l.flying = 0 }
+            }
+            sum += (std.perf.now_ns() - t).to_f64() / 1000000.0
+        }
+        std.sys.Stdio.eprintln("hop: ${ses_num(sum / 50.0)} ms for a replay that is all in the cache")
+        geo_link_close(move l)
+    }
+    let small = Doc.new()
+    let _ = small.push(feat_new(FK_BOX))
+    let c = feat_new(FK_CYLINDER)
+    c.op = FOP_CUT
+    c.body = 1
+    c.x[0] = "5"
+    c.x[1] = "40"
+    let _ = small.push(move c)
+    geo_measure("box with a hole", small.d, 1, 0, ["5.1", "5.2", "5.3", "5.4", "5.5"], dir)
+    geo_measure("heavy: first step", heavy.d, 0, 2, ["7", "8", "10"], dir)
+    geo_measure("heavy: last step (thread)", heavy.d, heavy.d.features.len() - 1, 2, ["35", "36", "37"], dir)
+    geo_measure("heavy: round edge", heavy.d, heavy.d.features.len() - 2, 0, ["1.1", "1.2", "1.3"], dir)
+    if bad == 0 { 0u8 } else { 1u8 }
+}
