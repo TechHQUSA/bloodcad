@@ -558,7 +558,8 @@ priv fn brl_flip(mut pt: BrlPatch, bset: Map<u64, u64>) {
             if a < b { stack.push(key) }
         }
     }
-    let budget = nt * 30 + 100
+    // An ear-clipped strip needs about nt * nt swaps.
+    let budget = if nt > 4000 { 16000000 + nt * 30 } else { nt * nt + 100 }
     while stack.len() > 0 && budget > 0 {
         budget -= 1
         let key = stack.pop() ?? 0
@@ -611,12 +612,36 @@ priv fn brl_flip(mut pt: BrlPatch, bset: Map<u64, u64>) {
     }
 }
 
+/// The direction square to a plane, cylinder, cone, sphere or torus at `p`. Zero for other surfaces and at a pole.
+priv fn brl_normal(s: BrlSurf, p: V3) -> V3 {
+    let d = p.sub(s.o)
+    if s.kind == BRL_PLANE { return s.z }
+    if s.kind == BRL_SPHERE { return d.norm() }
+    if s.kind == BRL_CYL || s.kind == BRL_CONE || s.kind == BRL_TORUS {
+        let rad = d.sub(s.z.scale(d.dot(s.z))).norm()
+        if s.kind == BRL_CYL { return rad }
+        if s.kind == BRL_CONE { return rad.sub(s.z.scale(s.r2)).norm() }
+        return p.sub(s.o.madd(rad, s.r)).norm()
+    }
+    // A free surface can have a crease, so its whole gap counts.
+    zero3()
+}
+
+/// How far the flat point `flat` is from the surface near its point `p`: the part of the gap
+/// that is square to the surface, so that a slide along the surface does not count.
+priv fn brl_dev(s: BrlSurf, p: V3, flat: V3) -> f64 {
+    let n = brl_normal(s, p)
+    let gap = p.sub(flat)
+    if n.len2() < 0.5 { return gap.len() }
+    gap.dot(n).abs()
+}
+
 /// The surface point over the middle of edge `a`-`b` in (u, v), and how far the straight edge is from it.
 priv fn brl_mid(s: BrlSurf, curves: [BrlCurve], pt: BrlPatch, a: u64, b: u64) -> BrlMid {
     let u = (pt.u[a] + pt.u[b]) * 0.5
     let v = (pt.v[a] + pt.v[b]) * 0.5
     let p = brl_surf_at(s, curves, u, v)
-    BrlMid { u, v, p, dev: p.dist(pt.pos[a].add(pt.pos[b]).scale(0.5)) }
+    BrlMid { u, v, p, dev: brl_dev(s, p, pt.pos[a].add(pt.pos[b]).scale(0.5)) }
 }
 
 priv fn brl_len2(pt: BrlPatch, a: u64, b: u64) -> f64 {
@@ -666,7 +691,8 @@ priv fn brl_refine(s: BrlSurf, curves: [BrlCurve], mut pt: BrlPatch, bset: Map<u
             let v = (pt.v[a] + pt.v[b] + pt.v[c]) / 3.0
             let q = brl_surf_at(s, curves, u, v)
             let flat = pt.pos[a].add(pt.pos[b]).add(pt.pos[c]).scale(1.0 / 3.0)
-            if q.dist(flat) <= w {
+            // The centre of a good triangle on a sphere is 4/3 as far from it as the middle of its edges.
+            if brl_dev(s, q, flat) <= w * 1.5 {
                 triok[t] = true
                 continue
             }
@@ -1143,4 +1169,61 @@ pub fn brl_mesh(m: BrlModel, tol: f64) -> BrlMeshed fails { IoError } {
         out.solids.push(std.mem.replace(mut job.s, Solid.new()))
     }
     out
+}
+
+/// A face of a test model on the points `q`, in counter-clockwise order seen from outside.
+priv fn brl_test_quad(mut m: BrlModel, mut emap: Map<u64, u64>, q: [u64; 4], o: V3, x: V3, y: V3) -> u64 {
+    let uses: Vec<BrlUse> = []
+    for i in 0..4u64 {
+        let a = q[i]
+        let b = q[(i + 1) % 4]
+        let ei = m.edges.len()
+        if emap.lookup(brl_ukey(a, b)) is .Some(old) {
+            ei = old
+        } else {
+            m.edges.push(BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a, b })
+            emap.insert(brl_ukey(a, b), ei)
+        }
+        uses.push(BrlUse { edge: ei, rev: m.edges[ei].a != a })
+    }
+    m.surfs.push(brl_surf_frame(BRL_PLANE, o, x, y, x.cross(y), 0.0, 0.0))
+    let loops: Vec<Vec<BrlUse>> = []
+    loops.push(move uses)
+    m.faces.push(BrlFace { surf: m.surfs.len() - 1, sense: 1u8, loops: move loops })
+    m.faces.len() - 1
+}
+
+test "a box model with shared edges gives a valid solid of 12 triangles" {
+    let m = brl_model_new()
+    for i in 0..8u64 {
+        m.points.push(v3(if i & 1 == 1 { 4.0 } else { 0.0 }, if i & 2 == 2 { 3.0 } else { 0.0 }, if i & 4 == 4 { 2.0 } else { 0.0 }))
+    }
+    let emap: Map<u64, u64> = Map.new()
+    let ex = V3.axis(0)
+    let ey = V3.axis(1)
+    let ez = V3.axis(2)
+    let top = v3(4.0, 3.0, 2.0)
+    let shell: Vec<u64> = []
+    shell.push(brl_test_quad(mut m, mut emap, [0, 2, 3, 1], zero3(), ey, ex))
+    shell.push(brl_test_quad(mut m, mut emap, [4, 5, 7, 6], top, ex, ey))
+    shell.push(brl_test_quad(mut m, mut emap, [0, 1, 5, 4], zero3(), ex, ez))
+    shell.push(brl_test_quad(mut m, mut emap, [2, 6, 7, 3], top, ez, ex))
+    shell.push(brl_test_quad(mut m, mut emap, [0, 4, 6, 2], zero3(), ez, ey))
+    shell.push(brl_test_quad(mut m, mut emap, [1, 3, 7, 5], top, ey, ez))
+    let body = BrlBody { shells: [] }
+    body.shells.push(move shell)
+    m.bodies.push(move body)
+    let r = brl_mesh(m, 0.02)?
+    assert r.solids.len() == 1 && r.skipped.len() == 0
+    assert r.solids[0].problem() == ""
+    assert r.solids[0].ntri() == 12
+    assert (r.solids[0].volume() - 24.0).abs() < 0.000001
+    // One face less: an open mesh, and no trap.
+    let _ = m.bodies[0].shells[0].pop() ?? 0
+    let open = brl_mesh(m, 0.02)?
+    assert open.solids.len() == 1 && !open.solids[0].is_closed()
+    // A face with a loop that does not close is left out with a reason.
+    m.faces[0].loops[0].truncate(3)
+    let cut = brl_mesh(m, 0.02)?
+    assert cut.skipped.len() == 1
 }
