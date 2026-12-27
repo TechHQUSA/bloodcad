@@ -1,0 +1,212 @@
+/// Construction planes and axes in the session: adding, drawing, picking and using them.
+namespace bw
+
+/// 0 the bed (XY), 1 the front (XZ), 2 the side (YZ).
+pub fn ses_world_plane(k: u64) -> Frame {
+    if k == 1 { return Frame { o: zero3(), x: V3.axis(0), y: V3.axis(2), z: V3.axis(1).neg() } }
+    if k == 2 { return Frame { o: zero3(), x: V3.axis(1), y: V3.axis(2), z: V3.axis(0) } }
+    Frame.world()
+}
+
+pub fn ses_sel_frame(id: u64) -> SesSel { SesSel { kind: SES_FRAME, body: id, ..ses_sel_none() } }
+
+pub fn ses_is_axis(s: Session, id: u64) -> bool {
+    if s.doc.index_of(id) is .Some(i) { return s.doc.d.features[i].kind == FK_AXIS }
+    false
+}
+
+/// The first selected construction plane (or axis).
+pub fn ses_selected_frame(s: Session, axis: bool) -> Option<u64> {
+    for i in 0..s.sel.len() {
+        if s.sel[i].kind != SES_FRAME || ses_is_axis(s, s.sel[i].body) != axis { continue }
+        if s.doc.frame_of(s.sel[i].body) is .Some(_) { return .Some(s.sel[i].body) }
+    }
+    .None
+}
+
+/// Makes a Move step turn its body about an axis step.
+pub fn ses_turn_about(mut f: Feature, axis: u64) {
+    while f.x.len() < 8 { f.x.push("0") }
+    f.plane = .Some(axis)
+    f.frame = Frame.world()
+    if f.x[7] == "0" { f.x[7] = "45" }
+}
+
+/// Half the size a plane is drawn with: a little larger than the model.
+pub fn ses_frame_reach(s: Session) -> f64 {
+    let box = s.doc.bbox()
+    if box.is_empty() { 30.0 } else { clampf(box.diag() * 0.4, 15.0, 1000.0) }
+}
+
+priv fn ses_frame_corners(fr: Frame, r: f64) -> [V3; 4] {
+    [fr.at(0.0 - r, 0.0 - r, 0.0), fr.at(r, 0.0 - r, 0.0), fr.at(r, r, 0.0), fr.at(0.0 - r, r, 0.0)]
+}
+
+// ---------------- picking ----------------
+
+/// The distance on the screen from a point to a line in space, in points.
+priv fn ses_screen_gap(s: Session, x: f64, y: f64, a: V3, b: V3) -> f64 {
+    let p = s.cam.project(a, s.vw, s.vh)
+    let q = s.cam.project(b, s.vw, s.vh)
+    if p.z <= 0.1 || q.z <= 0.1 { return 1000000.0 }
+    ses_seg_dist3(v3(x, y, 0.0), v3(p.x, p.y, 0.0), v3(q.x, q.y, 0.0))
+}
+
+/// The plane or axis whose outline is under the pointer (within 7 points).
+pub fn ses_pick_frame_line(s: Session, x: f64, y: f64) -> Option<u64> {
+    let all = s.doc.frames()
+    let r = ses_frame_reach(s)
+    let best: Option<u64> = .None
+    let bd: f64 = 7.0
+    for i in 0..all.len() {
+        let d: f64 = 1000000.0
+        if all[i].axis {
+            d = ses_screen_gap(s, x, y, all[i].frame.at(0.0, 0.0, 0.0 - r), all[i].frame.at(0.0, 0.0, r))
+        } else {
+            let c = ses_frame_corners(all[i].frame, r)
+            for k in 0..4u64 { d = minf(d, ses_screen_gap(s, x, y, c[k], c[(k + 1) % 4])) }
+        }
+        if d < bd {
+            bd = d
+            best = .Some(all[i].id)
+        }
+    }
+    best
+}
+
+/// The nearest plane whose area is under the pointer.
+pub fn ses_pick_frame_area(s: Session, x: f64, y: f64) -> Option<u64> {
+    let all = s.doc.frames()
+    let r = ses_frame_reach(s)
+    let (ro, rd) = s.cam.ray(x, y, s.vw, s.vh)
+    let best: Option<u64> = .None
+    let bt: f64 = 1000000000000.0
+    for i in 0..all.len() {
+        if all[i].axis { continue }
+        if rs_ray_plane(ro, rd, all[i].frame.o, all[i].frame.z) is .Some(p) {
+            let q = all[i].frame.local2(p)
+            if absf(q.x) > r || absf(q.y) > r || ro.dist(p) >= bt { continue }
+            bt = ro.dist(p)
+            best = .Some(all[i].id)
+        }
+    }
+    best
+}
+
+/// What a click means now: an edge, the outline of a plane or axis, a face, the area of a plane.
+pub fn ses_pick_shown(s: Session, x: f64, y: f64) -> SesSel {
+    let hit = ses_pick_any(s.doc.bodies, s.meshes, s.cam, s.vw, s.vh, x, y)
+    if hit.kind == SES_EDGE { return hit }
+    if ses_pick_frame_line(s, x, y) is .Some(id) { return ses_sel_frame(id) }
+    if hit.kind != SES_NOTHING { return hit }
+    if ses_pick_frame_area(s, x, y) is .Some(id) { return ses_sel_frame(id) }
+    hit
+}
+
+// ---------------- drawing ----------------
+
+pub fn ses_draw_frames(mut s: Session, q: f64) {
+    let all = s.doc.frames()
+    if all.len() == 0 || s.sketching { return }
+    let r = ses_frame_reach(s)
+    for i in 0..all.len() {
+        let fr = all[i].frame
+        let id = all[i].id
+        let picked = s.live.on && s.live.step == id
+        for k in 0..s.sel.len() { if s.sel[k].kind == SES_FRAME && s.sel[k].body == id { picked = true } }
+        let over = s.hover.kind == SES_FRAME && s.hover.body == id
+        let col = if picked { s.theme.pick_select } else if over { s.theme.pick_hover } else { s.theme.accent }
+        let width = if picked || over { 2.5 * q } else { 1.5 * q }
+        let tag_at = fr.o
+        if all[i].axis {
+            // A dashed line through the origin of the axis.
+            for k in 0..20u64 {
+                if k % 4 == 3 { continue }
+                let a = (k.to_f64() / 10.0 - 1.0) * r
+                s.canvas.line3(s.cam, fr.at(0.0, 0.0, a), fr.at(0.0, 0.0, a + r * 0.1), col, 255, width, false)
+            }
+            tag_at = fr.at(0.0, 0.0, r)
+        } else {
+            let c = ses_frame_corners(fr, r)
+            let alpha: u8 = if picked { 60 } else if over { 50 } else { 28 }
+            s.canvas.tri3(s.cam, c[0], c[1], c[2], col, alpha)
+            s.canvas.tri3(s.cam, c[0], c[2], c[3], col, alpha)
+            for k in 0..4u64 { s.canvas.line3(s.cam, c[k], c[(k + 1) % 4], col, 230, width, true) }
+            tag_at = c[2]
+        }
+        if ses_screen(s.cam, s.vw * q, s.vh * q, tag_at) is .Some(at) {
+            if s.doc.index_of(id) is .Some(n) {
+                let name = s.doc.d.features[n].name.clone()
+                ses_tag(mut s.canvas, at.x, at.y - 12.0 * q, name, q, s.theme)
+            }
+        }
+    }
+}
+
+// ---------------- adding ----------------
+
+/// The first selected edge that is straight, as (body index, curve index).
+priv fn ses_selected_line(s: Session) -> Option<(u64, u64)> {
+    for i in 0..s.sel.len() {
+        if s.sel[i].kind != SES_EDGE { continue }
+        if ses_resolve_edge(s.doc.bodies, s.meshes, s.sel[i].er) is .Some(r) {
+            if s.meshes[r.0].curves[r.1].kind == OPS_LINE && s.meshes[r.0].curves[r.1].pts.len() == 2 { return .Some(r) }
+        }
+    }
+    .None
+}
+
+/// Adds a Plane or Axis from what is selected: a plane 10 mm off the selected flat face or plane,
+/// through the selected edge, or off the bed; an axis through the selected round face or edge.
+pub fn ses_start_frame(mut s: Session, cmd: u64) {
+    ses_accept(mut s)
+    let kind = if cmd == CMD_AXIS { FK_AXIS } else { FK_PLANE }
+    let f = feat_new(kind)
+    if cmd == CMD_PLANE_XY || cmd == CMD_PLANE_XZ || cmd == CMD_PLANE_YZ {
+        f.frame = ses_world_plane(cmd - CMD_PLANE_XY)
+        f.name = if cmd == CMD_PLANE_XY { "Top plane" } else if cmd == CMD_PLANE_XZ { "Front plane" } else { "Side plane" }
+    } else if kind == FK_AXIS {
+        let round: Option<FRef> = .None
+        for i in 0..s.sel.len() {
+            if s.sel[i].kind != SES_FACE { continue }
+            if ses_resolve_face(s.doc.bodies, s.sel[i].fr) is .Some(r) {
+                if s.doc.bodies[r.0].solid.faces[r.1].kind == CYL && round is .None { round = .Some(s.sel[i].fr) }
+            }
+        }
+        if round is .Some(r) {
+            f.faces.push(r)
+        } else if ses_selected_line(s) is .Some(e) {
+            let pts = s.meshes[e.0].curves[e.1].pts.clone()
+            f.edges.push(doc_edge_ref(s.doc.bodies[e.0], s.meshes[e.0].curves[e.1].f, s.meshes[e.0].curves[e.1].g, pts[0].lerp(pts[1], 0.5)))
+        } else if ses_selected_frame(s, false) is .Some(id) {
+            f.plane = .Some(id)
+        } else if ses_selected_flat(s) is .Some(r) {
+            // Straight out of the face, through its middle.
+            f.frame = doc_frame_in(s.doc.bodies[r.0].place, ses_face_frame(s.doc.bodies[r.0].solid, r.1))
+        }
+    } else if ses_selected_line(s) is .Some(e) {
+        // Through the edge: it sits on the face of the edge that looks up most and turns about the edge.
+        let b = s.doc.bodies[e.0].clone()
+        let c = s.meshes[e.0].curves[e.1].clone()
+        let up = if b.solid.faces[c.g].kind == PLANE && (b.solid.faces[c.f].kind != PLANE || b.solid.faces[c.g].n.z > b.solid.faces[c.f].n.z) { c.g } else { c.f }
+        let mid = c.pts[0].lerp(c.pts[1], 0.5)
+        let x = c.pts[1].sub(c.pts[0]).norm()
+        let z = b.solid.faces[up].n
+        f.frame = Frame { o: mid, x, y: z.cross(x), z }
+        if b.solid.faces[up].kind == PLANE { f.faces.push(doc_face_ref(b, up, mid)) } else { f.frame = Frame.from_normal(mid, x.any_perp()) }
+        f.x[1] = "45"
+    } else if ses_selected_flat(s) is .Some(r) {
+        let b = s.doc.bodies[r.0].clone()
+        f.frame = ses_face_frame(b.solid, r.1)
+        f.faces.push(doc_face_ref(b, r.1, f.frame.o))
+        f.x[0] = "10"
+    } else if ses_selected_frame(s, false) is .Some(id) {
+        f.plane = .Some(id)
+        f.x[0] = "10"
+    } else {
+        f.x[0] = "10"
+    }
+    ses_begin(mut s, if kind == FK_AXIS { CMD_AXIS } else { CMD_PLANE })
+    let _ = ses_add_step(mut s, move f)
+    s.sel.clear()
+}

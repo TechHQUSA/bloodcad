@@ -19,8 +19,9 @@ pub fn ses_slot_value(s: Session, i: u64, k: u64) -> f64 {
 
 /// Starts Move, Turn or Scale on the selected body; reopens the body's own last Move step.
 pub fn ses_start_grab(mut s: Session, cmd: u64) {
-    let id = ses_selected_body(s)
-    if id == 0 && s.doc.bodies.len() == 1 { id = s.doc.bodies[0].id }
+    let id = ses_target(s)
+    // A selected axis: the body turns about it.
+    let axis = ses_selected_frame(s, true)
     if ses_find_body(s.doc.bodies, id) is .None {
         s.say("Click a body first")
         return
@@ -30,7 +31,7 @@ pub fn ses_start_grab(mut s: Session, cmd: u64) {
     if n > 0 {
         if s.doc.d.features[n - 1].kind == FK_MOVE && s.doc.d.features[n - 1].body == id && !s.doc.d.features[n - 1].off { again = .Some(s.doc.d.features[n - 1].id) }
     }
-    if again is .Some(step) {
+    if again is .Some(step) && axis is .None {
         ses_open_step(mut s, step)
         s.live.tool = cmd
         s.tool = cmd
@@ -45,6 +46,7 @@ pub fn ses_start_grab(mut s: Session, cmd: u64) {
         s.tool = cmd
         let f = feat_new(FK_MOVE)
         f.body = id
+        if axis is .Some(a) { ses_turn_about(mut f, a) }
         let _ = ses_add_step(mut s, move f)
     }
     s.sel.clear()
@@ -52,7 +54,7 @@ pub fn ses_start_grab(mut s: Session, cmd: u64) {
     s.typed = ""
     s.live.grab = if cmd == CMD_MOVE { 1u8 } else if cmd == CMD_ROTATE { 2u8 } else { 3u8 }
     s.live.axis = 3
-    s.live.follow = true
+    s.live.follow = axis is .None
     s.live.free_angle = s.ptr.shift
     ses_grab_restart(mut s)
     if s.ptr.inside {
@@ -63,6 +65,14 @@ pub fn ses_start_grab(mut s: Session, cmd: u64) {
 
 /// Takes the values as they are now as the starting point of the next mouse movement.
 pub fn ses_grab_restart(mut s: Session) {
+    if ses_placing(s) {
+        s.live.start_vals = s.live.place_vals.clone()
+        s.live.start_texts.clear()
+        s.typed = ""
+        s.live.pivot = ses_body_box(s.live.base, s.live.place_id).center()
+        s.live.have_start = false
+        return
+    }
     if ses_step_index(s) is .Some(i) {
         s.live.start_vals.clear()
         s.live.start_texts.clear()
@@ -95,6 +105,10 @@ pub fn ses_along_axis(s: Session, o: V3, axis: V3, delta: V2) -> f64 {
 
 /// Writes the seven Move values and replays (later, on release, when a replay is slow).
 priv fn ses_write_move(mut s: Session, vals: Vec<f64>) {
+    if ses_placing(s) {
+        ses_place_write(mut s, vals)
+        return
+    }
     if ses_step_index(s) is .Some(i) {
         // A value that did not move keeps its text (it may be an expression or very precise).
         let texts: Vec<str> = []
@@ -177,7 +191,7 @@ pub fn ses_lock_axis(mut s: Session, axis: u64) {
     s.live.follow = true
     let at = s.live.start
     let had = s.live.have_start
-    if ses_step_index(s) is .Some(_) {
+    if ses_step_index(s) is .Some(_) || ses_placing(s) {
         ses_write_move(mut s, s.live.start_vals.clone())
     }
     s.live.start = at
@@ -202,7 +216,7 @@ pub fn ses_arrow(s: Session) -> Option<SesArrow> {
         if kind == FK_EXTRUDE {
             if s.doc.d.features[i].flag_on(2) { return .None }
             let f = s.doc.d.features[i].clone()
-            let fr = doc_frame(f, s.live.base)
+            let fr = doc_frame_in(ses_step_place(s, i), ses_live_frame(s, f))
             let (lo, hi) = sk_bbox(f.sketch)
             let cut = f.op == FOP_CUT || f.op == FOP_COMMON
             let back = !f.flag_on(0) && cut != f.flag_on(1)
@@ -210,10 +224,18 @@ pub fn ses_arrow(s: Session) -> Option<SesArrow> {
             let dir = if back { fr.z.neg() } else { fr.z }
             return .Some(SesArrow { o: fr.at2(lo.add(hi).scale(0.5)), dir, value: if f.flag_on(0) { v * 0.5 } else { v } })
         }
-        if kind == FK_PUSHPULL && s.doc.d.features[i].faces.len() > 0 {
+        if kind == FK_PLANE {
+            if s.doc.frame_of(s.live.step) is .Some(fr) {
+                let v = ses_slot_value(s, i, 0)
+                return .Some(SesArrow { o: fr.o.madd(fr.z, 0.0 - v), dir: fr.z, value: v })
+            }
+        }
+        let face_move = kind == FK_MOVE_FACE && s.doc.d.features[i].flag_on(0)
+        if (kind == FK_PUSHPULL || face_move) && s.doc.d.features[i].faces.len() > 0 {
             if ses_resolve_face(s.live.base, s.doc.d.features[i].faces[0]) is .Some(r) {
                 let solid = s.live.base[r.0].solid.clone()
-                return .Some(SesArrow { o: ses_face_center(solid, r.1), dir: solid.faces[r.1].n, value: ses_slot_value(s, i, 0) })
+                let o = s.live.base[r.0].to_shown(ses_face_center(solid, r.1))
+                return .Some(SesArrow { o, dir: ses_dir_shown(s.live.base[r.0], solid.faces[r.1].n), value: ses_slot_value(s, i, 0) })
             }
         }
     }
@@ -239,10 +261,17 @@ pub fn ses_arrow_hit(s: Session, x: f64, y: f64) -> bool {
 /// Drags the arrow: `from` is the arrow at the start of the drag, `flip0` the direction flag then.
 pub fn ses_arrow_drag(mut s: Session, from: SesArrow, flip0: bool, delta: V2) {
     if ses_step_index(s) is .Some(i) {
-        let kind = s.doc.d.features[i].kind
         let moved = ses_along_axis(s, from.o, from.dir, delta)
+        ses_arrow_to(mut s, i, from.value + moved, flip0)
+    }
+}
+
+/// Sets the length of the arrow of step `i` (its first size), snapped.
+pub fn ses_arrow_to(mut s: Session, i: u64, want: f64, flip0: bool) {
+    {
+        let kind = s.doc.d.features[i].kind
         let step = if ses_grid_step(s) > 1.0 { 1.0 } else { 0.5 }
-        let value = from.value + moved
+        let value = want
         let flip = flip0
         if kind == FK_EXTRUDE {
             if s.doc.d.features[i].flag_on(0) {
@@ -292,7 +321,7 @@ pub fn ses_entering(s: Session) -> bool {
     if s.live.grab != 0 { return s.live.follow }
     if ses_step_index(s) is .Some(i) {
         let k = s.doc.d.features[i].kind
-        return k == FK_EXTRUDE || k == FK_PUSHPULL || k == FK_FILLET || k == FK_CHAMFER || k == FK_SHELL || k == FK_OFFSET
+        return k == FK_PLANE || k == FK_TAPER || k == FK_SCALE_FACE || k == FK_RESIZE_CYL || k == FK_TWEAK_FACE || k == FK_MOVE_FACE || k == FK_MOVE_HOLE || k == FK_EXTRUDE || k == FK_PUSHPULL || k == FK_FILLET || k == FK_CHAMFER || k == FK_SHELL || k == FK_OFFSET
     }
     false
 }

@@ -58,43 +58,130 @@ pub fn ses_edges_of_selection(s: Session) -> Vec<ERef> {
     out
 }
 
+/// What fits the selection: `first` for the bar beside it (at most 6, the most likely first), and
+/// `more` for the panel.
+pub struct SesOffer { pub first: Vec<u64>, pub more: Vec<u64> }
+
+priv fn ses_short_label(cmd: u64) -> str {
+    if cmd == CMD_FILLET { return "Round" }
+    if cmd == CMD_DUPLICATE { return "Copy" }
+    if cmd == CMD_RESIZE { return "Resize" }
+    if cmd == CMD_DEFEATURE { return "Remove" }
+    if cmd == CMD_TILT { return "Tilt" }
+    if cmd == CMD_MERGE { return "Merge" }
+    if cmd == CMD_GROUP { return "Group" }
+    if cmd == CMD_SEW { return "Sew" }
+    if cmd == CMD_FILL { return "Fill" }
+    if cmd == CMD_PATCH { return "Patch" }
+    if cmd == CMD_PLACE { return "Place" }
+    ""
+}
+
+pub fn ses_offer(s: Session) -> SesOffer {
+    let edges: u64 = 0
+    let flats: u64 = 0
+    let rounds: u64 = 0
+    let holes: u64 = 0
+    let curved: u64 = 0
+    let line = false
+    let frames: u64 = 0
+    let axes: u64 = 0
+    for i in 0..s.sel.len() {
+        let k = s.sel[i].kind
+        if k == SES_FRAME {
+            if ses_is_axis(s, s.sel[i].body) { axes += 1 } else { frames += 1 }
+        } else if k == SES_EDGE {
+            edges += 1
+            if ses_resolve_edge(s.doc.bodies, s.meshes, s.sel[i].er) is .Some(r) {
+                if s.meshes[r.0].curves[r.1].kind == OPS_LINE { line = true }
+            }
+        } else if k == SES_FACE {
+            if ses_resolve_face(s.doc.bodies, s.sel[i].fr) is .Some(r) {
+                if s.doc.bodies[r.0].solid.faces[r.1].kind == PLANE {
+                    flats += 1
+                } else if ses_full_round(s.doc.bodies[r.0].solid, r.1) {
+                    if ses_is_hole_wall(s.doc.bodies[r.0].solid, r.1) { holes += 1 } else { rounds += 1 }
+                } else {
+                    curved += 1
+                }
+            }
+        }
+    }
+    let ids = ses_selected_bodies(s)
+    if frames > 0 || axes > 0 {
+        let first: Vec<u64> = if frames > 0 { if ids.len() > 0 { [CMD_SPLIT, CMD_MIRROR, CMD_SKETCH] } else { [CMD_SKETCH, CMD_PLANE, CMD_SPLIT, CMD_MIRROR] } } else { [CMD_ROTATE, CMD_CIRCULAR] }
+        if ids.len() == 0 { first.push(CMD_DELETE) }
+        return SesOffer { first, more: if frames > 0 { [CMD_AXIS, CMD_LOFT] } else { [] } }
+    }
+    let nf = flats + rounds + holes + curved
+    if ids.len() >= 2 {
+        if flats >= 2 { return SesOffer { first: [CMD_ALIGN, CMD_LOFT, CMD_COMBINE, CMD_GROUP], more: [CMD_SEW, CMD_FILL] } }
+        return SesOffer { first: [CMD_COMBINE, CMD_ALIGN, CMD_GROUP, CMD_SEW, CMD_FILL, CMD_DELETE], more: [CMD_UNGROUP, CMD_REFERENCE, CMD_HIDE, CMD_PLACE_RESET] }
+    }
+    if edges > 0 {
+        let more: Vec<u64> = if line { [CMD_PLANE, CMD_AXIS] } else { [] }
+        if flats == 1 { return SesOffer { first: [CMD_TILT, CMD_FILLET, CMD_CHAMFER], more } }
+        return SesOffer { first: [CMD_FILLET, CMD_CHAMFER], more }
+    }
+    if nf > 0 {
+        if holes > 0 && holes == nf { return SesOffer { first: [CMD_RESIZE, CMD_MOVE_HOLE, CMD_DEFEATURE, CMD_CHAMFER, CMD_FILLET, CMD_AXIS], more: [CMD_MOVE_FACE] } }
+        if rounds > 0 && rounds == nf { return SesOffer { first: [CMD_RESIZE, CMD_FILLET, CMD_CHAMFER, CMD_DEFEATURE, CMD_AXIS], more: [CMD_SHELL, CMD_MOVE_FACE] } }
+        if flats == 0 { return SesOffer { first: [CMD_DEFEATURE, CMD_FILLET, CMD_CHAMFER], more: [CMD_SHELL, CMD_MOVE_FACE] } }
+        if flats > 1 && flats == nf { return SesOffer { first: [CMD_SHELL, CMD_FILLET, CMD_CHAMFER, CMD_MERGE, CMD_DEFEATURE, CMD_LOFT], more: [] } }
+        if nf > 1 { return SesOffer { first: [CMD_DEFEATURE, CMD_FILLET, CMD_CHAMFER, CMD_SHELL], more: [] } }
+        return SesOffer {
+            first: [CMD_PUSHPULL, CMD_SKETCH, CMD_HOLE, CMD_FILLET, CMD_CHAMFER, CMD_SHELL],
+            more: [CMD_MAGNET, CMD_MAGNET_BODY, CMD_THREAD_HOLE, CMD_MOVE_FACE, CMD_SCALE_FACE, CMD_TILT, CMD_TAPER, CMD_PLANE, CMD_LOFT, CMD_THREAD, CMD_MERGE, CMD_DEFEATURE],
+        }
+    }
+    if ids.len() == 0 { return SesOffer { first: [], more: [] } }
+    let ref = s.doc.is_reference(ids[0])
+    let more: Vec<u64> = [CMD_PLACE, CMD_TAPER, CMD_SPLIT, CMD_MIRROR, CMD_ORIENT, CMD_SEPARATE, CMD_REFERENCE, CMD_BAKE, CMD_GROUP]
+    if ses_find_body(s.doc.bodies, ids[0]) is .Some(b) {
+        if s.doc.bodies[b].is_placed() { more.push(CMD_PLACE_RESET) }
+        if s.doc.bodies[b].group != "" { more.push(CMD_UNGROUP) }
+    }
+    // Only a reference body can be an open surface: it is closed with Patch.
+    if ref { return SesOffer { first: [CMD_PATCH, CMD_PLACE, CMD_REFERENCE, CMD_DUPLICATE, CMD_DELETE], more: [CMD_GROUP, CMD_BAKE] } }
+    SesOffer { first: [CMD_MOVE, CMD_ROTATE, CMD_SCALE, CMD_SHELL, CMD_DUPLICATE, CMD_DELETE], more }
+}
+
+/// The panel while no tool is open: the other tools that start from the selection.
+pub fn ses_more(s: Session, mut p: SesPanel) {
+    if s.fx.photo || s.tool != CMD_SELECT || s.sel.len() == 0 { return }
+    if !ses_sel_alive(s, s.sel[s.sel.len() - 1]) { return }
+    let offer = ses_offer(s)
+    if offer.more.len() == 0 { return }
+    let all = ses_command_table()
+    for i in 0..offer.more.len() {
+        for k in 0..all.len() { if all[k].id == offer.more[i] { p.more.push(ses_button(all[k].id, all[k].title, false)) } }
+    }
+}
+
 /// The tools for what is selected, and where to show them. Off while a tool is open.
 pub fn ses_quick(s: Session) -> SesQuick {
     if s.live.on || s.sketching || s.fx.photo || s.tool != CMD_SELECT || s.sel.len() == 0 { return ses_quick_none() }
     if s.ptr.down && s.ptr.moved { return ses_quick_none() }
     let last = s.sel[s.sel.len() - 1]
     if !ses_sel_alive(s, last) { return ses_quick_none() }
-    let all = ses_command_table()
-    let tools: Vec<SesTool> = []
     let at = zero3()
     if last.kind == SES_EDGE {
-        at = last.er.p
-        tools.push(ses_quick_tool(all, CMD_FILLET, "Round"))
-        tools.push(ses_quick_tool(all, CMD_CHAMFER, ""))
+        at = ses_shown_at(s.doc.bodies, last.body, last.er.p)
     } else if last.kind == SES_FACE {
-        at = last.fr.p
-        if ses_selected_flat(s) is .Some(_) {
-            tools.push(ses_quick_tool(all, CMD_PUSHPULL, ""))
-            tools.push(ses_quick_tool(all, CMD_SKETCH, ""))
-            tools.push(ses_quick_tool(all, CMD_HOLE, ""))
-        }
-        tools.push(ses_quick_tool(all, CMD_FILLET, "Round"))
-        tools.push(ses_quick_tool(all, CMD_CHAMFER, ""))
-        tools.push(ses_quick_tool(all, CMD_SHELL, ""))
+        at = ses_shown_at(s.doc.bodies, last.body, last.fr.p)
     } else if last.kind == SES_BODY {
         if ses_find_body(s.doc.bodies, last.body) is .Some(bi) {
-            let box = s.doc.bodies[bi].solid.bbox()
+            let box = s.doc.bodies[bi].bbox()
             at = v3(box.center().x, box.center().y, box.hi.z)
         }
-        tools.push(ses_quick_tool(all, CMD_MOVE, ""))
-        tools.push(ses_quick_tool(all, CMD_ROTATE, ""))
-        tools.push(ses_quick_tool(all, CMD_SCALE, ""))
-        tools.push(ses_quick_tool(all, CMD_SHELL, ""))
-        tools.push(ses_quick_tool(all, CMD_DUPLICATE, "Copy"))
-        tools.push(ses_quick_tool(all, CMD_DELETE, ""))
     } else {
-        return ses_quick_none()
+        at = (s.doc.frame_of(last.body) ?? Frame.world()).o
     }
+    let all = ses_command_table()
+    let tools: Vec<SesTool> = []
+    let offer = ses_offer(s)
+    for i in 0..offer.first.len() { tools.push(ses_quick_tool(all, offer.first[i], ses_short_label(offer.first[i]))) }
+    if tools.len() == 0 { return ses_quick_none() }
     let q = s.cam.project(at, s.vw, s.vh)
     if q.z <= 0.1 { return ses_quick_none() }
     SesQuick { on: true, x: q.x, y: q.y, tools: move tools }

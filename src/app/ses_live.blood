@@ -35,13 +35,19 @@ pub struct SesLive {
     pub pending: bool
     /// The redo history from before this edit; Cancel puts it back.
     pub redo_keep: Vec<DocData>
+    /// The selection from before a placement became a Move step; Cancel puts it back.
+    pub sel_keep: Vec<SesSel>
+    /// Place: the body, where it was at the start, and the six values of the panel (move, turn).
+    pub place_id: u64
+    pub place_from: Frame
+    pub place_vals: Vec<f64>
 }
 
 pub fn ses_live_none() -> SesLive {
     SesLive {
         on: false, tool: 0, step: 0, checkpointed: false, is_new: false, was_dirty: false, base: [], base_meshes: [],
         bad: [], errs: [], grab: 0, axis: 3, follow: false, have_start: false, start: v2(0.0, 0.0), start_vals: [], start_texts: [], plane_face: [], pivot: zero3(),
-        free_angle: false, pending: false, redo_keep: [],
+        free_angle: false, pending: false, redo_keep: [], sel_keep: [], place_id: 0, place_from: Frame.world(), place_vals: [],
     }
 }
 
@@ -70,11 +76,30 @@ pub fn ses_kind_of_tool(cmd: u64) -> u64 {
     if cmd == CMD_BOLT { return FK_BOLT }
     if cmd == CMD_NUT { return FK_NUT }
     if cmd == CMD_THREAD_HOLE { return FK_THREAD_HOLE }
+    if cmd == CMD_LOFT { return FK_LOFT }
+    if cmd == CMD_TAPER { return FK_TAPER }
+    if cmd == CMD_THREAD { return FK_THREAD }
+    if cmd == CMD_MAGNET { return FK_MAGNET }
+    if cmd == CMD_MAGNET_BODY { return FK_MAGNET_BODY }
+    if cmd == CMD_MOVE_FACE { return FK_MOVE_FACE }
+    if cmd == CMD_SCALE_FACE { return FK_SCALE_FACE }
+    if cmd == CMD_RESIZE { return FK_RESIZE_CYL }
+    if cmd == CMD_TILT { return FK_TWEAK_FACE }
+    if cmd == CMD_MERGE { return FK_MERGE_FACES }
+    if cmd == CMD_DEFEATURE { return FK_DEFEATURE }
+    if cmd == CMD_MOVE_HOLE { return FK_MOVE_HOLE }
+    if cmd == CMD_SEPARATE { return FK_SEPARATE }
+    if cmd == CMD_SEW { return FK_SEW }
+    if cmd == CMD_PATCH { return FK_PATCH }
+    if cmd == CMD_FILL { return FK_FILL }
+    if cmd == CMD_ALIGN { return FK_ALIGN }
+    if cmd == CMD_PLANE { return FK_PLANE }
+    if cmd == CMD_AXIS { return FK_AXIS }
     0
 }
 
 priv fn ses_tool_of_kind(kind: u64) -> u64 {
-    for c in 10..50u64 {
+    for c in 10..169u64 {
         if c != CMD_ROTATE && c != CMD_SCALE && ses_kind_of_tool(c) == kind { return c }
     }
     CMD_SELECT
@@ -116,8 +141,10 @@ pub fn ses_cancel(mut s: Session) {
     let dirty = s.live.was_dirty
     // A cancelled edit changes nothing, so Redo still works after it.
     let keep = std.mem.replace(mut s.live.redo_keep, [])
+    let sel = std.mem.replace(mut s.live.sel_keep, [])
     ses_live_clear(mut s)
     if undo && s.doc.undo() {
+        if sel.len() > 0 { s.sel = move sel }
         s.doc.redo_stack = move keep
         s.doc.dirty = dirty
     }
@@ -132,7 +159,7 @@ pub fn ses_touch(mut s: Session) {
     }
 }
 
-priv fn ses_begin(mut s: Session, tool: u64) {
+pub fn ses_begin(mut s: Session, tool: u64) {
     s.live = ses_live_none()
     s.live.on = true
     s.live.tool = tool
@@ -150,10 +177,17 @@ pub fn ses_add_step(mut s: Session, move f: Feature) -> u64 {
     let g = move f
     s.live.redo_keep = s.doc.redo_stack.clone()
     s.doc.checkpoint()
+    // Bodies in different places: their placements become Move steps in front of this one.
+    let settled = ses_settle_for(mut s, mut g)
     let id = s.doc.add(move g)
     s.doc.regen()
     s.live.checkpointed = true
     s.live.step = id
+    if settled && s.doc.index_of(id) is .Some(i) {
+        s.live.base = ses_bodies_before(mut s, i)
+        s.live.base_meshes = ses_build_meshes(s.live.base)
+    }
+    ses_new_place(mut s)
     s.view_dirty = true
     id
 }
@@ -165,7 +199,7 @@ pub fn ses_step_index(s: Session) -> Option<u64> {
 }
 
 /// The bodies that exist just before step `i`.
-priv fn ses_bodies_before(mut s: Session, i: u64) -> Vec<Body> {
+pub fn ses_bodies_before(mut s: Session, i: u64) -> Vec<Body> {
     let saved = s.doc.d.cursor
     s.doc.set_cursor(i)
     s.doc.regen()
@@ -211,9 +245,9 @@ pub fn ses_place_right(mut doc: Doc, id: u64) {
     let own = Aabb.empty()
     for i in 0..doc.bodies.len() {
         if doc.bodies[i].id == id {
-            own = doc.bodies[i].solid.bbox()
+            own = doc.bodies[i].bbox()
         } else if !doc.bodies[i].hidden {
-            others = others.join(doc.bodies[i].solid.bbox())
+            others = others.join(doc.bodies[i].bbox())
         }
     }
     if others.is_empty() || own.is_empty() { return }
@@ -232,13 +266,13 @@ priv fn ses_start_shape(mut s: Session, cmd: u64) {
     ses_begin(mut s, cmd)
     let f = feat_new(kind)
     f.body = sel_body
-    if ses_is_primitive(kind) && flat is .Some(r) {
+    if (ses_is_primitive(kind) || kind == FK_THREAD) && flat is .Some(r) {
         let b = s.doc.bodies[r.0].clone()
         ses_place_on(mut f, b, r.1, ses_face_center(b.solid, r.1))
         f.body = b.id
     }
     let id = ses_add_step(mut s, move f)
-    if !ses_is_primitive(kind) { ses_place_right(mut s.doc, id) }
+    if !ses_is_primitive(kind) && (kind != FK_THREAD || flat is .None) { ses_place_right(mut s.doc, id) }
 }
 
 /// Puts the live shape where the user clicked: on a flat face or on the bed.
@@ -272,6 +306,7 @@ priv fn ses_click_place(mut s: Session, x: f64, y: f64) {
             }
         }
         s.doc.regen()
+        ses_new_place(mut s)
         s.view_dirty = true
     }
 }
@@ -321,7 +356,7 @@ priv fn ses_hole_point(s: Session, hit: SesHit) -> V3 {
     let fr = ses_face_frame(s.live.base[hit.bi].solid, hit.face)
     let q = fr.local2(hit.p)
     let best = fr.at(std.f64.round(q.x * 2.0) / 2.0, std.f64.round(q.y * 2.0) / 2.0, 0.0)
-    let here = s.cam.project(hit.p, s.vw, s.vh)
+    let here = s.cam.project(s.live.base[hit.bi].to_shown(hit.p), s.vw, s.vh)
     let cands: Vec<V3> = []
     cands.push(fr.o)
     if hit.bi < s.live.base_meshes.len() {
@@ -333,7 +368,7 @@ priv fn ses_hole_point(s: Session, hit: SesHit) -> V3 {
     }
     let bd: f64 = 8.0
     for c in cands {
-        let p = s.cam.project(c, s.vw, s.vh)
+        let p = s.cam.project(s.live.base[hit.bi].to_shown(c), s.vw, s.vh)
         let d = v2(p.x, p.y).dist(v2(here.x, here.y))
         if d < bd {
             bd = d
@@ -486,15 +521,16 @@ priv fn ses_click_face(mut s: Session, x: f64, y: f64) {
 // ---------------- body tools ----------------
 
 /// The body a Change tool acts on: the selected one, else the only one.
-priv fn ses_target(s: Session) -> u64 {
-    let id = ses_selected_body(s)
-    if ses_find_body(s.doc.bodies, id) is .Some(_) { return id }
+pub fn ses_target(s: Session) -> u64 {
+    for i in 0..s.sel.len() {
+        if s.sel[i].kind != SES_FRAME && ses_find_body(s.doc.bodies, s.sel[i].body) is .Some(_) { return s.sel[i].body }
+    }
     if s.doc.bodies.len() == 1 { return s.doc.bodies[0].id }
     0
 }
 
 pub fn ses_body_box(bodies: [Body], id: u64) -> Aabb {
-    if ses_find_body(bodies, id) is .Some(i) { return bodies[i].solid.bbox() }
+    if ses_find_body(bodies, id) is .Some(i) { return ses_shown_box(bodies[i]) }
     Aabb.empty()
 }
 
@@ -510,7 +546,10 @@ priv fn ses_add_body_step(mut s: Session, id: u64, flat: Option<FRef>, centre: V
         let size = ses_body_box(s.live.base, id).size()
         f.x[1] = expr_fmt((size.x + 5.0).ceil())
     }
-    if flat is .Some(r) {
+    if (kind == FK_MIRROR || kind == FK_SPLIT) && ses_selected_frame(s, false) is .Some(pid) {
+        f.plane = .Some(pid)
+        f.frame = Frame.world()
+    } else if flat is .Some(r) {
         if r.body == id && (kind == FK_CIRCULAR || kind == FK_MIRROR || kind == FK_SPLIT) {
             f.frame = Frame.from_normal(centre, r.n)
             f.faces.push(r)
@@ -565,15 +604,17 @@ pub fn ses_live_click(mut s: Session, x: f64, y: f64) {
     }
     if kind == FK_MOVE {
         ses_accept(mut s)
-    } else if kind == FK_HOLE || kind == FK_THREAD_HOLE {
+    } else if kind == FK_HOLE || kind == FK_THREAD_HOLE || kind == FK_MAGNET {
         ses_click_hole(mut s, x, y)
+    } else if ses_is_make(kind) {
+        ses_make_click(mut s, x, y)
     } else if kind == FK_FILLET || kind == FK_CHAMFER {
         ses_click_edge(mut s, x, y)
     } else if kind == FK_SHELL || kind == FK_PUSHPULL {
         ses_click_face(mut s, x, y)
     } else if kind == FK_COMBINE || kind == FK_OFFSET || kind == FK_MIRROR || kind == FK_PATTERN || kind == FK_CIRCULAR || kind == FK_SPLIT {
         ses_click_body_tool(mut s, x, y)
-    } else if feat_makes_shape(kind) && kind != FK_EXTRUDE && kind != FK_REVOLVE {
+    } else if feat_makes_shape(kind) && kind != FK_EXTRUDE && kind != FK_REVOLVE && kind != FK_LOFT {
         ses_click_place(mut s, x, y)
     }
 }
@@ -583,6 +624,10 @@ pub fn ses_start_tool(mut s: Session, cmd: u64) {
     ses_accept(mut s)
     let kind = ses_kind_of_tool(cmd)
     if kind == 0 { return }
+    if kind == FK_LOFT {
+        ses_loft_start(mut s)
+        return
+    }
     if feat_makes_shape(kind) {
         ses_start_shape(mut s, cmd)
         return
@@ -593,6 +638,10 @@ pub fn ses_start_tool(mut s: Session, cmd: u64) {
     }
     if cmd == CMD_MOVE || cmd == CMD_ROTATE || cmd == CMD_SCALE {
         ses_start_grab(mut s, cmd)
+        return
+    }
+    if ses_is_make(kind) {
+        ses_make_start(mut s, cmd)
         return
     }
     let flat: Option<FRef> = .None
@@ -643,8 +692,15 @@ pub fn ses_start_tool(mut s: Session, cmd: u64) {
             let _ = ses_add_step(mut s, move f)
         }
     } else if kind == FK_COMBINE {
-        if target != 0 && (s.sel.len() == 0) { s.sel.push(ses_sel_body(target)) }
-    } else if kind == FK_HOLE || kind == FK_THREAD_HOLE {
+        let two = ses_selected_bodies(s)
+        if two.len() >= 2 {
+            s.sel.clear()
+            s.sel.push(ses_sel_body(two[0]))
+            ses_combine_with(mut s, two[1])
+        } else if target != 0 && (s.sel.len() == 0) {
+            s.sel.push(ses_sel_body(target))
+        }
+    } else if kind == FK_HOLE || kind == FK_THREAD_HOLE || kind == FK_MAGNET {
         // A hole goes where the selected flat face was clicked; with no face it waits for a click.
         if flat_at is .Some(r) {
             let b = s.doc.bodies[r.0].clone()
@@ -734,8 +790,14 @@ pub fn ses_delete(mut s: Session) {
         return
     }
     let ids: Vec<u64> = []
-    for i in 0..s.sel.len() { if !ids.contains(s.sel[i].body) { ids.push(s.sel[i].body) } }
+    let gone: Vec<u64> = []
+    for i in 0..s.sel.len() {
+        let id = s.sel[i].body
+        if s.sel[i].kind == SES_FRAME { if !gone.contains(id) { gone.push(id) } } else if !ids.contains(id) { ids.push(id) }
+    }
     s.doc.checkpoint()
+    // A plane or an axis is a step: it goes away itself.
+    for id in gone { let _ = s.doc.remove(id) }
     for id in ids {
         let f = feat_new(FK_DELETE)
         f.body = id
@@ -756,6 +818,10 @@ pub fn ses_duplicate(mut s: Session) {
     let f = feat_new(FK_COPY)
     f.body = id
     let copy_id = s.doc.push(move f)
+    // The copy stands where the body shows.
+    if ses_find_body(s.doc.bodies, id) is .Some(bi) {
+        if s.doc.bodies[bi].is_placed() { s.doc.place(copy_id, s.doc.bodies[bi].place) }
+    }
     s.sel.clear()
     s.sel.push(ses_sel_body(copy_id))
     s.view_dirty = true
@@ -778,7 +844,10 @@ pub fn ses_drop(mut s: Session) {
     let f = feat_new(FK_MOVE)
     f.body = id
     f.x[2] = ses_exact(0.0 - z)
-    let _ = s.doc.push(move f)
+    s.doc.checkpoint()
+    ses_unplace(mut s.doc, id)
+    let _ = s.doc.add(move f)
+    s.doc.regen()
     s.view_dirty = true
 }
 
@@ -797,7 +866,7 @@ pub fn ses_lay_flat(mut s: Session) {
         return
     }
     if ses_find_body(s.doc.bodies, id) is .Some(bi) {
-        let before = s.doc.bodies[bi].solid.clone()
+        let before = s.doc.bodies[bi].placed()
         let m = pc_auto_orient(before, ses_material_of(s.doc.d.material).max_overhang)
         // Turn the body and put it down where it stands, not at the middle of the bed.
         let turned = before.clone()
@@ -832,6 +901,7 @@ pub fn ses_lay_flat(mut s: Session) {
         f.x[5] = ses_exact(to_deg(rz))
         let dirty = s.doc.dirty
         s.doc.checkpoint()
+        ses_unplace(mut s.doc, id)
         let _ = s.doc.add(move f)
         s.doc.regen()
         let same = false
@@ -891,7 +961,7 @@ pub fn ses_import_all(mut s: Session, name: str, move solids: Vec<Solid>) {
     ses_accept(mut s)
     let others = Aabb.empty()
     for i in 0..s.doc.bodies.len() {
-        if !s.doc.bodies[i].hidden { others = others.join(s.doc.bodies[i].solid.bbox()) }
+        if !s.doc.bodies[i].hidden { others = others.join(s.doc.bodies[i].bbox()) }
     }
     if count > SES_IMPORT_MAX {
         // One step per object would be slow with hundreds of objects: they come in as one body.
@@ -965,7 +1035,7 @@ pub fn ses_pull_at(s: Session, x: f64, y: f64) -> Option<SesArrow> {
         let hit = ses_sel_edge(s.doc.bodies[e.bi], f, g, e.p)
         for i in 0..s.sel.len() {
             if s.sel[i].kind == SES_EDGE && ses_same(s.doc.bodies, s.meshes, s.sel[i], hit) {
-                return .Some(SesArrow { o: e.p, dir: ses_edge_out(s, e.bi, e.curve, e.p), value: 0.0 })
+                return .Some(SesArrow { o: s.doc.bodies[e.bi].to_shown(e.p), dir: ses_dir_shown(s.doc.bodies[e.bi], ses_edge_out(s, e.bi, e.curve, e.p)), value: 0.0 })
             }
         }
     }
@@ -981,10 +1051,11 @@ pub fn ses_pull_screen(s: Session, x: f64, y: f64, a: SesArrow) -> V2 {
     // The edge as drawn: the direction in which the nearest edge point moves along the screen.
     let across = out
     if ses_pick_edge(s.doc.bodies, s.meshes, s.cam, s.vw, s.vh, x, y, 12.0) is .Some(e) {
-        let pts = s.meshes[e.bi].curves[e.curve].pts.clone()
+        let pts = ses_shown_points(s.doc.bodies[e.bi], s.meshes[e.bi].curves[e.curve].pts)
+        let at = s.doc.bodies[e.bi].to_shown(e.p)
         let best: f64 = 1000000000000.0
         for k in 0..(pts.len() - 1) {
-            let d = ses_seg_dist3(e.p, pts[k], pts[k + 1])
+            let d = ses_seg_dist3(at, pts[k], pts[k + 1])
             if d < best {
                 best = d
                 let qa = s.cam.project(pts[k], s.vw, s.vh)
