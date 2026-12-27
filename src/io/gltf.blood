@@ -1,0 +1,311 @@
+/// glTF 2.0 binary (.glb) export, and the part type shared by the 3D exchange writers.
+namespace bw
+
+/// One body for the 3D exchange writers (glTF, STEP, IGES, BREP). `color` is 0xRRGGBB.
+pub struct XPart { pub name: str, pub color: u32, pub solid: Solid }
+
+/// A JSON string with quotes.
+priv fn gltf_str(mut out: std.bytes.Bytes, s: str) {
+    let hex = "0123456789abcdef"
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c < 32u8 || c == 127u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex.byte((c >> 4u8).to_u64()))
+            out.push_byte(hex.byte((c & 15u8).to_u64()))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// A JSON number that reads back as the same value.
+priv fn gltf_num(mut out: std.bytes.Bytes, x: f64) {
+    if !(x.abs() <= 1.0e300) {
+        out.push_str("0")
+        return
+    }
+    let t: str = ""
+    std.text.push_f64_shortest(mut t, x)
+    out.push_str(t)
+}
+
+/// The value a 32-bit float holds for `x`.
+priv fn gltf_f32(x: f64) -> f64 { x.to_f32().to_f64() }
+
+/// One sRGB channel (0..255) as a linear factor.
+priv fn gltf_linear(c: u32) -> f64 {
+    let v = c.to_f64() / 255.0
+    if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+/// Draw data of one part in glTF space: metres, Y up. A mesh vertex that lies on several faces
+/// is written once per face, so flat faces shade flat and curved faces shade smooth.
+priv struct GltfMesh { pub pos: Vec<V3>, pub nrm: Vec<V3>, pub idx: Vec<u64> }
+
+priv fn gltf_mesh(s: Solid) -> GltfMesh {
+    let m = GltfMesh { pos: [], nrm: [], idx: [] }
+    let n = s.pos.len()
+    let nf = s.faces.len() + 1
+    let seen: Map<u64, u64> = Map.new()
+    for t in 0..s.ntri() {
+        let a = s.tri[t * 3]
+        let b = s.tri[t * 3 + 1]
+        let c = s.tri[t * 3 + 2]
+        if a >= n || b >= n || c >= n { continue }
+        let f = if s.tface[t] < s.faces.len() { s.tface[t] } else { s.faces.len() }
+        let cr = s.pos[b].sub(s.pos[a]).cross(s.pos[c].sub(s.pos[a]))
+        let g = v3(cr.x, cr.z, 0.0 - cr.y)
+        for k in 0..3u64 {
+            let v = s.tri[t * 3 + k]
+            let key = v * nf + f
+            let at = seen.lookup(key) ?? NONE
+            if at == NONE {
+                let p = s.pos[v]
+                seen.insert(key, m.pos.len())
+                m.idx.push(m.pos.len())
+                m.pos.push(v3(gltf_f32(p.x * 0.001), gltf_f32(p.z * 0.001), gltf_f32(0.0 - p.y * 0.001)))
+                m.nrm.push(g)
+            } else {
+                m.idx.push(at)
+                m.nrm[at] = m.nrm[at].add(g)
+            }
+        }
+    }
+    for i in 0..m.nrm.len() {
+        let l = m.nrm[i].len()
+        m.nrm[i] = if l > 0.0 && l <= 1.0e300 { m.nrm[i].scale(1.0 / l) } else { v3(0.0, 1.0, 0.0) }
+    }
+    m
+}
+
+priv fn gltf_push_v3(mut out: std.bytes.Bytes, p: V3) {
+    out.push_u32_le(std.f32.to_bits(p.x.to_f32()))
+    out.push_u32_le(std.f32.to_bits(p.y.to_f32()))
+    out.push_u32_le(std.f32.to_bits(p.z.to_f32()))
+}
+
+priv fn gltf_json_v3(mut out: std.bytes.Bytes, p: V3) {
+    out.push_str("[")
+    gltf_num(mut out, p.x)
+    out.push_str(",")
+    gltf_num(mut out, p.y)
+    out.push_str(",")
+    gltf_num(mut out, p.z)
+    out.push_str("]")
+}
+
+priv fn gltf_name(parts: [XPart], i: u64) -> str {
+    if parts[i].name.is_empty() { "part${i + 1}" } else { parts[i].name.clone() }
+}
+
+/// Binary glTF 2.0 (.glb). One node, one mesh and one material per part that has triangles.
+/// Millimetres become metres; Z up becomes Y up: (x, y, z) mm is written as (x, z, -y) m.
+pub fn gltf_encode(parts: [XPart]) -> Vec<u8> {
+    let bin = std.bytes.Bytes.new()
+    let nodes = std.bytes.Bytes.new()
+    let meshes = std.bytes.Bytes.new()
+    let mats = std.bytes.Bytes.new()
+    let accs = std.bytes.Bytes.new()
+    let views = std.bytes.Bytes.new()
+    let list = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for i in 0..parts.len() {
+        let m = gltf_mesh(parts[i].solid)
+        if m.idx.len() == 0 { continue }
+        let sep = if count > 0 { "," } else { "" }
+        let name = gltf_name(parts, i)
+        let nv = m.pos.len()
+        let box = Aabb.empty()
+        let at_pos = bin.len()
+        for p in m.pos {
+            gltf_push_v3(mut bin, p)
+            box = box.add(p)
+        }
+        let at_nrm = bin.len()
+        for p in m.nrm { gltf_push_v3(mut bin, p) }
+        let at_idx = bin.len()
+        for k in m.idx { bin.push_u32_le(k.to_u32()) }
+
+        list.push_str(sep)
+        list.push_u64(count)
+
+        nodes.push_str(sep)
+        nodes.push_str("{\"name\":")
+        gltf_str(mut nodes, name)
+        nodes.push_str(",\"mesh\":")
+        nodes.push_u64(count)
+        nodes.push_str("}")
+
+        meshes.push_str(sep)
+        meshes.push_str("{\"name\":")
+        gltf_str(mut meshes, name)
+        meshes.push_str(",\"primitives\":[{\"attributes\":{\"POSITION\":")
+        meshes.push_u64(count * 3)
+        meshes.push_str(",\"NORMAL\":")
+        meshes.push_u64(count * 3 + 1)
+        meshes.push_str("},\"indices\":")
+        meshes.push_u64(count * 3 + 2)
+        meshes.push_str(",\"material\":")
+        meshes.push_u64(count)
+        meshes.push_str(",\"mode\":4}]}")
+
+        let col = parts[i].color
+        mats.push_str(sep)
+        mats.push_str("{\"name\":")
+        gltf_str(mut mats, name)
+        mats.push_str(",\"pbrMetallicRoughness\":{\"baseColorFactor\":[")
+        gltf_num(mut mats, gltf_linear((col >> 16u32) & 255u32))
+        mats.push_str(",")
+        gltf_num(mut mats, gltf_linear((col >> 8u32) & 255u32))
+        mats.push_str(",")
+        gltf_num(mut mats, gltf_linear(col & 255u32))
+        mats.push_str(",1],\"metallicFactor\":0,\"roughnessFactor\":0.6}}")
+
+        accs.push_str(sep)
+        accs.push_str("{\"bufferView\":")
+        accs.push_u64(count * 3)
+        accs.push_str(",\"componentType\":5126,\"count\":")
+        accs.push_u64(nv)
+        accs.push_str(",\"type\":\"VEC3\",\"min\":")
+        gltf_json_v3(mut accs, box.lo)
+        accs.push_str(",\"max\":")
+        gltf_json_v3(mut accs, box.hi)
+        accs.push_str("},{\"bufferView\":")
+        accs.push_u64(count * 3 + 1)
+        accs.push_str(",\"componentType\":5126,\"count\":")
+        accs.push_u64(nv)
+        accs.push_str(",\"type\":\"VEC3\"},{\"bufferView\":")
+        accs.push_u64(count * 3 + 2)
+        accs.push_str(",\"componentType\":5125,\"count\":")
+        accs.push_u64(m.idx.len())
+        accs.push_str(",\"type\":\"SCALAR\"}")
+
+        views.push_str(sep)
+        views.push_str("{\"buffer\":0,\"byteOffset\":")
+        views.push_u64(at_pos)
+        views.push_str(",\"byteLength\":")
+        views.push_u64(at_nrm - at_pos)
+        views.push_str(",\"target\":34962},{\"buffer\":0,\"byteOffset\":")
+        views.push_u64(at_nrm)
+        views.push_str(",\"byteLength\":")
+        views.push_u64(at_idx - at_nrm)
+        views.push_str(",\"target\":34962},{\"buffer\":0,\"byteOffset\":")
+        views.push_u64(at_idx)
+        views.push_str(",\"byteLength\":")
+        views.push_u64(bin.len() - at_idx)
+        views.push_str(",\"target\":34963}")
+        count += 1
+    }
+
+    let json = std.bytes.Bytes.new()
+    json.push_str("{\"asset\":{\"version\":\"2.0\",\"generator\":\"Bendwright\"},\"scene\":0")
+    if count == 0 {
+        json.push_str(",\"scenes\":[{\"name\":\"Bendwright\"}]}")
+    } else {
+        json.push_str(",\"scenes\":[{\"name\":\"Bendwright\",\"nodes\":[")
+        json.push_bytes(list.view_of())
+        json.push_str("]}],\"nodes\":[")
+        json.push_bytes(nodes.view_of())
+        json.push_str("],\"meshes\":[")
+        json.push_bytes(meshes.view_of())
+        json.push_str("],\"materials\":[")
+        json.push_bytes(mats.view_of())
+        json.push_str("],\"accessors\":[")
+        json.push_bytes(accs.view_of())
+        json.push_str("],\"bufferViews\":[")
+        json.push_bytes(views.view_of())
+        json.push_str("],\"buffers\":[{\"byteLength\":")
+        json.push_u64(bin.len())
+        json.push_str("}]}")
+    }
+    while json.len() % 4 != 0 { json.push_byte(' ') }
+
+    let total = 12 + 8 + json.len() + (if count > 0 { 8 + bin.len() } else { 0 })
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_u32_le(0x46546C67u32)
+    out.push_u32_le(2u32)
+    out.push_u32_le(total.to_u32())
+    out.push_u32_le(json.len().to_u32())
+    out.push_u32_le(0x4E4F534Au32)
+    out.push_bytes(json.view_of())
+    if count > 0 {
+        out.push_u32_le(bin.len().to_u32())
+        out.push_u32_le(0x004E4942u32)
+        out.push_bytes(bin.view_of())
+    }
+    out.into_vec()
+}
+
+/// The JSON chunk of a .glb as text, for tests.
+priv fn gltf_test_json(data: [u8]) -> str fails { std.Malformed } {
+    let n = std.bytes.load_u32_le(data, 12).to_u64()
+    std.text.from_utf8_slice(data[20..20 + n])?
+}
+
+test "glTF of a box has a valid header, 24 vertices and 12 triangles" {
+    let box = XPart { name: "Box \"A\"", color: 0xFF8000u32, solid: prim_box(v3(0.0, 0.0, 0.0), v3(40.0, 30.0, 20.0)) }
+    let parts: Vec<XPart> = [move box]
+    let data = gltf_encode(parts)
+    assert std.bytes.load_u32_le(data, 0) == 0x46546C67u32
+    assert std.bytes.load_u32_le(data, 4) == 2u32
+    assert std.bytes.load_u32_le(data, 8).to_u64() == data.len()
+    assert std.bytes.load_u32_le(data, 16) == 0x4E4F534Au32
+    let n = std.bytes.load_u32_le(data, 12).to_u64()
+    assert n % 4 == 0
+    let text = gltf_test_json(data)?
+    assert text.contains("\"name\":\"Box \\\"A\\\"\"")
+    assert text.contains("\"count\":24,\"type\":\"VEC3\",\"min\":[0.0,0.0,-0.0299999")
+    assert text.contains("\"count\":36,\"type\":\"SCALAR\"")
+    assert text.contains("\"baseColorFactor\":[1.0,0.2158")
+    // 24 positions, 24 normals, 36 indices.
+    let bin_at = 20 + n
+    assert std.bytes.load_u32_le(data, bin_at).to_u64() == 24 * 12 * 2 + 36 * 4
+    assert std.bytes.load_u32_le(data, bin_at + 4) == 0x004E4942u32
+    assert data.len() == bin_at + 8 + 24 * 12 * 2 + 36 * 4
+    // The box is 40 x 30 x 20 mm: 0.04 m along X, 0.02 m up (Y), 0.03 m towards -Z.
+    let hi = v3(0.0, 0.0, 0.0)
+    let lo = v3(0.0, 0.0, 0.0)
+    for i in 0..24u64 {
+        let at = bin_at + 8 + i * 12
+        let x = std.f32.from_bits(std.bytes.load_u32_le(data, at)).to_f64()
+        let y = std.f32.from_bits(std.bytes.load_u32_le(data, at + 4)).to_f64()
+        let z = std.f32.from_bits(std.bytes.load_u32_le(data, at + 8)).to_f64()
+        hi = v3(maxf(hi.x, x), maxf(hi.y, y), maxf(hi.z, z))
+        lo = v3(minf(lo.x, x), minf(lo.y, y), minf(lo.z, z))
+        // Every normal of a box is an axis.
+        let nx = std.f32.from_bits(std.bytes.load_u32_le(data, at + 288)).to_f64()
+        let ny = std.f32.from_bits(std.bytes.load_u32_le(data, at + 292)).to_f64()
+        let nz = std.f32.from_bits(std.bytes.load_u32_le(data, at + 296)).to_f64()
+        assert absf(absf(nx) + absf(ny) + absf(nz) - 1.0) < 0.000001
+    }
+    assert absf(hi.x - 0.04) < 0.0000001 && absf(hi.y - 0.02) < 0.0000001 && absf(lo.z + 0.03) < 0.0000001
+    assert absf(lo.x) < 0.0000001 && absf(lo.y) < 0.0000001 && absf(hi.z) < 0.0000001
+}
+
+test "glTF has one mesh and one material per part and skips empty parts" {
+    let a = XPart { name: "", color: 0x808080u32, solid: prim_box(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0)) }
+    let e = XPart { name: "empty", color: 0u32, solid: Solid.new() }
+    let c = XPart { name: "rod\n", color: 0x0000FFu32, solid: prim_cylinder(Frame.world(), 5.0, 10.0) }
+    let parts: Vec<XPart> = [move a, move e, move c]
+    let data = gltf_encode(parts)
+    let text = gltf_test_json(data)?
+    assert text.contains("\"nodes\":[0,1]")
+    assert text.contains("\"name\":\"part1\",\"mesh\":0")
+    assert text.contains("\"name\":\"rod\\u000a\",\"mesh\":1")
+    assert !text.contains("empty")
+    assert text.split("\"primitives\"").len() == 3
+    assert text.split("\"pbrMetallicRoughness\"").len() == 3
+    assert text.split("\"bufferView\":").len() == 7
+    assert std.bytes.load_u32_le(data, 8).to_u64() == data.len()
+
+    let none: Vec<XPart> = []
+    let blank = gltf_encode(none)
+    assert std.bytes.load_u32_le(blank, 8).to_u64() == blank.len()
+    assert gltf_test_json(blank)?.contains("\"scenes\":[{\"name\":\"Bendwright\"}]")
+}
