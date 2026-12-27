@@ -77,3 +77,138 @@ test "brlh a real limit stops 200 copies of a surface of 40,000 points" {
     let why = brlh_brep_why(brlh_brep_spline(200, 200, true), brl_budget())
     assert why == "This file repeats its parts too many times"
 }
+
+/// `t` with blanks behind it up to `n` characters.
+priv fn brlh_pad(t: str, n: u64) -> str {
+    let s = ""
+    s.push(t)
+    while s.len() < n { s.push(" ") }
+    s
+}
+
+/// `t` with blanks before it up to `n` characters.
+priv fn brlh_right(t: str, n: u64) -> str {
+    let s = ""
+    while s.len() + t.len() < n { s.push(" ") }
+    s.push(t)
+    s
+}
+
+/// An IGES file. Each text is the parameter data of one entity, its type first; entity `k` (from 0)
+/// has the pointer 2 k + 1. With `shared` above 0 the first entity is there `shared` times more, at
+/// the end, on the same record.
+priv fn brlh_iges(ents: [str], shared: u64) -> str {
+    let dirs = ""
+    let recs = ""
+    let line: u64 = 1
+    for k in 0..(ents.len() + shared) {
+        let again = k >= ents.len()
+        let t = if again { ents[0].clone() } else { ents[k].clone() }
+        let cut: u64 = 0
+        while cut < t.len() && t.byte(cut) != ',' { cut += 1 }
+        let kind = brlh_right(t[0..cut], 8)
+        let first: u64 = if again { 1 } else { line }
+        dirs.push(brlh_pad("$kind${brlh_right("$first", 8)}       0       0       0       0       0       0       0", 72))
+        dirs.push("D${brlh_right("${k * 2 + 1}", 7)}\n")
+        dirs.push(brlh_pad("$kind       0       0       1       0", 72))
+        dirs.push("D${brlh_right("${k * 2 + 2}", 7)}\n")
+        if again { continue }
+        let at: u64 = 0
+        while at < t.len() {
+            let to = if at + 64 < t.len() { at + 64 } else { t.len() }
+            recs.push(brlh_pad(t[at..to], 72))
+            recs.push("P${brlh_right("$line", 7)}\n")
+            line += 1
+            at = to
+        }
+    }
+    "${brlh_pad(",,;", 72)}G      1\n$dirs$recs${brlh_pad("x", 72)}T      1\n"
+}
+
+priv fn brlh_iges_why(text: str, left: BrlBudget) -> str {
+    let m = igsi_decode_in(std.bytes.of_str(text), left) catch { IoError { msg } => return msg }
+    "read ${m.bodies.len()}"
+}
+
+/// A face with an outline of `levels` composite curves; each names the next `fan` times and the
+/// last one is a polyline of one point: fan^levels visits.
+priv fn brlh_iges_dag(levels: u64, fan: u64) -> str {
+    let e: Vec<str> = []
+    e.push("144,3,1,0,5;")
+    e.push("108,0.,0.,1.,0.,0,0.,0.,0.,0.;")
+    e.push("142,0,3,0,7,2;")
+    for i in 0..levels {
+        let t = "102,$fan"
+        for k in 0..fan { t.push(",${(3 + i + 1) * 2 + 1}") }
+        t.push(";")
+        e.push(move t)
+    }
+    e.push("106,1,1,0.,0.,0.;")
+    brlh_iges(e, 0)
+}
+
+test "brlh IGES curves that name each other many times stop the reader" {
+    let many = "This file repeats its parts too many times"
+    let small = BrlBudget { uses: 1000, ..brl_budget() }
+    assert brlh_iges_why(brlh_iges_dag(3, 5), small) == "read 1"
+    assert brlh_iges_why(brlh_iges_dag(5, 5), small) == many
+    assert brlh_iges_why(brlh_iges_dag(9, 20), brl_budget()) == many
+}
+
+/// A face whose outline names one polyline of `n` points `fan` times.
+priv fn brlh_iges_poly(n: u64, fan: u64) -> str {
+    let e: Vec<str> = []
+    e.push("144,3,1,0,5;")
+    e.push("108,0.,0.,1.,0.,0,0.,0.,0.,0.;")
+    e.push("142,0,3,0,7,2;")
+    let t = "102,$fan"
+    for k in 0..fan { t.push(",9") }
+    t.push(";")
+    e.push(move t)
+    let q = "106,1,$n,0."
+    for i in 0..n { q.push(",$i.,${i % 2}.") }
+    q.push(";")
+    e.push(move q)
+    brlh_iges(e, 0)
+}
+
+test "brlh the pieces of IGES outlines have a limit for the file" {
+    let small = BrlBudget { segs: 1000, ..brl_budget() }
+    assert brlh_iges_why(brlh_iges_poly(100, 9), small) == "read 1"
+    assert brlh_iges_why(brlh_iges_poly(100, 11), small) == "This file repeats its parts too many times"
+}
+
+test "brlh IGES entities that share one long record do not read it without end" {
+    let e: Vec<str> = []
+    let t = "144,3,0,0,0"
+    for i in 0..2000u64 { t.push(",0") }
+    t.push(";")
+    e.push(move t)
+    e.push("108,0.,0.,1.,0.,0,0.,0.,0.,0.;")
+    let small = BrlBudget { text: 100000, ..brl_budget() }
+    assert brlh_iges_why(brlh_iges(e, 10), small) != "This file repeats its parts too many times"
+    assert brlh_iges_why(brlh_iges(e, 40), small) == "This file repeats its parts too many times"
+    // The surface is read once for all the faces.
+    let m = igsi_decode(std.bytes.of_str(brlh_iges(e, 10)))?
+    assert m.faces.len() == 11 && m.surfs.len() == 1
+}
+
+/// `solids` solids (186) on one shell (514) of `faces` planes (510) without a loop.
+priv fn brlh_iges_solids(solids: u64, faces: u64) -> str {
+    let e: Vec<str> = []
+    e.push("186,3,1,0;")
+    let t = "514,$faces"
+    for i in 0..faces { t.push(",${(4 + i) * 2 + 1},1") }
+    t.push(";")
+    e.push(move t)
+    e.push("190,7,7;")
+    e.push("116,0.,0.,1.;")
+    for i in 0..faces { e.push("510,5,0,1;") }
+    brlh_iges(e, solids - 1)
+}
+
+test "brlh IGES solids that share one shell count every face use" {
+    let small = BrlBudget { faces: 100, ..brl_budget() }
+    assert brlh_iges_why(brlh_iges_solids(10, 10), small) == "read 10"
+    assert brlh_iges_why(brlh_iges_solids(11, 10), small) == "This file repeats its parts too many times"
+}

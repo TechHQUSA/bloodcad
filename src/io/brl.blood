@@ -34,11 +34,21 @@ pub const BRL_MAX_USES: u64 = 5000000
 /// Control points of the curves and surfaces of the model, each placed copy counted (about 50 bytes
 /// of memory each). A file writes about 20 bytes for a point, so 64 MB hold 3,000,000 of them.
 pub const BRL_MAX_COPIED: u64 = 4000000
+/// Pieces of the face outlines of an IGES file (250 bytes of memory each). A curve takes 243
+/// bytes or more of a file, so 64 MB hold 276,000 of them; the rest is for polylines.
+pub const BRL_MAX_SEGS: u64 = 1000000
+/// Bytes of IGES parameter data read: four times the largest file. Curves and surfaces are read
+/// once or twice, and only short records (points, directions, matrices) are read more often.
+pub const BRL_MAX_TEXT: u64 = 268435456
+/// Work of a reader on curves, in steps of about 1 ns (see `brl_curve_cost`): about 10 s.
+pub const BRL_MAX_READ_WORK: u64 = 10000000000
 
 /// What is left of the limits while one file is read.
-pub struct BrlBudget { pub faces: u64, pub uses: u64, pub poles: u64 }
+pub struct BrlBudget { pub faces: u64, pub uses: u64, pub poles: u64, pub segs: u64, pub text: u64, pub work: u64 }
 
-pub fn brl_budget() -> BrlBudget { BrlBudget { faces: BRL_MAX_FACE_USES, uses: BRL_MAX_USES, poles: BRL_MAX_COPIED } }
+pub fn brl_budget() -> BrlBudget {
+    BrlBudget { faces: BRL_MAX_FACE_USES, uses: BRL_MAX_USES, poles: BRL_MAX_COPIED, segs: BRL_MAX_SEGS, text: BRL_MAX_TEXT, work: BRL_MAX_READ_WORK }
+}
 
 priv fn brl_repeats() -> IoError { IoError { msg: "This file repeats its parts too many times" } }
 
@@ -58,6 +68,24 @@ pub fn BrlBudget.visit(mut b: BrlBudget) fails { IoError } {
 pub fn BrlBudget.copied(mut b: BrlBudget, n: u64) fails { IoError } {
     if b.poles <= n { fail brl_repeats() }
     b.poles -= n + 1
+}
+
+/// Counts one more piece of a face outline.
+pub fn BrlBudget.seg(mut b: BrlBudget) fails { IoError } {
+    if b.segs == 0 { fail brl_repeats() }
+    b.segs -= 1
+}
+
+/// Counts `n` more bytes of parameter data.
+pub fn BrlBudget.read(mut b: BrlBudget, n: u64) fails { IoError } {
+    if b.text < n { fail brl_repeats() }
+    b.text -= n
+}
+
+/// Counts `n` more steps of curve work.
+pub fn BrlBudget.spend(mut b: BrlBudget, n: u64) fails { IoError } {
+    if b.work < n { fail IoError { msg: "This file needs too much work to read: its curves have too many points or too many edges" } }
+    b.work -= n
 }
 
 /// True for a number that is finite and inside the coordinate limit.
@@ -227,6 +255,27 @@ pub fn brl_curve_at(c: BrlCurve, t: f64) -> V3 {
     if rational && wsum.abs() > 0.000000000000001 { acc.scale(1.0 / wsum) } else { acc }
 }
 
+/// About how many nanoseconds one `brl_curve_at` takes (measured on an Apple M-series machine).
+pub fn brl_curve_cost(c: BrlCurve) -> u64 {
+    if c.kind == BRL_BSPLINE { 50 + (c.degree + 1) * (c.degree + 1) } else { 20 }
+}
+
+/// How many places `brl_curve_nearest` tries before it goes to the best one.
+priv fn brl_nearest_tries(c: BrlCurve) -> u64 {
+    let n: u64 = 64
+    if c.kind == BRL_BSPLINE { n = (c.cps.len() - c.degree) * (c.degree + 1) * 2 }
+    if c.kind == BRL_POLYLINE { n = c.cps.len() * 4 }
+    if n < 16 { 16 } else if n > 2000 { 2000 } else { n }
+}
+
+/// The work of one `brl_curve_nearest`.
+pub fn brl_nearest_cost(c: BrlCurve) -> u64 {
+    if c.kind == BRL_LINE { 20 } else { (brl_nearest_tries(c) + 60) * (brl_curve_cost(c) + 10) }
+}
+
+/// The work of one `brl_curve_param`.
+pub fn brl_param_cost(c: BrlCurve) -> u64 { if c.kind == BRL_ELLIPSE { 20 } else { brl_nearest_cost(c) } }
+
 /// The measure the searches make small. `mode` 0: distance in space. 1: distance after the
 /// direction `az` is removed (surface of extrusion). 2: distance in (height, radius) about the axis
 /// through `ao` along `az` (surface of revolution).
@@ -288,14 +337,7 @@ priv fn brl_line_nearest(c: BrlCurve, lo: f64, hi: f64, p: V3, mode: u8, ao: V3,
 pub fn brl_curve_nearest(c: BrlCurve, lo: f64, hi: f64, p: V3, mode: u8, ao: V3, az: V3) -> f64 {
     if c.kind == BRL_LINE { return brl_line_nearest(c, lo, hi, p, mode, ao, az) }
     if !(hi > lo) { return lo }
-    let n: u64 = 64
-    if c.kind == BRL_BSPLINE {
-        let spans = c.cps.len() - c.degree
-        n = spans * (c.degree + 1) * 2
-    }
-    if c.kind == BRL_POLYLINE { n = c.cps.len() * 4 }
-    if n < 16 { n = 16 }
-    if n > 2000 { n = 2000 }
+    let n = brl_nearest_tries(c)
     let step = (hi - lo) / n.to_f64()
     let best: f64 = lo
     let best_g: f64 = 1.0e300
