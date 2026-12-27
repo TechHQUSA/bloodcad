@@ -1,0 +1,310 @@
+/// Tests of the geometry process that need no built program: the worker runs in the test itself, or a
+/// small shell command stands in for it. `bendwright --geo-check` tests the real process.
+namespace bw
+
+/// A window whose worker runs in the test.
+priv linear struct GeoTwin { l: GeoLink, w: GeoWork }
+
+priv fn geo_twin() -> GeoTwin { GeoTwin { l: geo_link_new("", [], ""), w: geo_work_new() } }
+
+priv fn geo_twin_end(move t: GeoTwin) needs { std.sys.Process, std.sys.Fs } {
+    let GeoTwin { l, w: _ } = move t
+    geo_link_close(move l)
+}
+
+/// Answers until the session has nothing to wait for. False when that does not happen.
+priv fn geo_answer(mut t: GeoTwin, mut s: Session) -> bool { geo_answer_try(mut t, mut s) catch { GeoBad { .. } => false } }
+
+priv fn geo_answer_try(mut t: GeoTwin, mut s: Session) -> bool fails { GeoBad } {
+    for i in 0..12u64 {
+        if !geo_wanted(s) { return true }
+        geo_look(mut t.l, s)
+        t.l.n += 1
+        t.l.flying = t.l.n
+        t.l.sent = s.doc.d.clone()
+        t.l.sent_sig = t.l.sig
+        t.l.sent_base = geo_base_at(s)
+        for k in 0..s.doc.assets.len() { geo_work_asset(mut t.w, geo_asset_decode(geo_asset_encode(s.doc.assets[k]))?) }
+        let req = geo_req_decode(geo_req_encode(geo_req_of(s.doc, t.l.n, t.l.sent_base)))?
+        let got = geo_work_run(mut t.w, move req) { _ => true }
+        if move got is .Some(a) { geo_apply(mut t.l, mut s, geo_ans_decode(geo_ans_encode(a))?) }
+    }
+    false
+}
+
+priv fn geo_two(d: Doc, away: bool) -> Session {
+    let s = Session.new()
+    s.set_viewport(800.0, 600.0, 1.0)
+    s.doc.geo.away = away
+    let doc = Doc.new()
+    doc.d = d.d.clone()
+    doc.assets = d.assets.clone()
+    s.open_doc(move doc, "")
+    s
+}
+
+/// "" when both sessions are in the same state.
+priv fn geo_two_same(a: Session, b: Session) -> str {
+    if std.json.encode(a.doc.d) != std.json.encode(b.doc.d) { return "the steps differ" }
+    if a.live.on != b.live.on || a.tool != b.tool { return "the tool differs" }
+    if a.doc.undo_stack.len() != b.doc.undo_stack.len() { return "${a.doc.undo_stack.len()} undo points, not ${b.doc.undo_stack.len()}" }
+    if a.doc.redo_stack.len() != b.doc.redo_stack.len() { return "the redo points differ" }
+    geo_same(a.doc, b.doc)
+}
+
+test "geo session: every command gives the same model as without the process" {
+    provide { std.sys.Host } {
+        let doc = geo_small_doc()
+        let cmds = ses_commands()
+        let wrong: Vec<str> = []
+        let waits: u64 = 0
+        let steps: u64 = 0
+        for c in 0..cmds.len() {
+            let cmd = cmds[c].id
+            let t = geo_twin()
+            let a = geo_two(doc, true)
+            let b = geo_two(doc, false)
+            let _ = geo_answer(mut t, mut a)
+            for step in 0..6u64 {
+                for side in 0..2u64 {
+                    if side == 0 { geo_two_do(mut a, cmd, step) } else { geo_two_do(mut b, cmd, step) }
+                }
+                if geo_wanted(a) { waits += 1 }
+                if a.doc.d.features.len() > doc.d.features.len() { steps += 1 }
+                if !geo_answer(mut t, mut a) { wrong.push("command $cmd, part $step: waits for ever") }
+                let why = geo_two_same(a, b)
+                if why != "" {
+                    wrong.push("command $cmd, part $step: $why (${a.toast} / ${b.toast})")
+                    break
+                }
+            }
+            geo_twin_end(move t)
+        }
+        for i in 0..wrong.len() { let _ = dbg(wrong[i].clone()) }
+        assert wrong.len() == 0
+        // The test means something: many commands made steps, and many had to wait.
+        assert waits > 20 && steps > 60
+    }
+}
+
+test "geo session: a user who does not wait gets the same model" {
+    provide { std.sys.Host } {
+        let doc = geo_small_doc()
+        let cmds = ses_commands()
+        let wrong: Vec<str> = []
+        for c in 0..cmds.len() {
+            let cmd = cmds[c].id
+            for last in 3..6u64 {
+                let t = geo_twin()
+                let a = geo_two(doc, true)
+                let b = geo_two(doc, false)
+                let _ = geo_answer(mut t, mut a)
+                for step in 0..last + 1 {
+                    // A click in a tool needs the model, so it asks the user to wait.
+                    if step == 1 { continue }
+                    geo_two_do(mut a, cmd, step)
+                    geo_two_do(mut b, cmd, step)
+                }
+                if !geo_answer(mut t, mut a) { wrong.push("command $cmd to part $last: waits for ever") }
+                // A new part goes beside the model when its size is known. Here that is the size typed later.
+                let n = a.doc.d.features.len()
+                if n == b.doc.d.features.len() && n > 3 && feat_makes_shape(a.doc.d.features[n - 1].kind) {
+                    a.doc.d.features[n - 1].frame = b.doc.d.features[n - 1].frame
+                    a.doc.regen()
+                    let _ = geo_answer(mut t, mut a)
+                }
+                let why = geo_two_same(a, b)
+                if why != "" { wrong.push("${cmds[c].title} to part $last: $why (${a.toast} / ${b.toast})") }
+                geo_twin_end(move t)
+            }
+        }
+        for i in 0..wrong.len() { let _ = dbg(wrong[i].clone()) }
+        assert wrong.len() == 0
+    }
+}
+
+/// One part of the test above: select, start, click, accept, undo, redo.
+priv fn geo_two_do(mut s: Session, cmd: u64, part: u64) {
+    if part == 0 {
+        s.sel.clear()
+        if s.doc.bodies.len() > 0 { s.sel.push(ses_sel_body(s.doc.bodies[0].id)) }
+        s.command(cmd)
+    } else if part == 1 {
+        s.pointer_down(400.0, 300.0, SesMods.none(), 1)
+        s.pointer_up(400.0, 300.0)
+    } else if part == 2 {
+        s.pointer_leave()
+        s.set_field(0, "7")
+    } else if part == 3 {
+        s.command(CMD_ACCEPT)
+    } else if part == 4 {
+        s.command(CMD_UNDO)
+    } else {
+        s.command(CMD_REDO)
+    }
+}
+
+/// A box with a hole, a second box that joins it, and a free cylinder.
+priv fn geo_small_doc() -> Doc {
+    let doc = Doc.new()
+    let _ = doc.push(feat_new(FK_BOX))
+    let c = feat_new(FK_CYLINDER)
+    c.op = FOP_CUT
+    c.body = 1
+    c.x[0] = "5"
+    c.x[1] = "40"
+    let _ = doc.push(move c)
+    let r = feat_new(FK_CYLINDER)
+    r.frame.o = v3(60.0, 0.0, 0.0)
+    let _ = doc.push(move r)
+    doc
+}
+
+test "geo session: moves, switches and values in the step list" {
+    provide { std.sys.Host } {
+        let doc = geo_small_doc()
+        let t = geo_twin()
+        let a = geo_two(doc, true)
+        let b = geo_two(doc, false)
+        let _ = geo_answer(mut t, mut a)
+        for k in 0..9u64 {
+            for side in 0..2u64 {
+                let s = if side == 0 { std.mem.replace(mut a, Session.new()) } else { std.mem.replace(mut b, Session.new()) }
+                let f = s.doc.d.features.clone()
+                if k == 0 { let _ = s.set_param("r", "4") }
+                if k == 1 { s.click_step(f[1].id) }
+                if k == 2 { s.set_field(0, "r + 1.5") }
+                if k == 3 { s.command(CMD_ACCEPT) }
+                if k == 4 { let _ = s.set_param("r", "6") }
+                if k == 5 { let _ = s.move_step(f[2].id, 0) }
+                if k == 6 { s.set_marker(2) }
+                if k == 7 { s.toggle_step(f[1].id) }
+                if k == 8 { s.delete_step(f[0].id) }
+                if side == 0 { a = move s } else { b = move s }
+            }
+            assert geo_answer(mut t, mut a)
+            assert geo_two_same(a, b) == ""
+        }
+        geo_twin_end(move t)
+    }
+}
+
+test "geo session: cancel leaves no live step and brings the undo list back" {
+    let doc = geo_small_doc()
+    let s = geo_two(doc, false)
+    s.doc.geo.away = true
+    s.doc.regen()
+    let undos = s.doc.undo_stack.len()
+    let vol = s.doc.bodies[0].solid.volume()
+    s.sel.clear()
+    s.sel.push(ses_sel_body(1))
+    s.command(CMD_SHELL)
+    assert s.live.on && s.doc.geo.waiting && s.doc.d.features.len() == 4
+    // The old bodies stay on screen, and the view still draws.
+    assert s.doc.bodies[0].solid.volume() == vol && s.render(true)
+    s.command(CMD_CANCEL)
+    assert !s.live.on && !s.doc.geo.waiting && s.doc.d.features.len() == 3 && s.doc.undo_stack.len() == undos
+    // A step that was accepted while it still runs goes away too.
+    s.sel.clear()
+    s.sel.push(ses_sel_body(1))
+    s.command(CMD_SHELL)
+    s.command(CMD_ACCEPT)
+    assert s.doc.geo.waiting && s.doc.d.features.len() == 4
+    s.command(CMD_CANCEL)
+    assert !s.doc.geo.waiting && s.doc.d.features.len() == 3 && s.doc.undo_stack.len() == undos && s.doc.bodies[0].solid.volume() == vol
+    assert s.toast == "Stopped. The model is as it was before"
+}
+
+test "geo session: an answer for an older state is not shown as the new one" {
+    provide { std.sys.Host } {
+        let t = geo_twin()
+        let s = geo_two(geo_small_doc(), true)
+        assert geo_answer(mut t, mut s)
+        let vol = s.doc.bodies[0].solid.volume()
+        s.doc.checkpoint()
+        s.doc.d.features[1].x[0] = "6"
+        s.doc.regen()
+        geo_look(mut t.l, s)
+        t.l.n = 50
+        t.l.flying = 50
+        t.l.sent = s.doc.d.clone()
+        t.l.sent_sig = t.l.sig
+        t.l.sent_base = 0
+        let got = geo_work_run(mut t.w, geo_req_of(s.doc, 50, 0)) { _ => true }
+        // The user types a newer value before the answer comes.
+        s.doc.d.features[1].x[0] = "7"
+        s.doc.regen()
+        if move got is .Some(a) { geo_apply(mut t.l, mut s, move a) }
+        assert s.doc.geo.waiting && s.doc.bodies[0].solid.volume() == vol && s.doc.d.features[1].x[0] == "7"
+        assert geo_answer(mut t, mut s)
+        let want = Doc.new()
+        want.d = s.doc.d.clone()
+        want.regen()
+        assert geo_same(s.doc, want) == ""
+        geo_twin_end(move t)
+    }
+}
+
+/// A shell text that writes these bytes.
+priv fn geo_printf(b: [u8]) -> str {
+    let out = "printf '"
+    for i in 0..b.len() {
+        let x = b[i].to_u64()
+        out.push("\\${x / 64}${x / 8 % 8}${x % 8}")
+    }
+    out.push("'")
+    out
+}
+
+/// Turns of the pump until the session waits for nothing.
+priv fn geo_spin(mut l: GeoLink, mut s: Session) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    for i in 0..1500u64 {
+        let _ = geo_pump(mut l, mut s)
+        if !geo_wanted(s) { return }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+test "geo link: a process that does not start or ends at once is given up, and the model still comes" {
+    provide { std.sys.Host } {
+        for k in 0..3u64 {
+            let l = if k == 0 { geo_link_new("/nowhere/no-program", [], "") } else if k == 1 { geo_link_new("/bin/sh", ["-c", "exit 101"], "") } else { geo_link_new("/bin/sh", ["-c", "echo this is not a message; sleep 5"], "") }
+            let s = geo_two(geo_small_doc(), true)
+            assert s.doc.geo.waiting
+            geo_spin(mut l, mut s)
+            assert !s.doc.geo.away && !s.doc.geo.waiting && s.doc.bodies.len() == 2
+            assert s.toast.starts_with("The geometry engine does not start")
+            geo_link_close(move l)
+        }
+    }
+}
+
+test "geo link: the step that a process ended on goes off, and a step that takes too long" {
+    provide { std.sys.Host } {
+        for k in 0..2u64 {
+            let s = geo_two(geo_small_doc(), true)
+            let b = std.bytes.Bytes.new()
+            b.push_u64_le(1)
+            b.push_u64_le(s.doc.d.features[1].id)
+            let say = geo_printf(geo_pack(GEO_BEAT, b.view_of()).view_of())
+            let l = geo_link_new("/bin/sh", ["-c", "$say; ${if k == 0 { "exit 101" } else { "exec sleep 20" }}"], "")
+            l.step_ns = 100_000_000
+            let undos = s.doc.undo_stack.len()
+            geo_spin(mut l, mut s)
+            assert s.doc.d.features.len() == 3 && s.doc.d.features[1].off
+            assert s.toast == if k == 0 { "Cylinder 1 stopped the geometry engine. It is off for now." } else { "Cylinder 1 needs too long. It is off for now." }
+            // Off without the step nothing waits: the rest of the model shows. One undo turns it on again.
+            assert !s.doc.geo.waiting && s.doc.bodies.len() == 2 && s.doc.undo_stack.len() == undos + 1
+            geo_link_close(move l)
+        }
+    }
+}
+
+test "geo session: the box of a long replay names the step" {
+    let s = geo_two(geo_small_doc(), true)
+    s.geo.step = s.doc.d.features[1].id
+    s.geo.secs = 3
+    assert geo_pill_text(s) == "Working on Cylinder 1 \u{00b7} 3 s"
+    s.geo.step = 0
+    assert geo_pill_text(s) == "Updating the model \u{00b7} 3 s"
+}
