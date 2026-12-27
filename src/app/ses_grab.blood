@@ -16,11 +16,26 @@ pub fn ses_slot_value(s: Session, i: u64, k: u64) -> f64 {
     expr_eval(ses_slot_text(s, i, k), s.doc.env) ?? 0.0
 }
 
-/// The text of slot `k` of step `i` as the panel shows it ("0" when it has none).
+/// The text of slot `k` of step `i` as the panel shows it. A size that a step from an older project does
+/// not have is the default, as in the replay.
 pub fn ses_slot_text(s: Session, i: u64, k: u64) -> str {
-    if s.live.many.len() > 0 && s.doc.d.features[i].id == s.live.step { return if k < s.live.many_x.len() { s.live.many_x[k].clone() } else { "0" } }
-    if k < s.doc.d.features[i].x.len() { s.doc.d.features[i].x[k].clone() } else { "0" }
+    if s.live.many.len() > 0 && s.doc.d.features[i].id == s.live.step {
+        if k < s.live.many_x.len() { return s.live.many_x[k].clone() }
+    } else if k < s.doc.d.features[i].x.len() {
+        return s.doc.d.features[i].x[k].clone()
+    }
+    let defs = feat_slots(s.doc.d.features[i].kind)
+    if k < defs.len() { defs[k].def.clone() } else { "0" }
 }
+
+/// How much Move step `i` scales its body along X, Y and Z.
+pub fn ses_step_scale(s: Session, i: u64) -> V3 {
+    let all = ses_slot_value(s, i, 6)
+    v3(all * ses_slot_value(s, i, 8), all * ses_slot_value(s, i, 9), all * ses_slot_value(s, i, 10))
+}
+
+/// The size that Scale changes now: the one of the locked axis, else the one for all three.
+pub fn ses_scale_slot(s: Session) -> u64 { if s.live.axis < 3 { 8 + s.live.axis } else { 6u64 } }
 
 // ---------------- several bodies ----------------
 
@@ -100,16 +115,17 @@ pub fn ses_grab_box(s: Session, bodies: [Body]) -> Aabb {
 /// Writes the common values into the Move step of every body. A step turns and scales its body about
 /// the middle of that body, so each one gets the extra way that its middle goes.
 pub fn ses_many_write(mut s: Session) {
+    let .Some(first) = ses_step_index(s) else { return }
     let v: Vec<f64> = []
-    for k in 0..7u64 { v.push(expr_eval(s.live.many_x[k], s.doc.env) ?? 0.0) }
-    let plain = v[3] == 0.0 && v[4] == 0.0 && v[5] == 0.0 && v[6] == 1.0
+    for k in 0..6u64 { v.push(ses_slot_value(s, first, k)) }
+    let grow = ses_step_scale(s, first)
+    let plain = v[3] == 0.0 && v[4] == 0.0 && v[5] == 0.0 && grow.x == 1.0 && grow.y == 1.0 && grow.z == 1.0
     let mid = ses_grab_box(s, s.live.base).center()
-    let m = M4.scale_about(mid, v3(v[6], v[6], v[6]))
+    let m = M4.scale_about(mid, grow)
     m = M4.rotate_about(mid, V3.axis(0), deg(v[3])).mul(m)
     m = M4.rotate_about(mid, V3.axis(1), deg(v[4])).mul(m)
     m = M4.rotate_about(mid, V3.axis(2), deg(v[5])).mul(m)
-    let plane: Option<u64> = .None
-    if ses_step_index(s) is .Some(i) { plane = s.doc.d.features[i].plane }
+    let plane = s.doc.d.features[first].plane
     for k in 0..s.live.many.len() {
         if s.doc.index_of(s.live.many[k]) is .Some(i) {
             let x = s.live.many_x.clone()
@@ -127,7 +143,10 @@ pub fn ses_many_write(mut s: Session) {
 }
 
 /// Starts Move, Turn or Scale on the selected body; reopens the body's own last Move step.
-pub fn ses_start_grab(mut s: Session, cmd: u64) {
+pub fn ses_start_grab(mut s: Session, cmd: u64) { ses_start_grab_on(mut s, cmd, true) }
+
+/// The same. With `reopen` false it always makes a new step.
+priv fn ses_start_grab_on(mut s: Session, cmd: u64, reopen: bool) {
     let id = ses_target(s)
     // A selected axis: the body turns about it.
     let axis = ses_selected_frame(s, true)
@@ -143,7 +162,7 @@ pub fn ses_start_grab(mut s: Session, cmd: u64) {
     }
     let again: Option<u64> = .None
     let n = if s.doc.d.cursor < s.doc.d.features.len() { s.doc.d.cursor } else { s.doc.d.features.len() }
-    if n > 0 {
+    if n > 0 && reopen {
         if s.doc.d.features[n - 1].kind == FK_MOVE && s.doc.d.features[n - 1].body == id && !s.doc.d.features[n - 1].off { again = .Some(s.doc.d.features[n - 1].id) }
     }
     if again is .Some(step) && axis is .None {
@@ -192,7 +211,7 @@ pub fn ses_grab_restart(mut s: Session) {
     if ses_step_index(s) is .Some(i) {
         s.live.start_vals.clear()
         s.live.start_texts.clear()
-        for k in 0..7u64 {
+        for k in 0..feat_slots(FK_MOVE).len() {
             s.live.start_vals.push(ses_slot_value(s, i, k))
             s.live.start_texts.push(ses_slot_text(s, i, k))
         }
@@ -218,7 +237,7 @@ pub fn ses_along_axis(s: Session, o: V3, axis: V3, delta: V2) -> f64 {
     delta.dot(d) / l2 * 10.0
 }
 
-/// Writes the seven Move values and replays (later, on release, when a replay is slow).
+/// Writes the values of the Move step and replays (later, on release, when a replay is slow).
 priv fn ses_write_move(mut s: Session, vals: Vec<f64>) {
     if ses_placing(s) {
         ses_place_write(mut s, vals)
@@ -227,20 +246,20 @@ priv fn ses_write_move(mut s: Session, vals: Vec<f64>) {
     if ses_step_index(s) is .Some(i) {
         // A value that did not move keeps its text (it may be an expression or very precise).
         let texts: Vec<str> = []
-        for k in 0..7u64 {
+        for k in 0..vals.len() {
             let unchanged = k < s.live.start_vals.len() && absf(vals[k] - s.live.start_vals[k]) < 0.000000001
             let t = if unchanged { s.live.start_texts[k].clone() } else { expr_fmt(vals[k]) }
             texts.push(move t)
         }
         let same = true
-        for k in 0..7u64 { if texts[k] != ses_slot_text(s, i, k) { same = false } }
+        for k in 0..texts.len() { if texts[k] != ses_slot_text(s, i, k) { same = false } }
         if same { return }
         ses_touch(mut s)
         if s.live.many.len() > 0 {
-            for k in 0..7u64 { s.live.many_x[k] = texts[k].clone() }
+            s.live.many_x = move texts
             ses_many_write(mut s)
         } else {
-            for k in 0..7u64 { s.doc.d.features[i].x[k] = texts[k].clone() }
+            s.doc.d.features[i].x = move texts
         }
         s.live.bad.clear()
         s.live.errs.clear()
@@ -294,11 +313,21 @@ pub fn ses_grab_to(mut s: Session, x: f64, y: f64) {
             vals[3 + axis] += a
         } else {
             let k = to.len() / maxf(from.len(), 4.0)
-            let v = std.f64.round(vals[6] * k * 100.0) / 100.0
-            vals[6] = clampf(v, 0.01, 1000.0)
+            let at = ses_scale_slot(s)
+            let v = std.f64.round(vals[at] * k * 100.0) / 100.0
+            vals[at] = clampf(v, 0.01, 1000.0)
         }
     }
     ses_write_move(mut s, vals)
+}
+
+/// True when the open Move step turns its body. The scale of a step comes before its turns, so a scale
+/// along one axis would not go along the axis that shows.
+priv fn ses_step_turns(s: Session) -> bool {
+    if ses_step_index(s) is .Some(i) {
+        for k in [3u64, 4u64, 5u64, 7u64] { if ses_slot_value(s, i, k) != 0.0 { return true } }
+    }
+    false
 }
 
 /// Locks Move/Turn/Scale to one axis, or frees it.
@@ -313,6 +342,15 @@ pub fn ses_lock_axis(mut s: Session, axis: u64) {
     let had = s.live.have_start
     if ses_step_index(s) is .Some(_) || ses_placing(s) {
         ses_write_move(mut s, s.live.start_vals.clone())
+    }
+    if s.live.grab == 3 && s.live.axis < 3 && ses_step_turns(s) {
+        // The turn stays in its own step, and the scale goes on in the next one.
+        let typed = s.typed.clone()
+        ses_accept(mut s)
+        ses_start_grab_on(mut s, CMD_SCALE, false)
+        if !s.live.on { return }
+        s.live.axis = axis
+        s.typed = move typed
     }
     s.live.start = at
     s.live.have_start = had
@@ -466,7 +504,8 @@ pub fn ses_apply_typed(mut s: Session) {
                     let axis = if s.live.axis < 3 { s.live.axis } else { 2u64 }
                     out[3 + axis] += x
                 } else if s.live.grab == 3 && k == 0 && x > 0.0 {
-                    out[6] = clampf(out[6] * x, 0.001, 1000.0)
+                    let at = ses_scale_slot(s)
+                    out[at] = clampf(out[at] * x, 0.001, 1000.0)
                 }
             }
         }
