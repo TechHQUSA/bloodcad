@@ -1,0 +1,846 @@
+/// Tests of the steps in `docops_shape.blood` and of the options that the older steps got.
+namespace bw
+
+priv fn dsh_test_near(a: f64, b: f64, tol: f64) -> bool { absf(a - b) <= tol }
+
+/// The error of step `id` after the last replay.
+priv fn dsh_test_err(doc: Doc, id: u64) -> str {
+    if doc.index_of(id) is .Some(i) {
+        if i < doc.errors.len() { return doc.errors[i].clone() }
+    }
+    "no such step"
+}
+
+priv fn dsh_test_solid(doc: Doc, id: u64) -> Solid {
+    if doc.body_index(id) is .Some(b) { return doc.bodies[b].solid.clone() }
+    Solid.new()
+}
+
+priv fn dsh_test_ref(doc: Doc, body: u64, feat: u64, local: u64, p: V3) -> FRef {
+    let bi = doc.body_index(body) ?? 0u64
+    let fs = doc.bodies[bi].solid.faces_tagged(feat, local)
+    doc_face_ref(doc.bodies[bi], fs[0], p)
+}
+
+/// The first round face that step `feat` made on the body.
+priv fn dsh_test_cyl(doc: Doc, body: u64, feat: u64) -> FRef {
+    let bi = doc.body_index(body) ?? 0u64
+    for i in 0..doc.bodies[bi].solid.faces.len() {
+        let face = doc.bodies[bi].solid.faces[i]
+        if face.feat == feat && face.kind == CYL { return doc_face_ref(doc.bodies[bi], i, face.o) }
+    }
+    FRef { body, feat: 0, local: 0, p: zero3(), n: V3.axis(2) }
+}
+
+/// The solid without the triangles of the faces with this local number: an open surface.
+priv fn dsh_test_without(s: Solid, local: u64) -> Solid {
+    let out = Solid.new()
+    for i in 0..s.pos.len() { let _ = out.vert(s.pos[i]) }
+    for i in 0..s.faces.len() { let _ = out.face(s.faces[i]) }
+    for t in 0..s.ntri() {
+        if s.faces[s.tface[t]].local == local { continue }
+        out.add_tri(s.tri[t * 3], s.tri[t * 3 + 1], s.tri[t * 3 + 2], s.tface[t])
+    }
+    out
+}
+
+priv fn dsh_test_box_at(mut doc: Doc, x: f64, y: f64, z: f64) -> u64 {
+    let f = feat_new(FK_BOX)
+    f.frame.o = v3(x, y, z)
+    doc.push(move f)
+}
+
+/// Area of the regular polygon that stands for a circle of radius `r`.
+priv fn dsh_test_disc(r: f64) -> f64 {
+    let n = circle_segments(r, CHORD_TOL).to_f64()
+    0.5 * n * r * r * (TAU / n).sin()
+}
+
+test "dsh a step from an old file (no new fields) replays as before" {
+    let doc = Doc.new()
+    // Each step holds only the fields the older program wrote.
+    let b = feat_new(FK_BOLT)
+    b.x = ["20"]
+    let bid = doc.push(move b)
+    let n = feat_new(FK_NUT)
+    n.x = ["0.15"]
+    n.frame.o = v3(30.0, 0.0, 0.0)
+    let nid = doc.push(move n)
+    let e = feat_new(FK_EXTRUDE)
+    e.x = ["10"]
+    e.frame.o = v3(0.0, 60.0, 0.0)
+    let _ = e.sketch.add(sk_rect(v2(0.0, 0.0), v2(20.0, 10.0)))
+    let eid = doc.push(move e)
+    let g = feat_new(FK_GF_BIN)
+    g.x = ["2", "1", "3", "0.95", "2.25", "2", "1"]
+    g.flag = [true, false, false]
+    g.frame.o = v3(0.0, 0.0 - 80.0, 0.0)
+    let gid = doc.push(move g)
+    let m = feat_new(FK_MOVE)
+    m.body = eid
+    m.x = ["5", "0", "0", "0", "0", "90", "1"]
+    let _ = doc.push(move m)
+    let sp = feat_new(FK_SPLIT)
+    sp.body = eid
+    sp.flag = [false]
+    sp.frame = Frame { o: v3(15.0, 65.0, 0.0), x: V3.axis(1), y: V3.axis(2), z: V3.axis(0) }
+    let _ = doc.push(move sp)
+    assert doc.error_count() == 0
+    let z = fs_find("M5") ?? fs_table()[0].s
+    let bolt = th_bolt(z.d, z.pitch, 20.0, z.hex_af, z.head_h)
+    assert dsh_test_solid(doc, bid).ntri() == bolt.ntri()
+    assert dsh_test_near(dsh_test_solid(doc, bid).volume(), bolt.volume(), 0.000000001)
+    let nut = th_nut(z.d, z.pitch, z.nut_h, z.hex_af, 0.15)
+    assert dsh_test_solid(doc, nid).ntri() == nut.ntri()
+    assert dsh_test_near(dsh_test_solid(doc, nid).volume(), nut.volume(), 0.000000001)
+    let spec = GfBin { nx: 2, div_x: 2, ..gf_bin_default() }
+    let bin = gf_bin(spec)
+    let walls = gf_dividers(spec)
+    for i in 0..walls.len() { bin = csg_union(bin, walls[i])? }
+    assert dsh_test_solid(doc, gid).ntri() == bin.ntri()
+    assert dsh_test_near(dsh_test_solid(doc, gid).volume(), bin.volume(), 0.000000001)
+    // The plate turned a quarter about its middle (15, 65), moved 5 along X, and lost what is past x = 15.
+    let plate = dsh_test_solid(doc, eid)
+    assert plate.problem() == ""
+    assert dsh_test_near(plate.volume(), 5.0 * 20.0 * 10.0, 0.000001)
+    assert doc.bodies.len() == 4
+    // The same steps as the program writes them now give the same bodies.
+    let nb = feat_new(FK_BOLT)
+    nb.frame.o = v3(200.0, 0.0, 0.0)
+    let nbid = doc.push(move nb)
+    assert dsh_test_near(dsh_test_solid(doc, nbid).volume(), bolt.volume(), 0.000000001)
+}
+
+test "dsh a choice is a number from 0 and has its names" {
+    let defs = feat_slots(FK_BOLT)
+    assert defs.len() == 2 && defs[1].unit == DOC_SLOT_CHOICE && defs[1].opts.len() == 5 && defs[1].opts[1] == "Trapezoid"
+    assert feat_slots(FK_MAGNET)[0].opts[3] == "8x3" && feat_slots(FK_MAGNET)[1].opts[1] == "Snug"
+    assert feat_slots(FK_ALIGN)[3].opts[4] == "Touch"
+    assert feat_slots(FK_BOX)[0].opts.len() == 0
+    let doc = Doc.new()
+    let b = feat_new(FK_BOLT)
+    b.x[1] = "7"
+    let id = doc.push(move b)
+    assert dsh_test_err(doc, id) == "Thread form is too large"
+    if doc.index_of(id) is .Some(i) { doc.d.features[i].x[1] = "1" }
+    doc.regen()
+    assert doc.error_count() == 0
+    assert dsh_test_solid(doc, id).is_closed()
+    for k in [FK_LOFT, FK_TAPER, FK_THREAD, FK_MAGNET, FK_MAGNET_BODY, FK_MOVE_FACE, FK_SCALE_FACE, FK_RESIZE_CYL, FK_TWEAK_FACE, FK_MERGE_FACES, FK_DEFEATURE, FK_MOVE_HOLE, FK_SEPARATE, FK_SEW, FK_PATCH, FK_FILL, FK_ALIGN] {
+        assert feat_title(k) != "Step"
+        assert dsh_kind(k)
+        assert doc_kind_known(k) == (k != FK_FILL)
+    }
+    assert doc_derived_id(3, 2)? == DOC_DERIVED + 3 * 64 + 2
+    let why = ""
+    let _ = doc_derived_id(3, 64) catch { DocError { msg } => {
+        why = msg.clone()
+        0u64
+    } }
+    assert why == "This step would make more than 64 bodies"
+}
+
+test "dsh extrude with a draft angle" {
+    let doc = Doc.new()
+    let e = feat_new(FK_EXTRUDE)
+    let _ = e.sketch.add(sk_rect(v2(0.0, 0.0), v2(20.0, 10.0)))
+    e.x[0] = "10"
+    e.x[1] = "5"
+    let id = doc.push(move e)
+    assert doc.error_count() == 0
+    let s = dsh_test_solid(doc, id)
+    assert s.problem() == ""
+    // Exact at the sketch plane; each side comes in by tan(5 deg) * 10 at the top.
+    let t: f64 = 5.0
+    let d = std.f64.tan(deg(t)) * 10.0
+    let a0: f64 = 200.0
+    let am = (20.0 - d) * (10.0 - d)
+    let a1 = (20.0 - 2.0 * d) * (10.0 - 2.0 * d)
+    assert dsh_test_near(s.volume(), 10.0 / 6.0 * (a0 + 4.0 * am + a1), 0.0001)
+    assert dsh_test_near(s.bbox().size().x, 20.0, 0.000001) && dsh_test_near(s.bbox().lo.z, 0.0, 0.000001)
+    // A negative angle widens.
+    if doc.index_of(id) is .Some(i) { doc.d.features[i].x[1] = "-5" }
+    doc.regen()
+    assert doc.error_count() == 0
+    assert dsh_test_solid(doc, id).volume() > 2000.0 && dsh_test_solid(doc, id).is_closed()
+    // A cut with a draft is exact at the sketch plane too: the pocket gets narrower into the material.
+    let _ = doc.undo()
+    let box = doc.push(feat_new(FK_BOX))
+    let c = feat_new(FK_EXTRUDE)
+    c.op = FOP_CUT
+    c.body = box
+    c.frame.o = v3(0.0, 0.0, 20.0)
+    let _ = c.sketch.add(sk_rect(v2(0.0 - 5.0, 0.0 - 5.0), v2(5.0, 5.0)))
+    c.x[0] = "4"
+    c.x[1] = "10"
+    let _ = doc.push(move c)
+    assert doc.error_count() == 0
+    let cut = 24000.0 - dsh_test_solid(doc, box).volume()
+    assert dsh_test_solid(doc, box).is_closed()
+    let dd = std.f64.tan(deg(2.0 * t)) * 4.0
+    let want = 4.0 / 6.0 * (100.0 + 4.0 * (10.0 - dd) * (10.0 - dd) + (10.0 - 2.0 * dd) * (10.0 - 2.0 * dd))
+    assert dsh_test_near(cut, want, 0.001)
+    assert dsh_test_solid(doc, box).contains_point(v3(4.9, 0.0, 16.5)) && !dsh_test_solid(doc, box).contains_point(v3(4.9, 0.0, 19.9))
+    // Too much draft for the shape.
+    let bad = feat_new(FK_EXTRUDE)
+    let _ = bad.sketch.add(sk_rect(v2(100.0, 0.0), v2(102.0, 10.0)))
+    bad.x[0] = "10"
+    bad.x[1] = "45"
+    let bid = doc.push(move bad)
+    assert dsh_test_err(doc, bid) == "The draft closes the shape up"
+}
+
+test "dsh loft between sketches" {
+    let doc = Doc.new()
+    let l = feat_new(FK_LOFT)
+    let _ = l.sketch.add(sk_rect(v2(0.0 - 10.0, 0.0 - 10.0), v2(10.0, 10.0)))
+    let top = Sketch.new()
+    let _ = top.add(sk_rect(v2(0.0 - 5.0, 0.0 - 5.0), v2(5.0, 5.0)))
+    let parts: Vec<FeatPart> = []
+    parts.push(FeatPart { frame: Frame { o: v3(0.0, 0.0, 10.0), ..Frame.world() }, sketch: move top })
+    l.parts = .Some(move parts)
+    let id = doc.push(move l)
+    assert doc.error_count() == 0
+    let s = dsh_test_solid(doc, id)
+    assert s.problem() == ""
+    assert dsh_test_near(s.volume(), 10.0 / 3.0 * (400.0 + 100.0 + 200.0), 0.0001)
+    assert s.faces_tagged(id, 0).len() == 1 && s.faces_tagged(id, 1).len() == 1
+    // A loft can cut: it takes the shape out of a box.
+    let box = doc.push(feat_new(FK_BOX))
+    if doc.index_of(id) is .Some(i) {
+        doc.d.features[i].op = FOP_CUT
+        doc.d.features[i].body = box
+    }
+    // The loft is before the box now, so it fails; move it after the box.
+    if doc.index_of(id) is .Some(i) {
+        let step = doc.d.features.remove(i) ?? feat_new(FK_BOX)
+        doc.d.features.push(move step)
+    }
+    doc.regen()
+    assert doc.error_count() == 0
+    assert doc.bodies.len() == 1
+    assert doc.bodies[0].solid.is_closed()
+    assert dsh_test_near(doc.bodies[0].solid.volume(), 24000.0 - 10.0 / 3.0 * 700.0, 0.001)
+    // One sketch only, and a second sketch with nothing closed.
+    let one = feat_new(FK_LOFT)
+    let _ = one.sketch.add(sk_circle(v2(0.0, 0.0), 5.0))
+    let oid = doc.push(move one)
+    assert dsh_test_err(doc, oid) == "A loft needs two sketches or more"
+    let two = feat_new(FK_LOFT)
+    let _ = two.sketch.add(sk_circle(v2(0.0, 0.0), 5.0))
+    let empty: Vec<FeatPart> = []
+    empty.push(FeatPart { frame: Frame { o: v3(0.0, 0.0, 10.0), ..Frame.world() }, sketch: Sketch.new() })
+    two.parts = .Some(move empty)
+    let tid = doc.push(move two)
+    assert dsh_test_err(doc, tid) == "Sketch 2 of the loft has no closed shape"
+}
+
+test "dsh taper a box" {
+    let doc = Doc.new()
+    let box = doc.push(feat_new(FK_BOX))
+    let t = feat_new(FK_TAPER)
+    t.body = box
+    let id = doc.push(move t)
+    assert doc.error_count() == 0
+    let s = dsh_test_solid(doc, box)
+    assert s.is_closed()
+    // Each level is scaled about the middle axis; the corners (25 mm away) come in by tan(5 deg) per mm of height.
+    let ang: f64 = 5.0
+    let a = std.f64.tan(deg(ang)) / 25.0
+    let end = 1.0 - 20.0 * a
+    let want = 1200.0 * (1.0 - end * end * end) / (3.0 * a)
+    assert dsh_test_near(s.volume(), want, 0.001)
+    assert dsh_test_near(s.bbox().size().x, 40.0, 0.000001)
+    if doc.index_of(id) is .Some(i) { doc.d.features[i].x[0] = "0" }
+    doc.regen()
+    assert dsh_test_err(doc, id) == "The angle is zero"
+    if doc.index_of(id) is .Some(i) {
+        doc.d.features[i].x[0] = "5"
+        doc.d.features[i].body = 99
+    }
+    doc.regen()
+    assert dsh_test_err(doc, id) == "The body this step changes is gone"
+}
+
+test "dsh threaded rod and the thread forms of bolt and nut" {
+    let doc = Doc.new()
+    let r = feat_new(FK_THREAD)
+    let id = doc.push(move r)
+    assert doc.error_count() == 0
+    let s = dsh_test_solid(doc, id)
+    assert s.problem() == ""
+    // M12 x 1.75 x 40: between the cylinder of the root and the cylinder of the crest.
+    assert s.volume() < PI * 36.0 * 40.0 && s.volume() > PI * 4.9 * 4.9 * 40.0
+    assert dsh_test_near(s.bbox().size().z, 40.0, 0.000001)
+    let metric = s.volume()
+    if doc.index_of(id) is .Some(i) {
+        doc.d.features[i].x[3] = "1"
+        doc.d.features[i].x[1] = "3"
+    }
+    doc.regen()
+    assert doc.error_count() == 0
+    let tr = dsh_test_solid(doc, id)
+    assert tr.problem() == ""
+    assert absf(tr.volume() - metric) > 50.0
+    assert dsh_test_near(tr.volume(), th_rod_of(TH_TRAPEZOID, 12.0, 3.0, 40.0).volume(), 0.000001)
+    if doc.index_of(id) is .Some(i) { doc.d.features[i].x[1] = "8" }
+    doc.regen()
+    assert dsh_test_err(doc, id) == "The pitch is too large for this diameter (at most half of it)"
+    if doc.index_of(id) is .Some(i) {
+        doc.d.features[i].x[1] = "3"
+        doc.d.features[i].x[2] = "4"
+    }
+    doc.regen()
+    assert dsh_test_err(doc, id) == "The rod is shorter than two turns of the thread"
+    // Every size in every form gives a closed bolt and nut.
+    let t = fs_table()
+    for i in 0..t.len() {
+        for form in 0..5u8 {
+            let p = doc_form_pitch(form, t[i].s)
+            assert th_bolt_of(form, t[i].s.d, p, 12.0, t[i].s.hex_af, t[i].s.head_h).problem() == ""
+            assert th_nut_of(form, t[i].s.d, p, t[i].s.nut_h, t[i].s.hex_af, 0.15).problem() == ""
+        }
+    }
+    let d2 = Doc.new()
+    let b = feat_new(FK_BOLT)
+    b.text = "M8"
+    b.x[1] = "2"
+    let bid = d2.push(move b)
+    let n = feat_new(FK_NUT)
+    n.text = "M8"
+    n.x[1] = "2"
+    n.frame.o = v3(30.0, 0.0, 0.0)
+    let _ = d2.push(move n)
+    assert d2.error_count() == 0
+    let m8 = fs_find("M8") ?? fs_table()[0].s
+    assert dsh_test_near(dsh_test_solid(d2, bid).volume(), th_bolt_of(TH_SQUARE, 8.0, 1.5, 20.0, m8.hex_af, m8.head_h).volume(), 0.000001)
+    let box = d2.push(feat_new(FK_BOX))
+    let h = feat_new(FK_THREAD_HOLE)
+    h.body = box
+    h.text = "M8"
+    h.x[2] = "1"
+    h.frame.o = v3(0.0, 0.0, 20.0)
+    let _ = d2.push(move h)
+    assert d2.error_count() == 0
+    assert dsh_test_solid(d2, box).is_closed()
+    let cut = 24000.0 - dsh_test_solid(d2, box).volume()
+    assert cut > 300.0 && cut < 600.0
+}
+
+test "dsh magnet pocket and magnet" {
+    let doc = Doc.new()
+    let box = doc.push(feat_new(FK_BOX))
+    let m = feat_new(FK_MAGNET)
+    m.body = box
+    m.frame.o = v3(5.0, 0.0, 20.0)
+    m.faces.push(dsh_test_ref(doc, box, box, 5, v3(5.0, 0.0, 20.0)))
+    let id = doc.push(move m)
+    assert doc.error_count() == 0
+    let s = dsh_test_solid(doc, box)
+    assert s.is_closed()
+    // 6x2, Snug: a hole 6.15 wide and 2.1 deep, plus a small lead-in.
+    let cut = 24000.0 - s.volume()
+    assert cut > dsh_test_disc(3.075) * 2.1 && cut < dsh_test_disc(3.075) * 2.1 + 2.0
+    assert !s.contains_point(v3(5.0, 0.0, 18.5)) && s.contains_point(v3(5.0, 0.0, 17.5))
+    // 10x5, Glue.
+    if doc.index_of(id) is .Some(i) {
+        doc.d.features[i].x[0] = "6"
+        doc.d.features[i].x[1] = "2"
+    }
+    doc.regen()
+    assert doc.error_count() == 0
+    let big = 24000.0 - dsh_test_solid(doc, box).volume()
+    assert big > dsh_test_disc(5.15) * 5.1 && big < dsh_test_disc(5.15) * 5.1 + 3.0
+    // Sealed: the pocket is closed in, two layers under the face.
+    if doc.index_of(id) is .Some(i) { doc.d.features[i].flag[0] = true }
+    doc.regen()
+    assert doc.error_count() == 0
+    let sealed = dsh_test_solid(doc, box)
+    assert sealed.is_closed()
+    assert sealed.contains_point(v3(5.0, 0.0, 19.9)) && !sealed.contains_point(v3(5.0, 0.0, 18.0))
+    // The layer height comes from the printer of the project.
+    assert feat_slots(FK_MAGNET)[2].def == "layer"
+    // Away from the body.
+    if doc.index_of(id) is .Some(i) {
+        doc.d.features[i].faces.clear()
+        doc.d.features[i].frame.o = v3(500.0, 0.0, 20.0)
+    }
+    doc.regen()
+    assert dsh_test_err(doc, id) == "The magnet pocket does not touch the body. Click a face of the body."
+    // The magnet itself is a reference body: it shows, and export leaves it out.
+    let g = feat_new(FK_MAGNET_BODY)
+    g.x[0] = "3"
+    g.frame.o = v3(5.0, 0.0, 19.9)
+    let gid = doc.push(move g)
+    assert dsh_test_err(doc, gid) == ""
+    let mag = dsh_test_solid(doc, gid)
+    assert mag.problem() == ""
+    assert dsh_test_near(mag.volume(), dsh_test_disc(4.0) * 3.0, 0.5)
+    assert dsh_test_near(mag.bbox().hi.z, 19.9, 0.000001) && dsh_test_near(mag.bbox().lo.z, 16.9, 0.000001)
+    assert doc.is_reference(gid)
+    if doc.body_index(gid) is .Some(b) { assert doc.bodies[b].reference }
+    // A step cannot change it.
+    let mv = feat_new(FK_MOVE)
+    mv.body = gid
+    mv.x[0] = "5"
+    let mid = doc.push(move mv)
+    assert dsh_test_err(doc, mid) == "This is a reference body. A step cannot change it."
+    let _ = doc.remove(mid)
+    let _ = doc.remove(gid)
+    assert !doc.is_reference(gid)
+    let bad = feat_new(FK_MAGNET_BODY)
+    bad.x[0] = "99"
+    let bid = doc.push(move bad)
+    assert dsh_test_err(doc, bid) == "Size is too large"
+}
+
+test "dsh direct edits: move, scale, tilt and merge faces" {
+    let doc = Doc.new()
+    let box = doc.push(feat_new(FK_BOX))
+    let mv = feat_new(FK_MOVE_FACE)
+    mv.body = box
+    mv.faces.push(dsh_test_ref(doc, box, box, 5, v3(0.0, 0.0, 20.0)))
+    let id = doc.push(move mv)
+    assert doc.error_count() == 0
+    assert dsh_test_solid(doc, box).problem() == ""
+    assert dsh_test_near(dsh_test_solid(doc, box).volume(), 30000.0, 0.000001)
+    // By X, Y, Z: the top slides sideways, the volume stays.
+    if doc.index_of(id) is .Some(i) {
+        doc.d.features[i].flag[0] = false
+        doc.d.features[i].x = ["3", "0", "0"]
+    }
+    doc.regen()
+    assert doc.error_count() == 0
+    assert dsh_test_near(dsh_test_solid(doc, box).volume(), 24000.0, 0.000001)
+    assert dsh_test_near(dsh_test_solid(doc, box).bbox().hi.x, 23.0, 0.000001)
+    // Through the bottom.
+    if doc.index_of(id) is .Some(i) {
+        doc.d.features[i].flag[0] = true
+        doc.d.features[i].x[0] = "-25"
+    }
+    doc.regen()
+    assert dsh_test_err(doc, id) != ""
+    assert dsh_test_near(dsh_test_solid(doc, box).volume(), 24000.0, 0.000001)
+    if doc.index_of(id) is .Some(i) { doc.d.features[i].x[0] = "0" }
+    doc.regen()
+    assert dsh_test_err(doc, id) == "The move is zero"
+    let _ = doc.remove(id)
+    let sc = feat_new(FK_SCALE_FACE)
+    sc.body = box
+    sc.faces.push(dsh_test_ref(doc, box, box, 5, v3(0.0, 0.0, 20.0)))
+    sc.x[0] = "0.5"
+    let sid = doc.push(move sc)
+    assert doc.error_count() == 0
+    assert dsh_test_solid(doc, box).problem() == ""
+    assert dsh_test_near(dsh_test_solid(doc, box).volume(), 20.0 / 3.0 * (1200.0 + 300.0 + 600.0), 0.0001)
+    if doc.index_of(sid) is .Some(i) { doc.d.features[i].x[0] = "1" }
+    doc.regen()
+    assert dsh_test_err(doc, sid) == "The factor is 1: nothing changes"
+    let _ = doc.remove(sid)
+    // Tilt the top about its edge with the +X side.
+    let tw = feat_new(FK_TWEAK_FACE)
+    tw.body = box
+    tw.faces.push(dsh_test_ref(doc, box, box, 5, v3(0.0, 0.0, 20.0)))
+    tw.edges.push(ERef { body: box, fa: box, la: 1, fb: box, lb: 5, p: v3(20.0, 0.0, 20.0) })
+    let tid = doc.push(move tw)
+    assert doc.error_count() == 0
+    let tilted = dsh_test_solid(doc, box)
+    assert tilted.problem() == ""
+    let ang: f64 = 5.0
+    // The top turns about the edge at x = 20 like a lid; a positive angle lifts its far edge.
+    let x1 = 20.0 - 40.0 * deg(ang).cos()
+    let z1 = 20.0 + 40.0 * deg(ang).sin()
+    assert dsh_test_near(tilted.volume(), 30.0 * 0.5 * (400.0 + 40.0 * z1 - 20.0 * x1), 0.0001)
+    assert dsh_test_near(tilted.bbox().hi.z, z1, 0.000001)
+    // The same edge given the other way round tilts the same way.
+    if doc.index_of(tid) is .Some(i) { doc.d.features[i].edges[0] = ERef { body: box, fa: box, la: 5, fb: box, lb: 1, p: v3(20.0, 0.0, 20.0) } }
+    doc.regen()
+    assert dsh_test_near(dsh_test_solid(doc, box).volume(), tilted.volume(), 0.000001)
+    if doc.index_of(tid) is .Some(i) { doc.d.features[i].edges.clear() }
+    doc.regen()
+    assert dsh_test_err(doc, tid) == "Click the edge to tilt about"
+    let _ = doc.remove(tid)
+    // Two boxes side by side become one body; their tops are two faces in one plane.
+    let second = dsh_test_box_at(mut doc, 40.0, 0.0, 0.0)
+    let j = feat_new(FK_COMBINE)
+    j.body = box
+    j.tool = second
+    j.op = FOP_ADD
+    let _ = doc.push(move j)
+    assert doc.error_count() == 0
+    let before = dsh_test_solid(doc, box)
+    let mg = feat_new(FK_MERGE_FACES)
+    mg.body = box
+    mg.faces.push(dsh_test_ref(doc, box, box, 5, v3(0.0, 0.0, 20.0)))
+    mg.faces.push(dsh_test_ref(doc, box, second, 5, v3(40.0, 0.0, 20.0)))
+    let gid = doc.push(move mg)
+    assert dsh_test_err(doc, gid) == ""
+    let after = dsh_test_solid(doc, box)
+    assert after.is_closed()
+    assert dsh_test_near(after.volume(), 48000.0, 0.0001)
+    assert after.faces_tagged(second, 5).len() == 0 && after.faces_tagged(box, 5).len() == 1
+    assert before.faces_tagged(second, 5).len() == 1
+    if doc.index_of(gid) is .Some(i) { let _ = doc.d.features[i].faces.pop() ?? FRef { body: 0, feat: 0, local: 0, p: zero3(), n: zero3() } }
+    doc.regen()
+    assert dsh_test_err(doc, gid) == "Click two faces or more"
+}
+
+test "dsh direct edits: resize a hole, move it, remove it" {
+    let doc = Doc.new()
+    let box = doc.push(feat_new(FK_BOX))
+    let h = feat_new(FK_HOLE)
+    h.body = box
+    h.frame = Frame { o: v3(5.0, 0.0, 20.0), ..Frame.world() }
+    h.faces.push(dsh_test_ref(doc, box, box, 5, v3(5.0, 0.0, 20.0)))
+    h.x[0] = "6"
+    h.x[1] = "8"
+    let hid = doc.push(move h)
+    assert doc.error_count() == 0
+    assert dsh_test_near(dsh_test_solid(doc, box).volume(), 24000.0 - dsh_test_disc(3.0) * 8.0, 0.001)
+    let rs = feat_new(FK_RESIZE_CYL)
+    rs.body = box
+    rs.faces.push(dsh_test_cyl(doc, box, hid))
+    rs.x[0] = "10"
+    let rid = doc.push(move rs)
+    assert dsh_test_err(doc, rid) == ""
+    assert dsh_test_solid(doc, box).is_closed()
+    assert dsh_test_near(dsh_test_solid(doc, box).volume(), 24000.0 - dsh_test_disc(5.0) * 8.0, 0.001)
+    // The new wall belongs to the resize step (face 2).
+    assert dsh_test_solid(doc, box).faces_tagged(rid, 2).len() == 1
+    let flat = feat_new(FK_RESIZE_CYL)
+    flat.body = box
+    flat.faces.push(dsh_test_ref(doc, box, box, 5, v3(0.0 - 15.0, 0.0, 20.0)))
+    let fid = doc.push(move flat)
+    assert dsh_test_err(doc, fid) != ""
+    let _ = doc.remove(fid)
+    let mh = feat_new(FK_MOVE_HOLE)
+    mh.body = box
+    mh.faces.push(dsh_test_cyl(doc, box, rid))
+    mh.x = ["-10", "4"]
+    let mid = doc.push(move mh)
+    assert dsh_test_err(doc, mid) == ""
+    let moved = dsh_test_solid(doc, box)
+    assert moved.is_closed()
+    assert dsh_test_near(moved.volume(), 24000.0 - dsh_test_disc(5.0) * 8.0, 0.001)
+    // X and Y of the step are the world's X and Y for a hole that goes down.
+    assert moved.contains_point(v3(5.0, 0.0, 19.0)) && !moved.contains_point(v3(0.0 - 5.0, 4.0, 19.0))
+    if doc.index_of(mid) is .Some(i) { doc.d.features[i].x = ["0", "0"] }
+    doc.regen()
+    assert dsh_test_err(doc, mid) == "The move is zero"
+    if doc.index_of(mid) is .Some(i) { doc.d.features[i].x = ["200", "0"] }
+    doc.regen()
+    assert dsh_test_err(doc, mid) != ""
+    if doc.index_of(mid) is .Some(i) {
+        doc.d.features[i].x = ["1", "0"]
+        doc.d.features[i].faces[0] = dsh_test_ref(doc, box, box, 5, v3(0.0 - 15.0, 0.0, 20.0))
+    }
+    doc.regen()
+    assert dsh_test_err(doc, mid) == "Click the round wall of a hole"
+    let _ = doc.remove(mid)
+    doc.regen()
+    let df = feat_new(FK_DEFEATURE)
+    df.body = box
+    df.faces.push(dsh_test_cyl(doc, box, rid))
+    let did = doc.push(move df)
+    assert dsh_test_err(doc, did) == ""
+    assert dsh_test_solid(doc, box).is_closed()
+    assert dsh_test_near(dsh_test_solid(doc, box).volume(), 24000.0, 0.001)
+    if doc.index_of(did) is .Some(i) { doc.d.features[i].faces.clear() }
+    doc.regen()
+    assert dsh_test_err(doc, did) == "Click a face first"
+}
+
+test "dsh separate, and split with both sides" {
+    let doc = Doc.new()
+    let e = feat_new(FK_EXTRUDE)
+    let _ = e.sketch.add(sk_rect(v2(0.0, 0.0), v2(10.0, 10.0)))
+    let _ = e.sketch.add(sk_rect(v2(30.0, 0.0), v2(50.0, 10.0)))
+    let _ = e.sketch.add(sk_rect(v2(70.0, 0.0), v2(75.0, 10.0)))
+    let id = doc.push(move e)
+    assert doc.bodies.len() == 1
+    let sp = feat_new(FK_SEPARATE)
+    sp.body = id
+    let sid = doc.push(move sp)
+    assert doc.error_count() == 0
+    assert doc.bodies.len() == 3
+    // The largest piece keeps the id; the others get ids from the step, in the order of the mesh.
+    assert dsh_test_near(dsh_test_solid(doc, id).volume(), 2000.0, 0.000001)
+    assert dsh_test_near(dsh_test_solid(doc, DOC_DERIVED + sid * 64).volume(), 1000.0, 0.000001)
+    assert dsh_test_near(dsh_test_solid(doc, DOC_DERIVED + sid * 64 + 1).volume(), 500.0, 0.000001)
+    for i in 0..doc.bodies.len() { assert doc.bodies[i].solid.problem() == "" }
+    assert doc.bodies[1].name == "Separate 1 (2)" && doc.bodies[2].name == "Separate 1 (3)"
+    // A later step can change a piece, and the project file keeps it.
+    let mv = feat_new(FK_MOVE)
+    mv.body = DOC_DERIVED + sid * 64 + 1
+    mv.x[2] = "30"
+    let _ = doc.push(move mv)
+    assert doc.error_count() == 0
+    let back = doc_load_bytes(doc_save_bytes(doc)?)?
+    assert back.error_count() == 0 && back.bodies.len() == 3
+    assert dsh_test_near(dsh_test_solid(back, DOC_DERIVED + sid * 64 + 1).bbox().lo.z, 30.0, 0.000001)
+    let again = feat_new(FK_SEPARATE)
+    again.body = id
+    let aid = doc.push(move again)
+    assert dsh_test_err(doc, aid) == "This body is one piece"
+    let _ = doc.remove(aid)
+    // Split the largest piece (x 30..50) at x = 35 and keep both sides.
+    let cut = feat_new(FK_SPLIT)
+    cut.body = id
+    cut.flag[1] = true
+    cut.frame = Frame { o: v3(35.0, 0.0, 0.0), x: V3.axis(1), y: V3.axis(2), z: V3.axis(0) }
+    let cid = doc.push(move cut)
+    assert dsh_test_err(doc, cid) == ""
+    assert doc.bodies.len() == 4
+    let near = dsh_test_solid(doc, id)
+    let far = dsh_test_solid(doc, DOC_DERIVED + cid * 64)
+    assert near.is_closed() && far.is_closed()
+    assert dsh_test_near(near.volume(), 500.0, 0.0001) && dsh_test_near(far.volume(), 1500.0, 0.0001)
+    assert dsh_test_near(near.bbox().hi.x, 35.0, 0.000001) && dsh_test_near(far.bbox().lo.x, 35.0, 0.000001)
+    if doc.index_of(cid) is .Some(i) { doc.d.features[i].x[0] = "100" }
+    doc.regen()
+    assert dsh_test_err(doc, cid) == "The cut plane does not go through the body"
+    assert doc.bodies.len() == 3
+}
+
+test "dsh sew and patch make a body from reference surfaces" {
+    let doc = Doc.new()
+    let left = dsh_test_without(prim_box(v3(0.0, 0.0, 0.0), v3(10.0, 20.0, 20.0)), 1)
+    let right = dsh_test_without(prim_box(v3(10.0, 0.0, 0.0), v3(20.0, 20.0, 20.0)), 0)
+    assert !left.is_closed() && !right.is_closed()
+    let ka = doc.add_asset("left", move left)
+    let kb = doc.add_asset("right", move right)
+    let ia = feat_new(FK_IMPORT)
+    ia.text = ka.clone()
+    assert doc.try_push_as(move ia, true) == ""
+    let a = doc.last_id
+    let ib = feat_new(FK_IMPORT)
+    ib.text = kb.clone()
+    assert doc.try_push_as(move ib, true) == ""
+    let b = doc.last_id
+    assert doc.bodies.len() == 2 && doc.bodies[0].reference
+    let sw = feat_new(FK_SEW)
+    sw.body = a
+    sw.tool = b
+    let sid = doc.push(move sw)
+    assert dsh_test_err(doc, sid) == ""
+    // The reference bodies stay; the sewn body is new and normal.
+    assert doc.bodies.len() == 3
+    let sewn = dsh_test_solid(doc, sid)
+    assert sewn.is_closed()
+    assert dsh_test_near(sewn.volume(), 8000.0, 0.000001)
+    assert !doc.is_reference(sid) && !dsh_test_solid(doc, a).is_closed()
+    // Too far apart for the tolerance.
+    if doc.index_of(b) is .Some(i) { doc.d.features[i].frame.o = v3(0.5, 0.0, 0.0) }
+    doc.regen()
+    assert dsh_test_err(doc, sid) != ""
+    if doc.index_of(sid) is .Some(i) { doc.d.features[i].x[0] = "0.6" }
+    doc.regen()
+    assert dsh_test_err(doc, sid) == ""
+    assert dsh_test_solid(doc, sid).is_closed()
+    if doc.index_of(sid) is .Some(i) { doc.d.features[i].tool = 0 }
+    doc.regen()
+    assert dsh_test_err(doc, sid) == "Sew needs two bodies or more"
+    let _ = doc.remove(sid)
+    doc.regen()
+    // Patch closes the open side of one half.
+    let pt = feat_new(FK_PATCH)
+    pt.body = a
+    let pid = doc.push(move pt)
+    assert dsh_test_err(doc, pid) == ""
+    assert doc.bodies.len() == 3
+    let patched = dsh_test_solid(doc, pid)
+    assert patched.is_closed()
+    assert dsh_test_near(patched.volume(), 4000.0, 0.000001)
+    let fresh: u64 = 0
+    for i in 0..patched.faces.len() { if patched.faces[i].feat == pid { fresh += 1 } }
+    assert fresh == 1
+    // The patched body is a normal body: a later step can change it, and Patch has nothing more to do on it.
+    let more = feat_new(FK_PATCH)
+    more.body = pid
+    let mid = doc.push(move more)
+    assert dsh_test_err(doc, mid) == "This body has no holes to close"
+    // When a body stops being a reference body, the step sees it: it then changes that body itself.
+    let _ = doc.remove(mid)
+    doc.set_body_reference(a, false)
+    doc.regen()
+    assert dsh_test_err(doc, pid) == ""
+    assert doc.bodies.len() == 2
+    assert dsh_test_solid(doc, a).is_closed()
+    // Two normal bodies that touch are sewn into the first; the second goes away.
+    let d2 = Doc.new()
+    let p = d2.push(feat_new(FK_BOX))
+    let q = dsh_test_box_at(mut d2, 40.0, 0.0, 0.0)
+    let s2 = feat_new(FK_SEW)
+    s2.body = p
+    s2.tool = q
+    let s2id = d2.push(move s2)
+    assert dsh_test_err(d2, s2id) == ""
+    assert d2.bodies.len() == 1 && d2.bodies[0].id == p
+    assert d2.bodies[0].solid.is_closed()
+    assert dsh_test_near(d2.bodies[0].solid.volume(), 48000.0, 0.000001)
+}
+
+test "dsh fill the space between bodies" {
+    let doc = Doc.new()
+    let a = doc.push(feat_new(FK_BOX))
+    let b = dsh_test_box_at(mut doc, 20.0, 0.0, 0.0)
+    let f = feat_new(FK_FILL)
+    f.frame.o = v3(10.0, 0.0, 10.0)
+    let id = doc.push(move f)
+    assert dsh_test_err(doc, id) == ""
+    assert doc.bodies.len() == 3
+    // The point is inside both boxes: the fill is what they share.
+    let s = dsh_test_solid(doc, id)
+    assert s.is_closed()
+    assert dsh_test_near(s.volume(), 20.0 * 30.0 * 20.0, 0.001)
+    // Inside the first box only: that box without the second.
+    if doc.index_of(id) is .Some(i) { doc.d.features[i].frame.o = v3(0.0 - 10.0, 0.0, 10.0) }
+    doc.regen()
+    assert dsh_test_err(doc, id) == ""
+    assert dsh_test_near(dsh_test_solid(doc, id).volume(), 12000.0, 0.001)
+    // With a list, only those bodies count.
+    if doc.index_of(id) is .Some(i) { doc.d.features[i].bodies = .Some([a]) }
+    doc.regen()
+    assert dsh_test_near(dsh_test_solid(doc, id).volume(), 24000.0, 0.001)
+    // A change of a body that the step reads runs it again.
+    if doc.index_of(id) is .Some(i) { doc.d.features[i].bodies = .None }
+    if doc.index_of(b) is .Some(i) { doc.d.features[i].frame.o = v3(30.0, 0.0, 0.0) }
+    doc.regen()
+    assert dsh_test_near(dsh_test_solid(doc, id).volume(), 18000.0, 0.001)
+    // Open space.
+    if doc.index_of(id) is .Some(i) { doc.d.features[i].frame.o = v3(0.0, 0.0, 500.0) }
+    doc.regen()
+    assert dsh_test_err(doc, id) != ""
+    assert doc.bodies.len() == 2
+}
+
+test "dsh align by sides and by faces" {
+    let doc = Doc.new()
+    let a = doc.push(feat_new(FK_BOX))
+    let bf = feat_new(FK_BOX)
+    bf.x = ["10", "10", "10"]
+    bf.frame.o = v3(100.0, 50.0, 7.0)
+    let b = doc.push(move bf)
+    let al = feat_new(FK_ALIGN)
+    al.body = b
+    al.tool = a
+    al.x = ["0", "2", "1", "4"]
+    let id = doc.push(move al)
+    assert dsh_test_err(doc, id) == ""
+    let box = dsh_test_solid(doc, b).bbox()
+    assert dsh_test_solid(doc, b).problem() == ""
+    assert dsh_test_near(box.center().x, 0.0, 0.000001) && dsh_test_near(box.lo.y, 0.0 - 15.0, 0.000001) && dsh_test_near(box.lo.z, 20.0, 0.000001)
+    assert dsh_test_near(dsh_test_solid(doc, b).volume(), 1000.0, 0.000001)
+    // Max with a gap stays inside by the gap; Touch with a gap leaves the gap.
+    if doc.index_of(id) is .Some(i) { doc.d.features[i].x = ["1.5", "3", "0", "4"] }
+    doc.regen()
+    let b2 = dsh_test_solid(doc, b).bbox()
+    assert dsh_test_near(b2.hi.x, 18.5, 0.000001) && dsh_test_near(b2.lo.y, 45.0, 0.000001) && dsh_test_near(b2.lo.z, 21.5, 0.000001)
+    if doc.index_of(id) is .Some(i) { doc.d.features[i].x = ["0", "0", "0", "0"] }
+    doc.regen()
+    assert dsh_test_err(doc, id) == "Choose how to align: a side for X, Y or Z, or two flat faces"
+    // The +X side of the small box onto the top of the large one, 1 mm apart, then centred on X and Y.
+    if doc.index_of(id) is .Some(i) {
+        doc.d.features[i].x = ["1", "2", "2", "0"]
+        doc.d.features[i].faces.push(dsh_test_ref(doc, b, b, 1, v3(105.0, 50.0, 12.0)))
+        doc.d.features[i].faces.push(dsh_test_ref(doc, a, a, 5, v3(0.0, 0.0, 20.0)))
+    }
+    doc.regen()
+    assert dsh_test_err(doc, id) == ""
+    let mated = dsh_test_solid(doc, b)
+    assert mated.problem() == ""
+    assert dsh_test_near(mated.volume(), 1000.0, 0.000001)
+    assert dsh_test_near(mated.bbox().lo.z, 21.0, 0.000001) && dsh_test_near(mated.bbox().hi.z, 31.0, 0.000001)
+    assert dsh_test_near(mated.bbox().center().x, 0.0, 0.000001) && dsh_test_near(mated.bbox().center().y, 0.0, 0.000001)
+    // The face that was +X now looks down.
+    let fs = mated.faces_tagged(b, 1)
+    assert fs.len() == 1 && mated.faces[fs[0]].n.z < 0.0 - 0.999
+    if doc.index_of(id) is .Some(i) { doc.d.features[i].tool = 77 }
+    doc.regen()
+    assert dsh_test_err(doc, id) == "The body to align to is gone"
+}
+
+test "dsh move turns a body about an axis step" {
+    let doc = Doc.new()
+    let box = doc.push(feat_new(FK_BOX))
+    let ax = feat_new(FK_AXIS)
+    ax.frame = Frame { o: v3(20.0, 0.0, 0.0), ..Frame.world() }
+    let aid = doc.push(move ax)
+    assert doc.bodies.len() == 1
+    let m = feat_new(FK_MOVE)
+    m.body = box
+    m.plane = .Some(aid)
+    m.x[7] = "180"
+    let id = doc.push(move m)
+    assert doc.error_count() == 0
+    let s = dsh_test_solid(doc, box)
+    assert s.problem() == ""
+    assert dsh_test_near(s.bbox().lo.x, 20.0, 0.000001) && dsh_test_near(s.bbox().hi.x, 60.0, 0.000001)
+    assert dsh_test_near(s.bbox().lo.y, 0.0 - 15.0, 0.000001) && dsh_test_near(s.volume(), 24000.0, 0.000001)
+    // A quarter turn: the long side now runs along Y.
+    if doc.index_of(id) is .Some(i) { doc.d.features[i].x[7] = "90" }
+    doc.regen()
+    let q = dsh_test_solid(doc, box).bbox()
+    assert dsh_test_near(q.size().x, 30.0, 0.000001) && dsh_test_near(q.size().y, 40.0, 0.000001)
+    assert dsh_test_near(q.center().x, 20.0, 0.000001) && dsh_test_near(q.center().y, 0.0 - 20.0, 0.000001)
+    // The axis moves: the body follows.
+    if doc.index_of(aid) is .Some(i) { doc.d.features[i].frame.o = v3(0.0, 0.0, 0.0) }
+    doc.regen()
+    assert dsh_test_near(dsh_test_solid(doc, box).bbox().center().x, 0.0, 0.000001)
+    if doc.index_of(id) is .Some(i) { doc.d.features[i].plane = .None }
+    doc.regen()
+    assert dsh_test_err(doc, id) == "Choose an axis to turn about"
+}
+
+test "dsh gridfinity bin: clearance, depth and pockets from the sketch" {
+    let doc = Doc.new()
+    let g = feat_new(FK_GF_BIN)
+    g.x[7] = "0.1"
+    let id = doc.push(move g)
+    assert doc.error_count() == 0
+    let tight = dsh_test_solid(doc, id)
+    assert tight.problem() == ""
+    assert dsh_test_near(tight.bbox().size().x, 84.0 - 0.2, 0.000001)
+    // A cavity 10 deep in a bin of 6 units.
+    if doc.index_of(id) is .Some(i) {
+        doc.d.features[i].x[7] = "0.25"
+        doc.d.features[i].x[2] = "6"
+        doc.d.features[i].x[8] = "10"
+    }
+    doc.regen()
+    assert doc.error_count() == 0
+    let half = dsh_test_solid(doc, id)
+    assert half.problem() == ""
+    assert half.contains_point(v3(0.0, 0.0, 31.9)) && !half.contains_point(v3(0.0, 0.0, 32.1))
+    // A solid bin with two pockets from the sketch.
+    if doc.index_of(id) is .Some(i) {
+        doc.d.features[i].x[8] = "0"
+        doc.d.features[i].flag[2] = true
+    }
+    doc.regen()
+    let block = dsh_test_solid(doc, id)
+    if doc.index_of(id) is .Some(i) {
+        let _ = doc.d.features[i].sketch.add(sk_rect(v2(0.0 - 30.0, 0.0 - 10.0), v2(0.0 - 10.0, 10.0)))
+        let _ = doc.d.features[i].sketch.add(sk_rect(v2(10.0, 0.0 - 5.0), v2(30.0, 5.0)))
+        doc.d.features[i].x[9] = "12"
+    }
+    doc.regen()
+    assert doc.error_count() == 0
+    let pocketed = dsh_test_solid(doc, id)
+    assert pocketed.is_closed()
+    assert dsh_test_near(block.volume() - pocketed.volume(), (400.0 + 200.0) * 12.0, 0.01)
+    // Finger scoops take more.
+    if doc.index_of(id) is .Some(i) {
+        doc.d.features[i].flag[3] = true
+        doc.d.features[i].x[10] = "8"
+    }
+    doc.regen()
+    assert doc.error_count() == 0
+    assert dsh_test_solid(doc, id).is_closed()
+    let scoop = pocketed.volume() - dsh_test_solid(doc, id).volume()
+    assert scoop > 0.5 * dsh_test_disc(4.0) * 12.0 * 2.0 * 0.9 && scoop < dsh_test_disc(4.0) * 12.0 * 2.0
+    // A pocket that leaves the bin.
+    if doc.index_of(id) is .Some(i) { let _ = doc.d.features[i].sketch.add(sk_rect(v2(35.0, 0.0 - 5.0), v2(60.0, 5.0))) }
+    doc.regen()
+    assert dsh_test_err(doc, id) == "A pocket goes outside the flat top of the bin. Make it smaller or move it."
+}

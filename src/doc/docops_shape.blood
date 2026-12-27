@@ -1,0 +1,426 @@
+/// Steps that use the shape library, the direct face edits and the magnets: Loft, Taper, Threaded
+/// rod, Magnet pocket, Magnet, the face edits, Separate, Sew, Patch, Fill and Align.
+namespace bw
+
+/// True for the step kinds that `dsh_exec` runs.
+pub fn dsh_kind(k: u64) -> bool {
+    if k == FK_LOFT || k == FK_TAPER || k == FK_THREAD || k == FK_MAGNET || k == FK_MAGNET_BODY { return true }
+    (k >= FK_MOVE_FACE && k <= FK_MOVE_HOLE) || (k >= FK_SEPARATE && k <= FK_ALIGN)
+}
+
+/// A point of a plane and its unit normal.
+@derive(Copy)
+struct DshPlane { pub o: V3, pub n: V3 }
+
+/// Two points of a line.
+@derive(Copy)
+struct DshLine { pub a: V3, pub b: V3 }
+
+/// The plane of a flat face, measured on its first triangle that has an area.
+priv fn dsh_face_plane(s: Solid, fi: u64) -> Option<DshPlane> {
+    if fi >= s.faces.len() || s.faces[fi].kind != PLANE { return .None }
+    for t in 0..s.ntri() {
+        if s.tface[t] != fi { continue }
+        let n = s.tri_normal(t)
+        if n.len() > 0.000000000001 { return .Some(DshPlane { o: s.pos[s.tri[t * 3]], n: n.norm() }) }
+    }
+    .None
+}
+
+priv fn dsh_same_frame(a: Frame, b: Frame) -> bool {
+    a.o.dist(b.o) < 0.000000001 && a.x.dist(b.x) < 0.000000001 && a.z.dist(b.z) < 0.000000001
+}
+
+/// One section of a loft: the first closed shape of the sketch. `n` counts the sketches from 1.
+priv fn dsh_section(sk: Sketch, fr: Frame, n: u64) -> ShpSection fails { DocError } {
+    let profs = sk_profiles(sk)
+    if profs.len() == 0 || profs[0].loops.len() == 0 { fail DocError { msg: "Sketch $n of the loft has no closed shape" } }
+    ShpSection { ring: profs[0].loops[0].clone(), frame: fr }
+}
+
+priv fn dsh_loft(f: Feature, bodies: [Body]) -> Solid fails { DocError } {
+    let secs: Vec<ShpSection> = []
+    secs.push(dsh_section(f.sketch, doc_frame(f, bodies), 1)?)
+    if f.parts is .Some(ps) {
+        for i in 0..ps.len() { secs.push(dsh_section(ps[i].sketch, doc_square_frame(ps[i].frame), i + 2)?) }
+    }
+    if secs.len() < 2 { fail DocError { msg: "A loft needs two sketches or more" } }
+    let s = shp_loft(secs) catch { ShpError { msg } => fail DocError { msg } }
+    s
+}
+
+priv fn dsh_taper(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocError } {
+    let ix = doc_body_at(bodies, f.body)?
+    if absf(v[0]) < 0.000000001 { fail DocError { msg: "The angle is zero" } }
+    let fr = doc_frame(f, bodies)
+    let o = fr.o
+    let axis = fr.z
+    if f.faces.len() == 0 && dsh_same_frame(fr, Frame.world()) {
+        // No axis was chosen: straight up through the middle of the body.
+        let c = bodies[ix].solid.bbox().center()
+        o = v3(c.x, c.y, 0.0)
+    }
+    // The taper starts at the lowest point of the body along the axis.
+    let low: f64 = 1.0e300
+    for i in 0..bodies[ix].solid.pos.len() { low = minf(low, bodies[ix].solid.pos[i].sub(o).dot(axis)) }
+    if low < 1.0e299 { o = o.madd(axis, low) }
+    let s = shp_taper(bodies[ix].solid, o, axis, v[0]) catch { ShpError { msg } => fail DocError { msg } }
+    s
+}
+
+priv fn dsh_thread(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocError } {
+    let form = v[3].to_u8()
+    let pitch = if v[1] <= 0.0 { th_standard(form, v[0]) } else { v[1] }
+    if pitch > v[0] * 0.5 + 0.000000001 { fail DocError { msg: "The pitch is too large for this diameter (at most half of it)" } }
+    if pitch < 0.2 { fail DocError { msg: "The pitch is too small (at least 0.2 mm)" } }
+    if v[2] < 2.0 * pitch { fail DocError { msg: "The rod is shorter than two turns of the thread" } }
+    if v[2] > 5000.0 * pitch { fail DocError { msg: "The rod has more than 5,000 turns: use a larger pitch or a shorter rod" } }
+    let s = th_rod_of(form, v[0], pitch, v[2])
+    s.transform(doc_frame(f, bodies).matrix())
+    s
+}
+
+priv fn dsh_magnet_size(x: f64) -> MgSize fails { DocError } {
+    let t = mg_table()
+    let i = if x >= 0.0 { x.to_u64() } else { 0u64 }
+    if i >= t.len() { fail DocError { msg: "Choose a magnet size" } }
+    t[i].clone()
+}
+
+priv fn dsh_magnet(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocError } {
+    let ix = doc_body_at(bodies, f.body)?
+    let size = dsh_magnet_size(v[0])?
+    let tool = mg_pocket(size, v[1].to_u8(), doc_frame(f, bodies), f.flag_on(0), v[2])
+    tool.retag(f.id)
+    let out = doc_csg(bodies[ix].solid, tool, CSG_SUBTRACT)?
+    if out.is_empty() { fail DocError { msg: "Nothing is left of the body after this step" } }
+    if out.volume() > bodies[ix].solid.volume() - 0.001 { fail DocError { msg: "The magnet pocket does not touch the body. Click a face of the body." } }
+    out
+}
+
+/// The line a face tilts about: the edge of the reference, from end to end. The direction is fixed
+/// by the two faces (the tilted face's normal cross the other's), so it is the same in every replay.
+priv fn dsh_hinge(s: Solid, face: u64, r: ERef) -> DshLine fails { DocError } {
+    let fa: u64 = 0
+    let fb: u64 = 0
+    if doc_find_edge(s, r) is .Some(pair) {
+        fa = pair.0
+        fb = pair.1
+    } else {
+        fail DocError { msg: "The edge this step tilts about is gone" }
+    }
+    let other = if fa == face { fb } else { fa }
+    let es = s.feature_edges()
+    let dir = zero3()
+    if dsh_face_plane(s, face) is .Some(p) {
+        if dsh_face_plane(s, other) is .Some(q) { dir = p.n.cross(q.n) }
+    }
+    if dir.len() < 0.000001 {
+        // Not two flat faces: the direction of the edge itself, turned so that its largest part is positive.
+        for i in 0..es.len() {
+            if !((es[i].f == fa && es[i].g == fb) || (es[i].f == fb && es[i].g == fa)) { continue }
+            let d = s.pos[es[i].b].sub(s.pos[es[i].a])
+            if d.len() > dir.len() { dir = d }
+        }
+        let big = if absf(dir.x) >= absf(dir.y) && absf(dir.x) >= absf(dir.z) { dir.x } else if absf(dir.y) >= absf(dir.z) { dir.y } else { dir.z }
+        if big < 0.0 { dir = dir.neg() }
+    }
+    if dir.len() < 0.000001 { fail DocError { msg: "The edge to tilt about has no length" } }
+    let u = dir.norm()
+    let lo: f64 = 1.0e300
+    let hi: f64 = 0.0 - 1.0e300
+    let a = zero3()
+    let b = zero3()
+    for i in 0..es.len() {
+        if !((es[i].f == fa && es[i].g == fb) || (es[i].f == fb && es[i].g == fa)) { continue }
+        for k in 0..2u64 {
+            let p = if k == 0 { s.pos[es[i].a] } else { s.pos[es[i].b] }
+            let h = p.dot(u)
+            if h < lo {
+                lo = h
+                a = p
+            }
+            if h > hi {
+                hi = h
+                b = p
+            }
+        }
+    }
+    if hi - lo < 0.000001 { fail DocError { msg: "The edge to tilt about has no length" } }
+    DshLine { a, b }
+}
+
+/// X and Y across a hole with this axis: X is the world's X as far as it can be, Y the world's Y.
+priv fn dsh_across(axis: V3, x: f64, y: f64) -> V3 {
+    let n = axis.norm()
+    let u = V3.axis(0).madd(n, 0.0 - V3.axis(0).dot(n))
+    if u.len() < 0.001 { u = V3.axis(1).madd(n, 0.0 - V3.axis(1).dot(n)) }
+    u = u.norm()
+    let w = V3.axis(1).madd(n, 0.0 - V3.axis(1).dot(n))
+    w = w.madd(u, 0.0 - w.dot(u))
+    if w.len() < 0.001 { w = n.cross(u) }
+    w = w.norm()
+    u.scale(x).madd(w, y)
+}
+
+/// The face edits: every one changes the step's body.
+priv fn dsh_direct(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocError } {
+    let k = f.kind
+    let ix = doc_body_at(bodies, f.body)?
+    let s = bodies[ix].solid
+    let fs = doc_ops_faces(f, s, true)?
+    let out = Solid.new()
+    if k == FK_MOVE_FACE {
+        let d = v3(v[0], v[1], v[2])
+        if f.flag_on(0) {
+            if dsh_face_plane(s, fs[0]) is .Some(p) {
+                d = p.n.scale(v[0])
+            } else {
+                fail DocError { msg: "A move along the normal needs a flat face. Switch the option off to move by X, Y and Z." }
+            }
+        }
+        if d.len() < 0.000000001 { fail DocError { msg: "The move is zero" } }
+        out = dir_move_face(s, fs[0], d, f.id) catch { DirError { msg } => fail DocError { msg } }
+    } else if k == FK_SCALE_FACE {
+        if absf(v[0] - 1.0) < 0.000000001 { fail DocError { msg: "The factor is 1: nothing changes" } }
+        out = dir_scale_face(s, fs[0], v[0], f.id) catch { DirError { msg } => fail DocError { msg } }
+    } else if k == FK_RESIZE_CYL {
+        out = dir_resize_cyl(s, fs[0], v[0] * 0.5, f.id) catch { DirError { msg } => fail DocError { msg } }
+    } else if k == FK_TWEAK_FACE {
+        if absf(v[0]) < 0.000000001 { fail DocError { msg: "The angle is zero" } }
+        let found = false
+        let line = DshLine { a: zero3(), b: zero3() }
+        for i in 0..f.edges.len() {
+            if found || f.edges[i].body != f.body { continue }
+            line = dsh_hinge(s, fs[0], f.edges[i])?
+            found = true
+        }
+        if !found { fail DocError { msg: "Click the edge to tilt about" } }
+        out = dir_tweak_face(s, fs[0], line.a, line.b, v[0], f.id) catch { DirError { msg } => fail DocError { msg } }
+    } else if k == FK_MERGE_FACES {
+        if fs.len() < 2 { fail DocError { msg: "Click two faces or more" } }
+        out = dir_merge_faces(s, fs) catch { DirError { msg } => fail DocError { msg } }
+    } else if k == FK_DEFEATURE {
+        out = dir_defeature(s, fs, f.id) catch { DirError { msg } => fail DocError { msg } }
+    } else {
+        if s.faces[fs[0]].kind != CYL { fail DocError { msg: "Click the round wall of a hole" } }
+        let d = dsh_across(s.faces[fs[0]].n, v[0], v[1])
+        if d.len() < 0.000000001 { fail DocError { msg: "The move is zero" } }
+        out = dir_move_hole(s, fs[0], d, f.id) catch { DirError { msg } => fail DocError { msg } }
+    }
+    out
+}
+
+priv fn dsh_separate(f: Feature, bodies: [Body], mut step: DocStep) fails { DocError } {
+    let ix = doc_body_at(bodies, f.body)?
+    let parts = shp_separate(bodies[ix].solid)
+    if parts.len() < 2 { fail DocError { msg: "This body is one piece" } }
+    if parts.len() > DOC_DERIVED_MAX + 1 { fail DocError { msg: "This step would make more than 64 bodies" } }
+    // The largest piece keeps the id of the body.
+    let big: u64 = 0
+    for i in 0..parts.len() { if absf(parts[i].volume()) > absf(parts[big].volume()) { big = i } }
+    step.set.push(DocSet { id: f.body, solid: parts[big].clone() })
+    let k: u64 = 0
+    for i in 0..parts.len() {
+        if i == big { continue }
+        step.set.push(DocSet { id: doc_derived_id(f.id, k)?, solid: parts[i].clone() })
+        k += 1
+    }
+}
+
+/// The bodies a step names: `body`, `tool`, then `bodies`. No body twice.
+priv fn dsh_named(f: Feature, bodies: [Body]) -> Vec<u64> fails { DocError } {
+    let ids: Vec<u64> = []
+    if f.body != 0 { ids.push(f.body) }
+    if f.tool != 0 && f.tool != f.body { ids.push(f.tool) }
+    if f.bodies is .Some(bs) {
+        for i in 0..bs.len() {
+            let dup = bs[i] == 0
+            for k in 0..ids.len() { if ids[k] == bs[i] { dup = true } }
+            if !dup { ids.push(bs[i]) }
+        }
+    }
+    let out: Vec<u64> = []
+    for i in 0..ids.len() {
+        let at = NONE
+        for b in 0..bodies.len() { if bodies[b].id == ids[i] { at = b } }
+        if at == NONE { fail DocError { msg: "A body this step uses is gone" } }
+        out.push(at)
+    }
+    out
+}
+
+/// Sew joins the step's bodies into one closed body. It takes the place of `body` and the other
+/// bodies go away. Reference bodies stay as they are; when `body` is one, the result is a new body.
+priv fn dsh_sew(f: Feature, v: [f64], bodies: [Body], mut step: DocStep) fails { DocError } {
+    let at = dsh_named(f, bodies)?
+    if f.body == 0 || at.len() < 2 { fail DocError { msg: "Sew needs two bodies or more" } }
+    let parts: Vec<Solid> = []
+    for i in 0..at.len() { parts.push(bodies[at[i]].solid.clone()) }
+    let s = shp_sew(parts, v[0]) catch { ShpError { msg } => fail DocError { msg } }
+    step.set.push(DocSet { id: if bodies[at[0]].reference { f.id } else { f.body }, solid: move s })
+    for i in 1..at.len() {
+        if !bodies[at[i]].reference { step.del.push(bodies[at[i]].id) }
+    }
+}
+
+/// Patch closes the holes of a body. The new faces belong to this step. A reference body stays
+/// as it is and the result is a new body.
+priv fn dsh_patch(f: Feature, bodies: [Body], mut step: DocStep) fails { DocError } {
+    let ix = doc_body_at(bodies, f.body)?
+    if shp_open_edges(bodies[ix].solid) == 0 { fail DocError { msg: "This body has no holes to close" } }
+    let s = shp_patch(bodies[ix].solid) catch { ShpError { msg } => fail DocError { msg } }
+    for i in 0..s.faces.len() {
+        if s.faces[i].feat == 0 { s.faces[i] = Face { feat: f.id, ..s.faces[i] } }
+    }
+    step.set.push(DocSet { id: if bodies[ix].reference { f.id } else { f.body }, solid: move s })
+}
+
+/// Fill makes a new body from the space at the step's point that the bodies cut out: the bodies of
+/// `bodies` when the step has that list, else every body that is not a reference body.
+priv fn dsh_fill(f: Feature, bodies: [Body], mut step: DocStep) fails { DocError } {
+    let tools: Vec<Solid> = []
+    let listed = false
+    if f.bodies is .Some(bs) { listed = bs.len() > 0 }
+    if listed {
+        let at = dsh_named(Feature { body: 0, tool: 0, ..f.clone() }, bodies)?
+        for i in 0..at.len() { tools.push(bodies[at[i]].solid.clone()) }
+    } else {
+        for b in 0..bodies.len() {
+            if !bodies[b].reference { tools.push(bodies[b].solid.clone()) }
+        }
+    }
+    if tools.len() == 0 { fail DocError { msg: "There is no body to fill between" } }
+    let s = shp_fill(tools, doc_frame(f, bodies).o) catch { ShpError { msg } => fail DocError { msg } }
+    if s.is_empty() { fail DocError { msg: "There is no closed space at this point" } }
+    s.retag(f.id)
+    step.set.push(DocSet { id: f.id, solid: move s })
+}
+
+/// How far a body with the range `alo..ahi` moves on one axis to line up with `blo..bhi`.
+/// `how`: 1 Min, 2 Centre, 3 Max, 4 Touch (the body sits after the other one).
+priv fn dsh_align_shift(how: u64, alo: f64, ahi: f64, blo: f64, bhi: f64, gap: f64) -> f64 {
+    if how == 1 { return blo + gap - alo }
+    if how == 2 { return (blo + bhi) * 0.5 - (alo + ahi) * 0.5 }
+    if how == 3 { return bhi - gap - ahi }
+    if how == 4 { return bhi + gap - alo }
+    0.0
+}
+
+/// Face `faces[0]` of the moving body turned and moved onto face `faces[1]`: the two flat faces
+/// then look at each other, `gap` apart.
+priv fn dsh_mate(f: Feature, bodies: [Body], im: u64, gap: f64) -> M4 fails { DocError } {
+    let r0 = f.faces[0]
+    let r1 = f.faces[1]
+    if r0.body != f.body { fail DocError { msg: "The first face must be on the body that moves" } }
+    if r1.body == f.body { fail DocError { msg: "The second face must be on another body" } }
+    let io = doc_body_at(bodies, r1.body) catch { DocError { .. } => fail DocError { msg: "The body to align to is gone" } }
+    let gone = "A face this step uses is gone"
+    let f0 = doc_find_face(bodies[im].solid, r0) ?? NONE
+    let f1 = doc_find_face(bodies[io].solid, r1) ?? NONE
+    if f0 == NONE || f1 == NONE { fail DocError { msg: gone.clone() } }
+    let flat = "Align needs two flat faces"
+    let p = dsh_face_plane(bodies[im].solid, f0) ?? DshPlane { o: zero3(), n: zero3() }
+    let q = dsh_face_plane(bodies[io].solid, f1) ?? DshPlane { o: zero3(), n: zero3() }
+    if p.n.len() < 0.5 || q.n.len() < 0.5 { fail DocError { msg: flat.clone() } }
+    // The picked point of the moving face stays where it is while the body turns.
+    let pivot = r0.p.madd(p.n, 0.0 - r0.p.sub(p.o).dot(p.n))
+    let want = q.n.neg()
+    let axis = p.n.cross(want)
+    let m = M4.identity()
+    if axis.len() > 0.000000001 {
+        m = M4.rotate_about(pivot, axis.norm(), std.f64.atan2(axis.len(), p.n.dot(want)))
+    } else if p.n.dot(want) < 0.0 {
+        m = M4.rotate_about(pivot, p.n.any_perp().norm(), PI)
+    }
+    let dist = pivot.sub(q.o).dot(q.n)
+    M4.translate(q.n.scale(gap - dist)).mul(m)
+}
+
+/// Align moves `body` (and each body of `bodies`) to `tool`: by two flat faces, and by a side or
+/// the centre of the boxes on X, Y and Z.
+priv fn dsh_align(f: Feature, v: [f64], bodies: [Body], mut step: DocStep) fails { DocError } {
+    let im = doc_body_at(bodies, f.body)?
+    let it = doc_body_at(bodies, f.tool) catch { DocError { .. } => fail DocError { msg: "The body to align to is gone" } }
+    if im == it { fail DocError { msg: "Choose two different bodies" } }
+    let movers: Vec<u64> = []
+    movers.push(im)
+    if f.bodies is .Some(bs) {
+        for i in 0..bs.len() {
+            let at = doc_body_at(bodies, bs[i]) catch { DocError { .. } => fail DocError { msg: "A body this step uses is gone" } }
+            let dup = at == it
+            for k in 0..movers.len() { if movers[k] == at { dup = true } }
+            if !dup { movers.push(at) }
+        }
+    }
+    let target = bodies[it].solid.bbox()
+    let moved = false
+    for i in 0..movers.len() {
+        let s = bodies[movers[i]].solid.clone()
+        if i == 0 && f.faces.len() >= 2 {
+            s.transform(dsh_mate(f, bodies, im, v[0])?)
+            moved = true
+        }
+        let box = s.bbox()
+        let d = v3(
+            dsh_align_shift(v[1].to_u64(), box.lo.x, box.hi.x, target.lo.x, target.hi.x, v[0]),
+            dsh_align_shift(v[2].to_u64(), box.lo.y, box.hi.y, target.lo.y, target.hi.y, v[0]),
+            dsh_align_shift(v[3].to_u64(), box.lo.z, box.hi.z, target.lo.z, target.hi.z, v[0]),
+        )
+        if v[1] + v[2] + v[3] > 0.5 { moved = true }
+        s.transform(M4.translate(d))
+        step.set.push(DocSet { id: bodies[movers[i]].id, solid: move s })
+    }
+    if !moved { fail DocError { msg: "Choose how to align: a side for X, Y or Z, or two flat faces" } }
+}
+
+/// Runs one step of a kind for which `dsh_kind` is true.
+pub fn dsh_exec(f: Feature, v: [f64], bodies: [Body], mut step: DocStep) fails { DocError } {
+    let k = f.kind
+    if k == FK_LOFT {
+        let s = dsh_loft(f, bodies)?
+        doc_apply_shape(f, bodies, move s, mut step)?
+        return
+    }
+    if k == FK_THREAD {
+        let s = dsh_thread(f, v, bodies)?
+        doc_apply_shape(f, bodies, move s, mut step)?
+        return
+    }
+    if k == FK_MAGNET_BODY {
+        let s = mg_body(dsh_magnet_size(v[0])?, doc_frame(f, bodies))
+        s.retag(f.id)
+        step.set.push(DocSet { id: f.id, solid: move s })
+        return
+    }
+    if k == FK_SEPARATE {
+        dsh_separate(f, bodies, mut step)?
+        return
+    }
+    if k == FK_SEW {
+        dsh_sew(f, v, bodies, mut step)?
+        return
+    }
+    if k == FK_PATCH {
+        dsh_patch(f, bodies, mut step)?
+        return
+    }
+    if k == FK_FILL {
+        dsh_fill(f, bodies, mut step)?
+        return
+    }
+    if k == FK_ALIGN {
+        dsh_align(f, v, bodies, mut step)?
+        return
+    }
+    let out = Solid.new()
+    if k == FK_TAPER {
+        out = dsh_taper(f, v, bodies)?
+    } else if k == FK_MAGNET {
+        out = dsh_magnet(f, v, bodies)?
+    } else {
+        out = dsh_direct(f, v, bodies)?
+    }
+    if out.is_empty() { fail DocError { msg: "Nothing is left of the body after this step" } }
+    step.set.push(DocSet { id: f.body, solid: move out })
+}
