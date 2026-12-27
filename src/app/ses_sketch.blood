@@ -85,7 +85,7 @@ pub fn ses_sketch_none() -> SesSketchState {
     }
 }
 
-priv fn ses_is_draw_tool(t: u64) -> bool { (t >= CMD_SK_RECT && t <= CMD_SK_LINE) || ses_is_point_tool(t) }
+priv fn ses_is_draw_tool(t: u64) -> bool { (t >= CMD_SK_RECT && t <= CMD_SK_LINE) || ses_is_point_tool(t) || t == CMD_SK_ARC }
 
 /// True for every tool that works in an open sketch.
 pub fn ses_is_sketch_tool(t: u64) -> bool { ses_is_draw_tool(t) || t == CMD_SK_PICK || t == CMD_SK_TEXT || t == CMD_SK_TRIM || t == CMD_SK_AIRFOIL }
@@ -486,7 +486,7 @@ priv fn ses_close_path(mut s: Session) {
 /// Ends the clicked points as an open line or curve.
 priv fn ses_end_path(mut s: Session) {
     if s.sk.pts.len() < 2 { return }
-    ses_add_shape(mut s, if s.sk.tool == CMD_SK_SPLINE { sk_spline(s.sk.pts, false) } else { sk_open_path(s.sk.pts) })
+    if s.sk.tool == CMD_SK_SPLINE { ses_add_shape(mut s, sk_spline(s.sk.pts, false)) } else { ses_add_open(mut s, sk_open_path(s.sk.pts)) }
 }
 
 /// A click on the first point closes the shape.
@@ -496,7 +496,7 @@ priv fn ses_close_points(mut s: Session) {
 
 /// The shape that the clicked points, the pointer and the typed numbers make now.
 pub fn ses_preview_shape(s: Session) -> Option<SkShape> {
-    if !ses_sketch_drawing(s) || ses_is_point_tool(s.sk.tool) { return .None }
+    if !ses_sketch_drawing(s) || ses_is_point_tool(s.sk.tool) || s.sk.tool == CMD_SK_ARC { return .None }
     let p0 = s.sk.pts[0]
     let p1 = if s.sk.have_cur { s.sk.cur } else { p0 }
     let kind = ses_kind_of_draw(s.sk.tool)
@@ -563,6 +563,10 @@ pub fn ses_sketch_enter_key(mut s: Session) {
         }
         return
     }
+    if ses_sketch_drawing(s) && s.sk.tool == CMD_SK_ARC {
+        ses_arc_enter(mut s)
+        return
+    }
     if ses_sketch_drawing(s) {
         if ses_preview_shape(s) is .Some(sh) { ses_add_shape(mut s, move sh) }
         return
@@ -607,7 +611,7 @@ priv fn ses_cursor_to(mut s: Session, x: f64, y: f64) {
 }
 
 pub fn ses_sketch_hover(mut s: Session, x: f64, y: f64) {
-    if s.sk.tool == CMD_SK_PICK && s.sk.op == 0 {
+    if s.sk.tool == CMD_SK_PICK && (s.sk.op == 0 || s.sk.op == CMD_SK_CORNER) {
         let next = skr_none()
         if ses_plane_point(s, x, y) is .Some(p) { next = ses_part_at(s.sk.sk, p, ses_tolerance(s), s.sk.sel.len() > 0) }
         if !ses_ref_same(next, s.sk.hov) {
@@ -628,6 +632,11 @@ pub fn ses_sketch_down(mut s: Session, x: f64, y: f64) {
     // Shift+click adds to the selection when the button comes up. Text and Trim also wait for that.
     if s.ptr.shift || s.sk.tool == CMD_SK_TEXT || s.sk.tool == CMD_SK_TRIM || s.sk.tool == CMD_SK_AIRFOIL { return }
     if s.sk.tool == CMD_SK_PICK {
+        if s.sk.op == CMD_SK_CORNER {
+            if ses_plane_point(s, x, y) is .Some(p) { ses_corner_click(mut s, p) }
+            s.ptr.mode = 9
+            return
+        }
         if s.sk.op != 0 { return }
         let label = ses_con_at(s, x, y)
         if label != 0 {
@@ -660,7 +669,7 @@ pub fn ses_sketch_down(mut s: Session, x: f64, y: f64) {
     ses_cursor_to(mut s, x, y)
     s.ptr.mode = 5
     s.sk.fresh = false
-    if !ses_is_point_tool(s.sk.tool) && s.sk.pts.len() == 0 && s.sk.have_cur {
+    if !ses_is_point_tool(s.sk.tool) && s.sk.tool != CMD_SK_ARC && s.sk.pts.len() == 0 && s.sk.have_cur {
         s.sk.pts.push(s.sk.cur)
         s.sk.fresh = true
     }
@@ -760,6 +769,10 @@ pub fn ses_sketch_up(mut s: Session, x: f64, y: f64) {
     if s.ptr.mode != 5 { return }
     ses_cursor_to(mut s, x, y)
     if !s.sk.have_cur { return }
+    if s.sk.tool == CMD_SK_ARC {
+        ses_arc_click(mut s)
+        return
+    }
     if ses_is_point_tool(s.sk.tool) {
         if s.sk.tool != CMD_SK_LINE && s.ptr.clicks >= 2 && s.sk.pts.len() >= 2 {
             // A double click ends an open line or curve.
@@ -797,6 +810,7 @@ pub fn ses_sketch_title(s: Session) -> str {
 
 pub fn ses_sketch_hint(s: Session) -> str {
     let t = s.sk.tool
+    if s.sk.op == CMD_SK_CORNER { return "Click the corners to round, set the radius, then press OK" }
     if s.sk.op != 0 { return "Set the sizes, then press OK" }
     if ses_con_at_id(s.sk.sk, s.sk.con) is .Some(c) {
         return if ses_con_has_value(c.kind) { "Type a size and press Enter. Delete removes it" } else { "Delete removes this constraint" }
@@ -809,6 +823,7 @@ pub fn ses_sketch_hint(s: Session) -> str {
     if t == CMD_SK_AIRFOIL { return "Click where the nose goes, or pick a line for it first" }
     if t == CMD_SK_TRIM { return "Click the piece of a line that must go" }
     let first = s.sk.pts.len() == 0
+    if t == CMD_SK_ARC { return if first { "Click one end of the arc" } else if s.sk.pts.len() == 1 { "Click the other end of the arc" } else { "Click a point on the arc, or type its radius and press Enter" } }
     if s.sk.stage == SES_STAGE_PATH && ses_is_point_tool(t) { return if first { "Click to start the path" } else { "Click the next points of the path, then press Enter" } }
     if s.sk.stage == SES_STAGE_GUIDE { return "Click points from the first section to the last, then press Enter. The side of the loft follows the line" }
     if t == CMD_SK_GUIDE || t == CMD_SK_SPLINE {

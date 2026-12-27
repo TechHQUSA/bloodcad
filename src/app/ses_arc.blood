@@ -1,0 +1,459 @@
+/// Arcs in a sketch: the three-point Arc tool, rounded corners, and arcs found again in imported outlines.
+namespace bw
+
+// ---------------- the Arc tool ----------------
+
+/// The arc from `a` to `b` with radius `r`, on the side of `side`.
+/// Nothing when the radius is too small for the two ends.
+fn ses_arc_radius(a: V2, b: V2, side: V2, r: f64) -> Option<SkShape> {
+    let sh = skc_arc3(a, side, b)
+    let l = a.dist(b)
+    if !(r >= l * 0.5) || !(r <= 1000000.0) || l < 0.000001 { return .None }
+    let was = skc_bulge(sh, 0)
+    let mag = (2.0 * r - maxf(4.0 * r * r - l * l, 0.0).sqrt()) / l
+    // The pointer is beyond a half circle: the long way round.
+    if absf(was) > 1.0 { mag = 1.0 / mag }
+    let bl: Vec<f64> = [if was < 0.0 { 0.0 - mag } else { mag }, 0.0]
+    sh.bulge = .Some(move bl)
+    .Some(move sh)
+}
+
+/// The arc that the two clicked ends and the pointer, or the typed radius, make now.
+pub fn ses_arc_shape(s: Session) -> Option<SkShape> {
+    if s.sk.tool != CMD_SK_ARC || s.sk.pts.len() != 2 || !s.sk.have_cur { return .None }
+    if s.typed != "" {
+        let vals = ses_typed_values(s.typed)
+        if vals.len() > 0 && vals[0] is .Some(r) { return ses_arc_radius(s.sk.pts[0], s.sk.pts[1], s.sk.cur, r) }
+    }
+    .Some(skc_arc3(s.sk.pts[0], s.sk.cur, s.sk.pts[1]))
+}
+
+/// "R 12.5" for an arc, "" for a straight one.
+pub fn ses_arc_label(sh: SkShape) -> str {
+    if sh.pts.len() < 2 { return "" }
+    if skc_bulge_arc(sh.pts[0], sh.pts[1], skc_bulge(sh, 0)) is .Some(arc) { return "R ${ses_num(arc.r)} mm" }
+    ""
+}
+
+/// A click: the first end, the other end, then a point that the arc goes through.
+pub fn ses_arc_click(mut s: Session) {
+    let n = s.sk.pts.len()
+    for p in s.sk.pts { if p.dist(s.sk.cur) < 0.001 { return } }
+    if n < 2 {
+        s.sk.pts.push(s.sk.cur)
+        s.typed = ""
+        s.view_dirty = true
+        return
+    }
+    s.typed = ""
+    if ses_arc_shape(s) is .Some(sh) { ses_add_open(mut s, sh.clone()) }
+}
+
+/// Enter with the Arc tool: a typed length places the other end, a typed radius the arc.
+pub fn ses_arc_enter(mut s: Session) {
+    let vals = ses_typed_values(s.typed)
+    if s.sk.pts.len() == 1 {
+        if vals.len() > 0 && vals[0] is .Some(len) {
+            let d = if s.sk.have_cur { s.sk.cur.sub(s.sk.pts[0]) } else { v2(1.0, 0.0) }
+            if len > 0.001 { s.sk.pts.push(s.sk.pts[0].add((if d.len() > 0.001 { d.norm() } else { v2(1.0, 0.0) }).scale(len))) }
+        }
+        s.typed = ""
+        s.view_dirty = true
+        return
+    }
+    if s.typed == "" {
+        s.say("Click a point on the arc, or type its radius")
+    } else if ses_arc_shape(s) is .Some(sh) {
+        ses_add_open(mut s, sh.clone())
+    } else {
+        s.say("The radius must be at least ${ses_num(s.sk.pts[0].dist(s.sk.pts[1]) * 0.5)} mm: half the way between the ends")
+    }
+}
+
+/// Adds an open line or arc. When it closes a ring with open pieces that are there, they become one closed
+/// shape. In a path for a Sweep, pieces that meet become one path also when they stay open.
+pub fn ses_add_open(mut s: Session, move sh: SkShape) {
+    let shape = move sh
+    s.sk.pts.clear()
+    s.typed = ""
+    s.view_dirty = true
+    if !sk_valid(shape) { return }
+    let held = false
+    let used: Vec<u64> = []
+    let made: Option<SkShape> = .None
+    if ses_chain_of(shape) is .Some(first) {
+        let c = first.clone()
+        let more = true
+        while more {
+            more = false
+            for i in 0..s.sk.sk.shapes.len() {
+                let id = s.sk.sk.shapes[i].id
+                if s.sk.sk.shapes[i].kind != SK_PATH || !sk_is_open(s.sk.sk.shapes[i]) { continue }
+                let seen = false
+                for u in used { if u == id { seen = true } }
+                if seen { continue }
+                if ses_chain_of(s.sk.sk.shapes[i]) is .Some(d) {
+                    if ses_chain_join(c, d) is .Some(j) {
+                        if ses_has_cons(s.sk.sk, i + 1) {
+                            held = true
+                            continue
+                        }
+                        c = j.clone()
+                        used.push(id)
+                        more = true
+                        break
+                    }
+                }
+            }
+        }
+        let ring = ses_chain_close(mut c)
+        if (used.len() > 0 || ring) && (ring || ses_wants_open(s)) { made = ses_chain_shape(c) }
+    }
+    ses_sketch_mark(mut s)
+    if made is .Some(one) {
+        ses_sk_clear(mut s)
+        for id in used { let _ = s.sk.sk.remove(id) }
+        shape = one.clone()
+    } else if held {
+        s.say("The end is on a line with constraints: the two stay separate shapes")
+    }
+    s.sk.pick = s.sk.sk.add(move shape)
+}
+
+/// True when a constraint holds the shape at place `at` (1 is the first).
+priv fn ses_has_cons(sk: Sketch, at: u64) -> bool {
+    let cs = sk_cons(sk)
+    for k in 0..cs.len() { if cs[k].a.shape == at || cs[k].b.shape == at { return true } }
+    false
+}
+
+// ---------------- rounded corners ----------------
+
+/// The straight outline of a shape whose corners can be rounded: a path as it is, a rectangle or polygon
+/// as a path.
+priv fn ses_corner_path(sh: SkShape) -> Option<SkShape> {
+    if !sk_valid(sh) { return .None }
+    if sh.kind == SK_PATH { return .Some(sh.clone()) }
+    if sh.kind != SK_RECT && sh.kind != SK_POLYGON { return .None }
+    let l = sk_loop(sh)
+    let out = sk_path(l.pts)
+    out.id = sh.id
+    .Some(move out)
+}
+
+/// Point `k` of `sh` as a point of its path.
+priv fn ses_corner_at(sh: SkShape, path: SkShape, k: u64) -> u64 {
+    if sh.kind == SK_PATH { return k }
+    let one = Sketch.new()
+    let _ = one.add(sh.clone())
+    if sks_point(one, skr(1, SKR_POINT, k)) is .Some(p) {
+        for i in 0..path.pts.len() { if path.pts[i].dist(p) < 0.000001 { return i } }
+    }
+    NONE
+}
+
+/// True when point `k` is a corner between two straight sides.
+priv fn ses_is_corner(sh: SkShape, k: u64) -> bool {
+    if ses_corner_path(sh) is .Some(p) {
+        let c = p.clone()
+        let at = ses_corner_at(sh, p, k)
+        return at != NONE && skc_fillet(mut c, at, 0.001)
+    }
+    false
+}
+
+/// The corners in the selection; a whole shape gives all of its corners. Empty when anything else is
+/// selected too.
+pub fn ses_corners(s: Session) -> Vec<SkRef> {
+    let out: Vec<SkRef> = []
+    for i in 0..s.sk.sel.len() {
+        let r = s.sk.sel[i]
+        if r.shape == 0 || r.shape > s.sk.sk.shapes.len() { return [] }
+        let n = out.len()
+        if r.kind == SKR_POINT {
+            if ses_is_corner(s.sk.sk.shapes[r.shape - 1], r.index) { out.push(r) }
+        } else if r.kind == SES_SK_ALL {
+            let m = sks_points(s.sk.sk.shapes[r.shape - 1])
+            // An outline with very many points is a curve.
+            if m <= 64 { for k in 0..m { if ses_is_corner(s.sk.sk.shapes[r.shape - 1], k) { out.push(skr(r.shape, SKR_POINT, k)) } } }
+        }
+        if out.len() == n { return [] }
+    }
+    out
+}
+
+/// Starts Round corner: with the selected corners, else it waits for clicks on corners.
+pub fn ses_corner_start(mut s: Session) {
+    let who = ses_corners(s)
+    ses_sketch_set_tool(mut s, CMD_SK_PICK)
+    ses_sk_clear(mut s)
+    for r in who { ses_sk_select(mut s, r, true) }
+    s.sk.op = CMD_SK_CORNER
+    s.sk.op_x = [2.0f64]
+    s.view_dirty = true
+}
+
+/// A click while Round corner is open takes a corner, or lets it go.
+pub fn ses_corner_click(mut s: Session, p: V2) {
+    let r = ses_part_at(s.sk.sk, p, ses_tolerance(s), false)
+    if r.shape != 0 && r.kind == SKR_POINT && ses_is_corner(s.sk.sk.shapes[r.shape - 1], r.index) {
+        ses_sk_select(mut s, r, true)
+    } else if r.shape != 0 {
+        s.say("Click a corner between two straight lines")
+    }
+}
+
+/// Shape `at` (its place) with its selected corners rounded, and how many corners were too short.
+priv fn ses_corner_round(s: Session, at: u64, r: f64) -> (Option<SkShape>, u64) {
+    let short: u64 = 0
+    let .Some(p) = ses_corner_path(s.sk.sk.shapes[at]) else { return (.None, 0u64) }
+    let sh = p.clone()
+    let who: Vec<u64> = []
+    for i in 0..s.sk.sel.len() {
+        if s.sk.sel[i].shape != at + 1 || s.sk.sel[i].kind != SKR_POINT { continue }
+        let k = ses_corner_at(s.sk.sk.shapes[at], p, s.sk.sel[i].index)
+        if k != NONE { who.push(k) }
+    }
+    // The last corner first, so that the numbers of the others stay.
+    for k in 0..p.pts.len() {
+        let c = p.pts.len() - 1 - k
+        for w in who { if w == c && !skc_fillet(mut sh, c, r) { short += 1 } }
+    }
+    (.Some(move sh), short)
+}
+
+/// The rounded shapes, for the picture before OK.
+pub fn ses_corner_shapes(s: Session) -> Vec<SkShape> {
+    let out: Vec<SkShape> = []
+    for i in ses_sel_shapes(s) {
+        let (sh, _) = ses_corner_round(s, i, s.sk.op_x[0])
+        if sh is .Some(x) { out.push(x.clone()) }
+    }
+    out
+}
+
+/// The same part after its shape was rounded, found by where it is. Nothing when it is gone.
+priv fn ses_ref_after(old: Sketch, new: Sketch, r: SkRef) -> Option<SkRef> {
+    if r.shape == 0 { return .Some(r) }
+    let n = sks_points(new.shapes[r.shape - 1])
+    if r.kind == SKR_POINT {
+        let .Some(p) = sks_point(old, r) else { return .None }
+        for k in 0..n { if sks_point(new, skr(r.shape, SKR_POINT, k)) is .Some(q) { if q.dist(p) < 0.000001 { return .Some(skr(r.shape, SKR_POINT, k)) } } }
+        return .None
+    }
+    if r.kind == SKR_SIDE {
+        let .Some(l) = sks_line(old, r) else { return .None }
+        for k in 0..n {
+            if skc_bulge(new.shapes[r.shape - 1], k) != 0.0 { continue }
+            if sks_line(new, skr(r.shape, SKR_SIDE, k)) is .Some(m) {
+                if ses_seg_dist(m.a, l.a, l.b) < 0.000001 && ses_seg_dist(m.b, l.a, l.b) < 0.000001 { return .Some(skr(r.shape, SKR_SIDE, k)) }
+            }
+        }
+        return .None
+    }
+    if old.shapes[r.shape - 1].kind != SK_PATH { return .None }
+    let .Some(c) = sks_circle(old, r) else { return .None }
+    for k in 0..n {
+        if sks_circle(new, skr(r.shape, r.kind, k)) is .Some(d) { if d.c.dist(c.c) < 0.000001 && absf(d.r - c.r) < 0.000001 { return .Some(skr(r.shape, r.kind, k)) } }
+    }
+    .None
+}
+
+/// Carries the constraints of shape `at` (its place) over to its rounded form. The length of a side
+/// becomes the distance between the two sides next to it when those are parallel. Returns how many
+/// constraints were lost.
+priv fn ses_corner_cons(old: Sketch, mut new: Sketch, at: u64) -> u64 {
+    let lost: u64 = 0
+    let cs = sk_cons(old)
+    if !ses_has_cons(old, at + 1) { return 0 }
+    let kept: Vec<SkCon> = []
+    for k in 0..cs.len() {
+        if cs[k].a.shape != at + 1 && cs[k].b.shape != at + 1 {
+            kept.push(cs[k].clone())
+            continue
+        }
+        let c = cs[k].clone()
+        let good = false
+        if ses_ref_after(old, new, c.a) is .Some(a) {
+            if ses_ref_after(old, new, c.b) is .Some(b) {
+                c.a = a
+                c.b = b
+                good = true
+                // These speak of the whole side, and a rounded side is shorter.
+                let shorter = false
+                if a.kind == SKR_SIDE && ses_side_len(old, cs[k].a) - ses_side_len(new, a) > 0.000001 { shorter = true }
+                if b.kind == SKR_SIDE && ses_side_len(old, cs[k].b) - ses_side_len(new, b) > 0.000001 { shorter = true }
+                if shorter && (c.kind == SKC_EQUAL || c.kind == SKC_MIDPOINT) { good = false }
+                if shorter && c.kind == SKC_DISTANCE && c.b.shape == 0 {
+                    good = false
+                    let n = sks_points(old.shapes[at])
+                    let i = cs[k].a.index
+                    if ses_ref_after(old, new, skr(at + 1, SKR_SIDE, (i + n - 1) % n)) is .Some(p) {
+                        if ses_ref_after(old, new, skr(at + 1, SKR_SIDE, (i + 1) % n)) is .Some(q) {
+                            let .Some(u) = sks_line(new, p) else { continue }
+                            let .Some(w) = sks_line(new, q) else { continue }
+                            let gap = absf(w.a.sub(u.a).cross(u.b.sub(u.a).norm()))
+                            if ses_is_parallel(u, w) && absf(gap - ses_side_len(old, cs[k].a)) < 0.00001 {
+                                c.a = p
+                                c.b = q
+                                good = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if good { kept.push(move c) } else { lost += 1 }
+    }
+    new.cons = .Some(move kept)
+    let n = sks_points(new.shapes[at])
+    // A rectangle has level and upright sides by itself, a path needs to be told.
+    if old.shapes[at].kind == SK_RECT {
+        for k in 0..n {
+            if skc_bulge(new.shapes[at], k) != 0.0 { continue }
+            if sks_line(new, skr(at + 1, SKR_SIDE, k)) is .Some(l) {
+                let _ = new.add_con(if absf(l.a.y - l.b.y) < absf(l.a.x - l.b.x) { SKC_HORIZONTAL } else { SKC_VERTICAL }, skr(at + 1, SKR_SIDE, k), skr_none(), "")
+            }
+        }
+    }
+    // The new arcs stay smooth when a size changes.
+    for k in 0..n {
+        if skc_bulge(new.shapes[at], k) == 0.0 || ses_old_arc(old, new, at, k) { continue }
+        for side in [(k + n - 1) % n, (k + 1) % n] {
+            if skc_bulge(new.shapes[at], side) == 0.0 { let _ = new.add_con(SKC_TANGENT, skr(at + 1, SKR_SIDE, side), skr(at + 1, SKR_RADIUS, k), "") }
+        }
+    }
+    lost
+}
+
+priv fn ses_side_len(sk: Sketch, r: SkRef) -> f64 {
+    if sks_line(sk, r) is .Some(l) { return l.a.dist(l.b) }
+    0.0
+}
+
+/// True when arc `k` of the new shape was there before.
+priv fn ses_old_arc(old: Sketch, new: Sketch, at: u64, k: u64) -> bool {
+    if old.shapes[at].kind != SK_PATH { return false }
+    let p = new.shapes[at].pts[k]
+    for i in 0..old.shapes[at].pts.len() { if old.shapes[at].pts[i].dist(p) < 0.000001 && skc_bulge(old.shapes[at], i) != 0.0 { return true } }
+    false
+}
+
+/// OK of Round corner. Then the new arcs are selected, so the bar offers their radius.
+pub fn ses_corner_apply(mut s: Session) {
+    if s.sk.sel.len() == 0 {
+        s.say("Click a corner first")
+        return
+    }
+    let next = s.sk.sk.clone()
+    let short: u64 = 0
+    let lost: u64 = 0
+    let places = ses_sel_shapes(s)
+    for i in places {
+        let (sh, bad) = ses_corner_round(s, i, s.sk.op_x[0])
+        short += bad
+        if sh is .Some(x) {
+            next.shapes[i] = x.clone()
+            next.shapes[i].id = s.sk.sk.shapes[i].id
+        }
+    }
+    if short > 0 {
+        s.say(if short == 1 { "The sides at one corner are too short for this radius" } else { "The sides at $short corners are too short for this radius" })
+        return
+    }
+    let from = s.sk.sk.clone()
+    for i in places {
+        // Each shape starts from the constraints that the one before left.
+        from.cons = next.cons.clone()
+        lost += ses_corner_cons(from, mut next, i)
+    }
+    let arcs: Vec<SkRef> = []
+    for i in places { for k in 0..next.shapes[i].pts.len() { if skc_bulge(next.shapes[i], k) != 0.0 && !ses_old_arc(from, next, i, k) { arcs.push(skr(i + 1, SKR_RADIUS, k)) } } }
+    ses_sketch_mark(mut s)
+    if !ses_try_change(mut s, move next, skr_none()) {
+        let _ = s.sk.undo.pop() ?? Sketch.new()
+        s.say("The constraints of the sketch do not allow this radius")
+        return
+    }
+    s.sk.op = 0
+    ses_sk_clear(mut s)
+    for r in arcs { ses_sk_select(mut s, r, true) }
+    if lost > 0 { s.say(if lost == 1 { "One constraint did not fit the rounded shape and is gone" } else { "$lost constraints did not fit the rounded shape and are gone" }) }
+    s.view_dirty = true
+}
+
+// ---------------- arcs in imported outlines ----------------
+
+/// The number of equal steps on one circle that start at point `i`, at most `max`. An imported arc is cut
+/// into such steps, each `CHORD_TOL` or a little less away from the arc. Lines drawn by hand are not.
+priv fn ses_arc_run(pts: [V2], i: u64, max: u64) -> u64 {
+    let n = pts.len()
+    if max < 3 || n < 4 { return 0 }
+    let (p0, p1, p2, p3) = (pts[i], pts[(i + 1) % n], pts[(i + 2) % n], pts[(i + 3) % n])
+    let d = p1.dist(p2)
+    if !(d > 0.000001) || absf(p0.dist(p1) - d) > d * 0.01 + 0.001 || absf(p2.dist(p3) - d) > d * 0.01 + 0.001 { return 0 }
+    // The first point can be rounded to the end of a line: the circle comes from the next three.
+    let sh = skc_arc3(p1, p2, p3)
+    let .Some(arc) = skc_bulge_arc(p1, p3, skc_bulge(sh, 0)) else { return 0 }
+    if arc.r <= d * 0.5 { return 0 }
+    let sag = arc.r - (arc.r * arc.r - d * d * 0.25).sqrt()
+    if sag > CHORD_TOL * 1.02 || sag < CHORD_TOL * 0.2 || absf(arc.c.dist(p0) - arc.r) > 0.002 || p0.dist(p2) < d * 1.2 { return 0 }
+    let k: u64 = 3
+    while k < max {
+        let q = pts[(i + k + 1) % n]
+        let last = pts[(i + k) % n]
+        if absf(arc.c.dist(q) - arc.r) > 0.002 || absf(last.dist(q) - d) > d * 0.01 + 0.001 || q.dist(pts[(i + k - 1) % n]) < d * 1.2 { break }
+        k += 1
+    }
+    k
+}
+
+/// A closed outline with its cut arcs as real arcs, or as a circle. Nothing when it has none.
+pub fn ses_arcs_of(pts: [V2]) -> Option<SkShape> {
+    let n = pts.len()
+    // Start where an arc ends, so that no arc goes over the start.
+    let from = NONE
+    let i: u64 = 0
+    while i < n && from == NONE {
+        let k = ses_arc_run(pts, i, n)
+        if k >= n {
+            let sh = skc_arc3(pts[0], pts[n / 3], pts[2 * n / 3])
+            if skc_bulge_arc(pts[0], pts[2 * n / 3], skc_bulge(sh, 0)) is .Some(arc) { return .Some(sk_circle(arc.c, arc.r)) }
+            return .None
+        }
+        if k >= 3 { from = (i + k) % n }
+        i += 1
+    }
+    if from == NONE { return .None }
+    let out: Vec<V2> = []
+    let bul: Vec<f64> = []
+    let at: u64 = 0
+    while at < n {
+        let a = pts[(from + at) % n]
+        let k = ses_arc_run(pts, (from + at) % n, n - at)
+        out.push(a)
+        if k >= 3 {
+            bul.push(skc_bulge(skc_arc3(a, pts[(from + at + k / 2) % n], pts[(from + at + k) % n]), 0))
+            at += k
+        } else {
+            bul.push(0.0)
+            at += 1
+        }
+    }
+    let sh = sk_path(out)
+    sh.bulge = .Some(move bul)
+    if sk_valid(sh) { .Some(move sh) } else { .None }
+}
+
+/// Imported outlines as shapes, with the arcs of the file as arcs.
+pub fn ses_outlines(loops: [Vec<V2>]) -> Vec<SkShape> fails { IoError } {
+    let out: Vec<SkShape> = []
+    for i in 0..loops.len() {
+        let one: Vec<Vec<V2>> = [loops[i].clone()]
+        let made = sk_from_loops(one)?
+        if made.len() == 0 { continue }
+        if out.len() >= SK_MAX_SHAPES { fail IoError { msg: "The drawing has more than $SK_MAX_SHAPES outlines; a sketch holds $SK_MAX_SHAPES" } }
+        if ses_arcs_of(loops[i]) is .Some(a) { out.push(a.clone()) } else { out.push(made[0].clone()) }
+    }
+    out
+}
