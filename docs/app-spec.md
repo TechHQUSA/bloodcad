@@ -52,6 +52,7 @@ Left 210 pt, right 290 pt, top bar 44 pt, status 26 pt. Dark theme. Minimum wind
 | `Space` or `Cmd+K` | command palette (shell) |
 | `G` move, `R` turn, `S` scale; then `X` `Y` `Z` lock an axis; digits type an exact value | on the selected body |
 | `K` sketch, `B` box, `C` cylinder, `E` extrude, `P` push/pull, `H` hole, `V` select | tools |
+| `Shift+P` Photo mode; `Shift+L` studio, `Shift+F` finish, `Shift+Q` quality of the photo | see Photo mode |
 
 Modifiers arrive only on `pointer_down` and `wheel`; the session latches them for the drag.
 
@@ -122,6 +123,30 @@ draws at 1 x points while `full` is false and at `scale` when true. Coordinates 
 `CMD_CHECK` toggles it. `check_lines()` returns lines with a level (0 good, 1 note, 2 warning, 3 problem) from
 `pc_check` on the visible bodies with the chosen printer and material: size and fit on the bed, volume, mass, layers,
 support area, thinnest wall, plus each `PcIssue`. Printer and material are choices in the window's print-check section (`Session.set_printer`, `Session.set_material`) and are saved in the document.
+
+## Photo mode
+
+`CMD_PHOTO` (`Shift+P`) shows a ray traced picture of the model in place of the drawn view. A rough preview comes first. Then the
+picture gets one pass after the other while the view rests, until it is done. The panel **Photo** has the choices Studio, Finish and
+Quality, the flag Printed look, and the buttons Save photo and Back to model. `Esc` goes back too. A command that changes the model leaves the mode first.
+
+| Quality | Done when the grain is at most | and at the latest after |
+|---|---|---|
+| Draft | 3 % of full white | 32 passes |
+| Normal (the default) | 1.3 % | 256 passes |
+| Fine | 0.65 % | 1024 passes |
+
+- The grain is measured on the picture itself (`src/render/rt_noise.blood`): the passes fall into two halves, and the two halves differ
+  only by their grain. The meter reads after every second pass, from pass 8 on, and takes the third worst tile of 16 x 16 pixels in every
+  block of 3 x 3 tiles. On a Retina screen the limit is 1.2 times as high, because the pixels are smaller.
+- The chip at the top of the view says "Photo preview", then "Photo pass 84 of 256", then "Photo done at pass 146 (clean)" or
+  "Photo done at pass 256 (limit)". In Photo mode it does not say the time of the last replay.
+- A change of the view, the model, the colours, the studio, the finish or the printed look starts the picture again. A change of the quality
+  does not: the picture goes on, or it is done at once.
+- `Shift+L`, `Shift+F` and `Shift+Q` go to the next studio, finish and quality. The quality is kept in `settings.json` as `photo_quality`
+  (no field = Normal).
+- `--shot out.png --photo N` makes a picture of exactly N passes. The grain and the quality do not count there, so the same command gives
+  the same photo each time. Its chip says "Photo N passes", and the panel has no Quality row.
 
 ## Shell duties
 

@@ -7,19 +7,32 @@
 ///
 /// Photo mode: `Session.photo_step` traces the scene a slice at a time. A small preview film
 /// comes first, so a picture shows at once; then the film of the view size gets sharper with
-/// every pass.
+/// every pass. The quality (`ses_qualities`) says when the picture is done.
 namespace bw
 
 /// Strength of the ambient occlusion and of the floor shadow, 0..1, on a dark and on a light floor.
 const SES_FX_AO: f64 = 0.85
 const SES_FX_SHADOW_DARK: f64 = 1.0
 const SES_FX_SHADOW_LIGHT: f64 = 0.55
-/// Photo mode stops after this many passes.
-pub const SES_PHOTO_PASSES: u64 = 256
 /// The largest film of the view, in pixels. A larger view gets a film scaled down to this.
 const SES_PHOTO_PIXELS: f64 = 2400000.0
 /// The picture goes to the window at most once in this time.
 const SES_PHOTO_SHOW_NS: u64 = 125000000
+
+/// How good a photo gets. It is done when it shows no more grain than `grain` (`rt_noise.blood`),
+/// and at the latest after `passes` passes.
+pub struct SesQuality { pub name: str, pub passes: u64, pub grain: f64 }
+
+/// The levels, the fastest first. The grain is in percent of full white on a screen with one pixel
+/// per point; see `ses_photo_grain`. In pictures of the demo model grain is easy to see at 3 percent,
+/// faint at 2 and hard to find at 1.3. Half the grain costs four times the passes.
+pub fn ses_qualities() -> Vec<SesQuality> {
+    [
+        SesQuality { name: "Draft", passes: 32, grain: 3.0 },
+        SesQuality { name: "Normal", passes: 256, grain: 1.3 },
+        SesQuality { name: "Fine", passes: 1024, grain: 0.65 },
+    ]
+}
 
 pub struct SesFx {
     /// Shadow and occlusion of the still view: one byte per pixel, `mask_w` x `mask_h`.
@@ -39,6 +52,10 @@ pub struct SesFx {
     /// Index into `rt_studio_names()` and `rt_finish_names()`.
     pub studio: u64
     pub finish: u64
+    /// Index into `ses_qualities()`.
+    pub quality: u64
+    /// Above 0: the picture gets this many passes, whatever the quality and the grain are.
+    pub exact: u64
     /// Layer lines as on a real print.
     pub printed: bool
     pub scene: RtScene
@@ -50,25 +67,27 @@ pub struct SesFx {
     pub pre: RtFilm
     pub pre_rgba: Vec<u8>
     pub film: RtFilm
+    /// The grain of `film`.
+    pub meter: RtnMeter
     /// Everything the picture depends on. A new key starts the picture again.
     pub film_key: str
-    /// True when the picture has all its passes.
-    pub done: bool
     pub shown_ns: u64
     /// Time one row of the film takes, ns (0 = not known yet).
     pub row_ns: f64
     /// Time spent on the film since it started, and the rows that made.
     pub trace_ns: u64
     pub trace_rows: u64
+    /// Time spent on the grain of the film since it started.
+    pub meter_ns: u64
 }
 
 pub fn ses_fx_new() -> SesFx {
     SesFx {
         mask: [], mask_w: 0, mask_h: 0, mask_key: "", settling: false, smoothed: false, mask_ms: 0.0,
-        photo: false, studio: 0, finish: 1, printed: false,
+        photo: false, studio: 0, finish: 1, quality: 1, exact: 0, printed: false,
         scene: rt_scene_new(rt_look_default()), scene_key: "", scene_bodies: [],
-        pre: rt_film(0, 0), pre_rgba: [], film: rt_film(0, 0), film_key: "", done: false, shown_ns: 0,
-        row_ns: 0.0, trace_ns: 0, trace_rows: 0,
+        pre: rt_film(0, 0), pre_rgba: [], film: rt_film(0, 0), meter: rtn_meter(rt_film(0, 0)), film_key: "", shown_ns: 0,
+        row_ns: 0.0, trace_ns: 0, trace_rows: 0, meter_ns: 0,
     }
 }
 
@@ -236,6 +255,29 @@ pub fn ses_fx_set_finish(mut s: Session, name: str) {
     }
 }
 
+/// The picture goes on, or it is done: a change of quality never starts it again.
+pub fn ses_fx_set_quality(mut s: Session, name: str) {
+    if ses_fx_index(ses_quality_names(), name) is .Some(i) {
+        if s.fx.quality != i {
+            s.fx.quality = i
+            s.view_dirty = true
+        }
+    }
+}
+
+pub fn ses_quality_names() -> Vec<str> {
+    let all = ses_qualities()
+    let names: Vec<str> = []
+    for i in 0..all.len() { names.push(all[i].name.clone()) }
+    names
+}
+
+/// The quality that is set now.
+pub fn ses_photo_quality(s: Session) -> SesQuality {
+    let all = ses_qualities()
+    all[if s.fx.quality < all.len() { s.fx.quality } else { 0u64 }].clone()
+}
+
 pub fn ses_fx_studio_name(s: Session) -> str {
     let names = rt_studio_names()
     if s.fx.studio < names.len() { names[s.fx.studio].clone() } else { "" }
@@ -251,11 +293,12 @@ pub fn ses_photo_set(mut s: Session, on: bool) {
     if on == s.fx.photo { return }
     s.fx.photo = on
     s.fx.film_key = ""
-    s.fx.done = false
     if on {
         s.hover = ses_sel_none()
     } else {
+        s.fx.exact = 0
         s.fx.film = rt_film(0, 0)
+        s.fx.meter = rtn_meter(s.fx.film)
         s.fx.pre = rt_film(0, 0)
         s.fx.pre_rgba = []
         s.fx.scene = rt_scene_new(rt_look_default())
@@ -263,6 +306,15 @@ pub fn ses_photo_set(mut s: Session, on: bool) {
         s.fx.scene_bodies = []
         s.drawn_q = 0.0
     }
+    s.view_dirty = true
+}
+
+/// The picture starts again and gets exactly `n` passes. 0 = by the quality again.
+pub fn ses_photo_exact(mut s: Session, n: u64) {
+    s.fx.exact = n
+    s.fx.film.passes = 0
+    s.fx.film.next_row = 0
+    s.fx.film_key = ""
     s.view_dirty = true
 }
 
@@ -391,13 +443,32 @@ priv fn ses_photo_show(mut s: Session) {
     s.drawn_q = 0.0
 }
 
+/// The most grain that a clean picture shows. On a Retina screen a point has 2 x 2 pixels and the eye
+/// sees less of their grain: there it may be 1.2 times as strong.
+priv fn ses_photo_grain(s: Session) -> f64 {
+    ses_photo_quality(s).grain * (0.8 + 0.2 * clampf(s.fx.film.w.to_f64() / maxf(s.vw, 1.0), 0.25, 4.0))
+}
+
+/// Why the picture is done: "clean" = its grain is below the limit of the quality, "limit" = it has all
+/// the passes of the quality. "" = it is not done.
+pub fn ses_photo_end(s: Session) -> str {
+    let n = s.fx.film.passes
+    if !s.fx.photo || n == 0 { return "" }
+    if s.fx.exact > 0 { return if n >= s.fx.exact { "limit" } else { "" } }
+    if rtn_clean(s.fx.meter, s.fx.film, ses_photo_grain(s)) { return "clean" }
+    if n >= ses_photo_quality(s).passes { "limit" } else { "" }
+}
+
 /// What the HUD chip says in Photo mode.
 pub fn ses_photo_note(s: Session) -> str {
     if !s.fx.photo { return "" }
     let n = s.fx.film.passes
     if n == 0 { return "Photo preview" }
-    if n == 1 { return "Photo 1 pass" }
-    "Photo $n passes"
+    // A picture with a fixed number of passes says that number and nothing about a quality.
+    if s.fx.exact > 0 { return if n == 1 { "Photo 1 pass" } else { "Photo $n passes" } }
+    let end = ses_photo_end(s)
+    if end != "" { return "Photo done at pass $n ($end)" }
+    "Photo pass $n of ${ses_photo_quality(s).passes}"
 }
 
 pub fn ses_photo_step(mut s: Session, budget_ns: u64) -> bool needs { std.tasks.Tasks } {
@@ -424,9 +495,10 @@ pub fn ses_photo_step(mut s: Session, budget_ns: u64) -> bool needs { std.tasks.
         s.fx.scene.set_look(ses_photo_look(s))
         if s.fx.film.w != w || s.fx.film.h != h {
             s.fx.film = rt_film(w, h)
+            s.fx.meter = rtn_meter(s.fx.film)
             s.fx.pre = rt_film(maxf(1.0, (w / 3).to_f64()).to_u64(), maxf(1.0, (h / 3).to_f64()).to_u64())
         } else {
-            // A film with no passes and no rows starts clean at its next row.
+            // A film with no passes and no rows starts clean at its next row, and the meter with its first pass.
             s.fx.film.passes = 0
             s.fx.film.next_row = 0
             s.fx.pre.passes = 0
@@ -435,6 +507,7 @@ pub fn ses_photo_step(mut s: Session, budget_ns: u64) -> bool needs { std.tasks.
         s.fx.film_key = move key
         s.fx.trace_ns = 0
         s.fx.trace_rows = 0
+        s.fx.meter_ns = 0
     }
     let cam = s.cam
     // A budget of at most a minute, so that the sums below cannot overflow.
@@ -446,11 +519,11 @@ pub fn ses_photo_step(mut s: Session, budget_ns: u64) -> bool needs { std.tasks.
         rt_resolve(s.fx.pre, mut s.fx.pre_rgba)
         fresh = true
     } else {
-        while s.fx.film.passes < SES_PHOTO_PASSES {
+        while ses_photo_end(s) == "" {
             let r0 = std.perf.now_ns()
             let left = if t0 + budget > r0 { (t0 + budget - r0).to_f64() } else { 0.0 }
             let rows = if s.fx.row_ns > 0.0 { clampf(left / s.fx.row_ns, 16.0, 4096.0).to_u64() } else { 16u64 }
-            // Never past the end of the pass in work: the pass count is checked after each pass.
+            // Never past the end of the pass in work: after each pass the picture can be done.
             let rest = if s.fx.film.next_row < s.fx.film.h { s.fx.film.h - s.fx.film.next_row } else { s.fx.film.h }
             if rows > rest { rows = rest }
             if rows == 0 { break }
@@ -461,13 +534,18 @@ pub fn ses_photo_step(mut s: Session, budget_ns: u64) -> bool needs { std.tasks.
             s.fx.trace_ns += took
             s.fx.trace_rows += rows
             worked = true
-            if r1 >= t0 + budget { break }
+            let r2 = r1
+            if rows == rest {
+                rtn_feed(mut s.fx.meter, s.fx.film)
+                r2 = std.perf.now_ns()
+                s.fx.meter_ns += if r2 > r1 { r2 - r1 } else { 0u64 }
+            }
+            if r2 >= t0 + budget { break }
         }
     }
-    s.fx.done = s.fx.film.passes >= SES_PHOTO_PASSES
     let now = std.perf.now_ns()
     let due = now >= s.fx.shown_ns + SES_PHOTO_SHOW_NS
-    if fresh || s.view_dirty || (worked && (due || s.fx.done)) {
+    if fresh || s.view_dirty || (worked && (due || ses_photo_end(s) != "")) {
         ses_photo_show(mut s)
         s.fx.shown_ns = now
         s.view_dirty = false
@@ -480,6 +558,12 @@ pub fn ses_photo_step(mut s: Session, budget_ns: u64) -> bool needs { std.tasks.
 pub fn ses_photo_pass_ms(s: Session) -> f64 {
     if s.fx.trace_rows == 0 { return 0.0 }
     s.fx.trace_ns.to_f64() / s.fx.trace_rows.to_f64() * s.fx.film.h.to_f64() / 1000000.0
+}
+
+/// Time that the grain of the film takes after one pass, ms (0 = not known).
+pub fn ses_photo_meter_ms(s: Session) -> f64 {
+    if s.fx.film.passes == 0 { return 0.0 }
+    s.fx.meter_ns.to_f64() / s.fx.film.passes.to_f64() / 1000000.0
 }
 
 pub fn ses_photo_png(s: Session) -> Vec<u8> {
