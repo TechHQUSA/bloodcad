@@ -1,0 +1,594 @@
+/// `bloodcad --exact-check FOLDER [--record | --old]`: the speed and the results of today's kernel, kept as
+/// numbers, so that a later kernel can be held against them. Run it from the project folder.
+///
+/// Without an option: the replay times beside `tools/check/baseline.json`. `--record` writes that file,
+/// and makes the fixed set of old projects when it does not exist yet. `--old` opens the fixed set and
+/// compares each body with `tools/check/exact_old.txt`. FOLDER gets what this run measured.
+namespace bw
+
+priv const EXC_DIR: str = "tools/check"
+/// How many projects the fixed set has, and how often each replay is timed.
+priv const EXC_PROJECTS: u64 = 200
+priv const EXC_RUNS: u64 = 5
+/// How many draws one project may take, and the most triangles a body of the fixed set may have.
+priv const EXC_DRAWS: u64 = 200
+priv const EXC_MAX_TRIS: u64 = 20000
+/// The step kinds of the generator.
+priv const EXC_KINDS: u64 = 12
+
+/// The time of one step, and of one project with its steps (ms).
+@derive(std.Json)
+pub struct ExcStep { pub id: u64, pub kind: u64, pub ms: f64 }
+@derive(std.Json)
+pub struct ExcTime { pub project: str, pub replay_ms: f64, pub steps: Vec<ExcStep> }
+
+/// One body of the fixed set: the hash of its STL and of its STEP file, and its volume (mm3).
+pub struct ExcBody { pub project: str, pub body: u64, pub stl: u64, pub step: u64, pub vol: f64 }
+
+/// The four example projects.
+priv fn exc_examples() -> Vec<str> { ["gridfinity-baseplate-3x2", "gridfinity-bin-2x1", "m6-bolt", "m6-nut"] }
+
+// ---- The generator of the fixed set ----
+
+/// The next random number, from 0 up to 1. The generator of `csg_fuzz.blood`.
+@overflow(wrap)
+priv fn exc_next(mut seed: u64) -> f64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    ((seed >> 11) & 9007199254740991).to_f64() / 9007199254740992.0
+}
+
+/// A whole number from 0 up to `n - 1`.
+priv fn exc_pick(mut seed: u64, n: u64) -> u64 {
+    let k = (exc_next(mut seed) * n.to_f64()).to_u64()
+    if k >= n { n - 1 } else { k }
+}
+
+/// A size from `lo` to `hi` mm in steps of 0.5 mm.
+priv fn exc_size(mut seed: u64, lo: u64, hi: u64) -> f64 { lo.to_f64() + exc_pick(mut seed, (hi - lo) * 2 + 1).to_f64() * 0.5 }
+
+/// A frame at `o` whose z axis is one of the three world axes.
+priv fn exc_frame(mut seed: u64, o: V3) -> Frame {
+    let k = exc_pick(mut seed, 3)
+    if k == 0 { return Frame { o, x: V3.axis(1), y: V3.axis(2), z: V3.axis(0) } }
+    if k == 1 { return Frame { o, x: V3.axis(2), y: V3.axis(0), z: V3.axis(1) } }
+    Frame { o, ..Frame.world() }
+}
+
+/// A point on the 0.5 mm grid in the box of `s`.
+priv fn exc_point(mut seed: u64, s: Solid) -> V3 {
+    let box = s.bbox()
+    let x = exc_next(mut seed)
+    let y = exc_next(mut seed)
+    let z = exc_next(mut seed)
+    let half = (box.hi.x + (box.lo.x - box.hi.x) * x) * 2.0
+    let deep = (box.hi.y + (box.lo.y - box.hi.y) * y) * 2.0
+    let high = (box.hi.z + (box.lo.z - box.hi.z) * z) * 2.0
+    v3(half.floor() * 0.5, deep.floor() * 0.5, high.floor() * 0.5)
+}
+
+/// A flat face of `b` as a reference, with a point inside it.
+priv fn exc_face(mut seed: u64, b: Body) -> Option<FRef> {
+    let nt = b.solid.ntri()
+    if nt == 0 { return .None }
+    for i in 0..20u64 {
+        let t = exc_pick(mut seed, nt)
+        let f = b.solid.tface[t]
+        if b.solid.faces[f].kind != PLANE || b.solid.tri_area(t) < 2.0 { continue }
+        let p = b.solid.pos[b.solid.tri[t * 3]].add(b.solid.pos[b.solid.tri[t * 3 + 1]]).add(b.solid.pos[b.solid.tri[t * 3 + 2]]).scale(1.0 / 3.0)
+        return .Some(doc_face_ref(b, f, p))
+    }
+    .None
+}
+
+/// One random step for the document, or `None` when what was drawn needs a body that is not there.
+priv fn exc_step(mut seed: u64, doc: Doc) -> Option<Feature> {
+    let n = doc.bodies.len()
+    let draw = exc_pick(mut seed, EXC_KINDS)
+    let at = if n > 0 { exc_pick(mut seed, n) } else { 0 }
+    if draw < 4 {
+        let f = feat_new(if draw == 0 { FK_BOX } else if draw == 1 { FK_CYLINDER } else if draw == 2 { FK_SPHERE } else { FK_EXTRUDE })
+        if draw == 3 {
+            let shape = exc_pick(mut seed, 3)
+            let w = exc_size(mut seed, 4, 40)
+            let h = exc_size(mut seed, 4, 40)
+            let a = v2(0.0 - w * 0.5, 0.0 - h * 0.5)
+            let b = v2(w * 0.5, h * 0.5)
+            let _ = f.sketch.add(if shape == 0 { sk_rect(a, b) } else if shape == 1 { sk_circle(v2(0.0, 0.0), w * 0.5) } else { sk_rrect(a, b, minf(w, h) * 0.25) })
+            f.x[0] = expr_fmt(exc_size(mut seed, 2, 40))
+        } else {
+            for i in 0..f.x.len() { f.x[i] = expr_fmt(exc_size(mut seed, 2, 40)) }
+        }
+        let use_body = exc_pick(mut seed, 10)
+        let o = zero3()
+        if n > 0 { o = exc_point(mut seed, doc.bodies[at].solid) }
+        f.frame = exc_frame(mut seed, o)
+        if n > 0 && use_body >= 4 {
+            f.op = if use_body < 7 { FOP_ADD } else { FOP_CUT }
+            f.body = doc.bodies[at].id
+        }
+        return .Some(f)
+    }
+    if n == 0 { return .None }
+    let b = doc.bodies[at]
+    let f = feat_new(if draw == 4 { FK_HOLE } else if draw == 5 { FK_FILLET } else if draw == 6 { FK_CHAMFER } else if draw == 7 { FK_SHELL } else if draw == 8 { FK_COMBINE } else if draw == 9 { FK_MIRROR } else if draw == 10 { FK_PATTERN } else { FK_MOVE })
+    f.body = b.id
+    if draw == 4 {
+        let .Some(r) = exc_face(mut seed, b) else { return .None }
+        f.faces.push(r)
+        f.frame = Frame { o: r.p, ..Frame.world() }
+        f.x[0] = expr_fmt(exc_size(mut seed, 2, 12))
+        // Half of the holes go through everything.
+        if exc_pick(mut seed, 2) == 1 { f.x[1] = expr_fmt(exc_size(mut seed, 2, 20)) }
+    } else if draw == 5 || draw == 6 {
+        let curves = ops_curves(b.solid)
+        if curves.len() == 0 { return .None }
+        let count = 1 + exc_pick(mut seed, 3)
+        for i in 0..count {
+            let c = exc_pick(mut seed, curves.len())
+            if curves[c].pts.len() < 2 { continue }
+            f.edges.push(doc_edge_ref(b, curves[c].f, curves[c].g, curves[c].pts[0].lerp(curves[c].pts[1], 0.5)))
+        }
+        f.x[0] = expr_fmt(exc_size(mut seed, 2, if draw == 5 { 6 } else { 4 }))
+    } else if draw == 7 {
+        f.x[0] = expr_fmt(exc_size(mut seed, 2, 4))
+        if exc_pick(mut seed, 4) > 0 {
+            if exc_face(mut seed, b) is .Some(r) { f.faces.push(r) }
+        }
+    } else if draw == 8 {
+        if n < 2 { return .None }
+        let other = exc_pick(mut seed, n - 1)
+        f.tool = doc.bodies[if other >= at { other + 1 } else { other }].id
+        let op = exc_pick(mut seed, 3)
+        f.op = if op == 0 { FOP_ADD } else if op == 1 { FOP_CUT } else { FOP_COMMON }
+    } else if draw == 9 {
+        f.frame = exc_frame(mut seed, exc_point(mut seed, b.solid))
+        f.flag[0] = exc_pick(mut seed, 4) > 0
+    } else if draw == 10 {
+        f.x[0] = "${2 + exc_pick(mut seed, 3)}"
+        let way = exc_pick(mut seed, 3)
+        for i in 0..3u64 { f.x[i + 1] = if i == way { expr_fmt(exc_size(mut seed, 2, 40)) } else { "0" } }
+    } else {
+        for i in 0..3u64 {
+            let d = exc_size(mut seed, 2, 40)
+            f.x[i] = expr_fmt(if exc_pick(mut seed, 2) == 0 { d } else { 0.0 - d })
+        }
+        let turn = 3 + exc_pick(mut seed, 3)
+        f.x[turn] = "${15 * exc_pick(mut seed, 12)}"
+    }
+    .Some(f)
+}
+
+/// "" when the document is good for the fixed set: no step has an error, and every body is closed, has
+/// a volume, and is not too large.
+priv fn exc_doc_problem(doc: Doc) -> str {
+    for i in 0..doc.errors.len() { if doc.errors[i] != "" { return "step ${i + 1}: ${doc.errors[i]}" } }
+    if doc.bodies.len() == 0 { return "it has no body" }
+    for i in 0..doc.bodies.len() {
+        let b = doc.bodies[i]
+        if !b.solid.is_closed() { return "body ${b.id} is not closed" }
+        if !(b.solid.volume() > 0.0) { return "body ${b.id} has no volume" }
+    }
+    ""
+}
+
+/// Project `seed` of the fixed set: 3 to 8 random steps. A step that gives an error, or a body that is
+/// open or too large, is left out and another one is drawn in its place.
+pub fn exc_project(seed: u64) -> Doc {
+    let r = seed
+    let doc = Doc.new()
+    let want = 3 + exc_pick(mut r, 6)
+    for i in 0..EXC_DRAWS {
+        if doc.d.features.len() >= want { break }
+        let .Some(f) = exc_step(mut r, doc) else { continue }
+        let was = doc.d.clone()
+        let _ = doc.add(move f)
+        doc.regen()
+        let good = exc_doc_problem(doc) == ""
+        for b in 0..doc.bodies.len() { if doc.bodies[b].solid.ntri() > EXC_MAX_TRIS { good = false } }
+        if !good {
+            doc.d = move was
+            doc.regen()
+        }
+    }
+    doc
+}
+
+/// The kinds of the steps, as text: "1 20 24".
+priv fn exc_kinds(d: DocData) -> str {
+    let t: str = ""
+    for i in 0..d.features.len() { t.push(if i == 0 { "${d.features[i].kind}" } else { " ${d.features[i].kind}" }) }
+    t
+}
+
+// ---- The list of the fixed set ----
+
+priv fn exc_hash(bytes: [u8]) -> u64 {
+    let h: u64 = 7
+    for i in 0..bytes.len() { h = doc_mix(h, bytes[i].to_u64()) }
+    h
+}
+
+/// The bodies of a replayed document. The name and the colour of a body are not in the hashes.
+priv fn exc_bodies(project: str, doc: Doc) -> Vec<ExcBody> {
+    let out: Vec<ExcBody> = []
+    for i in 0..doc.bodies.len() {
+        let solids: Vec<Solid> = [doc.bodies[i].solid.clone()]
+        let parts: Vec<XPart> = [XPart { name: "Body", color: 0u32, solid: doc.bodies[i].solid.clone() }]
+        out.push(ExcBody {
+            project: project.clone(), body: doc.bodies[i].id, stl: exc_hash(stl_encode(solids)),
+            step: exc_hash(std.bytes.of_str(stpo_encode(parts))), vol: doc.bodies[i].solid.volume(),
+        })
+    }
+    out
+}
+
+/// One line per body: project, body, hash of the STL, hash of the STEP, volume.
+priv fn exc_list_text(list: [ExcBody]) -> str {
+    let t: str = ""
+    for i in 0..list.len() {
+        t.push("${list[i].project} ${list[i].body} ${list[i].stl} ${list[i].step} ")
+        std.text.push_f64(mut t, list[i].vol, 6)
+        t.push("\n")
+    }
+    t
+}
+
+priv fn exc_list_read(text: str) -> Vec<ExcBody> fails { DocError } {
+    let out: Vec<ExcBody> = []
+    for line in text.lines() {
+        if line.trim() == "" { continue }
+        let w = line.trim().split(" ")
+        if w.len() != 5 { fail DocError { msg: "This line of the list is damaged: $line" } }
+        let nums: Vec<u64> = []
+        for k in 1..4u64 { nums.push(std.num.parse_u64(w[k]) catch { _ => fail DocError { msg: "This line of the list is damaged: $line" } }) }
+        let vol = std.num.parse_f64(w[4]) catch { _ => fail DocError { msg: "This line of the list is damaged: $line" } }
+        out.push(ExcBody { project: w[0].clone(), body: nums[0], stl: nums[1], step: nums[2], vol })
+    }
+    out
+}
+
+/// What is different between the recorded bodies of a project and its bodies now, one line each.
+priv fn exc_diff(want: [ExcBody], now: [ExcBody]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..want.len() {
+        let w = want[i]
+        let at = NONE
+        for k in 0..now.len() { if now[k].project == w.project && now[k].body == w.body { at = k } }
+        if at == NONE {
+            out.push("${w.project}, body ${w.body}: it is gone")
+            continue
+        }
+        let n = now[at]
+        if n.stl != w.stl { out.push("${w.project}, body ${w.body}: the STL is not the recorded one") }
+        if n.step != w.step { out.push("${w.project}, body ${w.body}: the STEP is not the recorded one") }
+        // Goal 10.
+        if !(absf(n.vol - w.vol) <= 0.001 * absf(w.vol)) { out.push("${w.project}, body ${w.body}: the volume is ${ses_num(n.vol)}, recorded ${ses_num(w.vol)}") }
+    }
+    for k in 0..now.len() {
+        let known = false
+        for i in 0..want.len() { if now[k].project == want[i].project && now[k].body == want[i].body { known = true } }
+        if !known { out.push("${now[k].project}, body ${now[k].body}: it is new") }
+    }
+    out
+}
+
+// ---- Times ----
+
+priv fn exc_median(v: Vec<f64>) -> f64 {
+    if v.len() == 0 { return 0.0 }
+    let s = v.clone()
+    for i in 1..s.len() {
+        let k = i
+        while k > 0 && s[k - 1] > s[k] {
+            let x = s[k]
+            s[k] = s[k - 1]
+            s[k - 1] = x
+            k -= 1
+        }
+    }
+    // Three decimals are enough for a file.
+    (s[s.len() / 2] * 1000.0 + 0.5).floor() / 1000.0
+}
+
+/// The median times of `EXC_RUNS` replays of `src`, each with an empty cache.
+priv fn exc_time(project: str, src: Doc) -> ExcTime {
+    let all: Vec<f64> = []
+    let steps: Vec<Vec<f64>> = []
+    for i in 0..src.d.features.len() { steps.push([]) }
+    for r in 0..EXC_RUNS {
+        let doc = Doc.new()
+        doc.d = src.d.clone()
+        doc.assets = src.assets.clone()
+        doc.regen()
+        all.push(doc.regen_ms)
+        for i in 0..steps.len() { steps[i].push(if i < doc.step_ms.len() { doc.step_ms[i] } else { 0.0 }) }
+    }
+    let out = ExcTime { project: project.clone(), replay_ms: exc_median(all), steps: [] }
+    for i in 0..steps.len() { out.steps.push(ExcStep { id: src.d.features[i].id, kind: src.d.features[i].kind, ms: exc_median(steps[i].clone()) }) }
+    out
+}
+
+/// The limits of goal 9 that `now` passes: a replay takes at most 2 times its baseline, and a step at
+/// most 2 times its baseline or 50 ms, whichever is larger.
+priv fn exc_slow(base: ExcTime, now: ExcTime) -> Vec<str> {
+    let out: Vec<str> = []
+    if !(now.replay_ms <= 2.0 * base.replay_ms) { out.push("the replay takes ${ses_num(now.replay_ms)} ms, more than 2 times ${ses_num(base.replay_ms)} ms") }
+    if base.steps.len() != now.steps.len() { out.push("it has ${now.steps.len()} steps, the baseline has ${base.steps.len()}") }
+    for i in 0..now.steps.len() {
+        if i >= base.steps.len() { break }
+        let a = base.steps[i].ms
+        let b = now.steps[i].ms
+        if base.steps[i].id != now.steps[i].id || base.steps[i].kind != now.steps[i].kind {
+            out.push("step ${i + 1} is not the step of the baseline")
+        } else if !(b <= maxf(2.0 * a, 50.0)) {
+            out.push("step ${i + 1} (${feat_title(now.steps[i].kind)}) takes ${ses_num(b)} ms, the baseline is ${ses_num(a)} ms")
+        }
+    }
+    out
+}
+
+/// "1.03 x", or "-" without a baseline.
+priv fn exc_ratio(base: f64, now: f64) -> str {
+    if !(base > 0.0) { return "-" }
+    let t: str = ""
+    std.text.push_f64(mut t, now / base, 2)
+    t.push(" x")
+    t
+}
+
+// ---- The command ----
+
+priv fn exc_fail(what: str, mut bad: u64) needs { std.sys.Stdio } {
+    bad += 1
+    std.sys.Stdio.eprintln("FAIL $what")
+}
+
+priv fn exc_write(path: str, text: str) needs { std.sys.Fs } fails { DocError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text)) catch { std.sys.IoError { .. } => fail DocError { msg: "Could not write $path" } }
+}
+
+priv fn exc_read(path: str) -> str needs { std.sys.Fs } fails { DocError } {
+    std.sys.Fs.read_text(path) catch { _ => fail DocError { msg: "Could not read $path" } }
+}
+
+/// The name of project `i` of the fixed set: "007".
+priv fn exc_name(i: u64) -> str { if i < 10 { "00$i" } else if i < 100 { "0$i" } else { "$i" } }
+
+/// Makes the fixed set. The list is made from the saved bytes, as `--old` reads them.
+priv fn exc_record_old(mut bad: u64) needs { std.sys.Fs, std.sys.Stdio } fails { DocError } {
+    std.sys.Fs.make_dir_all("$EXC_DIR/old") catch { std.sys.IoError { .. } => fail DocError { msg: "Could not make $EXC_DIR/old" } }
+    let list: Vec<ExcBody> = []
+    let kinds: Map<str, u64> = Map.new()
+    let least = NONE
+    for i in 1..EXC_PROJECTS + 1 {
+        let name = exc_name(i)
+        let made = exc_project(i)
+        let bytes = doc_save_bytes(made)?
+        let doc = doc_load_bytes(bytes)?
+        let now = exc_bodies(name, doc)
+        let why = exc_doc_problem(doc)
+        if why != "" { exc_fail("project $name: $why", mut bad) }
+        if doc.d.features.len() < 3 { exc_fail("project $name has fewer than 3 steps", mut bad) }
+        for line in exc_diff(exc_bodies(name, made), now) { exc_fail("after saving: $line", mut bad) }
+        if doc.d.features.len() < least { least = doc.d.features.len() }
+        kinds.insert(exc_kinds(doc.d), i)
+        std.sys.Fs.write("$EXC_DIR/old/$name.bloodcad", bytes) catch { std.sys.IoError { .. } => fail DocError { msg: "Could not write project $name" } }
+        for k in 0..now.len() { list.push(now[k].clone()) }
+    }
+    for name in exc_examples() {
+        let now = exc_bodies(name, doc_load("examples/$name.bloodcad")?)
+        for k in 0..now.len() { list.push(now[k].clone()) }
+    }
+    // The list is written last: a set that was not finished is made again.
+    if bad == 0 { exc_write("$EXC_DIR/exact_old.txt", exc_list_text(list))? }
+    std.sys.Stdio.eprintln("fixed set: $EXC_PROJECTS projects and ${exc_examples().len()} examples, ${list.len()} bodies, at least $least steps, ${kinds.len()} different orders of step kinds")
+}
+
+/// Opens the fixed set and compares it with its list. The list of this run goes to `dir`.
+priv fn exc_check_old(dir: str, mut bad: u64) needs { std.sys.Fs, std.sys.Stdio } fails { DocError } {
+    let want = exc_list_read(exc_read("$EXC_DIR/exact_old.txt")?)?
+    let all: Vec<ExcBody> = []
+    let paths: Vec<str> = []
+    let names: Vec<str> = []
+    for i in 1..EXC_PROJECTS + 1 {
+        names.push(exc_name(i))
+        paths.push("$EXC_DIR/old/${exc_name(i)}.bloodcad")
+    }
+    for name in exc_examples() {
+        names.push(name.clone())
+        paths.push("examples/$name.bloodcad")
+    }
+    for i in 0..names.len() {
+        let doc = doc_load(paths[i]) catch {
+            DocError { msg } => {
+                exc_fail("${names[i]}: $msg", mut bad)
+                continue
+            }
+        }
+        let why = exc_doc_problem(doc)
+        if why != "" { exc_fail("${names[i]}: $why", mut bad) }
+        let now = exc_bodies(names[i], doc)
+        for k in 0..now.len() { all.push(now[k].clone()) }
+    }
+    for line in exc_diff(want, all) { exc_fail(line, mut bad) }
+    exc_write("$dir/exact_old.txt", exc_list_text(all))?
+    std.sys.Stdio.eprintln("fixed set: ${names.len()} projects, ${all.len()} bodies, ${want.len()} recorded, $bad failures")
+}
+
+/// Times the four examples and the demo model. With `record` the times become the baseline.
+priv fn exc_speed(dir: str, record: bool, mut bad: u64) needs { std.sys.Fs, std.sys.Stdio } fails { DocError } {
+    let times: Vec<ExcTime> = []
+    for name in exc_examples() { times.push(exc_time(name, doc_open("examples/$name.bloodcad")?)) }
+    times.push(exc_time("demo", ses_demo_doc()))
+    let text = std.json.encode_pretty(times)
+    exc_write("$dir/times.json", text)?
+    if record { exc_write("$EXC_DIR/baseline.json", text)? }
+    let base: Vec<ExcTime> = std.json.decode(exc_read("$EXC_DIR/baseline.json")?) catch { _ => fail DocError { msg: "$EXC_DIR/baseline.json is damaged" } }
+    for i in 0..times.len() {
+        let at = NONE
+        for k in 0..base.len() { if base[k].project == times[i].project { at = k } }
+        if at == NONE {
+            exc_fail("${times[i].project} has no baseline", mut bad)
+            continue
+        }
+        let was = base[at]
+        std.sys.Stdio.eprintln("${times[i].project}: ${ses_num(times[i].replay_ms)} ms, baseline ${ses_num(was.replay_ms)} ms, ${exc_ratio(was.replay_ms, times[i].replay_ms)}")
+        for k in 0..times[i].steps.len() {
+            let a = if k < was.steps.len() { was.steps[k].ms } else { 0.0 }
+            let b = times[i].steps[k].ms
+            std.sys.Stdio.eprintln("  step ${k + 1} ${feat_title(times[i].steps[k].kind)}: ${ses_num(b)} ms, baseline ${ses_num(a)} ms, ${exc_ratio(a, b)}")
+        }
+        for line in exc_slow(was, times[i]) { exc_fail("${times[i].project}: $line", mut bad) }
+    }
+}
+
+/// The folder and the mode (0 = compare the times, 1 = record, 2 = the fixed set), or why the arguments are wrong.
+priv struct ExcArgs { pub dir: str, pub mode: u64, pub err: str }
+
+priv fn exc_args(args: [str]) -> ExcArgs {
+    let out = ExcArgs { dir: "", mode: 0, err: "" }
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        if a == "--record" || a == "--old" {
+            if out.mode != 0 { out.err = "Use --record or --old, one time" }
+            out.mode = if a == "--record" { 1 } else { 2 }
+        } else if a.starts_with("-") || a == "" || out.dir != "" {
+            out.err = "This argument is not known: $a"
+        } else {
+            out.dir = a.clone()
+        }
+    }
+    if out.err == "" && out.dir == "" { out.err = "Give a folder for the results" }
+    out
+}
+
+/// `args` are the arguments after `--exact-check`. 0 when nothing failed, 1 when something did, 2 when it could not run.
+pub fn exc_main(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let a = exc_args(args)
+    if a.err != "" {
+        std.sys.Stdio.eprintln("${a.err}\nbloodcad --exact-check FOLDER [--record | --old]")
+        return 2u8
+    }
+    if !(std.sys.Fs.exists(EXC_DIR) ?? false) || !(std.sys.Fs.exists("examples") ?? false) {
+        std.sys.Stdio.eprintln("Run this from the project folder: $EXC_DIR or examples is not here")
+        return 2u8
+    }
+    let bad: u64 = 0
+    exc_run(a, mut bad) catch {
+        DocError { msg } => {
+            std.sys.Stdio.eprintln("FAIL $msg")
+            return 2u8
+        }
+    }
+    std.sys.Stdio.eprintln("RESULT exact-check: $bad failed")
+    if bad > 0 { 1u8 } else { 0u8 }
+}
+
+priv fn exc_run(a: ExcArgs, mut bad: u64) needs { std.sys.Fs, std.sys.Stdio } fails { DocError } {
+    std.sys.Fs.make_dir_all(a.dir) catch { std.sys.IoError { .. } => fail DocError { msg: "Could not make ${a.dir}" } }
+    if a.mode == 2 {
+        exc_check_old(a.dir, mut bad)?
+        return
+    }
+    exc_speed(a.dir, a.mode == 1, mut bad)?
+    if a.mode == 1 {
+        // The fixed set is made one time only: later programs are held against it.
+        if std.sys.Fs.exists("$EXC_DIR/exact_old.txt") ?? false {
+            std.sys.Stdio.eprintln("The fixed set exists and stays as it is")
+        } else {
+            exc_record_old(mut bad)?
+        }
+    }
+}
+
+test "exact check: a seed always gives the same project, and another seed another one" {
+    for seed in 1..4u64 {
+        let a = exc_project(seed)
+        let b = exc_project(seed)
+        assert std.json.encode(a.d) == std.json.encode(b.d)
+        assert a.d.features.len() >= 3 && a.d.features.len() <= 8
+        assert exc_doc_problem(a) == ""
+        assert std.json.encode(a.d) != std.json.encode(exc_project(seed + 100).d)
+        // What is saved and opened again gives the same bodies.
+        let back = doc_load_bytes(doc_save_bytes(a)?)?
+        assert exc_diff(exc_bodies("p", a), exc_bodies("p", back)).len() == 0
+    }
+}
+
+test "exact check: a changed body, a lost body and a new body are reported" {
+    let doc = Doc.new()
+    let id = doc.push(feat_new(FK_BOX))
+    let other = doc.push(feat_new(FK_CYLINDER))
+    let want = exc_list_read(exc_list_text(exc_bodies("007", doc)))?
+    assert want.len() == 2 && want[0].project == "007" && want[0].body == id && want[1].body == other
+    assert absf(want[0].vol - 24000.0) < 0.001
+    assert exc_diff(want, exc_bodies("007", doc)).len() == 0
+    // 0.01 mm more changes the files, not the volume of goal 10.
+    doc.d.features[0].x[0] = "40.01"
+    doc.regen()
+    assert exc_diff(want, exc_bodies("007", doc)) == ["007, body $id: the STL is not the recorded one", "007, body $id: the STEP is not the recorded one"]
+    doc.d.features[0].x[0] = "41"
+    doc.regen()
+    let more = exc_diff(want, exc_bodies("007", doc))
+    assert more.len() == 3 && more[2].contains("the volume is")
+    // One hash alone is enough.
+    let one = exc_list_read(exc_list_text(want))?
+    one[1].step = one[1].step ^ 1
+    assert exc_diff(want, one) == ["007, body $other: the STEP is not the recorded one"]
+    let gone = one.pop()?
+    assert gone.body == other
+    assert exc_diff(want, one) == ["007, body $other: it is gone"]
+    assert exc_diff(one, want) == ["007, body $other: it is new"]
+    for text in ["007 1 2 3", "007 1 x 3 4.0", "007 1 2 3 four"] {
+        let err = ""
+        let none: Vec<ExcBody> = []
+        let _ = exc_list_read(text) catch {
+            DocError { msg } => {
+                err = msg.clone()
+                move none
+            }
+        }
+        assert err.contains("damaged")
+    }
+}
+
+test "exact check: a replay tells the time of each step that ran" {
+    let doc = Doc.new()
+    let _ = doc.push(feat_new(FK_BOX))
+    let _ = doc.push(feat_new(FK_SPHERE))
+    // The box came from the cache.
+    assert doc.step_ms.len() == 2 && doc.step_ms[0] == 0.0 && doc.step_ms[1] > 0.0
+    doc.regen()
+    assert doc.step_ms == [0.0, 0.0]
+    let t = exc_time("two", doc)
+    assert t.steps.len() == 2 && t.steps[1].kind == FK_SPHERE && t.steps[0].id == doc.d.features[0].id
+    assert t.replay_ms >= t.steps[0].ms && t.steps[1].ms > 0.0
+}
+
+test "exact check: the limits of goal 9" {
+    let base = ExcTime { project: "a", replay_ms: 100.0, steps: [ExcStep { id: 1, kind: FK_BOX, ms: 1.0 }, ExcStep { id: 2, kind: FK_FILLET, ms: 90.0 }] }
+    let now = base.clone()
+    now.replay_ms = 200.0
+    now.steps[0].ms = 50.0
+    now.steps[1].ms = 180.0
+    assert exc_slow(base, now).len() == 0
+    now.replay_ms = 200.1
+    assert exc_slow(base, now).len() == 1
+    now.steps[0].ms = 50.1
+    now.steps[1].ms = 180.1
+    assert exc_slow(base, now).len() == 3
+    now.steps[1].kind = FK_CHAMFER
+    assert exc_slow(base, now)[2].contains("not the step")
+    let _ = now.steps.pop()?
+    assert exc_slow(base, now)[1].contains("1 steps")
+    assert exc_median([3.0, 1.0, 2.0]) == 2.0 && exc_median([]) == 0.0
+    let list: Vec<ExcTime> = [base.clone()]
+    let back: Vec<ExcTime> = std.json.decode(std.json.encode_pretty(list))?
+    assert back[0].steps[1].ms == 90.0 && back[0].project == "a"
+}
+
+test "exact check: the arguments" {
+    assert exc_args(["out/e", "--old"]).mode == 2 && exc_args(["--record", "out/e"]).dir == "out/e"
+    assert exc_args(["out/e"]).err == "" && exc_args([]).err != "" && exc_args(["--old"]).err != ""
+    assert exc_args(["a", "b"]).err != "" && exc_args(["a", "--old", "--record"]).err != "" && exc_args(["a", "--no"]).err != ""
+}
