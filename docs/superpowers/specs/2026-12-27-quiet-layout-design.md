@@ -8,8 +8,8 @@
 
 ## Overview
 
-The window of BloodCAD shows 53 buttons before you do anything. The panels take
-46 % of a 1280 point wide window and 57 % of a 1000 point wide one.
+The window of BloodCAD shows 53 buttons before you do anything. The panels and
+bars take 46 % of a 1280x800 window and 57 % of a 1000x640 one.
 
 This design replaces the two side columns, the top bar and the status bar with
 three small parts:
@@ -64,7 +64,7 @@ window because the sides are "too busy".
 All numbers come from the code of commit `2fb561a` and from pictures and traces
 made with `out/bloodcad_next --shot ... --mac`.
 
-1.  **The side panels take almost half of the window.** The left panel is 210
+1.  **The panels and bars take almost half of the window.** The left panel is 210
     points wide, the right column 290, the top bar 68 (28 of them for the macOS
     title strip), the status bar 26.
 
@@ -293,7 +293,7 @@ in a second column in the same fly-out.
 |         |                                                                |
 |  Add    |          +----------+     += Round edge ================+      |
 |         |         /          /|     | Radius        [ 2         ] mm |   |
-| Change  |        /          / |     | [ ] Whole edge loop          |     |
+| Change  |        /          / |     |                              |     |
 |         |       +----------+  |     |                              |     |
 |  Move   |       |          |  +     | > More for this              |     |
 |         |       |          | /      |------------------------------|     |
@@ -334,7 +334,7 @@ Project stays. The bar beside the selected shape stays, as today.
 |         +------------------------------------------+                     |
 |         | Hole             diameter depth        H |                     |
 |         | Shell            wall                N S |                     |
-|         | Row pattern      count spacing       M R |                     |
+|         | Row pattern      count step          M R |                     |
 |         | ...                          8 rows at most |                  |
 +---------+------------------------------------------+---------------------+
 | [<] [>] | > hole 5 12|                                       [Fit] [Iso] |
@@ -696,10 +696,11 @@ stand-in for old hardware, that is what happens to every move at full size in a
 **The pace rule.** While the view moves (a camera move, an orbit, a pan, a
 wheel), the picture may be drawn smaller and stretched. The size starts at 1.
 One frame over 16.7 ms, or three frames over 14 ms, makes it one step smaller:
-0.75, then 0.5. Ten frames under 6 ms make it one step larger. The first
-picture of the window counts too, so a slow machine is known before the first
-orbit. The still picture
-200 ms after the last move is always full size, as today.
+0.75, then 0.5. Ten frames under 6 ms make it one step larger. One step larger
+means 1.78 times the points, so 6 ms becomes about 11 ms, which is under 14: the
+size does not swing back and forth. The first picture of the window counts too,
+so a slow machine is known before the first orbit. The still picture 200 ms
+after the last move is always full size, as today.
 
 Measured time to draw one frame of an orbit, in ms (best of 6 runs on an Apple
 M4 while other work ran, demo part, 1 pixel per point):
@@ -771,8 +772,8 @@ smallest window is 1000x640.
 | Hint | Bottom line, behind the prompt | 787 points = 115 characters | 128 | At most 110. Three texts get shorter. A longer one (a name inside) makes the line two rows high, over the view |
 | Message | Above the bottom line | 800 points = 107 characters at 12 points | 131 | At most two rows |
 | Error in the panel | Above Cancel and OK | 264 points = 35 characters at 12 points | wraps today too | Wraps, never cut |
-| Field label | Panel | 124 points = 18 characters | 18 | 18, as `ses_panel.blood` tests today |
-| Flag, choice | Panel | 264 points = 38 characters | 36, 34 | the same limits |
+| Field label | Panel | 124 points = 18 characters | 18 (without the part in brackets) | 18, as `ses_panel.blood` tests today |
+| Flag, choice | Panel | 264 points = 38 characters | 34, 36 | the same limits |
 | Command title | Fly-out row | 26 characters at 12 points | 35 | Two titles get a short form |
 | Readout | Top left of the view | 662 points = 97 characters | a body name is free text | A name over 24 characters is cut in its middle; its tooltip has all of it |
 | Chip | Top right | grows with its text | "Steps 12, 1 failed" | Chips push the readout, not each other |
@@ -851,7 +852,7 @@ pure functions first, drawing second, so most tests need no window.
 | Face for all text | `ui.FACE_MONO` | A fallback of the site itself, on every Mac, one width for the fit test |
 | Themes | Only the Blood theme changes values | The owner asked that the other themes keep working |
 | Where the layout setting lives | `layout` in `settings.json`, with a default in the struct | The JSON reader gives a missing field its default, so old files still read |
-| Classic during the work | Stays complete until stage 6 | The owner can go back in one step at any time |
+| The old layout during the work | Stays complete until stage 6 | The owner can go back in one step at any time |
 
 ### Risks of the plan and mitigations
 
