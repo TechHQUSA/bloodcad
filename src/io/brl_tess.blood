@@ -7,6 +7,13 @@ namespace bw
 pub struct BrlMeshed { pub solids: Vec<Solid>, pub skipped: Vec<str> }
 
 pub const BRL_MAX_TRIS: u64 = 5000000
+/// Points in the outline of one face: a plate with 2,000 round holes of 3 mm has about 54,000.
+pub const BRL_MAX_OUTLINE: u64 = 60000
+/// Work counted for one point that `poly_triangulate_in` looks at. It takes 1 ns in a plain
+/// outline and 5 ns in one that crosses itself everywhere.
+priv const BRL_POLY_COST: u64 = 3
+/// The work of one `brl_mesh`, in steps of about 1 ns: about 20 s on an Apple M-series machine.
+pub const BRL_MAX_WORK: u64 = 15000000000
 /// The part of the tolerance the tessellator works at. Half of it keeps the volume of a round
 /// body of 5 mm radius within 0.3 % at the default tolerance of 0.02 mm.
 priv const BRL_WORK: f64 = 0.5
@@ -51,6 +58,20 @@ priv struct BrlPatch {
 
 @derive(Copy)
 priv struct BrlMid { u: f64, v: f64, p: V3, dev: f64 }
+
+priv fn brl_too_long(w: f64) -> IoError {
+    let t = "the model needs too much work at the tolerance of "
+    std.text.push_f64_trimmed(mut t, w / BRL_WORK, 6)
+    t.push(" mm: raise the tolerance")
+    IoError { msg: t }
+}
+
+priv fn brl_too_many(w: f64) -> IoError {
+    let t = "the model needs more than 5,000,000 triangles at the tolerance of "
+    std.text.push_f64_trimmed(mut t, w / BRL_WORK, 6)
+    t.push(" mm: raise the tolerance")
+    IoError { msg: t }
+}
 
 priv fn brl_key(a: u64, b: u64) -> u64 { (a << 32u64) | b }
 priv fn brl_ukey(a: u64, b: u64) -> u64 { if a < b { brl_key(a, b) } else { brl_key(b, a) } }
@@ -152,7 +173,7 @@ priv fn brl_vid(m: BrlModel, mut job: BrlJob, p: u64) -> u64 {
 }
 
 /// The vertices of edge `e` from its point `a` to its point `b`. They are made on the first call.
-priv fn brl_edge_span(m: BrlModel, mut job: BrlJob, e: u64, w: f64) -> BrlSpan fails { IoError } {
+priv fn brl_edge_span(m: BrlModel, mut job: BrlJob, e: u64, w: f64, mut left: u64) -> BrlSpan fails { IoError } {
     if job.espan.lookup(e) is .Some(sp) { return sp }
     let ed = m.edges[e]
     let va = brl_vid(m, mut job, ed.a)
@@ -160,7 +181,12 @@ priv fn brl_edge_span(m: BrlModel, mut job: BrlJob, e: u64, w: f64) -> BrlSpan f
     let at = job.eids.len()
     job.eids.push(va)
     if ed.curve != NONE {
+        // Each point is worked out about seven times; the knots or points of the curve are passed over once.
         let ts = brl_edge_params(m.curves[ed.curve], ed.t0, ed.t1, w, ed.a == ed.b)
+        brl_spend(mut left, m.curves[ed.curve].cps.len() + ts.len() * (brl_curve_cost(m.curves[ed.curve]) * 7 + 50) + 500)
+        if left == 0 { fail brl_too_long(w) }
+        // An outline point is a corner of a triangle, and a mesh has more triangles than corners.
+        if job.s.pos.len() + ts.len() > BRL_MAX_TRIS { fail brl_too_many(w) }
         for t in ts {
             let p = brl_curve_at(m.curves[ed.curve], t)
             if !brl_fin3(p) { fail IoError { msg: "an edge is not finite or leaves the 1 km range" } }
@@ -178,8 +204,9 @@ priv fn brl_use_start(m: BrlModel, us: BrlUse) -> u64 { if us.rev { m.edges[us.e
 priv fn brl_use_end(m: BrlModel, us: BrlUse) -> u64 { if us.rev { m.edges[us.edge].a } else { m.edges[us.edge].b } }
 
 /// The order in which the uses of a loop join end to start. Empty when they do not close.
-priv fn brl_chain(m: BrlModel, uses: [BrlUse]) -> Vec<u64> {
+priv fn brl_chain(m: BrlModel, uses: [BrlUse], mut left: u64) -> Vec<u64> {
     let n = uses.len()
+    brl_spend(mut left, n * 10)
     let order: Vec<u64> = []
     let good = true
     for i in 0..n {
@@ -199,6 +226,7 @@ priv fn brl_chain(m: BrlModel, uses: [BrlUse]) -> Vec<u64> {
     if good { return order }
     order.clear()
     if n > 4000 { return order }
+    brl_spend(mut left, n * n)
     let taken: Vec<bool> = Vec.filled<bool>(n, false)
     order.push(0)
     taken[0] = true
@@ -226,12 +254,14 @@ priv fn brl_chain(m: BrlModel, uses: [BrlUse]) -> Vec<u64> {
     order
 }
 
-/// The corners of a loop: every sampled point once, in order.
-priv fn brl_loop_corners(m: BrlModel, mut job: BrlJob, uses: [BrlUse], order: [u64], w: f64) -> Vec<BrlCorner> fails { IoError } {
+/// The corners of a loop: every sampled point once, in order. It stops past `BRL_MAX_OUTLINE`.
+priv fn brl_loop_corners(m: BrlModel, mut job: BrlJob, uses: [BrlUse], order: [u64], w: f64, mut left: u64) -> Vec<BrlCorner> fails { IoError } {
     let out: Vec<BrlCorner> = []
     for oi in 0..order.len() {
         let us = uses[order[oi]]
-        let sp = brl_edge_span(m, mut job, us.edge, w)?
+        let sp = brl_edge_span(m, mut job, us.edge, w, mut left)?
+        if out.len() > BRL_MAX_OUTLINE { break }
+        brl_spend(mut left, sp.n * 5 + 40)
         for k in 0..(sp.n - 1) {
             let id = if us.rev { job.eids[sp.at + sp.n - 1 - k] } else { job.eids[sp.at + k] }
             if out.len() > 0 && out[out.len() - 1].vid == id { continue }
@@ -265,15 +295,17 @@ priv fn brl_grid(s: BrlSurf) -> BrlGrid {
 }
 
 /// The (u, v) of a point of the face outline.
-priv fn brl_corner_uv(s: BrlSurf, curves: [BrlCurve], grid: BrlGrid, p: V3, seed: V2, has_seed: bool) -> V2 {
+priv fn brl_corner_uv(s: BrlSurf, curves: [BrlCurve], grid: BrlGrid, p: V3, seed: V2, has_seed: bool, mut left: u64) -> V2 {
+    if (s.kind == BRL_EXTRUDE || s.kind == BRL_REVOLVE) && s.curve < curves.len() { brl_spend(mut left, brl_nearest_cost(curves[s.curve])) }
     if s.kind != BRL_BSURF || grid.nu == 0 { return brl_surf_uv(s, curves, p, seed) }
     let best = seed
     let best_d: f64 = 1.0e300
     if has_seed {
-        best = brl_bsurf_newton(s, p, seed)
+        best = brl_bsurf_newton_in(s, p, seed, mut left)
         best_d = brl_surf_at(s, curves, best.x, best.y).dist(p)
     }
     if best_d > 0.000001 {
+        brl_spend(mut left, grid.pts.len() * 2)
         let gi: u64 = 0
         let gd: f64 = 1.0e300
         for i in 0..grid.pts.len() {
@@ -286,7 +318,7 @@ priv fn brl_corner_uv(s: BrlSurf, curves: [BrlCurve], grid: BrlGrid, p: V3, seed
         let i = gi / (grid.nv + 1)
         let j = gi % (grid.nv + 1)
         let s2 = V2 { x: grid.ua + (grid.ub - grid.ua) * i.to_f64() / grid.nu.to_f64(), y: grid.va + (grid.vb - grid.va) * j.to_f64() / grid.nv.to_f64() }
-        let uv = brl_bsurf_newton(s, p, s2)
+        let uv = brl_bsurf_newton_in(s, p, s2, mut left)
         let d = brl_surf_at(s, curves, uv.x, uv.y).dist(p)
         if d < best_d { best = uv }
     }
@@ -301,7 +333,7 @@ priv fn brl_near(x: f64, target: f64, period: f64) -> f64 {
 
 /// Makes the values continuous along the loop and fills the values of pole copies. Returns how
 /// many periods the loop gains on one turn (0 for a loop that closes in (u, v)).
-priv fn brl_unwrap(mut val: Vec<f64>, st: [u8], period: f64) -> f64 {
+priv fn brl_unwrap(mut val: Vec<f64>, st: [u8], period: f64, mut left: u64) -> f64 {
     let n = val.len()
     let s0 = NONE
     for i in 0..n {
@@ -325,9 +357,11 @@ priv fn brl_unwrap(mut val: Vec<f64>, st: [u8], period: f64) -> f64 {
                 let j = (i + q) % n
                 if st[j] == 0u8 {
                     nx = j
+                    brl_spend(mut left, q * 2)
                     break
                 }
             }
+            if left == 0 { return 0.0 }
             val[i] = brl_near(val[nx], prev, period)
             if first_c2 == NONE { first_c2 = step }
         }
@@ -450,13 +484,16 @@ priv fn brl_pole_fix(mut ents: Vec<BrlEnt>, along_u: bool, period: f64, sense: u
 }
 
 /// One loop in the (u, v) of the surface.
-priv fn brl_loop_uv(m: BrlModel, pos: [V3], si: u64, corners: [BrlCorner], grid: BrlGrid, pu: f64, pv: f64, sense: u8) -> BrlLoopUv {
+priv fn brl_loop_uv(m: BrlModel, pos: [V3], si: u64, corners: [BrlCorner], grid: BrlGrid, pu: f64, pv: f64, sense: u8, mut left: u64) -> BrlLoopUv {
     let ents: Vec<BrlEnt> = []
     let seed = V2 { x: 0.0, y: 0.0 }
     let has = false
+    let cost = brl_surf_cost(m.surfs[si], m.curves) * 4 + 100
     for c in corners {
+        if left == 0 { break }
+        brl_spend(mut left, cost)
         let p = pos[c.vid]
-        let uv = brl_corner_uv(m.surfs[si], m.curves, grid, p, seed, has)
+        let uv = brl_corner_uv(m.surfs[si], m.curves, grid, p, seed, has, mut left)
         seed = uv
         has = true
         let pole = brl_surf_pole(m.surfs[si], p, uv)
@@ -477,7 +514,7 @@ priv fn brl_loop_uv(m: BrlModel, pos: [V3], si: u64, corners: [BrlCorner], grid:
         val.push(e.u)
         st.push(e.su)
     }
-    let wu = brl_unwrap(mut val, st, pu)
+    let wu = brl_unwrap(mut val, st, pu, mut left)
     for i in 0..ents.len() { ents[i] = BrlEnt { u: val[i], ..ents[i] } }
     val.clear()
     st.clear()
@@ -485,7 +522,7 @@ priv fn brl_loop_uv(m: BrlModel, pos: [V3], si: u64, corners: [BrlCorner], grid:
         val.push(e.v)
         st.push(e.sv)
     }
-    let wv = brl_unwrap(mut val, st, pv)
+    let wv = brl_unwrap(mut val, st, pv, mut left)
     for i in 0..ents.len() { ents[i] = BrlEnt { v: val[i], ..ents[i] } }
     if wu == 0.0 && wv == 0.0 {
         brl_pole_fix(mut ents, true, pu, sense)
@@ -547,8 +584,9 @@ priv fn brl_third(tri: [u64], t: u64, a: u64, b: u64) -> u64 {
 }
 
 /// Swaps diagonals until the triangles are Delaunay in the scaled (u, v). Outline edges stay.
-priv fn brl_flip(mut pt: BrlPatch, bset: Map<u64, u64>) {
+priv fn brl_flip(mut pt: BrlPatch, bset: Map<u64, u64>, mut left: u64) {
     let nt = pt.tri.len() / 3
+    brl_spend(mut left, nt * 60)
     let em: Map<u64, u64> = Map.new()
     let stack: Vec<u64> = []
     for t in 0..nt {
@@ -563,8 +601,9 @@ priv fn brl_flip(mut pt: BrlPatch, bset: Map<u64, u64>) {
     }
     // An ear-clipped strip needs about nt * nt swaps.
     let budget = if nt > 4000 { 16000000 + nt * 30 } else { nt * nt + 100 }
-    while stack.len() > 0 && budget > 0 {
+    while stack.len() > 0 && budget > 0 && left > 0 {
         budget -= 1
+        brl_spend(mut left, 20)
         let key = stack.pop() ?? 0
         let a = key >> 32u64
         let b = key & BRL_LOW32
@@ -594,6 +633,7 @@ priv fn brl_flip(mut pt: BrlPatch, bset: Map<u64, u64>) {
             flip = det > scale * scale * 0.000000001
         }
         if !flip { continue }
+        brl_spend(mut left, 120)
         pt.tri[t1 * 3] = a
         pt.tri[t1 * 3 + 1] = d
         pt.tri[t1 * 3 + 2] = c
@@ -678,7 +718,9 @@ priv fn brl_seed_worst(s: BrlSurf, curves: [BrlCurve], a: f64, b: f64, c: f64, d
     worst
 }
 
-priv fn brl_seed_count(s: BrlSurf, curves: [BrlCurve], a: f64, b: f64, c: f64, d: f64, along_u: bool, w: f64) -> u64 {
+priv fn brl_seed_count(s: BrlSurf, curves: [BrlCurve], a: f64, b: f64, c: f64, d: f64, along_u: bool, w: f64, mut left: u64) -> u64 {
+    // At most 23 tries of 75 points each.
+    brl_spend(mut left, brl_surf_cost(s, curves) * 1000)
     let n: u64 = 1
     while n < 2048 && brl_seed_worst(s, curves, a, b, c, d, along_u, n) > w { n = n * 2 }
     if n < 4 { return n }
@@ -694,7 +736,7 @@ priv fn brl_seed_count(s: BrlSurf, curves: [BrlCurve], a: f64, b: f64, c: f64, d
 
 /// Puts a grid of points inside the face before the fine split, so that a face with a long thin
 /// outline in (u, v) (a whole sphere: two seams and two poles) does not start from slivers.
-priv fn brl_seed(s: BrlSurf, curves: [BrlCurve], mut pt: BrlPatch, bset: Map<u64, u64>, w: f64, su: f64, sv: f64, budget: u64) {
+priv fn brl_seed(s: BrlSurf, curves: [BrlCurve], mut pt: BrlPatch, bset: Map<u64, u64>, w: f64, su: f64, sv: f64, budget: u64, mut left: u64) {
     let n0 = pt.u.len()
     if n0 == 0 { return }
     let u0 = pt.u[0]
@@ -708,8 +750,8 @@ priv fn brl_seed(s: BrlSurf, curves: [BrlCurve], mut pt: BrlPatch, bset: Map<u64
         v1 = maxf(v1, pt.v[i])
     }
     if !(u1 > u0) || !(v1 > v0) { return }
-    let nu = brl_seed_count(s, curves, u0, u1, v0, v1, true, w * 0.45)
-    let nv = brl_seed_count(s, curves, v0, v1, u0, u1, false, w * 0.45)
+    let nu = brl_seed_count(s, curves, u0, u1, v0, v1, true, w * 0.45, mut left)
+    let nv = brl_seed_count(s, curves, v0, v1, u0, u1, false, w * 0.45, mut left)
     if nu < 2 || nv < 2 { return }
     let cols = nu - 1
     let rows = nv - 1
@@ -718,7 +760,10 @@ priv fn brl_seed(s: BrlSurf, curves: [BrlCurve], mut pt: BrlPatch, bset: Map<u64
     let dv = (v1 - v0) / nv.to_f64()
     let near = minf(du * su, dv * sv) * 0.25
     let done: Vec<bool> = Vec.filled<bool>(cols * rows, false)
+    let cost = brl_surf_cost(s, curves) + 50
     for pass in 0..64u64 {
+        if left == 0 { break }
+        brl_spend(mut left, pt.tri.len() * 20)
         let nt = pt.tri.len() / 3
         let add: Vec<u64> = Vec.filled<u64>(nt, NONE)
         let any = false
@@ -737,6 +782,9 @@ priv fn brl_seed(s: BrlSurf, curves: [BrlCurve], mut pt: BrlPatch, bset: Map<u64
             let j0 = clampf(((tv0 - v0) / dv).ceil(), 1.0, nv.to_f64()).to_u64()
             let j1 = clampf(((tv1 - v0) / dv).floor(), 0.0, rows.to_f64()).to_u64()
             if i0 > i1 || j0 > j1 { continue }
+            let look = (i1 - i0 + 1) * (j1 - j0 + 1)
+            brl_spend(mut left, look * 3 + 100)
+            if left == 0 { break }
             let cx = (pt.x[a] + pt.x[b] + pt.x[c]) / 3.0
             let cy = (pt.y[a] + pt.y[b] + pt.y[c]) / 3.0
             let lab = ((pt.x[b] - pt.x[a]) * (pt.x[b] - pt.x[a]) + (pt.y[b] - pt.y[a]) * (pt.y[b] - pt.y[a])).sqrt()
@@ -780,6 +828,7 @@ priv fn brl_seed(s: BrlSurf, curves: [BrlCurve], mut pt: BrlPatch, bset: Map<u64
             }
             if best == NONE { continue }
             done[best] = true
+            brl_spend(mut left, cost)
             add[t] = brl_patch_add(mut pt, bu, bv, su, sv, brl_surf_at(s, curves, bu, bv), NONE)
             any = true
         }
@@ -807,27 +856,32 @@ priv fn brl_seed(s: BrlSurf, curves: [BrlCurve], mut pt: BrlPatch, bset: Map<u64
             }
         }
         pt.tri = move ntri
-        brl_flip(mut pt, bset)
+        brl_flip(mut pt, bset, mut left)
     }
 }
 
 /// Splits edges in the middle until every inner edge and every triangle centre is within `w` of the
 /// surface. An edge is split for both triangles that share it, so the mesh keeps no gaps.
-priv fn brl_refine(s: BrlSurf, curves: [BrlCurve], mut pt: BrlPatch, bset: Map<u64, u64>, w: f64, su: f64, sv: f64, budget: u64) {
+priv fn brl_refine(s: BrlSurf, curves: [BrlCurve], mut pt: BrlPatch, bset: Map<u64, u64>, w: f64, su: f64, sv: f64, budget: u64, mut left: u64) {
+    let cost = brl_surf_cost(s, curves)
     let okset: Map<u64, u64> = Map.new()
     let triok: Vec<bool> = Vec.filled<bool>(pt.tri.len() / 3, false)
     for pass in 0..40u64 {
         let nt = pt.tri.len() / 3
-        if nt > budget { break }
+        if nt > budget || left == 0 { break }
+        brl_spend(mut left, nt * 50)
         let split: Map<u64, u64> = Map.new()
         let cmap: Map<u64, u64> = Map.new()
         for t in 0..nt {
             if triok[t] { continue }
+            if left == 0 { return }
+            brl_spend(mut left, 60)
             for k in 0..3u64 {
                 let a = pt.tri[t * 3 + k]
                 let b = pt.tri[t * 3 + (k + 1) % 3]
                 let key = brl_ukey(a, b)
                 if bset.contains(key) || okset.contains(key) || split.contains(key) { continue }
+                brl_spend(mut left, cost + 20)
                 let md = brl_mid(s, curves, pt, a, b)
                 if md.dev > w {
                     let id = brl_patch_add(mut pt, md.u, md.v, su, sv, md.p, NONE)
@@ -845,6 +899,7 @@ priv fn brl_refine(s: BrlSurf, curves: [BrlCurve], mut pt: BrlPatch, bset: Map<u
             if split.contains(brl_ukey(a, b)) || split.contains(brl_ukey(b, c)) || split.contains(brl_ukey(c, a)) { continue }
             let u = (pt.u[a] + pt.u[b] + pt.u[c]) / 3.0
             let v = (pt.v[a] + pt.v[b] + pt.v[c]) / 3.0
+            brl_spend(mut left, cost + 10)
             let q = brl_surf_at(s, curves, u, v)
             let flat = pt.pos[a].add(pt.pos[b]).add(pt.pos[c]).scale(1.0 / 3.0)
             // The centre of a good triangle on a sphere is 4/3 as far from it as the middle of its edges.
@@ -1035,19 +1090,26 @@ priv fn brl_ring_area(pt: BrlPatch, ring: [u64]) -> f64 {
 }
 
 /// Meshes face `f` into the job as face `slot`. Returns "" or the reason why the face is left out.
-priv fn brl_face_mesh(m: BrlModel, mut job: BrlJob, f: u64, slot: u64, w: f64) -> str fails { IoError } {
+priv fn brl_face_mesh(m: BrlModel, mut job: BrlJob, f: u64, slot: u64, w: f64, mut left: u64) -> str fails { IoError } {
     let si = m.faces[f].surf
     let kind = m.surfs[si].kind
     let pu = brl_surf_pu(m.surfs[si], m.curves)
     let pv = brl_surf_pv(m.surfs[si], m.curves)
     let sense = m.faces[f].sense
+    let cost = brl_surf_cost(m.surfs[si], m.curves)
+    brl_spend(mut left, 1500 + cost * 150)
+    if left == 0 { fail brl_too_long(w) }
     // 1. The corners of each loop.
     let loops: Vec<Vec<BrlCorner>> = []
+    let points: u64 = 0
     for li in 0..m.faces[f].loops.len() {
         if m.faces[f].loops[li].len() == 0 { continue }
-        let order = brl_chain(m, m.faces[f].loops[li])
+        let order = brl_chain(m, m.faces[f].loops[li], mut left)
         if order.len() == 0 { return "a loop of its outline is not closed" }
-        let c = brl_loop_corners(m, mut job, m.faces[f].loops[li], order, w)?
+        let c = brl_loop_corners(m, mut job, m.faces[f].loops[li], order, w, mut left)?
+        if left == 0 { fail brl_too_long(w) }
+        points += c.len()
+        if points > BRL_MAX_OUTLINE { return "its outline has more than 60,000 points" }
         if c.len() >= 3 { loops.push(move c) }
     }
     if loops.len() == 0 {
@@ -1057,10 +1119,12 @@ priv fn brl_face_mesh(m: BrlModel, mut job: BrlJob, f: u64, slot: u64, w: f64) -
     }
     // 2. The loops in (u, v).
     let grid = brl_grid(m.surfs[si])
+    brl_spend(mut left, grid.pts.len() * cost)
     let uvs: Vec<BrlLoopUv> = []
     for li in 0..loops.len() {
         let one_sense = if loops.len() == 1 { sense } else { 0u8 }
-        uvs.push(brl_loop_uv(m, job.s.pos, si, loops[li], grid, pu, pv, one_sense))
+        uvs.push(brl_loop_uv(m, job.s.pos, si, loops[li], grid, pu, pv, one_sense, mut left))
+        if left == 0 { fail brl_too_long(w) }
     }
     // 3. Two loops that go around the surface make one outline.
     let rings: Vec<Vec<BrlEnt>> = []
@@ -1112,7 +1176,6 @@ priv fn brl_face_mesh(m: BrlModel, mut job: BrlJob, f: u64, slot: u64, w: f64) -
         if ring.len() >= 3 { idx.push(move ring) }
     }
     if idx.len() == 0 { return "its outline has no area" }
-    if pt.u.len() > 2000000 { return "its outline has too many points" }
     let sc = brl_metric(m.surfs[si], m.curves, pt)
     for i in 0..pt.u.len() {
         pt.x[i] = pt.u[i] * sc.x
@@ -1139,6 +1202,8 @@ priv fn brl_face_mesh(m: BrlModel, mut job: BrlJob, f: u64, slot: u64, w: f64) -
         want = want - a.abs()
         // A hole on a surface that repeats may sit one period away from the outside loop.
         let first = idx[ri][0]
+        brl_spend(mut left, op.len() * 2)
+        if left == 0 { fail brl_too_long(w) }
         if poly_contains(op, V2 { x: pt.x[first], y: pt.y[first] }) { continue }
         let moved = false
         for ku in 0..5u64 {
@@ -1146,7 +1211,9 @@ priv fn brl_face_mesh(m: BrlModel, mut job: BrlJob, f: u64, slot: u64, w: f64) -
                 if moved { continue }
                 let du = (ku.to_f64() - 2.0) * pu
                 let dv = (kv.to_f64() - 2.0) * pv
+                if (ku != 2 && pu == 0.0) || (kv != 2 && pv == 0.0) { continue }
                 if du == 0.0 && dv == 0.0 { continue }
+                brl_spend(mut left, op.len() * 2)
                 if poly_contains(op, V2 { x: (pt.u[first] + du) * sc.x, y: (pt.v[first] + dv) * sc.y }) {
                     for i in idx[ri] {
                         pt.u[i] = pt.u[i] + du
@@ -1162,7 +1229,18 @@ priv fn brl_face_mesh(m: BrlModel, mut job: BrlJob, f: u64, slot: u64, w: f64) -
     // 6. Triangles in (u, v).
     let flat: Vec<V2> = Vec.with_capacity<V2>(pt.u.len())
     for i in 0..pt.u.len() { flat.push(V2 { x: pt.x[i], y: pt.y[i] }) }
-    pt.tri = poly_triangulate(flat, idx)
+    // For each hole the outline so far is sorted by distance, which the triangulation does not count.
+    brl_spend(mut left, (idx.len() - 1) * flat.len() * 10)
+    if left == 0 { fail brl_too_long(w) }
+    let room = left / BRL_POLY_COST
+    let looks = room
+    let tris = poly_triangulate_in(flat, idx, mut looks)
+    brl_spend(mut left, (room - looks) * BRL_POLY_COST)
+    if tris is .Some(tri) {
+        pt.tri = tri
+    } else {
+        fail brl_too_long(w)
+    }
     let got: f64 = 0.0
     for t in 0..(pt.tri.len() / 3) { got = got + brl_orient2(pt, pt.tri[t * 3], pt.tri[t * 3 + 1], pt.tri[t * 3 + 2]) * 0.5 }
     if pt.tri.len() == 0 || (got - want).abs() > outer_a * 0.0001 { return "its outline crosses itself on the surface" }
@@ -1171,12 +1249,14 @@ priv fn brl_face_mesh(m: BrlModel, mut job: BrlJob, f: u64, slot: u64, w: f64) -
         let n = idx[ri].len()
         for i in 0..n { bset.insert(brl_ukey(idx[ri][i], idx[ri][(i + 1) % n]), 0) }
     }
-    brl_flip(mut pt, bset)
+    brl_flip(mut pt, bset, mut left)
     if kind != BRL_PLANE {
         let room = if job.ntri < BRL_MAX_TRIS { BRL_MAX_TRIS - job.ntri } else { 0 }
-        brl_seed(m.surfs[si], m.curves, mut pt, bset, w, sc.x, sc.y, room)
-        brl_refine(m.surfs[si], m.curves, mut pt, bset, w * 1.02, sc.x, sc.y, room)
+        brl_seed(m.surfs[si], m.curves, mut pt, bset, w, sc.x, sc.y, room, mut left)
+        brl_refine(m.surfs[si], m.curves, mut pt, bset, w * 1.02, sc.x, sc.y, room, mut left)
     }
+    brl_spend(mut left, pt.tri.len() * 10)
+    if left == 0 { fail brl_too_long(w) }
     // 7. Into the body.
     for t in 0..(pt.tri.len() / 3) {
         let ids: [u64; 3] = [0, 0, 0]
@@ -1191,7 +1271,7 @@ priv fn brl_face_mesh(m: BrlModel, mut job: BrlJob, f: u64, slot: u64, w: f64) -
         if ids[0] == ids[1] || ids[1] == ids[2] || ids[0] == ids[2] { continue }
         job.s.add_tri(ids[0], ids[1], ids[2], slot)
         job.ntri += 1
-        if job.ntri > BRL_MAX_TRIS { fail IoError { msg: "the model needs more than 5,000,000 triangles" } }
+        if job.ntri > BRL_MAX_TRIS { fail brl_too_many(w) }
     }
     ""
 }
@@ -1292,7 +1372,15 @@ priv fn brl_orient(mut s: Solid, cavities: bool) {
 
 /// Triangle meshes of the bodies of `m`, within `tol` of the true surfaces. A body whose shells are
 /// closed gives a closed solid; a body with a face left out or an open shell gives an open mesh.
+/// It fails when the work passes `BRL_MAX_WORK`.
 pub fn brl_mesh(m: BrlModel, tol: f64) -> BrlMeshed fails { IoError } {
+    let left = BRL_MAX_WORK
+    brl_mesh_in(m, tol, mut left)?
+}
+
+/// The same with a work budget: `left` goes down by about one for each nanosecond of work. One
+/// budget serves all faces of all bodies, so many heavy faces cannot add up without end.
+pub fn brl_mesh_in(m: BrlModel, tol: f64, mut left: u64) -> BrlMeshed fails { IoError } {
     if !(tol > 0.0) || !(tol < 1000.0) { fail IoError { msg: "the tolerance must be above 0" } }
     brl_model_check(m)?
     let w = tol * BRL_WORK
@@ -1314,18 +1402,23 @@ pub fn brl_mesh(m: BrlModel, tol: f64) -> BrlMeshed fails { IoError } {
                     face_free(f)
                 }
                 let slot = job.s.face(face)
-                let why = brl_face_mesh(m, mut job, f, slot, w)?
+                let why = brl_face_mesh(m, mut job, f, slot, w, mut left)?
                 if why != "" && out.skipped.len() < 200 { out.skipped.push("face ${f + 1} is left out: $why") }
             }
         }
         total = job.ntri
         if job.s.ntri() == 0 { continue }
+        brl_spend(mut left, job.s.ntri() * 120)
+        if left == 0 { fail brl_too_long(w) }
         brl_orient(mut job.s, m.bodies[bi].shells.len() > 1)
         job.s.compact()
         job.s.fix_plane_normals()
         out.solids.push(std.mem.replace(mut job.s, Solid.new()))
     }
-    if m.nest && out.solids.len() > 1 { brl_nest(mut out) }
+    if m.nest && out.solids.len() > 1 {
+        brl_nest(mut out, mut left)
+        if left == 0 { fail brl_too_long(w) }
+    }
     out
 }
 
@@ -1354,12 +1447,14 @@ priv fn brl_inside(s: Solid, p: V3) -> bool {
 
 /// For a file that does not say which shells belong together: a closed solid that lies in the
 /// material of another one is its hollow. A solid in a hollow stays a solid.
-priv fn brl_nest(mut out: BrlMeshed) {
+priv fn brl_nest(mut out: BrlMeshed, mut left: u64) {
     let n = out.solids.len()
     if n > 256 { return }
     let closed: Vec<bool> = Vec.with_capacity<bool>(n)
     let vol: Vec<f64> = Vec.with_capacity<f64>(n)
     for i in 0..n {
+        brl_spend(mut left, out.solids[i].ntri() * 80)
+        if left == 0 { return }
         closed.push(out.solids[i].is_closed() && out.solids[i].pos.len() > 0)
         vol.push(out.solids[i].volume())
     }
@@ -1375,6 +1470,8 @@ priv fn brl_nest(mut out: BrlMeshed) {
             let bj = out.solids[j].bbox()
             if bi.lo.x < bj.lo.x || bi.lo.y < bj.lo.y || bi.lo.z < bj.lo.z { continue }
             if bi.hi.x > bj.hi.x || bi.hi.y > bj.hi.y || bi.hi.z > bj.hi.z { continue }
+            brl_spend(mut left, out.solids[j].ntri() * 8)
+            if left == 0 { return }
             if !brl_inside(out.solids[j], p) { continue }
             depth[i] = depth[i] + 1
             if owner[i] == NONE || vol[j] < vol[owner[i]] { owner[i] = j }
