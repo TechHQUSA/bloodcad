@@ -1,0 +1,242 @@
+/// The program had the name Bendwright before, and kept its files in `~/.bendwright`. The first start under
+/// the new name takes the settings and the list of recent projects from there, and offers the unsaved work.
+/// That folder is only read: nothing in it is changed, moved or deleted.
+namespace bw
+
+/// In the new folder: the journals of the old folder that nobody has answered yet.
+const SHELL_OLD_LIST: str = "old-journals.json"
+
+/// The most bytes of one file that is copied.
+const SHELL_OLD_BYTES: u64 = 2147483648
+
+@derive(std.Json)
+struct ShellOldFile { journals: Vec<str> }
+
+/// The first start: makes the folder `dir` with what the folder `old` holds. Does nothing when `dir` is
+/// there already or `old` is not. The pictures of recent projects are inside the project files.
+pub fn shell_old_take(old: str, dir: str) needs { std.sys.Fs } {
+    if old.is_empty() || dir.is_empty() { return }
+    if (std.sys.Fs.exists(dir) ?? true) || !(std.sys.Fs.exists(old) ?? false) { return }
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return }
+    // The unsaved work first: it matters most.
+    let left: Vec<str> = []
+    for n in 1..SHELL_JOURNAL_SLOTS + 1 {
+        let at = "$old/journal-$n"
+        if doc_journal_exists(at) { left.push(at) }
+    }
+    if left.len() > 0 { shell_old_write(dir, left) }
+    // An older version kept one copy of unsaved work in `recover.bwproj`. The window opens the copy of it.
+    for name in ["recover.bwproj", "settings.json", "recent.json"] {
+        try {
+            let data = std.sys.Fs.read_regular_bounded("$old/$name", SHELL_OLD_BYTES)?
+            std.sys.Fs.write("$dir/$name", data.into_vec())?
+        } catch {
+            // Most often the file is not there.
+            std.sys.IoError { .. } => {}
+        }
+    }
+}
+
+fn shell_old_read(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let got: ShellOldFile = std.json.decode(shell_small_text("$dir/$SHELL_OLD_LIST")) catch { std.json.Bad { .. } => return [] }
+    got.journals.clone()
+}
+
+fn shell_old_write(dir: str, journals: Vec<str>) needs { std.sys.Fs } {
+    if journals.len() == 0 {
+        shell_recovery_delete("$dir/$SHELL_OLD_LIST")
+        return
+    }
+    let text = std.json.encode(ShellOldFile { journals: journals.clone() })
+    std.sys.Fs.write("$dir/$SHELL_OLD_LIST", std.bytes.of_str(text)) catch { std.sys.IoError { .. } => {} }
+}
+
+/// The first journal of the old folder that waits for an answer, "" when there is none. The work of an old
+/// window that still runs is left alone.
+fn shell_old_next(dir: str, mut locks: Vec<std.sys.Fs.Lock>) -> str needs { std.sys.Fs } {
+    if dir.is_empty() { return "" }
+    let all = shell_old_read(dir)
+    for i in 0..all.len() {
+        let at = all[i].clone()
+        if !doc_journal_exists(at) { continue }
+        let folder = std.path.parent(at) catch { std.NotFound { .. } => continue }
+        // A lock that is not there is not made: that would write into the old folder.
+        if std.sys.Fs.exists("$folder/.${shell_base_name(at)}.lock.lock") ?? false {
+            let got = std.sys.Fs.try_lock_path("$at.lock") catch { std.sys.IoError { .. } => .None }
+            let .Some(lock) = move got else { continue }
+            locks.push(move lock)
+        }
+        return at
+    }
+    ""
+}
+
+/// Offers unsaved work: of a window of this program, else of the old folder.
+pub fn shell_offer_left(mut s: Shell, mut j: ShellJournals) needs { std.sys.Fs } {
+    s.offer = j.left.clone()
+    s.offer_old = false
+    if s.offer.is_empty() {
+        s.offer = shell_old_next(s.home, mut j.locks)
+        s.offer_old = !s.offer.is_empty()
+    }
+    s.offer_path = if s.offer.is_empty() { "" } else { shell_journal_path(s.offer) }
+}
+
+/// The offered journal `from` is answered. One of the old folder stays where it is and is not offered again.
+pub fn shell_offer_done(s: Shell, from: str) needs { std.sys.Fs } {
+    if !s.offer_old {
+        shell_journal_clear(from)
+        return
+    }
+    let rest: Vec<str> = []
+    let all = shell_old_read(s.home)
+    for i in 0..all.len() { if all[i] != from { rest.push(all[i].clone()) } }
+    shell_old_write(s.home, rest)
+}
+
+/// Every file and folder under `dir` with its bytes, to see that nothing changed.
+priv fn shell_old_print(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = ""
+    let es = std.sys.Fs.list(dir)?
+    let names: Vec<str> = []
+    for i in 0..es.len() { names.push(es[i].name.clone()) }
+    names.sort()
+    for i in 0..names.len() {
+        let at = "$dir/${names[i]}"
+        out.push("$at\n")
+        if shell_plain_file(at) {
+            let data = std.sys.Fs.read(at)?
+            out.push("${data.len()} ${std.text.from_utf8_lossy(data)}\n")
+        } else {
+            out.push(shell_old_print(at)?)
+        }
+    }
+    out
+}
+
+/// An old folder with settings, a recent list and `n` journals: box 1 in the first, boxes 1 and 2 in the second.
+priv fn shell_old_make(old: str, n: u64) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(old) catch { std.sys.IoError { .. } => {} }
+    thm_settings_save(old, "Plasma")
+    for k in 1..n + 1 {
+        let s = shell_new(Session.new())
+        s.jdir = "$old/journal-$k"
+        s.ses.path = "/work/lid$k.bwproj"
+        for i in 0..k { let _ = s.ses.doc.push(feat_new(FK_BOX)) }
+        shell_journal_write(mut s)
+    }
+}
+
+test "old name: the first start copies the settings and the recent projects, once" {
+    provide { std.sys.MemFs } {
+        shell_old_make("/h/.bendwright", 0)
+        std.sys.write_text("/lid.bwproj", "x")?
+        std.sys.write_text("/h/.bendwright/recent.json", "{\"files\":[\"/lid.bwproj\"]}")?
+        doc_save(ses_demo_doc(), "/h/.bendwright/recover.bwproj")?
+        let before = shell_old_print("/h/.bendwright")?
+        shell_old_take("/h/.bendwright", "/h/.bloodcad")
+        assert thm_settings_load("/h/.bloodcad") == "Plasma"
+        let s = shell_new(Session.new())
+        shell_recent_load(mut s, "/h/.bloodcad")
+        assert s.recent.len() == 1 && s.recent[0].path == "/lid.bwproj"
+        // The copy of unsaved work of an older version opens, and only the copy goes away.
+        shell_recover(mut s, "/h/.bloodcad/recover.bwproj")
+        assert s.ses.toast == "Recovered unsaved work" && s.ses.doc.bodies.len() > 0
+        shell_recovery_delete("/h/.bloodcad/recover.bwproj")
+        assert shell_old_print("/h/.bendwright")? == before
+        // The next start takes nothing.
+        thm_settings_save("/h/.bloodcad", "Bone")
+        shell_old_take("/h/.bendwright", "/h/.bloodcad")
+        assert thm_settings_load("/h/.bloodcad") == "Bone" && !std.sys.Fs.exists("/h/.bloodcad/recover.bwproj")?
+        // No old folder: no new folder.
+        shell_old_take("/g/.bendwright", "/g/.bloodcad")
+        assert !std.sys.Fs.exists("/g/.bloodcad")?
+    }
+}
+
+test "old name: unsaved work of the old folder is offered until it is answered, and stays there" {
+    provide { std.sys.MemFs } {
+        let old = "/h/.bendwright"
+        let dir = "/h/.bloodcad"
+        shell_old_make(old, 2)
+        let before = shell_old_print(old)?
+        shell_old_take(old, dir)
+        // 0: ask next time. 1: recover. 2: discard the second one. 3: nothing is left.
+        for turn in 0..4u64 {
+            let j = shell_journals(dir)
+            let s = shell_new(Session.new())
+            s.home = dir.clone()
+            s.jdir = j.mine.clone()
+            shell_offer_left(mut s, mut j)
+            shell_journals_close(move j)
+            if turn < 2 {
+                assert s.offer == "$old/journal-1" && s.offer_path == "/work/lid1.bwproj"
+            } else if turn == 2 {
+                assert s.offer == "$old/journal-2" && s.offer_path == "/work/lid2.bwproj"
+            } else {
+                assert s.offer == ""
+            }
+            if turn == 1 {
+                shell_journal_recover(mut s)
+                assert s.ses.toast == "Recovered unsaved work" && s.ses.path == "/work/lid1.bwproj"
+                assert s.ses.doc.bodies.len() == 1 && s.ses.doc.dirty && doc_journal_exists(s.jdir)
+                // The user saves: only the journal of this window goes.
+                shell_forget(mut s, "")
+            }
+            if turn == 2 { shell_journal_drop(mut s) }
+            assert s.offer == "" || turn == 0
+            assert shell_old_print(old)? == before
+        }
+        assert !std.sys.Fs.exists("$dir/$SHELL_OLD_LIST")?
+    }
+}
+
+test "old name: work of an old window that still runs is not offered" {
+    provide { std.sys.MemFs } {
+        let old = "/h/.bendwright"
+        let dir = "/h/.bloodcad"
+        // The old window has the lock of its journal.
+        let run = shell_journals(old)
+        shell_old_make(old, 1)
+        shell_old_take(old, dir)
+        {
+            let j = shell_journals(dir)
+            let s = shell_new(Session.new())
+            s.home = dir.clone()
+            shell_offer_left(mut s, mut j)
+            shell_journals_close(move j)
+            assert s.offer == ""
+        }
+        shell_journals_close(move run)
+        // It crashed: the next start offers the work.
+        let j = shell_journals(dir)
+        let s = shell_new(Session.new())
+        s.home = dir.clone()
+        shell_offer_left(mut s, mut j)
+        shell_journals_close(move j)
+        assert s.offer == "$old/journal-1"
+    }
+}
+
+test "old name: a saved project keeps its old ending, a new one gets the new ending" {
+    provide { ui.desktop.Host.Memory } {
+        provide { std.sys.MemFs } {
+            let doc = Doc.new()
+            let _ = doc.push(feat_new(FK_BOX))
+            std.sys.Fs.make_dir_all("/work")?
+            doc_save(doc, "/work/lid.bwproj")?
+            let s = shell_new(Session.new())
+            s.ses.set_viewport(900.0, 600.0, 1.0)
+            assert shell_default_name(s, "bloodcad") == "part.bloodcad"
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/work/lid.bwproj"]))
+            shell_run_action(mut s, CMD_OPEN, "")
+            let _ = s.ses.doc.push(feat_new(FK_BOX))
+            s.ses.doc.dirty = true
+            shell_run_action(mut s, CMD_SAVE, "")
+            assert s.ses.toast == "Saved lid.bwproj" && s.ses.path == "/work/lid.bwproj"
+            assert std.sys.Fs.list("/work")?.len() == 1
+            assert doc_load("/work/lid.bwproj")?.d.features.len() == 2
+            assert shell_default_name(s, "stl") == "lid.stl"
+        }
+    }
+}
