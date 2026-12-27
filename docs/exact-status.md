@@ -87,7 +87,7 @@ and replayed. **51 of 51 pass (100 %).** The end tangent and curvature come from
 |---|---|---|
 | Curvature difference at a G2 end | 1.0e-10 % | 1 % |
 | Angle between tangents at a G1 or G2 end | 2.8e-10 degrees | 0.001 degrees |
-| Distance between a bridge end and its curve | 6.0e-14 mm | 0.000001 mm |
+| Distance (a curve from its points or its definition, a bridge from its ends) | 6.0e-14 mm | 0.000001 mm |
 | Volume of a sweep against curve length times section | 0.0673 % | 0.3333 % |
 
 The section in the last row is the polygon that the program draws for the circle (radius 2 mm). Against a
@@ -96,7 +96,7 @@ true circle the sweeps are 1.15 to 1.20 % too small, because the bodies are stil
 ### Goal 9: speed
 
 Six compare runs of `out/bloodcad_next --exact-check out/xc` against the stage 0 baseline. **One of the six
-failed.** Its worst ratio is the worst of all: 2.02 times.
+failed.** The worst whole replay is 2.02 times the baseline. The worst single step is 2.12 times.
 
 | Run | Four examples | demo | Worst single step | Result |
 |---|---|---|---|---|
@@ -133,5 +133,5 @@ the curve step, the message names the curve step.
 - Surface tools, exact booleans and exact rounds do not exist. The curve offset, the curve crossing, the
   nearest point and the surface functions of `nurbs.blood` have tests, but no tool uses them.
 - The 3D curve tool starts on the bed plane when no plane or face is selected. In a view along that plane (Front, Side) a click
-  that is not on a body places no point. Select a plane first.
+  that is not on a body places no point. Select a plane first. (Read from the code, not run.)
 - The curve tools were not tried by hand in the window for this page.
