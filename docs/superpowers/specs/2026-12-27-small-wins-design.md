@@ -25,7 +25,7 @@ can stop after each. Stage C waits for a measurement of the whole loop.
 
 Fault numbers (F12) are those of `docs/click-through.md`. Line numbers are of
 commit `6223026`. The trace and the command pass changed after it; what this
-document says about them is true for `000a017`.
+document says about them is true for `cfff97f`.
 
 ### What can go wrong (read this first)
 
@@ -73,20 +73,22 @@ document says about them is true for `000a017`.
 1.  **The typed number wins.** With each of the 3 kinds of handle (the arrow of
     a tool, an edge, a face), a number typed during the drag stays the size
     through all later moves and the release.
-    *   Measure: 3 scripts in `tools/check/pass/drag.txt`. Each presses, moves,
-        types `3`, moves two more times and releases. The size field is 3 in
-        every trace line after the key.
+    *   Measure: 3 lines in `tools/check/pass/change.txt`, one for each handle
+        (item 5). Each presses, moves, types `3`, moves two more times and
+        releases. The size field is 3 in every trace line after the key, and the
+        volume is that of 3 mm.
 2.  **An arrow can be dragged in every view.** F12 is gone, also for Move with a
     locked axis.
     *   Measure: `tools/check/pass/run.sh faults:12` says "gone and fixed", and
-        a script moves a body 10 mm along Z in Top.
+        a line in the block of Move (item 5) moves a body 10 mm along Z in Top.
 3.  **A sketch looks straight at its plane.** At all 8 places that open a sketch
     (table below), the view is within 0.01 radians of the normal. After Finish
     or Cancel the old camera is back, to 0.000001 in each value, when the user
     did not orbit.
-    *   Measure: `yaw`, `pitch` and `dist` of `view` in the trace lines of
-        `tools/check/pass/turn.txt`, and `run.sh faults:11,14` says "gone and
-        fixed" two times.
+    *   Measure: a session test for each of the 8 places and for the way back,
+        with these limits (items 7 and 8). `run.sh faults:11,14` says "gone and
+        fixed" two times: its scripts do the same in the window for the bed, a
+        side of a body, Edit sketch, Loft, Sweep, its path and the guide.
 4.  **A camera move ends in time.** For every row of frame times, the end
     picture starts at most one turn after 280 ms.
     *   Measure: a unit test with turns of 1, 5, 16, 33, 34, 50, 200 and 1000
@@ -305,8 +307,8 @@ late result of the second process (`src/app/geo_session.blood:114`) also call
 
 | Stage | Content | Done when |
 |---|---|---|
-| A | A number in a drag; the arrow in every view | `blood test -k "typed drag"` passes; `run.sh drag` has 0 findings; `run.sh faults:12` says "gone and fixed"; `run.sh --strict` ends with 0; the live check is written down |
-| B | The sketch turns the view and turns it back | `blood test -k "sketch turn"` passes; `run.sh turn` has 0 findings; `run.sh faults:11,14` says "gone and fixed" two times; `run.sh --strict` ends with 0 |
+| A | A number in a drag; the arrow in every view | `blood test -k "typed drag"` passes; `run.sh change:22,23,31 --strict` ends with 0, with the 4 new lines; `run.sh faults:12` says "gone and fixed"; `run.sh --strict` ends with 0; the live check is written down |
+| B | The sketch turns the view and turns it back | `blood test -k "sketch turn"` passes; `run.sh faults:11,14` says "gone and fixed" two times; `run.sh --strict` ends with 0 |
 | C | Camera moves | the bench first: median turn at 1280x800 on normal cores at most 16.7 ms; `blood test -k "camera move"` passes; the full `run.sh` gives the same `findings.txt` as before the stage |
 
 `run.sh` is `tools/check/pass/run.sh`. The new tests of each stage have the
@@ -315,7 +317,7 @@ words of its `-k` filter in their names. If the bench of stage C gives more than
 
 ### Stage A: a number in a drag
 
-#### 1. `src/app/ses_input.blood` (Modify)
+#### 1. `src/app/ses_input.blood`, `src/app/ses_tests.blood` (Modify)
 
 *   **Type / Scope**: `ses_down`, `ses_move_to`, `ses_type`
 *   **Proposed Changes**:
@@ -328,10 +330,16 @@ words of its `-k` filter in their names. If the bench of stage C gives more than
         so the drag goes on from there when the text is empty again.
     *   `ses_type`: while the button is down in one of these modes and no size
         is awaited yet, a digit does nothing. Today it would turn the view.
-*   **Tests**: session tests in the same file, one for each of the 3 handles:
-    press, move, type, move two times, release; the slot has the typed value.
-    One with Backspace: the drag has the value again. One where a digit comes
-    before the first move: the camera is unchanged.
+*   **Tests**: in `ses_tests.blood`, where the tests of the pull are (from line
+    1060). The tests of items 2 and 3 stand there too. One for each of the 3
+    handles: press, move, type, move two times, release; the slot has the typed
+    value. One where a digit comes before the first move: the camera is
+    unchanged.
+
+    One with Backspace. The key runs `CMD_DELETE` (`shell.blood:2198`), and
+    `ses_do` (`ses_cmds.blood:505`) takes the last character of `s.typed` away;
+    `ses_type` ignores this key. Nothing changes there. When the text is empty,
+    the next move writes the size of the drag again.
 
 #### 2. `src/app/ses_grab.blood`, `src/app/ses_make.blood` (Modify)
 
@@ -365,16 +373,40 @@ words of its `-k` filter in their names. If the bench of stage C gives more than
 *   **Type / Scope**: 3 new actions, on the session
 *   **Proposed Changes**: `down:MODS:X:Y:Z` presses at a point of the model,
     `to:MODS:X:Y:Z` moves there with the button held, `up` releases. Today every
-    drag of the trace is one action, so no key can come in the middle.
-*   **Tests**: `down`, `to`, `up` make the same document as one `pull`.
+    drag of the trace is one action, so no key can come in the middle. `down`
+    and `to` also go into `sht_mods_at` and into the row "at notch" of
+    `sht_odd`, so that a wrong key or number is a `miss`.
+*   **Tests**: in the same file: `down`, `to`, `up` make the same document as
+    one `pull`.
 
-#### 5. `tools/check/pass/drag.txt` (Create)
+#### 5. `tools/check/pass/change.txt` (Modify)
 
 *   **Type / Scope**: the scripts of the goals 1 and 2
-*   **Proposed Changes**: one block for each handle, for example for an edge:
-    `10,113,down:-:20:0:20,to:-:18:0:20,key:3,look,to:-:16:0:20,to:-:12:0:20,look,up,look`,
-    and one for Move in Top: `10,113,125,31,key:z` with two pointer moves.
-*   **Tests**: `tools/check/pass/run.sh drag`.
+*   **Proposed Changes**: four lines, each in the block that its command has
+    already. They go in after item 4, because today's program does not know
+    `down`, `to` and `up`.
+
+    ```text
+    == 22 Push/Pull
+    -- a digit while the arrow is held | {box},at:-:0:0:20,22,set:Distance:20,down:-:0:0:40,to:-:0:0:45,key:3,to:-:0:0:50,to:-:0:0:60,up,113 | all(x.panel.fields[0].value == "3" for x in L[-5:-1]) and near(vol, 27600)
+    -- a digit while the face is held | {box},at:-:0:0:20,down:-:0:0:20,to:-:0:0:25,key:3,to:-:0:0:30,to:-:0:0:40,up,113 | all(x.panel.fields[0].value == "3" for x in L[-5:-1]) and near(vol, 27600)
+    == 23 Round edge
+    -- a digit while the edge is held | {box},114,down:-:20:0:20,to:-:18:0:20,key:3,to:-:16:0:20,to:-:12:0:20,up,113 | all(x.panel.fields[0].value == "3" for x in L[-5:-1]) and near(vol, 23940, 3)
+    == 31 Move
+    -- along Z, seen from above | {box},125,31,key:z,over:0:0:20,over:0:10:20,113 | near(last.lo.z, 10, 1) and near(last.lo.x, -20)
+    ```
+
+    The names in a `want` (`vol`, `last`) are those of the last line, and `L` is
+    the whole trace. `L[-5:-1]` are the lines after the key, the two moves and
+    the release.
+
+    There is no new file. `gen/mkdoc.py` keeps one block for each command, so a
+    second block for Push/Pull would stop it. After the next full run with
+    `--shots` it writes the new count (2,386 runs) into `docs/click-through.md`.
+*   **Tests**: `run.sh change:22,23,31 --strict`. The lines were tried with the
+    real checks of `pass.py`, with actions of today in place of the three new
+    ones. A right trace gives no finding. A size that changes after the key
+    gives WANT, and so does today's Move.
 
 #### Live check of stage A
 
@@ -410,10 +442,12 @@ the fix of F12.
         part, `Session.free`, and `p` goes to the middle of that part.)
     *   `pub fn ses_sketch_blank(mut s: Session)`: the present body of
         `ses_sketch_on_bed`.
-*   **Tests**: one for each "yes" row of the table, and one that
-    `ses_loft_height` leaves the camera alone. Tests that open a sketch on the
-    bed and then use a screen position need the point projected again
-    (`ses_curve_tests.blood:115, 136, 715`,
+*   **Tests**: in `ses_tests.blood`: one for each "yes" row of the table, and
+    one that `ses_loft_height` leaves the camera alone. No script of the pass
+    looks at the view on a construction plane, at the next section of a loft or
+    at the pockets of a bin. There these tests are the only proof. Tests that
+    open a sketch on the bed and then use a screen position need the point
+    projected again (`ses_curve_tests.blood:115, 136, 715`,
     `ses_w3_sketch_tests.blood:9, 251, 309`).
 
 #### 8. `src/app/session.blood`, `src/app/ses_core.blood`, `src/app/ses_cmds.blood` (Modify)
@@ -425,16 +459,14 @@ the fix of F12.
     the camera from before the first; an orbit in the sketch keeps the new view;
     a zoom in the sketch does not.
 
-#### 9. `tools/check/pass/turn.txt` (Create), `docs/app-spec.md` (Modify)
+#### 9. `docs/app-spec.md` (Modify)
 
-*   **Type / Scope**: scripts for the 8 places; line 70 of the specification
-*   **Proposed Changes**: for example `2,at:-:-45:-45:0,look` must show the view
-    name Top (today it shows Iso), and
-    `2,at:-:-45:-45:0,60,pull:-:-10:-10:0:10:10:0,67,look` must show the camera
-    of line 0. In the specification, "Camera keeps its angle" becomes "The view
-    turns to look straight at the plane. It goes back after Finish or Cancel,
-    unless you turned it."
-*   **Tests**: `tools/check/pass/run.sh turn`.
+*   **Type / Scope**: line 70 of the specification
+*   **Proposed Changes**: "Camera keeps its angle" becomes "The view turns to
+    look straight at the plane. It goes back after Finish or Cancel, unless you
+    turned it." No new script file is needed: the scripts of F11 and F14 look at
+    the turn and at the way back.
+*   **Tests**: `run.sh faults:11,14`.
 
 ### Stage C: camera moves
 
@@ -452,10 +484,12 @@ Then, at module level:
     `Session.tick(mut s, now_ns: u64) -> bool`. `Session.render` draws the
     camera of the move while one is on; all other code keeps using `s.cam`,
     which is the end camera.
-*   `src/app/ses_cmds.blood` (Modify): one function
-    `ses_go(mut s, to: Camera, len_ms: f64)` for the 7 views, Fit, the zoom
-    keys, the sketch turn and the way back. Not for orbit, pan, wheel,
-    Persp/Flat, `ses_load` and the late fit.
+*   `src/app/ses_cmds.blood` (Modify): first the split of `ses_fit` into
+    `ses_fit_cam` and `ses_fit` ("`ses_fit` has three changes from three
+    sides"), if neither the Quiet layout nor the fix of F24 and F57 has made it.
+    Then one function `ses_go(mut s, to: Camera, len_ms: f64)` for the 7 views,
+    Fit, the zoom keys, the sketch turn and the way back. Not for orbit, pan,
+    wheel, Persp/Flat, `ses_load` and the late fit.
 *   `src/app/shell.blood` (Modify): `shell_live` calls `tick` in each turn,
     waits 0 ms while a move is on, and sets `glide` when the window opens:
     `true`, unless `defaults read com.apple.universalaccess reduceMotion` prints
