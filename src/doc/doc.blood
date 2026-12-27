@@ -95,6 +95,12 @@ priv const DOC_MAX_PARAMS: u64 = 500
 priv const DOC_MAX_SKETCH_POINTS: u64 = 20000
 pub const DOC_MAX_ID: u64 = 4294967296
 pub const DOC_MAX_PARTS: u64 = 64
+/// The most faces, and the most edges, that one step may name.
+pub const DOC_MAX_PICKS: u64 = 4096
+/// The most bodies in the list `bodies` of one step.
+pub const DOC_MAX_STEP_BODIES: u64 = 1024
+/// The most bodies, faces and edges that all steps of a project may name together.
+pub const DOC_MAX_NAMES: u64 = 500000
 /// The most bytes of the picture in a project file.
 pub const DOC_MAX_THUMB: u64 = 4000000
 
@@ -1033,6 +1039,19 @@ priv fn doc_step_limit(st: DocStep) -> str {
     ""
 }
 
+/// "" when the steps name a number of bodies, faces and edges that the program can work with, or why not.
+priv fn doc_names_problem(d: DocData) -> str {
+    let total: u64 = 0
+    for i in 0..d.features.len() {
+        let why = doc_names_limit(d.features[i])
+        if why != "" { return "Step ${i + 1}: $why" }
+        total += d.features[i].faces.len() + d.features[i].edges.len()
+        if d.features[i].bodies is .Some(bs) { total += bs.len() }
+    }
+    if total > DOC_MAX_NAMES { return "The steps of this project name more than $DOC_MAX_NAMES bodies, faces and edges" }
+    ""
+}
+
 /// Refuses a project that holds more steps, values or ids than the program can work with.
 /// Raises `next_id` above every step id, so that a new step cannot get the id of an old one.
 pub fn doc_check_data(mut d: DocData) fails { DocError } {
@@ -1040,9 +1059,11 @@ pub fn doc_check_data(mut d: DocData) fails { DocError } {
     if d.features.len() > DOC_MAX_STEPS || d.params.len() > DOC_MAX_PARAMS || d.props.len() > DOC_MAX_STEPS || d.next_id > DOC_MAX_ID {
         fail DocError { msg: bad.clone() }
     }
+    let why = doc_names_problem(d)
+    if why != "" { fail DocError { msg: why } }
     let top: u64 = 0
     for i in 0..d.features.len() {
-        let ok = d.features[i].id <= DOC_MAX_ID && d.features[i].sketch.next_id <= DOC_MAX_ID && d.features[i].x.len() <= 64 && d.features[i].flag.len() <= 64 && d.features[i].faces.len() <= 4096 && d.features[i].edges.len() <= 4096 && d.features[i].sketch.shapes.len() <= 4096
+        let ok = d.features[i].id <= DOC_MAX_ID && d.features[i].sketch.next_id <= DOC_MAX_ID && d.features[i].x.len() <= 64 && d.features[i].flag.len() <= 64 && d.features[i].sketch.shapes.len() <= 4096
         if !ok { fail DocError { msg: bad.clone() } }
         if d.features[i].body >= DOC_MAX_BODY_ID || d.features[i].tool >= DOC_MAX_BODY_ID { fail DocError { msg: bad.clone() } }
         for k in 0..d.features[i].sketch.shapes.len() {
@@ -1064,7 +1085,6 @@ pub fn doc_check_data(mut d: DocData) fails { DocError } {
             if pid > DOC_MAX_ID { fail DocError { msg: bad.clone() } }
         }
         if d.features[i].bodies is .Some(bs) {
-            if bs.len() > 4096 { fail DocError { msg: bad.clone() } }
             for k in 0..bs.len() {
                 if bs[k] >= DOC_MAX_BODY_ID { fail DocError { msg: bad.clone() } }
             }
@@ -1335,16 +1355,7 @@ priv fn doc_walk_new() -> DocWalk {
 /// frame it follows and of the mesh it imports. Equal keys mean equal results.
 priv fn doc_step_key(f: Feature, v: [f64], w: DocWalk, reads: [u64], all: bool, assets: [DocAsset], fh: u64) -> u64 {
     // The name and the raw expressions do not change the result; the values do.
-    let g = f.clone()
-    g.name = ""
-    g.x.clear()
-    let text = std.json.encode(g)
-    for i in 0..v.len() {
-        text.push(" ")
-        std.text.push_f64_trimmed(mut text, v[i], 9)
-    }
-    let h = doc_hash(doc_hash(1469598103934665603, text), "|")
-    h = doc_mix(h, fh)
+    let h = doc_mix(doc_values_hash(doc_feat_hash(f), v), fh)
     if all {
         for b in 0..w.bodies.len() {
             h = doc_mix(h, w.bodies[b].id)
@@ -1511,6 +1522,11 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64) -> D
             doc.errors[i] = move err
             continue
         }
+        let many = doc_names_limit(doc.d.features[i])
+        if many != "" {
+            doc.errors[i] = many
+            continue
+        }
         let kind = doc.d.features[i].kind
         let fid = doc.d.features[i].id
         let reads = feat_reads(doc.d.features[i])
@@ -1520,9 +1536,12 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64) -> D
         if all {
             for b in 0..w.bodies.len() { rb.push(b) }
         } else {
+            let live: Map<u64, bool> = Map.new()
             for r in 0..reads.len() {
-                if !w.tagmap.contains(reads[r]) { continue }
-                for b in 0..w.bodies.len() { if w.bodies[b].id == reads[r] { rb.push(b) } }
+                if w.tagmap.contains(reads[r]) { live.insert(reads[r], true) }
+            }
+            if live.len() > 0 {
+                for b in 0..w.bodies.len() { if live.contains(w.bodies[b].id) { rb.push(b) } }
             }
         }
         let has_base = false
@@ -1858,6 +1877,8 @@ pub fn doc_save_bytes_thumb(doc: Doc, thumb: [u8]) -> Vec<u8> fails { DocError }
     // A file that the program would refuse to open is not written.
     if doc.d.features.len() > DOC_MAX_STEPS { fail DocError { msg: "The project has more than 5000 steps. Remove steps or bake a body, then save." } }
     if doc.d.params.len() > DOC_MAX_PARAMS { fail DocError { msg: "The project has more than 500 named values" } }
+    let many = doc_names_problem(doc.d)
+    if many != "" { fail DocError { msg: many } }
     let a = zip.Archive.new()
     let man = "{\"app\":\"Bendwright\",\"format\":$DOC_FORMAT}"
     a.put("manifest.json", std.bytes.of_str(man), .Deflated) catch { _ => fail DocError { msg: "Could not write the project file" } }
