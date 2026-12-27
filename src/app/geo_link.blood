@@ -1,0 +1,413 @@
+/// The window's end of the geometry process: it starts the process, asks for replays, takes the answers,
+/// and watches it. `geo_pump` runs once in every turn of the main loop and never waits longer than
+/// `GEO_SAME_FRAME_NS`.
+namespace bw
+
+/// A quick answer still shows in the same frame: the pump waits this long for it.
+pub const GEO_SAME_FRAME_NS: u64 = 25_000_000
+/// One step may run this long. Then the process is stopped and the step goes off.
+pub const GEO_STEP_NS: u64 = 30_000_000_000
+/// A replay that nobody wants any more ends between two steps. When its step takes longer than this, the
+/// process is stopped: the next replay must not wait for it.
+pub const GEO_KILL_NS: u64 = 700_000_000
+/// "Updating" shows only after this time, so quick edits do not flicker.
+pub const GEO_SHOW_NS: u64 = 150_000_000
+/// After this many losses without one answer the window runs the steps itself.
+priv const GEO_LOSSES: u64 = 3
+
+pub linear struct GeoLink {
+    pub child: Option<std.sys.IoChild>
+    /// The program and its arguments, and the folder for large messages ("" = all through the pipe).
+    pub exe: str
+    pub args: Vec<str>
+    pub dir: str
+    pub step_ns: u64
+    /// Bytes that came in, and bytes that still go out.
+    pub inb: std.bytes.Bytes
+    pub outb: std.bytes.Bytes
+    /// The number of the last replay asked for, and the one that runs (0 = none).
+    pub n: u64
+    pub flying: u64
+    pub sent: DocData
+    pub sent_sig: u64
+    pub sent_base: u64
+    /// The signature of the state `seen_ask`.
+    pub seen_ask: u64
+    pub sig: u64
+    /// The step that runs (0 = none), and when the process last said something.
+    pub step: u64
+    pub beat_ns: u64
+    /// The replay that runs was told to stop, and when.
+    pub stopping: bool
+    pub stop_ns: u64
+    /// When the picture started to be out of date, 0 = it is not.
+    pub since_ns: u64
+    /// The meshes the process has, by key.
+    pub assets: Map<str, u64>
+    pub files: u64
+    pub losses: u64
+    pub start_ns: u64
+    /// How long the last replay took in the process.
+    pub last_ms: f64
+    /// For the measurements: processes started, answers taken, and the time to unpack the last one.
+    pub starts: u64
+    pub answers: u64
+    pub take_ms: f64
+}
+
+pub fn geo_link_new(exe: str, args: Vec<str>, dir: str) -> GeoLink {
+    GeoLink {
+        child: .None, exe: exe.clone(), args: args.clone(), dir: dir.clone(), step_ns: GEO_STEP_NS, inb: std.bytes.Bytes.new(), outb: std.bytes.Bytes.new(),
+        n: 0, flying: 0, sent: geo_doc_none().good.clone(), sent_sig: 0, sent_base: 0, seen_ask: 0, sig: 0, step: 0, beat_ns: 0, stopping: false, stop_ns: 0,
+        since_ns: 0, assets: Map.new(), files: 0, losses: 0, start_ns: 0, last_ms: 0.0, starts: 0, answers: 0, take_ms: 0.0,
+    }
+}
+
+/// The geometry process of this program. The files for large messages are private to this window.
+pub fn geo_link_open(dir: str) -> GeoLink needs { std.sys.Process, std.sys.Fs } {
+    let exe = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" }
+    if dir != "" {
+        std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => () }
+        geo_sweep(dir)
+    }
+    geo_link_new(exe, ["--geo-worker", dir.clone()], dir)
+}
+
+/// Removes the message files that a stopped process left.
+priv fn geo_sweep(dir: str) needs { std.sys.Fs } {
+    if dir == "" { return }
+    let es = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => { return } }
+    for i in 0..es.len() {
+        let name = es[i].name.clone()
+        if name.starts_with("geo-") && name.ends_with(".tmp") { std.sys.Fs.remove("$dir/$name") catch { std.sys.IoError { .. } => () } }
+    }
+}
+
+pub fn GeoLink.pid(l: GeoLink) -> u64 { if l.child is .Some(c) { c.pid().to_u64() } else { 0 } }
+
+/// Stops the process. What it did is lost; the document is not.
+priv fn geo_drop(mut l: GeoLink) needs { std.sys.Process, std.sys.Fs } {
+    let old = std.mem.replace(mut l.child, .None)
+    if move old is .Some(c) { c.abort() }
+    l.inb.clear()
+    l.outb.clear()
+    l.flying = 0
+    l.step = 0
+    l.stopping = false
+    l.assets = Map.new()
+    geo_sweep(l.dir)
+}
+
+pub fn geo_link_close(move l: GeoLink) needs { std.sys.Process, std.sys.Fs } {
+    let k = move l
+    geo_drop(mut k)
+    let GeoLink { child, .. } = move k
+    if move child is .Some(c) { c.abort() }
+}
+
+priv fn geo_start(mut l: GeoLink, now: u64) needs { std.sys.Process } {
+    l.start_ns = now
+    l.starts += 1
+    let cmd = std.sys.command(l.exe)
+    for i in 0..l.args.len() { std.sys.arg(mut cmd, l.args[i]) }
+    let opts = std.sys.SpawnOptions { stderr: .Null, ..std.sys.SpawnOptions.piped() }
+    if l.exe == "" { return }
+    let c = std.sys.spawn_io(cmd, opts) catch { std.sys.IoError { .. } => { return } }
+    geo_keep(mut l, move c)
+}
+
+/// Puts a message in line. A large content goes to a file.
+priv fn geo_say(mut l: GeoLink, kind: u32, body: Vec<u8>) needs { std.sys.Fs } {
+    if body.len() > GEO_INLINE && l.dir != "" {
+        l.files += 1
+        let path = "${l.dir}/geo-w${l.files}.tmp"
+        let wrote = true
+        std.sys.Fs.write(path, body) catch { std.sys.IoError { .. } => { wrote = false } }
+        if wrote {
+            l.outb.push_bytes(geo_pack(kind + GEO_BY_FILE, std.bytes.of_str(path)).view_of())
+            return
+        }
+    }
+    l.outb.push_bytes(geo_pack(kind, body).view_of())
+}
+
+/// Puts the process back after a call that needs it by itself.
+priv fn geo_keep(mut l: GeoLink, move c: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.mem.replace(mut l.child, .Some(move c))
+    if move old is .Some(x) { x.abort() }
+}
+
+/// Sends what the pipe takes now. False when the process is gone.
+priv fn geo_flush(mut l: GeoLink) -> bool needs { std.sys.Process } {
+    let one = std.mem.replace(mut l.child, .None)
+    let .Some(c) = move one else { return false }
+    let ok = true
+    while l.outb.len() > 0 {
+        let sent = c.write_some(l.outb.view_of()) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock || kind is .TimedOut) { ok = false }
+                0u64
+            }
+        }
+        if sent == 0 { break }
+        l.outb.consume(sent)
+    }
+    geo_keep(mut l, move c)
+    ok
+}
+
+/// Reads what came, waiting at most `wait` ns for the first bytes. False when the process is gone.
+priv fn geo_read(mut l: GeoLink, wait: u64) -> bool needs { std.sys.Process } {
+    let one = std.mem.replace(mut l.child, .None)
+    let .Some(c) = move one else { return false }
+    let ok = true
+    let left = wait
+    while true {
+        let quiet = false
+        let got = c.read_stdout_within(mut l.inb, left) catch {
+            std.sys.IoError { kind, .. } => {
+                quiet = kind is .TimedOut || kind is .WouldBlock
+                0u64
+            }
+        }
+        if got == 0 {
+            ok = quiet
+            break
+        }
+        left = 0
+    }
+    geo_keep(mut l, move c)
+    ok
+}
+
+/// The content of an answer that came as a file, read through a map of the file.
+priv fn geo_mapped(path: str) -> GeoAns needs { std.sys.Fs } fails { GeoBad } {
+    let m = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => fail GeoBad { msg: "an answer is missing" } }
+    // The map keeps the content.
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+    let why = ""
+    let out = geo_ans_decode(m.view_of()) catch { GeoBad { msg } => {
+        why = msg.clone()
+        GeoAns { n: 0, ms: 0.0, ran: 0, far: [], planes: [], steps: [] }
+    } }
+    m.close() catch { std.os.Errno { .. } => () }
+    if why != "" { fail GeoBad { msg: why } }
+    out
+}
+
+/// Handles the messages that are here. Returns an answer when one came.
+priv fn geo_listen(mut l: GeoLink, now: u64) -> Option<GeoAns> needs { std.sys.Fs } fails { GeoBad } {
+    let out: Option<GeoAns> = .None
+    while true {
+        let f = geo_frame(l.inb.view_of(), 0)?
+        let .Some(g) = f else { break }
+        l.beat_ns = now
+        if g.kind == GEO_DONE {
+            out = .Some(geo_ans_decode(l.inb.view_range(g.from, g.to))?)
+        } else if g.kind == GEO_DONE + GEO_BY_FILE {
+            let path = std.text.from_utf8_slice(l.inb.view_range(g.from, g.to)) catch { std.Malformed { .. } => fail GeoBad { msg: "a file name is damaged" } }
+            out = .Some(geo_mapped(path)?)
+        } else if g.kind == GEO_BEAT || g.kind == GEO_STOPPED {
+            if g.to - g.from < 16 { fail GeoBad { msg: "a message is too short" } }
+            let n = std.bytes.load_u64_le(l.inb.view_of(), g.from)
+            if n == l.flying {
+                l.step = std.bytes.load_u64_le(l.inb.view_of(), g.from + 8)
+                if g.kind == GEO_STOPPED {
+                    l.flying = 0
+                    l.stopping = false
+                    l.step = 0
+                }
+            }
+        } else {
+            fail GeoBad { msg: "an unknown message" }
+        }
+        l.inb.consume(g.to)
+    }
+    out
+}
+
+/// True while the hand changes a value: each finished picture shows, also when a newer one is wanted.
+priv fn geo_dragging(s: Session) -> bool { s.ptr.down || (s.live.on && s.live.follow && s.live.grab != 0) }
+
+priv fn geo_ask(mut l: GeoLink, s: Session, now: u64) needs { std.sys.Fs } {
+    for i in 0..s.doc.assets.len() {
+        let key = s.doc.assets[i].key.clone()
+        if (l.assets.lookup(key) ?? 0) == s.doc.assets[i].stamp || !doc_asset_used(s.doc, key) { continue }
+        l.assets.insert(key, s.doc.assets[i].stamp)
+        geo_say(mut l, GEO_ASSET, geo_asset_encode(s.doc.assets[i]))
+    }
+    l.n += 1
+    l.flying = l.n
+    l.sent = s.doc.d.clone()
+    l.sent_sig = l.sig
+    l.sent_base = geo_base_at(s)
+    l.step = 0
+    l.beat_ns = now
+    l.stopping = false
+    geo_say(mut l, GEO_REPLAY, geo_req_encode(geo_req_of(s.doc, l.n, l.sent_base)))
+}
+
+priv fn geo_look(mut l: GeoLink, s: Session) {
+    if l.seen_ask != s.doc.geo.ask || l.sig == 0 {
+        l.seen_ask = s.doc.geo.ask
+        l.sig = geo_sig(s.doc.d)
+    }
+}
+
+/// Puts an answer into the document and shows it.
+priv fn geo_apply(mut l: GeoLink, mut s: Session, move a: GeoAns) {
+    let ms = a.ms
+    let old = l.stopping
+    if a.n == l.flying {
+        l.flying = 0
+        l.step = 0
+        l.stopping = false
+    }
+    l.losses = 0
+    l.last_ms = ms
+    l.answers += 1
+    geo_take(mut s.doc, move a)
+    geo_look(mut l, s)
+    if l.sig == l.sent_sig {
+        s.doc.geo.last_word = true
+        if s.doc.geo.waiting { s.doc.regen() }
+        if s.geo.base_due && geo_base_at(s) == l.sent_base { geo_take_base(mut s) }
+        s.doc.geo.last_word = false
+        s.doc.regen_ms = ms
+        geo_after(mut s)
+        ses_sync(mut s)
+        s.view_dirty = true
+    } else if s.doc.geo.waiting && !old && geo_dragging(s) {
+        geo_show_older(mut s.doc, l.sent)
+        s.doc.regen_ms = ms
+        ses_sync(mut s)
+        s.view_dirty = true
+    }
+}
+
+/// The process is gone, or it does not answer. The step it worked on goes off, and the next turn starts
+/// a new process.
+priv fn geo_lost(mut l: GeoLink, mut s: Session, slow: bool) needs { std.sys.Process, std.sys.Fs } {
+    geo_look(mut l, s)
+    let blame = if l.flying != 0 && !l.stopping && l.sig == l.sent_sig { l.step } else { 0u64 }
+    let idle = l.flying == 0
+    geo_drop(mut l)
+    if blame != 0 {
+        l.losses = 0
+        geo_step_off(mut s, blame, "", if slow { " needs too long. It is off for now." } else { " stopped the geometry engine. It is off for now." })
+        ses_sync(mut s)
+        return
+    }
+    // One loss while nothing ran (somebody ended the process) is not a sign of trouble.
+    if !idle || std.perf.now_ns() - l.start_ns < 1_000_000_000 { l.losses += 1 }
+    if l.losses >= GEO_LOSSES {
+        s.doc.geo.away = false
+        s.doc.geo.waiting = false
+        s.geo.base_due = false
+        s.say("The geometry engine does not start. A big step can stop the window for a moment")
+        s.doc.regen()
+        geo_after(mut s)
+        ses_sync(mut s)
+    }
+}
+
+/// One turn. True when the window must be drawn again.
+pub fn geo_pump(mut l: GeoLink, mut s: Session) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if !s.doc.geo.away {
+        if l.child is .Some(_) { geo_drop(mut l) }
+        s.geo.busy = false
+        return false
+    }
+    let t0 = std.perf.now_ns()
+    let rev = s.doc.rev
+    let toast = s.toast_seq
+    let was_busy = s.geo.busy
+    let was_step = s.geo.step
+    let was_secs = s.geo.secs
+    let changed = false
+    // A few rounds: an answer can lead to the next question (a new bin that moves beside the others).
+    for round in 0..4u64 {
+        let now = std.perf.now_ns()
+        if l.child is .None && (l.starts == 0 || now - l.start_ns > 200_000_000) { geo_start(mut l, now) }
+        if l.child is .None { break }
+        geo_look(mut l, s)
+        let want = geo_wanted(s)
+        if l.flying != 0 && !l.stopping {
+            let other = l.sig != l.sent_sig || (s.geo.base_due && geo_base_at(s) != l.sent_base)
+            if !want || (other && !geo_dragging(s)) {
+                geo_say(mut l, GEO_STOP, geo_n_bytes(l.flying))
+                l.stopping = true
+                l.stop_ns = now
+            }
+        }
+        let asked = false
+        if want && l.flying == 0 {
+            geo_ask(mut l, s, now)
+            asked = true
+        }
+        // A heavy model does not answer in time: waiting would only make each frame longer.
+        let spent = now - t0
+        let wait = if asked && l.last_ms < 40.0 && spent < GEO_SAME_FRAME_NS { GEO_SAME_FRAME_NS - spent } else { 0u64 }
+        let answer: Option<GeoAns> = .None
+        let ok = geo_flush(mut l)
+        let end = now + wait
+        while ok {
+            let t = std.perf.now_ns()
+            ok = geo_read(mut l, if t < end { end - t } else { 0u64 })
+            let t1 = std.perf.now_ns()
+            let got = geo_listen(mut l, t1) catch { GeoBad { .. } => {
+                ok = false
+                .None
+            } }
+            if move got is .Some(a) {
+                answer = .Some(move a)
+                l.take_ms = (std.perf.now_ns() - t1).to_f64() / 1000000.0
+            }
+            if answer is .Some(_) || t1 >= end || l.flying == 0 { break }
+            if ok { ok = geo_flush(mut l) }
+        }
+        if move answer is .Some(a) {
+            geo_apply(mut l, mut s, move a)
+            changed = true
+            if ok && geo_wanted(s) { continue }
+        } else if asked && wait > 0 {
+            // Too slow for one frame. The next answer says how slow.
+            l.last_ms = 1000.0
+        }
+        if !ok {
+            geo_lost(mut l, mut s, false)
+            changed = true
+            break
+        }
+        let late = std.perf.now_ns()
+        if l.flying != 0 && l.stopping && late - l.stop_ns > GEO_KILL_NS {
+            geo_drop(mut l)
+            l.start_ns = 0
+            continue
+        }
+        if l.flying != 0 && late > l.beat_ns && late - l.beat_ns > l.step_ns {
+            geo_lost(mut l, mut s, true)
+            changed = true
+        }
+        break
+    }
+    let now = std.perf.now_ns()
+    if !geo_wanted(s) {
+        l.since_ns = 0
+    } else if l.since_ns == 0 {
+        l.since_ns = now
+    }
+    s.geo.busy = l.since_ns != 0 && now - l.since_ns > GEO_SHOW_NS
+    s.geo.step = l.step
+    s.geo.secs = if s.geo.busy { (now - l.since_ns) / 1_000_000_000 } else { 0u64 }
+    changed || s.doc.rev != rev || s.toast_seq != toast || s.geo.busy != was_busy || (s.geo.busy && (s.geo.step != was_step || s.geo.secs != was_secs))
+}
+
+priv fn geo_n_bytes(n: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8)
+    b.push_u64_le(n)
+    b.into_vec()
+}
+
+/// True while the main loop must come back soon to read an answer.
+pub fn geo_busy(l: GeoLink, s: Session) -> bool { s.doc.geo.away && (l.flying != 0 || geo_wanted(s) || l.outb.len() > 0) }

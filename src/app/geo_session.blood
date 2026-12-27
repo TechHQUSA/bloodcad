@@ -1,0 +1,173 @@
+/// The session side of the geometry process: what must happen when a waiting replay is done, how the
+/// user stops one, and what happens to a step that stopped the process.
+namespace bw
+
+/// Work that waits for the replay, and what the window says meanwhile.
+pub struct SesGeo {
+    /// `live.base` stands for an older state: the bodies before the open step are asked for.
+    pub base_due: bool
+    /// A new step whose Move steps in front of it are not checked yet, and how many there are.
+    pub settle_id: u64
+    pub settle_made: u64
+    /// A new body moves beside the others when its size is known.
+    pub right: u64
+    /// A new body gets the place of the body it stands on.
+    pub place: bool
+    /// This body is selected when it is there.
+    pub select: u64
+    /// The view fits the model when it is there.
+    pub fit: bool
+    /// A step was moved in the list: it goes back when a step fails now that worked before.
+    pub moved: bool
+    pub moved_at: i64
+    pub moved_failed: Vec<u64>
+    pub moved_redo: Vec<DocData>
+    pub moved_dirty: bool
+    pub moved_name: str
+    /// Shown as "updating": set when a replay takes longer than a moment.
+    pub busy: bool
+    /// The step that runs now (0 = not known), and the whole seconds since the replay started.
+    pub step: u64
+    pub secs: u64
+}
+
+pub fn ses_geo_none() -> SesGeo {
+    SesGeo {
+        base_due: false, settle_id: 0, settle_made: 0, right: 0, place: false, select: 0, fit: false,
+        moved: false, moved_at: 0, moved_failed: [], moved_redo: [], moved_dirty: false, moved_name: "", busy: false, step: 0, secs: 0,
+    }
+}
+
+/// True when the other process has something to do.
+pub fn geo_wanted(s: Session) -> bool { s.doc.geo.away && (s.doc.geo.waiting || s.geo.base_due) }
+
+/// The step (index plus one) whose bodies before it are wanted, or 0.
+pub fn geo_base_at(s: Session) -> u64 {
+    if !s.geo.base_due { return 0 }
+    if s.live.step != 0 && s.doc.index_of(s.live.step) is .Some(i) { return i + 1 }
+    s.doc.d.cursor + 1
+}
+
+/// Takes the bodies before the open step, when their steps are in the cache now.
+pub fn geo_take_base(mut s: Session) {
+    if !s.geo.base_due { return }
+    if !s.live.on {
+        s.geo.base_due = false
+        return
+    }
+    let at = geo_base_at(s) - 1
+    if geo_bodies_before(mut s.doc, at) is .Some(b) {
+        s.live.base = b.clone()
+        s.live.base_meshes = ses_build_meshes(s.live.base)
+        s.geo.base_due = false
+        s.view_dirty = true
+    }
+}
+
+/// The replay is complete: the work that waited for it.
+pub fn geo_after(mut s: Session) {
+    if s.doc.geo.waiting { return }
+    if s.geo.settle_id != 0 {
+        let id = s.geo.settle_id
+        s.geo.settle_id = 0
+        let why = doc_settle_problem(s.doc, id, s.geo.settle_made)
+        if why != "" {
+            if s.live.on && s.live.step == id {
+                s.geo = ses_geo_none()
+                ses_cancel(mut s)
+            }
+            s.say(why)
+            s.view_dirty = true
+            return
+        }
+    }
+    if s.geo.moved {
+        s.geo.moved = false
+        let failed = std.mem.replace(mut s.geo.moved_failed, [])
+        let redo = std.mem.replace(mut s.geo.moved_redo, [])
+        // Only when nothing was changed since: the undo point is then the one of the move.
+        if s.doc.geo.moves == s.geo.moved_at { let _ = ses_move_undo(mut s, s.geo.moved_name.clone(), failed, move redo, s.geo.moved_dirty) }
+    }
+    if s.geo.place {
+        s.geo.place = false
+        ses_new_place(mut s)
+    }
+    if s.geo.fit {
+        s.geo.fit = false
+        ses_fit(mut s)
+    }
+    if s.geo.select != 0 {
+        let id = s.geo.select
+        s.geo.select = 0
+        if !s.live.on && s.sel.len() == 0 && ses_find_body(s.doc.bodies, id) is .Some(_) { s.sel.push(ses_sel_body(id)) }
+    }
+    if s.geo.right != 0 {
+        let id = s.geo.right
+        s.geo.right = 0
+        ses_place_right(mut s.doc, id)
+    }
+    s.view_dirty = true
+}
+
+/// True, with a message, when a command needs the result of a replay that still runs.
+pub fn geo_not_yet(mut s: Session) -> bool {
+    if !s.doc.geo.waiting { return false }
+    s.say("The model is still updating. Wait a moment, or press Esc to stop it")
+    true
+}
+
+/// Stops the replay that runs and goes back to the last good state. An open tool closes without a step.
+/// False when no replay runs.
+pub fn geo_cancel(mut s: Session) -> bool {
+    if !s.doc.geo.waiting { return false }
+    if s.live.on { ses_cancel(mut s) }
+    if s.doc.geo.waiting {
+        if !s.doc.geo.have_good {
+            // A project that was just opened: there is no older state. Its slow step goes off.
+            geo_step_off(mut s, s.geo.step, "Stopped. ", " is off for now.")
+            return true
+        }
+        let dirty = s.doc.dirty
+        let _ = geo_go_back(mut s.doc)
+        s.doc.dirty = dirty
+    }
+    s.geo = ses_geo_none()
+    s.say("Stopped. The model is as it was before")
+    s.view_dirty = true
+    true
+}
+
+/// Turns a step off, not away, and says so. The open tool closes; what the user typed stays in the step.
+pub fn geo_step_off(mut s: Session, id: u64, before: str, after: str) {
+    let step = id
+    // Without a name for the step, the last one that is on.
+    if s.doc.index_of(step) is .None {
+        let n = if s.doc.d.cursor < s.doc.d.features.len() { s.doc.d.cursor } else { s.doc.d.features.len() }
+        for i in 0..n { if !s.doc.d.features[i].off { step = s.doc.d.features[i].id } }
+    }
+    let marked = s.live.on && s.live.checkpointed
+    let fit = s.geo.fit
+    if s.live.on { ses_live_clear(mut s) }
+    s.ptr.mode = 0
+    s.geo = ses_geo_none()
+    s.geo.fit = fit
+    if s.doc.index_of(step) is .Some(i) {
+        if !marked { s.doc.checkpoint() }
+        s.doc.d.features[i].off = true
+        s.say("$before${ses_step_title(s, i)}$after")
+    }
+    s.doc.regen()
+    s.view_dirty = true
+}
+
+/// Runs steps in the window's own process until `geo_here_end`: for a command that must know the result
+/// at once and whose steps ran before.
+pub fn geo_here_begin(mut s: Session) -> bool {
+    let was = s.doc.geo.away
+    s.doc.geo.away = false
+    was
+}
+pub fn geo_here_end(mut s: Session, was: bool) {
+    s.doc.geo.away = was
+    if was { geo_mark_good(mut s.doc) }
+}
