@@ -4,6 +4,10 @@
 ///
 /// A function that searches or grows a curve takes `mut left`: the work it may do, in steps of about
 /// 1 ns. It fails (or answers `.None`) when the budget is used up. A plain evaluation has no budget.
+///
+/// A curve must be connected. A B-spline with a break (a knot inside the range with `degree + 1`
+/// copies and different points on its two sides) is refused by every function that can fail or
+/// answer `.None`; a plain evaluation takes the part after the break.
 namespace bw
 
 pub struct NbError { pub msg: str }
@@ -21,7 +25,8 @@ pub struct NbHit { pub ta: f64, pub tb: f64, pub p: V3 }
 pub struct NbEnd { pub p: V3, pub tan: V3, pub curv: V3 }
 
 /// A point of a surface with its derivatives. `n` is the unit normal `du x dv`; at a pole it is the
-/// limit from inside the surface, and it is zero where the surface has no normal.
+/// limit from inside the surface, and it is zero where the surface has no normal. On a cone it does
+/// not flip at the tip: where the radius `r + v * r2` is less than 0 it is the opposite of `du x dv`.
 @derive(Copy)
 pub struct NbSurfD { pub p: V3, pub du: V3, pub dv: V3, pub duu: V3, pub duv: V3, pub dvv: V3, pub n: V3 }
 
@@ -62,6 +67,33 @@ priv fn nb_ready(c: BrlCurve, mut left: u64) fails { NbError } {
     nb_spend(mut left, (c.cps.len() + c.knots.len()) * 2 + 20)?
     if !brl_curve_ok(c) { fail NbError { msg: "The curve has wrong data" } }
     if c.kind == BRL_POLYLINE && c.cps.len() < 2 { fail NbError { msg: "The curve needs 2 points or more" } }
+    if nb_broken(c) { fail NbError { msg: "The curve has a break" } }
+}
+
+/// The end of the knots that are equal to knot `f` (the place after the last copy).
+priv fn nb_copies_end(u: [f64], f: u64) -> u64 {
+    let e = f
+    while e < u.len() && u[e] == u[f] { e += 1 }
+    e
+}
+
+/// True when a B-spline curve (with sound data) jumps at a knot inside its range.
+priv fn nb_broken(c: BrlCurve) -> bool {
+    if c.kind != BRL_BSPLINE { return false }
+    let n = c.cps.len()
+    let p = c.degree
+    let f = p + 1
+    while f < n {
+        let e = nb_copies_end(c.knots, f)
+        if e - f > p && c.knots[f] > c.knots[p] && c.knots[f] < c.knots[n] {
+            // The curve ends in point f - 1 and starts again in point e - p - 1.
+            let a = c.cps[f - 1]
+            let size = maxf(maxf(absf(a.x), absf(a.y)), absf(a.z))
+            if a.dist(c.cps[e - p - 1]) > NB_NEAR + size * 0.00000000000001 { return true }
+        }
+        f = e
+    }
+    false
 }
 
 /// True when the lists of a B-spline curve have the right lengths, so evaluation cannot trap.
@@ -124,7 +156,8 @@ priv fn nb_span_d(c: BrlCurve, k: u64, t: f64) -> [V3; 3] {
 
 /// Point, first and second derivative of any curve kind.
 priv fn nb_d3(c: BrlCurve, t0: f64) -> [V3; 3] {
-    let t: f64 = if t0 == t0 { clampf(t0, 0.0 - 1.0e12, 1.0e12) } else { 0.0 }
+    // Infinite becomes very large, and no number becomes the start of the range.
+    let t: f64 = if t0 == t0 { clampf(t0, 0.0 - 1.0e12, 1.0e12) } else if c.kind == BRL_BSPLINE && nb_sized(c) { c.knots[c.degree] } else { 0.0 }
     if c.kind == BRL_LINE { return [c.o.madd(c.x, t), c.x, zero3()] }
     if c.kind == BRL_ELLIPSE {
         let cs = t.cos()
@@ -141,7 +174,7 @@ priv fn nb_d3(c: BrlCurve, t0: f64) -> [V3; 3] {
     }
     if c.kind != BRL_BSPLINE || !nb_sized(c) { return [c.o, zero3(), zero3()] }
     let n = c.cps.len()
-    let tt = brl_fold(t0, c.knots[c.degree], c.knots[n], c.closed)
+    let tt = brl_fold(t, c.knots[c.degree], c.knots[n], c.closed)
     nb_span_d(c, brl_span(c.knots, c.degree, n, tt), tt)
 }
 
@@ -231,24 +264,28 @@ priv fn nb_normal(du: V3, dv: V3, duv: V3, ru: f64, rv: f64, su: f64, sv: f64) -
 
 /// The point, the first and second derivatives and the unit normal of any surface kind at (u, v).
 pub fn nb_surf_d(s: BrlSurf, curves: [BrlCurve], u0: f64, v0: f64) -> NbSurfD {
-    let u: f64 = if u0 == u0 { clampf(u0, 0.0 - 1.0e12, 1.0e12) } else { 0.0 }
-    let v: f64 = if v0 == v0 { clampf(v0, 0.0 - 1.0e12, 1.0e12) } else { 0.0 }
+    // Infinite becomes very large, and no number becomes the start of the range (see below).
+    let swept = s.kind == BRL_EXTRUDE || s.kind == BRL_REVOLVE
+    let u: f64 = if u0 == u0 { clampf(u0, 0.0 - 1.0e12, 1.0e12) } else if s.kind == BRL_EXTRUDE { s.t0 } else { 0.0 }
+    let v: f64 = if v0 == v0 { clampf(v0, 0.0 - 1.0e12, 1.0e12) } else if s.kind == BRL_REVOLVE { s.t0 } else { 0.0 }
     let zero = zero3()
     let blank = NbSurfD { p: s.o, du: zero, dv: zero, duu: zero, duv: zero, dvv: zero, n: zero }
     if s.kind == BRL_BSURF {
         let sized = s.udeg >= 1 && s.udeg <= BRL_MAX_DEGREE && s.vdeg >= 1 && s.vdeg <= BRL_MAX_DEGREE && s.nu > s.udeg && s.nv > s.vdeg
         if !sized || s.nu > BRL_MAX_POLES || s.nv > BRL_MAX_POLES || s.cps.len() != s.nu * s.nv { return blank }
         if s.uknots.len() != s.nu + s.udeg + 1 || s.vknots.len() != s.nv + s.vdeg + 1 { return blank }
-        let d = nb_bsurf_d(s, u0, v0)
         let ua = s.uknots[s.udeg]
         let ub = s.uknots[s.nu]
         let va = s.vknots[s.vdeg]
         let vb = s.vknots[s.nv]
+        if !(u0 == u0) { u = ua }
+        if !(v0 == v0) { v = va }
+        let d = nb_bsurf_d(s, u, v)
         let su: f64 = if u > (ua + ub) * 0.5 { 0.0 - 1.0 } else { 1.0 }
         let sv: f64 = if v > (va + vb) * 0.5 { 0.0 - 1.0 } else { 1.0 }
         return NbSurfD { p: d[0], du: d[1], dv: d[2], duu: d[3], duv: d[4], dvv: d[5], n: nb_normal(d[1], d[2], d[4], ub - ua, vb - va, su, sv) }
     }
-    if s.kind == BRL_EXTRUDE || s.kind == BRL_REVOLVE {
+    if swept {
         // `brl_surf_at` reads the curve without a check.
         if s.curve >= curves.len() { return blank }
         let kind = curves[s.curve].kind
@@ -300,6 +337,8 @@ pub fn nb_surf_d(s: BrlSurf, curves: [BrlCurve], u0: f64, v0: f64) -> NbSurfD {
     let dv = out.scale(rad1).madd(s.z, h1)
     let duv = side.scale(rad1)
     let sv: f64 = if s.kind == BRL_SPHERE && v > 0.0 { 0.0 - 1.0 } else { 1.0 }
+    // A cone goes straight on through its tip, and so does its normal.
+    if s.kind == BRL_CONE { return NbSurfD { p, du, dv, duu: out.scale(0.0 - rad), duv, dvv: zero, n: side.cross(dv).norm() } }
     NbSurfD { p, du, dv, duu: out.scale(0.0 - rad), duv, dvv: out.scale(rad2).madd(s.z, h2), n: nb_normal(du, dv, duv, 1.0, 1.0, 1.0, sv) }
 }
 
@@ -408,11 +447,30 @@ priv fn nb_net_of(c: BrlCurve, mut left: u64) -> NbNet fails { NbError } {
         return NbNet { deg: 1, u: move u, h: move h, rat: false }
     }
     let rat = c.w.len() == c.cps.len()
-    for i in 0..c.cps.len() {
-        let w: f64 = if rat { c.w[i] } else { 1.0 }
-        h.push(NbH { p: c.cps[i].scale(w), w })
+    let u: Vec<f64> = []
+    let n = c.cps.len()
+    let p = c.degree
+    // A point that is written twice at a knot with more than `p` copies is kept once.
+    let i: u64 = 0
+    while i < c.knots.len() {
+        let e = nb_copies_end(c.knots, i)
+        let extra: u64 = 0
+        if e - i > p && c.knots[i] > c.knots[p] && c.knots[i] < c.knots[n] {
+            let a: f64 = if rat { c.w[i - 1] } else { 1.0 }
+            let b: f64 = if rat { c.w[e - p - 1] } else { 1.0 }
+            if absf(a - b) <= a * 0.000000000001 { extra = e - i - p }
+        }
+        for j in i..e {
+            if j < i + extra { continue }
+            u.push(c.knots[j])
+            if j < n {
+                let w: f64 = if rat { c.w[j] } else { 1.0 }
+                h.push(NbH { p: c.cps[j].scale(w), w })
+            }
+        }
+        i = e
     }
-    NbNet { deg: c.degree, u: c.knots.clone(), h: move h, rat }
+    NbNet { deg: p, u: move u, h: move h, rat }
 }
 
 priv fn nb_make(deg: u64, move knots: Vec<f64>, move cps: Vec<V3>, move w: Vec<f64>) -> BrlCurve fails { NbError } {
@@ -590,7 +648,7 @@ pub fn nb_raise_degree(c: BrlCurve, mut left: u64) -> BrlCurve fails { NbError }
     let inner: u64 = 0
     for i in (p + 1)..(net.u.len() - p - 1) {
         inner = if net.u[i] == net.u[i - 1] { inner + 1 } else { 1 }
-        if inner > p { fail NbError { msg: "The curve has a gap, so its degree cannot be raised" } }
+        if inner > p { fail NbError { msg: "A knot of the curve has too many copies, so its degree cannot be raised" } }
     }
     let count = v.len() - p
     if count > BRL_MAX_POLES { fail NbError { msg: "The curve has too many points" } }
@@ -909,7 +967,7 @@ priv fn nb_fit(ts: [f64], at: [V3], p: u64, spans: u64, lo: f64, hi: f64, ring: 
 pub fn nb_rebuild(c: BrlCurve, degree: u64, spans: u64, tol: f64, mut left: u64) -> BrlCurve fails { NbError } {
     nb_ready(c, mut left)?
     if degree < 1 || degree > BRL_MAX_DEGREE { fail NbError { msg: "The degree must be 1 to $BRL_MAX_DEGREE" } }
-    if spans < 1 || spans + degree > NB_MAX_FIT { fail NbError { msg: "The number of spans is out of range" } }
+    if spans < 1 || spans > NB_MAX_FIT - degree { fail NbError { msg: "The number of spans is out of range" } }
     if !(tol > 0.0) || !nb_finite(tol) { fail NbError { msg: "The tolerance must be more than 0" } }
     let lo = brl_curve_lo(c)
     let hi = brl_curve_hi(c)
@@ -939,12 +997,14 @@ pub fn nb_rebuild(c: BrlCurve, degree: u64, spans: u64, tol: f64, mut left: u64)
         }
         let r = nb_fit(ts, at, degree, spans, lo, hi, ring, mut left)?
         let checks = m * 3 + 7
-        nb_spend(mut left, (checks + c.knots.len()) * (cost + brl_curve_cost(r)))?
+        nb_spend(mut left, (checks + c.knots.len() + c.cps.len()) * (cost + brl_curve_cost(r)))?
         let gap: f64 = 0.0
         for i in 0..(checks + 1) {
             let t = lo + (hi - lo) * i.to_f64() / checks.to_f64()
             gap = maxf(gap, brl_curve_at(c, t).dist(brl_curve_at(r, t)))
         }
+        // The corners of a polyline are at the whole numbers.
+        if c.kind == BRL_POLYLINE { for i in 0..c.cps.len() { gap = maxf(gap, c.cps[i].dist(brl_curve_at(r, i.to_f64()))) } }
         for x in c.knots { if x >= lo && x <= hi { gap = maxf(gap, brl_curve_at(c, x).dist(brl_curve_at(r, x))) } }
         if gap <= tol { return r }
         best = minf(best, gap)
@@ -1248,9 +1308,13 @@ priv fn nb_near(c: BrlCurve, lo: f64, hi: f64, p: V3, mode: u8, ao: V3, az: V3, 
 /// The parameter of the point of the curve that is nearest to `p`, or `.None` when the search did
 /// not converge to `NB_NEAR` or used up the budget. A line has no ends here (as in
 /// `brl_curve_nearest`), so its answer can lie outside 0..1.
+///
+/// Limit: near the end of a curve with very uneven weights the smallest step of the parameter moves
+/// the point more than `NB_NEAR`, and then there is no answer. This does not happen while the
+/// ratio of two weights times the size of the curve (mm) is under 1,000,000.
 pub fn nb_nearest_curve(c: BrlCurve, p: V3, mut left: u64) -> Option<f64> {
     brl_spend(mut left, (c.cps.len() + c.knots.len()) * 2 + 20)
-    if left == 0 || !brl_fin3(p) || !brl_curve_ok(c) { return .None }
+    if left == 0 || !brl_fin3(p) || !brl_curve_ok(c) || nb_broken(c) { return .None }
     if c.kind == BRL_LINE { return .Some(brl_curve_nearest(c, 0.0, 1.0, p, 0u8, zero3(), V3.axis(2))) }
     if c.kind == BRL_POLYLINE {
         if c.cps.len() < 2 { return .None }
@@ -1265,7 +1329,9 @@ pub fn nb_nearest_curve(c: BrlCurve, p: V3, mut left: u64) -> Option<f64> {
 
 /// The nearest place on the curve of an EXTRUDE or REVOLVE surface, inside its part `t0..t1`.
 priv fn nb_near_part(s: BrlSurf, curves: [BrlCurve], p: V3, mode: u8, mut left: u64) -> Option<NbSam> {
-    if s.curve >= curves.len() || !brl_curve_ok(curves[s.curve]) { return .None }
+    if s.curve >= curves.len() { return .None }
+    brl_spend(mut left, (curves[s.curve].cps.len() + curves[s.curve].knots.len()) * 2)
+    if left == 0 || !brl_curve_ok(curves[s.curve]) || nb_broken(curves[s.curve]) { return .None }
     let lo = minf(s.t0, s.t1)
     let hi = maxf(s.t0, s.t1)
     if curves[s.curve].kind == BRL_POLYLINE {
@@ -1619,7 +1685,8 @@ priv fn nb_meet(a: BrlCurve, ka: u64, ta0: f64, b: BrlCurve, kb: u64, tb0: f64) 
     .None
 }
 
-/// The parameter in the range of `b` whose point is nearest to `p`, by a few steps from `t0`.
+/// The parameter in the range of `b` whose point is nearest to `p`, by a few steps from `t0`. On a
+/// closed curve the steps go on past the seam.
 priv fn nb_slide(b: BrlCurve, t0: f64, p: V3) -> f64 {
     let lo = brl_curve_lo(b)
     let hi = brl_curve_hi(b)
@@ -1629,16 +1696,10 @@ priv fn nb_slide(b: BrlCurve, t0: f64, p: V3) -> f64 {
         let e = d[1].len2()
         if !(e > 0.0) { return t }
         let dt = p.sub(d[0]).dot(d[1]) / e
-        t = clampf(t + dt, lo, hi)
+        t = brl_fold(t + dt, lo, hi, b.closed)
         if absf(dt) * e.sqrt() <= 0.0000000001 { break }
     }
     t
-}
-
-/// The turn (as a vector) from the direction of `a` at `ta` to the direction of `b` beside it.
-priv fn nb_turn(a: BrlCurve, ta: f64, b: BrlCurve, tb0: f64) -> V3 {
-    let d = nb_d3(a, ta)
-    d[1].norm().cross(nb_d3(b, nb_slide(b, tb0, d[0]))[1].norm())
 }
 
 /// The Bezier pieces of a B-spline curve.
@@ -1688,6 +1749,78 @@ priv fn nb_touch(a: NbSeg, b: NbSeg) -> NbTouch {
     NbTouch { a0: a.t0 + (a.t1 - a.t0) * s0, a1: a.t0 + (a.t1 - a.t0) * s1, tb: b.t0 + (b.t1 - b.t0) * sb, len: share }
 }
 
+/// The most pairs of pieces that `nb_cross` keeps waiting (16 bytes each).
+pub const NB_MAX_PAIRS: u64 = 200000
+
+priv fn nb_too_many() -> NbError { NbError { msg: "The curves have too many pieces near each other" } }
+
+/// One place of a run of touches: the parameters, the vector from `a` to `b`, the direction of `a`,
+/// the turn from the direction of `a` to that of `b`, and the difference of their curvature vectors.
+@derive(Copy)
+priv struct NbRib { ta: f64, tb: f64, d: V3, tan: V3, turn: V3, bend: f64 }
+
+priv fn nb_rib(a: BrlCurve, ta: f64, b: BrlCurve, tb0: f64) -> NbRib {
+    let x = nb_d3(a, ta)
+    let tb = nb_slide(b, tb0, x[0])
+    let y = nb_d3(b, tb)
+    let tan = x[1].norm()
+    NbRib { ta, tb, d: y[0].sub(x[0]), tan, turn: tan.cross(y[1].norm()), bend: nb_curv_vec(x[1], x[2]).dist(nb_curv_vec(y[1], y[2])) }
+}
+
+/// The place where the curves run in the same direction, in the run `ribs`, and the direction about
+/// which they turn against each other there.
+priv struct NbContact { at: NbRib, axis: V3, crossed: bool }
+
+priv fn nb_contact(a: BrlCurve, b: BrlCurve, ribs: [NbRib]) -> NbContact {
+    let axis = zero3()
+    for r in ribs { if r.turn.len2() > axis.len2() { axis = r.turn } }
+    axis = axis.norm()
+    let best = ribs[0]
+    for r in ribs { if absf(r.turn.dot(axis)) < absf(best.turn.dot(axis)) { best = r } }
+    for i in 1..ribs.len() {
+        let s0 = ribs[i - 1].turn.dot(axis)
+        let s1 = ribs[i].turn.dot(axis)
+        if !((s0 < 0.0 && s1 > 0.0) || (s0 > 0.0 && s1 < 0.0)) { continue }
+        // The turn changes its sign: halve down to that place.
+        let x0 = ribs[i - 1].ta
+        let x1 = ribs[i].ta
+        for it in 0..60u64 {
+            let m = nb_rib(a, (x0 + x1) * 0.5, b, ribs[i].tb)
+            best = m
+            if (m.turn.dot(axis) > 0.0) == (s0 > 0.0) { x0 = m.ta } else { x1 = m.ta }
+        }
+        return NbContact { at: best, axis, crossed: true }
+    }
+    NbContact { at: best, axis, crossed: false }
+}
+
+/// True when two curves that stay within `tol` over a run of length `len` share a part, false when
+/// they only touch. From the place of a touch the gap opens to both sides all the way (as the square
+/// of the distance, or a higher power), and the curvatures differ along the run. Along a shared
+/// part the gap stays the same, or goes up and down.
+priv fn nb_shares(ribs: [NbRib], c: NbContact, len: f64, short: f64, tol: f64) -> bool {
+    let n = ribs.len()
+    let gap: Vec<f64> = []
+    let g0 = c.at.d.dot(c.axis.cross(c.at.tan))
+    let open: f64 = 0.0
+    for r in ribs {
+        // The gap with its sign, measured square to the curve.
+        let g = absf(r.d.dot(c.axis.cross(r.tan)) - g0)
+        gap.push(g)
+        open = maxf(open, g)
+    }
+    if open < tol * 0.001 { return true }
+    let slack = open * 0.02
+    for i in 1..n {
+        if ribs[i].ta <= c.at.ta && gap[i] > gap[i - 1] + slack { return true }
+        if ribs[i - 1].ta >= c.at.ta && gap[i] < gap[i - 1] - slack { return true }
+    }
+    // Places whose difference in curvature could not open the gap over the whole run.
+    let flat: u64 = 0
+    for r in ribs { if r.bend * len * len <= open * 0.02 { flat += 1 } }
+    flat.to_f64() / n.to_f64() * len > short
+}
+
 /// True when two hits are the same crossing: the points are together, and so are the parameters
 /// (`pa`, `pb`: the period of a closed curve, or 0).
 priv fn nb_same_hit(a: BrlCurve, b: BrlCurve, x: NbHit, y: NbHit, pa: f64, pb: f64, tol: f64) -> bool {
@@ -1703,9 +1836,13 @@ priv fn nb_same_hit(a: BrlCurve, b: BrlCurve, x: NbHit, y: NbHit, pa: f64, pb: f
 }
 
 /// The places where the curves `a` and `b` come within `tol` of each other, in the order of the
-/// parameter on `a`. A crossing and a touch count once each; crossings nearer to each other than
-/// about 4 times `tol` count as one. A line counts from its parameter 0 to 1. Fails when the curves
-/// run along each other for more than a short way, and when the budget is used up.
+/// parameter on `a`. A crossing and a touch count once each. Crossings count as one when they are
+/// nearer to each other than about 4 times `tol`, and can count as one when the curves stay within
+/// `tol` between them. A line counts from its parameter 0 to 1.
+///
+/// Fails when the budget is used up, and when the curves run along each other for more than a short
+/// way: `100 * sqrt(tol) + 100 * tol` mm (0.1 mm at a tolerance of 0.000001, 11 mm at 0.01). A shared
+/// part that is shorter counts as one touch.
 ///
 /// The pieces of both curves are halved until their boxes are apart, or their directions differ so
 /// much that they can cross only once (then Newton steps find the place), or both are straight
@@ -1731,7 +1868,9 @@ pub fn nb_cross(a: BrlCurve, b: BrlCurve, tol: f64, mut left: u64) -> Vec<NbHit>
             nb_spend(mut left, 10)?
             if sa[i].lo.x - sb[j].hi.x > tol || sb[j].lo.x - sa[i].hi.x > tol { continue }
             if sa[i].lo.y - sb[j].hi.y > tol || sb[j].lo.y - sa[i].hi.y > tol { continue }
+            if sa[i].lo.z - sb[j].hi.z > tol || sb[j].lo.z - sa[i].hi.z > tol { continue }
             nb_spend(mut left, 100)?
+            if todo.len() >= NB_MAX_PAIRS { fail nb_too_many() }
             todo.push((i, j))
         }
     }
@@ -1777,6 +1916,7 @@ pub fn nb_cross(a: BrlCurve, b: BrlCurve, tol: f64, mut left: u64) -> Vec<NbHit>
             continue
         }
         nb_spend(mut left, cost * 4)?
+        if todo.len() + 2 > NB_MAX_PAIRS { fail nb_too_many() }
         // Halve the larger piece; a straight one only when the other one cannot be halved with use.
         let first = if sa[i].sag <= tol * 0.25 && along { false } else if sb[j].sag <= tol * 0.25 && along { true } else { sa[i].diag >= sb[j].diag }
         if first {
@@ -1793,55 +1933,73 @@ pub fn nb_cross(a: BrlCurve, b: BrlCurve, tol: f64, mut left: u64) -> Vec<NbHit>
     nb_spend(mut left, touches.len() * 200 + 1)?
     touches.sort_by { x, y => if x.a0 < y.a0 { .Less } else if x.a0 > y.a0 { .Greater } else { .Equal } }
     let eps = (brl_curve_hi(ca) - brl_curve_lo(ca)) * 0.000000001
-    let at: u64 = 0
-    while at < touches.len() {
-        let run = touches[at]
-        let widest = touches[at]
-        at += 1
-        while at < touches.len() && touches[at].a0 <= run.a1 + eps + tol / maxf(nb_d3(ca, run.a1)[1].len(), 1.0e-12) {
-            if touches[at].len > widest.len { widest = touches[at] }
-            run = NbTouch { a0: run.a0, a1: maxf(run.a1, touches[at].a1), tb: widest.tb, len: run.len + touches[at].len }
-            at += 1
+    let runs: Vec<NbTouch> = []
+    for t in touches {
+        let m = runs.len()
+        let joined = m > 0 && t.a0 <= runs[m - 1].a1 + eps + tol / maxf(nb_d3(ca, runs[m - 1].a1)[1].len(), 1.0e-12)
+        if m > 0 && !joined {
+            // Not next to each other, but the curves may be within the tolerance in between.
+            nb_spend(mut left, cost * 100)?
+            joined = true
+            for f in [0.5f64, 0.0, 1.0, 0.25, 0.75] {
+                if nb_rib(ca, runs[m - 1].a1 + (t.a0 - runs[m - 1].a1) * f, cb, if f < 0.6 { runs[m - 1].tb } else { t.tb }).d.len() > tol { joined = false }
+                if !joined { break }
+            }
         }
-        // Two curves that only touch are within the tolerance for a short way.
-        if run.len > tol.sqrt() * 100.0 + tol * 100.0 { fail NbError { msg: "The curves run along each other" } }
-        nb_spend(mut left, cost * 1500)?
+        if joined {
+            let r = runs[m - 1]
+            runs[m - 1] = NbTouch { a0: r.a0, a1: maxf(r.a1, t.a1), tb: r.tb, len: r.len + t.len }
+        } else {
+            runs.push(t)
+        }
+    }
+    // A touch at the seam of a closed curve is one run: the last run goes on into the first one.
+    let a_lo = brl_curve_lo(ca)
+    let a_hi = brl_curve_hi(ca)
+    if ca.closed && runs.len() > 1 {
+        let r = runs[runs.len() - 1]
+        let near = eps + tol / maxf(nb_d3(ca, a_lo)[1].len(), 1.0e-12)
+        if runs[0].a0 <= a_lo + near && r.a1 >= a_hi - near {
+            runs[0] = NbTouch { a0: r.a0, a1: runs[0].a1 + a_hi - a_lo, tb: r.tb, len: r.len + runs[0].len }
+            let _ = runs.pop() ?? r
+        }
+    }
+    for run in runs {
+        nb_spend(mut left, cost * 3000)?
+        // The pieces are straight within a part of the tolerance only, so the ends of the run may be
+        // a little too far apart: they are left out.
+        let ribs: Vec<NbRib> = []
+        let tb = run.tb
+        for i in 0..65u64 {
+            let r = nb_rib(ca, run.a0 + (run.a1 - run.a0) * i.to_f64() / 64.0, cb, tb)
+            tb = r.tb
+            if r.d.len() <= tol { ribs.push(r) }
+        }
+        if ribs.len() == 0 { continue }
+        let len = run.len * ribs.len().to_f64() / 65.0
+        let whole = ca.closed && ribs.len() == 65 && run.a1 - run.a0 >= (a_hi - a_lo) * 0.999999
+        let contact = nb_contact(ca, cb, ribs)
+        let short = tol.sqrt() * 100.0 + tol * 100.0
+        if len > short && (whole || nb_shares(ribs, contact, len, short, tol)) { fail NbError { msg: "The curves run along each other" } }
+        // Where two curves touch, the distance is flat to the fourth power, so Newton steps do not
+        // settle: take the place where the directions agree.
+        if (contact.crossed || len > short) && contact.at.d.len() <= tol {
+            raw.push(NbHit { ta: brl_fold(contact.at.ta, a_lo, a_hi, ca.closed), tb: contact.at.tb, p: brl_curve_at(ca, contact.at.ta) })
+            continue
+        }
         let best = NbHit { ta: 0.0, tb: 0.0, p: zero3() }
         let gap: f64 = 1.0e300
-        for i in 0..9u64 {
-            let ta = run.a0 + (run.a1 - run.a0) * i.to_f64() / 8.0
-            let p = brl_curve_at(ca, ta)
-            let tb = nb_slide(cb, run.tb, p)
-            let far = p.dist(brl_curve_at(cb, tb))
-            if far < gap {
-                gap = far
-                best = NbHit { ta, tb, p }
-            }
-        }
-        // Where two curves touch, the distance is flat to the fourth power, but their directions turn
-        // past each other: halve the run on that turn.
-        let turn0 = nb_turn(ca, run.a0, cb, run.tb)
-        let axis = turn0.sub(nb_turn(ca, run.a1, cb, run.tb))
-        if turn0.dot(axis) > 0.0 && nb_turn(ca, run.a1, cb, run.tb).dot(axis) < 0.0 {
-            let x0 = run.a0
-            let x1 = run.a1
-            for it in 0..60u64 {
-                let m = (x0 + x1) * 0.5
-                if nb_turn(ca, m, cb, run.tb).dot(axis) > 0.0 { x0 = m } else { x1 = m }
-            }
-            let ta = (x0 + x1) * 0.5
-            let p = brl_curve_at(ca, ta)
-            let tb = nb_slide(cb, run.tb, p)
-            if p.dist(brl_curve_at(cb, tb)) <= tol {
-                raw.push(NbHit { ta, tb, p })
-                continue
+        for r in ribs {
+            if r.d.len() < gap {
+                gap = r.d.len()
+                best = NbHit { ta: brl_fold(r.ta, a_lo, a_hi, ca.closed), tb: r.tb, p: brl_curve_at(ca, r.ta) }
             }
         }
         let ka = brl_span(ca.knots, ca.degree, ca.cps.len(), best.ta)
         let kb = brl_span(cb.knots, cb.degree, cb.cps.len(), best.tb)
         if nb_meet(ca, ka, best.ta, cb, kb, best.tb) is .Some(h) {
             let wide = (run.a1 - run.a0) + eps
-            let in_a = h.ta >= maxf(run.a0 - wide, ca.knots[ka]) && h.ta <= minf(run.a1 + wide, ca.knots[ka + 1])
+            let in_a = absf(h.ta - best.ta) <= wide && h.ta >= ca.knots[ka] && h.ta <= ca.knots[ka + 1]
             let in_b = h.tb >= cb.knots[kb] && h.tb <= cb.knots[kb + 1]
             if in_a && in_b {
                 let far = h.p.dist(brl_curve_at(cb, h.tb))
