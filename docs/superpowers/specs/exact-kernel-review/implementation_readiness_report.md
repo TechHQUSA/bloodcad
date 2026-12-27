@@ -17,3 +17,19 @@ Blockers per review stage were 1, 0, 4, 2, 7. The count did not go down. Each ro
 ## Not done
 
 The findings about stage 2 and 3 file entries (for example the cases of goal 5, the volume check of sweep and loft) go to the file lists of those stages.
+
+## Re-audit (one round, as the review process allows)
+
+**Consistency of the whole document:** 8 contradictions, all fixed. Two changed a decision: `StpoBrep` now stays for good (removing it would change the export of every faceted body), and text stays faceted in every stage.
+
+**Readiness of stages 0 and 1:** 1 blocker, 4 major, all fixed. The claim about `ses_live.blood` was checked in the code.
+
+| # | Finding | What was done |
+|---|---|---|
+| 1 | A raised curve has repeated knots, and the stored form had no knots | Optional `knots` on the sketch shape and on the step |
+| 2 | The bridge had no formula and no list of shapes it can join | Control-point formulas with the tension; open paths, splines and curves can be joined |
+| 3 | Fit through points and Rebuild had no rules | Stated |
+| 4 | `ses_live.blood` was missing; a curve step could not be opened again | Added, with command numbers under 200 |
+| 5 | The speed baseline was written and never compared | A committed baseline; later runs compare and fail over the limit |
+
+These fixes were not reviewed again. The file list of stage 1 gets a check by the builder's reviewer when stage 1 is built.
