@@ -19,7 +19,7 @@ faces. A round that ends at a corner ball, a ring or another curved face is stil
 The files of the other ten cases of `x3d_tests.blood` did not change by a byte.
 
 FreeCAD also read the 200 generated projects of the fixed set, each as STEP, BREP and IGES. All 600 files
-gave valid, closed solids with a volume within 1 % of the mesh. They hold 274 cylinder faces per format;
+gave valid, closed solids with a volume within 1 % of the mesh. The STEP files hold 274 cylinder faces;
 the program before stage 0 wrote 70.
 
 ### Speed baseline
