@@ -28,6 +28,15 @@ priv fn x3d_box_fillet() -> Solid fails { OpsError } {
     ops_fillet(box, edges, 4.0, 7)?
 }
 
+/// The box with a closed cavity inside.
+priv fn x3d_hollow() -> Solid {
+    let s = x3d_box()
+    let inner = prim_box(v3(5.0, 5.0, 5.0), v3(35.0, 25.0, 15.0))
+    inner.flip()
+    s.append(inner)
+    s
+}
+
 priv fn x3d_samples() -> Vec<X3dSample> fails { CsgError, OpsError } {
     let out: Vec<X3dSample> = []
     out.push(x3d_one("box", false, 0xC8C8C8u32, x3d_box()))
@@ -40,19 +49,21 @@ priv fn x3d_samples() -> Vec<X3dSample> fails { CsgError, OpsError } {
         XPart { name: "Rod", color: 0x0000FFu32, solid: prim_cylinder(Frame { o: v3(30.0, 0.0, 0.0), ..Frame.world() }, 4.0, 12.0) },
     ]
     out.push(X3dSample { name: "two", curved: true, parts: move two })
+    out.push(x3d_one("hollow", false, 0xA0A0A0u32, x3d_hollow()))
     out
 }
 
 test "x3d samples are valid solids" {
     let all = x3d_samples()?
-    assert all.len() == 6
+    assert all.len() == 7
     for i in 0..all.len() {
         for k in 0..all[i].parts.len() { assert all[i].parts[k].solid.is_closed() }
     }
 }
 
-/// Writes out/x/NAME.glb and out/x/expect.txt. A line of expect.txt is: name, 1 when the sample has
-/// curved faces, parts, triangles, volume, area, then the box (lo x y z, hi x y z), all in mm.
+/// Writes out/x/NAME.glb, .step, .brep and .igs, and out/x/expect.txt. A line of expect.txt is: name,
+/// 1 when the sample has curved faces, parts, triangles, volume and area of the mesh, the box
+/// (lo x y z, hi x y z), then the volume with true cylinders. All in mm.
 test "x3d writes the check files" {
     let all = x3d_samples()?
     provide { std.sys.Host } {
@@ -63,22 +74,177 @@ test "x3d writes the check files" {
             let tris: u64 = 0
             let vol: f64 = 0.0
             let area: f64 = 0.0
+            let exact: f64 = 0.0
             let box = Aabb.empty()
             for k in 0..all[i].parts.len() {
                 tris += all[i].parts[k].solid.ntri()
                 vol = vol + all[i].parts[k].solid.volume()
                 area = area + all[i].parts[k].solid.area()
                 box = box.join(all[i].parts[k].solid.bbox())
+                exact = exact + stpo_brep(all[i].parts[k].solid).volume()
             }
             list.push("$name ${if all[i].curved { 1u64 } else { 0u64 }} ${all[i].parts.len()} $tris")
-            let nums: Vec<f64> = [vol, area, box.lo.x, box.lo.y, box.lo.z, box.hi.x, box.hi.y, box.hi.z]
+            let nums: Vec<f64> = [vol, area, box.lo.x, box.lo.y, box.lo.z, box.hi.x, box.hi.y, box.hi.z, exact]
             for x in nums {
                 list.push(" ")
                 std.text.push_f64(mut list, x, 6)
             }
             list.push("\n")
             std.sys.Fs.write("out/x/$name.glb", gltf_encode(all[i].parts))?
+            std.sys.Fs.write("out/x/$name.step", std.bytes.of_str(stpo_encode(all[i].parts)))?
         }
         std.sys.Fs.write("out/x/expect.txt", std.bytes.of_str(list))?
     }
+}
+
+/// "" when every edge of the model is used once each way and every loop closes.
+priv fn x3d_model_problem(b: StpoBrep) -> str {
+    if !b.ok { return b.why.clone() }
+    let fwd: Vec<u64> = Vec.filled<u64>(b.edges.len(), 0)
+    let back: Vec<u64> = Vec.filled<u64>(b.edges.len(), 0)
+    // A face with `rev` is turned over, and its loops with it.
+    for f in b.faces {
+        for l in f.from..f.to {
+            for u in b.loops[l].from..b.loops[l].to {
+                if b.uses[u].fwd != f.rev { fwd[b.uses[u].edge] += 1 } else { back[b.uses[u].edge] += 1 }
+            }
+        }
+    }
+    for e in 0..b.edges.len() { if fwd[e] != 1 || back[e] != 1 { return "an edge is not used twice" } }
+    for lp in b.loops {
+        for u in lp.from..lp.to {
+            let a = b.uses[u]
+            let c = b.uses[if u + 1 == lp.to { lp.from } else { u + 1 }]
+            let end = if a.fwd { b.edges[a.edge].b } else { b.edges[a.edge].a }
+            let start = if c.fwd { b.edges[c.edge].a } else { b.edges[c.edge].b }
+            if end != start { return "a loop does not close" }
+        }
+    }
+    ""
+}
+
+test "the boundary model of a box has 6 faces, 12 edges and 8 corners" {
+    let s = x3d_box()
+    let b = stpo_brep(s)
+    assert x3d_model_problem(b) == ""
+    assert b.faces.len() == 6 && b.edges.len() == 12 && b.verts.len() == 8 && b.loops.len() == 6 && b.uses.len() == 24
+    assert b.shell_vol.len() == 1 && b.shell_parent[0] == NONE
+    assert absf(b.volume() - 24000.0) < 0.000001 && absf(b.area() - 5200.0) < 0.000001
+    assert b.slivers == 0
+}
+
+test "a cylinder becomes one true cylinder face between two discs" {
+    let s = prim_cylinder(Frame.world(), 10.0, 25.0)
+    let b = stpo_brep(s)
+    assert x3d_model_problem(b) == ""
+    assert b.faces.len() == 3 && b.edges.len() == 3 && b.verts.len() == 2
+    assert b.faces[0].kind == CYL && !b.faces[0].rev && absf(b.faces[0].r - 10.0) < 0.000001
+    assert absf(b.volume() - PI * 100.0 * 25.0) < 0.000001
+    assert absf(b.area() - (TAU * 10.0 * 25.0 + TAU * 100.0)) < 0.000001
+}
+
+test "a drilled hole becomes a true cylinder that faces inwards" {
+    let s = x3d_box_hole()?
+    let b = stpo_brep(s)
+    assert x3d_model_problem(b) == ""
+    assert b.faces.len() == 7
+    let holes: u64 = 0
+    for f in b.faces { if f.kind == CYL && f.rev && absf(f.r - 5.0) < 0.000001 { holes += 1 } }
+    assert holes == 1
+    assert absf(b.volume() - (24000.0 - PI * 25.0 * 20.0)) < 0.001
+    assert absf(b.area() - (5200.0 - 2.0 * PI * 25.0 + TAU * 5.0 * 20.0)) < 0.001
+}
+
+test "the boundary model keeps the volume and area of each sample" {
+    let all = x3d_samples()?
+    for i in 0..all.len() {
+        for k in 0..all[i].parts.len() {
+            let s = all[i].parts[k].solid.clone()
+            let b = stpo_brep(s)
+            assert x3d_model_problem(b) == ""
+            assert b.slivers == 0
+            // A true cylinder is larger than its mesh: 0.64 % for the rod of 4 mm radius at `CHORD_TOL`.
+            assert absf(b.volume() - s.volume()) <= 0.007 * s.volume()
+            assert absf(b.area() - s.area()) <= 0.007 * s.area()
+            assert b.tol <= STPO_ROUND * 10.0
+        }
+    }
+}
+
+test "the boundary model tells an open body, two bodies and a cavity apart" {
+    let open = x3d_box()
+    let _ = open.tri.pop() ?? 0
+    let _ = open.tri.pop() ?? 0
+    let _ = open.tri.pop() ?? 0
+    let _ = open.tface.pop() ?? 0
+    assert !stpo_brep(open).ok
+    assert !stpo_brep(Solid.new()).ok
+
+    let two = x3d_box()
+    two.append(prim_box(v3(100.0, 0.0, 0.0), v3(110.0, 10.0, 10.0)))
+    let b = stpo_brep(two)
+    assert x3d_model_problem(b) == ""
+    assert b.shell_vol.len() == 2 && b.shell_parent[0] == NONE && b.shell_parent[1] == NONE
+
+    let h = stpo_brep(x3d_hollow())
+    assert x3d_model_problem(h) == ""
+    assert h.shell_vol.len() == 2 && h.shell_parent[0] == NONE && h.shell_parent[1] == 0
+    assert absf(h.volume() - (24000.0 - 6000.0)) < 0.000001
+
+    // Two boxes that share an edge: four faces meet there, and each box stays one shell.
+    let touch = x3d_box()
+    touch.append(prim_box(v3(40.0, 30.0, 0.0), v3(50.0, 40.0, 20.0)))
+    touch.weld(0.000001)
+    assert touch.is_closed() && !touch.is_valid()
+    let t = stpo_brep(touch)
+    assert x3d_model_problem(t) == ""
+    assert t.shell_vol.len() == 2 && t.faces.len() == 12 && t.edges.len() == 24
+}
+
+/// How often `word` is in `text`.
+priv fn x3d_count(text: str, word: str) -> u64 { text.split(word).len() - 1 }
+
+test "STEP of a box has 6 faces, 12 edges, 8 corners, a name and a colour" {
+    let parts: Vec<XPart> = [XPart { name: "Bo'x \u{e9}", color: 0xFF8000u32, solid: x3d_box() }]
+    let text = stpo_encode(parts)
+    assert text.starts_with("ISO-10303-21;\nHEADER;\n")
+    assert text.ends_with("ENDSEC;\nEND-ISO-10303-21;\n")
+    assert text.contains("FILE_SCHEMA(('AUTOMOTIVE_DESIGN")
+    assert text.contains("SI_UNIT(.MILLI.,.METRE.)")
+    assert x3d_count(text, "=ADVANCED_FACE(") == 6
+    assert x3d_count(text, "=PLANE(") == 6
+    assert x3d_count(text, "=EDGE_CURVE(") == 12
+    assert x3d_count(text, "=VERTEX_POINT(") == 8
+    assert x3d_count(text, "=ORIENTED_EDGE(") == 24
+    assert x3d_count(text, "=CLOSED_SHELL(") == 1
+    assert x3d_count(text, "=ADVANCED_BREP_SHAPE_REPRESENTATION(") == 1
+    assert text.contains("=MANIFOLD_SOLID_BREP('Bo''x \\X2\\00E9\\X0\\',#")
+    assert text.contains("=COLOUR_RGB('',1.,0.50196078431373,0.)")
+    assert text.contains("=CARTESIAN_POINT('',(40.,30.,20.))")
+    assert x3d_count(text, "=STYLED_ITEM(") == 1
+}
+
+test "STEP writes a hole as a true cylinder, a cavity as a void, and leaves an open body out" {
+    let open = x3d_box()
+    let _ = open.tri.pop() ?? 0
+    let _ = open.tri.pop() ?? 0
+    let _ = open.tri.pop() ?? 0
+    let _ = open.tface.pop() ?? 0
+    let parts: Vec<XPart> = [
+        XPart { name: "drilled", color: 0u32, solid: x3d_box_hole()? },
+        XPart { name: "hollow", color: 0u32, solid: x3d_hollow() },
+        XPart { name: "open", color: 0u32, solid: move open },
+    ]
+    let text = stpo_encode(parts)
+    assert x3d_count(text, "=CYLINDRICAL_SURFACE(") == 1
+    assert x3d_count(text, "=CIRCLE(") == 2
+    assert x3d_count(text, "=MANIFOLD_SOLID_BREP('drilled',") == 1
+    assert x3d_count(text, "=BREP_WITH_VOIDS('hollow',") == 1
+    assert x3d_count(text, "=ORIENTED_CLOSED_SHELL(") == 1
+    assert x3d_count(text, "=CLOSED_SHELL(") == 3
+    assert !text.contains("'open'")
+    // 7 faces of the drilled box, 12 of the hollow box.
+    assert x3d_count(text, "=ADVANCED_FACE(") == 19
+    // The hole and the six faces of the cavity are turned over.
+    assert x3d_count(text, ",.F.);\n#") >= 7
 }
