@@ -1835,10 +1835,117 @@ priv fn nb_same_hit(a: BrlCurve, b: BrlCurve, x: NbHit, y: NbHit, pa: f64, pb: f
     da * nb_d3(a, x.ta)[1].len() <= near * 4.0 + ra * 1.0e-9 * nb_d3(a, x.ta)[1].len() && db * nb_d3(b, x.tb)[1].len() <= near * 4.0 + rb * 1.0e-9 * nb_d3(b, x.tb)[1].len()
 }
 
+/// Hits of one stretch along which the curves stay within `tol` of each other: the first and the last
+/// one, the best one with its distance and its turn, and the length from first to last. A stretch is
+/// open while no place after it is known where the curves are apart.
+priv struct NbStretch { first: NbHit, last: NbHit, best: NbHit, gap: f64, turn: f64, len: f64, open: bool }
+
+/// What a walk along `a` from one hit to the next finds.
+priv enum NbWalk { Apart, Other, Same }
+
+/// Walks along `a` from hit `x` to hit `y` (whose place on `a` is `ta`, which can be past the seam),
+/// beside the branch of `b` that `x` is on. The curves come apart on the way, or `y` is on another
+/// branch of `b`, or both hits are of the same stretch.
+priv fn nb_walk(a: BrlCurve, x: NbHit, b: BrlCurve, y: NbHit, ta: f64, pb: f64, tol: f64, cost: u64, mut left: u64) -> NbWalk fails { NbError } {
+    // The middle first: that is where most curves are apart.
+    nb_spend(mut left, cost * 24)?
+    if nb_rib(a, (x.ta + ta) * 0.5, b, x.tb).d.len() > tol { return .Apart }
+    nb_spend(mut left, cost * 24 * 16)?
+    let tb = x.tb
+    for i in 1..17u64 {
+        let r = nb_rib(a, x.ta + (ta - x.ta) * i.to_f64() / 16.0, b, tb)
+        // The last place is a hit, so only rounding can put it a little outside.
+        if r.d.len() > (if i == 16 { tol * 1.001 + NB_NEAR } else { tol }) { return .Apart }
+        tb = r.tb
+    }
+    if nb_same_hit(a, b, NbHit { ta: y.ta, tb, p: y.p }, y, 0.0, pb, tol) { .Same } else { .Other }
+}
+
+/// Stretch `x` with the stretch `y` after it; `far` is the length between them. The best hit is the
+/// one with the least distance, and of equal ones that where the curves are most parallel.
+priv fn nb_joined(x: NbStretch, y: NbStretch, far: f64) -> NbStretch {
+    let better = y.gap < x.gap - NB_NEAR || (y.gap <= x.gap + NB_NEAR && y.turn < x.turn)
+    NbStretch {
+        first: x.first, last: y.last, best: if better { y.best } else { x.best }, gap: if better { y.gap } else { x.gap },
+        turn: if better { y.turn } else { x.turn }, len: x.len + far + y.len, open: y.open,
+    }
+}
+
+/// One hit for each stretch along which the curves stay within `tol`. `hits` are in the order of the
+/// parameter on `a`. Fails when the curves share a part between the hits of a stretch.
+priv fn nb_fold_hits(a: BrlCurve, b: BrlCurve, hits: [NbHit], pa: f64, pb: f64, tol: f64, short: f64, cost: u64, mut left: u64) -> Vec<NbHit> fails { NbError } {
+    let all: Vec<NbStretch> = []
+    // The numbers of the open stretches. There are few: one that is closed is not looked at again.
+    let open: Vec<u64> = []
+    for h in hits {
+        nb_spend(mut left, cost * 4)?
+        let r = nb_rib(a, h.ta, b, h.tb)
+        let one = NbStretch { first: h, last: h, best: h, gap: h.p.dist(brl_curve_at(b, h.tb)), turn: r.turn.len(), len: 0.0, open: true }
+        let still: Vec<u64> = []
+        let done = false
+        for k in open {
+            if done {
+                still.push(k)
+                continue
+            }
+            match nb_walk(a, all[k].last, b, h, h.ta, pb, tol, cost, mut left)? {
+                .Apart => { all[k].open = false }
+                .Other => { still.push(k) }
+                .Same => {
+                    all[k] = nb_joined(all[k], one, all[k].last.p.dist(h.p))
+                    still.push(k)
+                    done = true
+                }
+            }
+        }
+        if !done {
+            still.push(all.len())
+            all.push(one)
+        }
+        open = move still
+    }
+    // Past the seam of a closed curve the last stretches can go on into the first ones.
+    let gone: Vec<bool> = Vec.filled<bool>(all.len(), false)
+    if pa > 0.0 {
+        for k in open {
+            for j in 0..all.len() {
+                if j == k || gone[j] || gone[k] { continue }
+                match nb_walk(a, all[k].last, b, all[j].first, all[j].first.ta + pa, pb, tol, cost, mut left)? {
+                    .Apart => { break }
+                    .Other => {}
+                    .Same => {
+                        all[j] = nb_joined(all[k], all[j], all[k].last.p.dist(all[j].first.p))
+                        gone[k] = true
+                    }
+                }
+            }
+        }
+    }
+    let out: Vec<NbHit> = []
+    for k in 0..all.len() {
+        if gone[k] { continue }
+        if all[k].len > short {
+            nb_spend(mut left, cost * 3000)?
+            let t0 = all[k].first.ta
+            let t1 = if all[k].last.ta < t0 { all[k].last.ta + pa } else { all[k].last.ta }
+            let ribs: Vec<NbRib> = []
+            let tb = all[k].first.tb
+            for i in 0..65u64 {
+                let r = nb_rib(a, t0 + (t1 - t0) * i.to_f64() / 64.0, b, tb)
+                tb = r.tb
+                ribs.push(r)
+            }
+            if nb_shares(ribs, nb_contact(a, b, ribs), all[k].len, short, tol) { fail NbError { msg: "The curves run along each other" } }
+        }
+        out.push(all[k].best)
+    }
+    out
+}
+
 /// The places where the curves `a` and `b` come within `tol` of each other, in the order of the
 /// parameter on `a`. A crossing and a touch count once each. Crossings count as one when they are
-/// nearer to each other than about 4 times `tol`, and can count as one when the curves stay within
-/// `tol` between them. A line counts from its parameter 0 to 1.
+/// nearer to each other than about 4 times `tol`, or when the curves stay within `tol` between them.
+/// A line counts from its parameter 0 to 1.
 ///
 /// Fails when the budget is used up, and when the curves run along each other for more than a short
 /// way: `100 * sqrt(tol) + 100 * tol` mm (0.1 mm at a tolerance of 0.000001, 11 mm at 0.01). A shared
@@ -1964,6 +2071,7 @@ pub fn nb_cross(a: BrlCurve, b: BrlCurve, tol: f64, mut left: u64) -> Vec<NbHit>
             let _ = runs.pop() ?? r
         }
     }
+    let short = tol.sqrt() * 100.0 + tol * 100.0
     for run in runs {
         nb_spend(mut left, cost * 3000)?
         // The pieces are straight within a part of the tolerance only, so the ends of the run may be
@@ -1979,7 +2087,6 @@ pub fn nb_cross(a: BrlCurve, b: BrlCurve, tol: f64, mut left: u64) -> Vec<NbHit>
         let len = run.len * ribs.len().to_f64() / 65.0
         let whole = ca.closed && ribs.len() == 65 && run.a1 - run.a0 >= (a_hi - a_lo) * 0.999999
         let contact = nb_contact(ca, cb, ribs)
-        let short = tol.sqrt() * 100.0 + tol * 100.0
         if len > short && (whole || nb_shares(ribs, contact, len, short, tol)) { fail NbError { msg: "The curves run along each other" } }
         // Where two curves touch, the distance is flat to the fourth power, so Newton steps do not
         // settle: take the place where the directions agree.
@@ -2024,6 +2131,7 @@ pub fn nb_cross(a: BrlCurve, b: BrlCurve, tol: f64, mut left: u64) -> Vec<NbHit>
         } else { false }
         if !known { out.push(h) }
     }
+    out = nb_fold_hits(ca, cb, out, pa, pb, tol, short, cost, mut left)?
     // Back to the angle of an ellipse.
     for h in mut out {
         let ta = if a.kind == BRL_ELLIPSE { brl_curve_param(a, h.p) } else { h.ta }
