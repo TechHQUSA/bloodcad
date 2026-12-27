@@ -95,10 +95,33 @@ pub fn geo_work_run(mut w: GeoWork, move req: GeoReq, beat: (u64) -> bool from {
 
 // ---------------- the process ----------------
 
-priv fn geo_send(kind: u32, body: [u8]) -> bool needs { std.sys.Stdio } {
-    let m = geo_pack(kind, body)
-    std.sys.Stdio.write_out(m.view_of()) catch { std.sys.IoError { .. } => return false }
+/// The heart beats this often.
+priv const GEO_HEART_MS: i64 = 1000
+
+priv fn geo_put(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(bytes) catch { std.sys.IoError { .. } => return false }
     true
+}
+
+/// Sends a message. Two threads write to the output, so each message is written under the lock `out`. It
+/// holds `true` while a step runs: only then the heart beats. `step`: a step runs from here on.
+priv fn geo_send(out: std.sync.Shared<std.sync.Mutex<bool>>, kind: u32, body: [u8], step: bool) -> bool needs { std.sys.Stdio } {
+    let m = geo_pack(kind, body)
+    std.sync.Shared.with_mutex(out) { mut busy =>
+        busy = step
+        geo_put(m.view_of())
+    }
+}
+
+/// A thread that says every second that a step still runs. Without it the window cannot tell a slow step
+/// from a process that is stuck.
+priv fn geo_heart(out: std.sync.Shared<std.sync.Mutex<bool>>) needs { std.sys.Stdio, std.sys.Clock } {
+    let m = geo_pack(GEO_ALIVE, [])
+    while true {
+        std.sys.Clock.sleep(std.time.millis(GEO_HEART_MS))
+        let ok = std.sync.Shared.with_mutex(out) { mut busy => !busy || geo_put(m.view_of()) }
+        if !ok { return }
+    }
 }
 
 priv fn geo_num_bytes(n: u64, id: u64) -> Vec<u8> {
@@ -142,15 +165,18 @@ priv fn geo_stop_asked(data: [u8], n: u64) -> bool {
     false
 }
 
-/// For tests of the watchdog: `BENDWRIGHT_GEO_TEST=trap:NAME` stops the process with a fault at the step
-/// with this name, `hang:NAME` never ends there.
-priv fn geo_test_hook(what: str, d: DocData, id: u64) needs { std.sys.Clock } {
+/// For `--geo-check` only, which starts the process with `--geo-test WHAT:NAME`: at the step with this name
+/// `trap` stops the process with a fault, `hang` never ends, and `freeze` stops all its threads.
+priv fn geo_test_hook(what: str, d: DocData, id: u64) needs { std.sys.Clock, std.sys.Process } {
     if what == "" { return }
     for i in 0..d.features.len() {
         if d.features[i].id != id { continue }
         if what == "trap:${d.features[i].name}" {
             let none: Vec<u64> = []
             assert none[id] == 0
+        }
+        if what == "freeze:${d.features[i].name}" {
+            std.sys.Process.kill(std.sys.Process.pid().to_u64(), if std.os.linux() { 19i32 } else { 17i32 }) catch { std.os.Errno { .. } => () }
         }
         if what == "hang:${d.features[i].name}" {
             while true { std.sys.Clock.sleep(std.time.millis(50)) }
@@ -168,8 +194,22 @@ pub fn geo_worker_main(dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     let code: u8 = 4u8
     match move got {
         .Ok(t) => {
-            code = geo_worker_loop(ch, dir)
+            let out = std.sync.Shared.new_mutex<bool>(false)
+            let beat = std.sys.Thread.spawn(std.sync.Shared.share(out), std.sys.Thread.Options { name: .Some("heart") }) { move k =>
+                geo_heart(k)
+                std.sync.Shared.release_mutex(move k)
+            }
+            code = geo_worker_loop(ch, out, dir)
+            // The threads end with the process.
             std.sys.Process.exit(code)
+            match move beat {
+                .Ok(h) => std.sys.Thread.join(move h)
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, .. } = move e
+                    std.sync.Shared.release_mutex(move arg)
+                }
+            }
+            std.sync.Shared.release_mutex(move out)
             std.sys.Thread.join(move t)
         }
         .Err(e) => {
@@ -181,8 +221,10 @@ pub fn geo_worker_main(dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     code
 }
 
-priv fn geo_worker_loop(ch: std.sync.Channel<Vec<u8>>, dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    let hook = std.sys.Env.var("BENDWRIGHT_GEO_TEST") ?? ""
+priv fn geo_worker_loop(ch: std.sync.Channel<Vec<u8>>, put: std.sync.Shared<std.sync.Mutex<bool>>, dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let hook = ""
+    let args = std.os.args()
+    for i in 0..args.len() { if args[i] == "--geo-test" && i + 1 < args.len() { hook = args[i + 1].clone() } }
     let w = geo_work_new()
     let inb = std.bytes.Bytes.new()
     let files: u64 = 0
@@ -214,24 +256,24 @@ priv fn geo_worker_loop(ch: std.sync.Channel<Vec<u8>>, dir: str) -> u8 needs { s
                 let _ = ch.drain(mut more)
                 for i in 0..more.len() { inb.push_bytes(more[i]) }
                 if geo_stop_asked(inb.view_of(), n) { return false }
-                if !geo_send(GEO_BEAT, geo_num_bytes(n, id)) { return false }
+                if !geo_send(put, GEO_BEAT, geo_num_bytes(n, id), true) { return false }
                 geo_test_hook(hook, d, id)
                 true
             }
             if move ans is .Some(a) {
                 // From here on no step is to blame.
-                if !geo_send(GEO_BEAT, geo_num_bytes(n, 0)) { return 0u8 }
+                if !geo_send(put, GEO_BEAT, geo_num_bytes(n, 0), true) { return 0u8 }
                 let out = geo_ans_encode(a)
                 if out.len() > GEO_INLINE && dir != "" {
                     files += 1
                     let path = "$dir/geo-$me-$files.tmp"
                     if geo_file_put(path, out) {
-                        if !geo_send(GEO_DONE + GEO_BY_FILE, std.bytes.of_str(path)) { return 0u8 }
+                        if !geo_send(put, GEO_DONE + GEO_BY_FILE, std.bytes.of_str(path), false) { return 0u8 }
                         continue
                     }
                 }
-                if !geo_send(GEO_DONE, out) { return 0u8 }
-            } else if !geo_send(GEO_STOPPED, geo_num_bytes(n, 0)) {
+                if !geo_send(put, GEO_DONE, out, false) { return 0u8 }
+            } else if !geo_send(put, GEO_STOPPED, geo_num_bytes(n, 0), false) {
                 return 0u8
             }
         }

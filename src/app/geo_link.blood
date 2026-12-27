@@ -7,8 +7,12 @@ namespace bw
 pub const GEO_SAME_FRAME_NS: u64 = 20_000_000
 /// It waits only when the last replay took less than this many milliseconds.
 priv const GEO_SHORT_MS: f64 = 15.0
-/// One step may run this long. Then the process is stopped and the step goes off.
-pub const GEO_STEP_NS: u64 = 30_000_000_000
+/// After this time on one step the window asks: keep waiting, or cancel. Old hardware needs the time, so
+/// the step does not go off by itself while the heart of the process beats.
+pub const GEO_SLOW_NS: u64 = 30_000_000_000
+/// The heart beats once a second. After this time without a sign the process is stuck: it is stopped, and
+/// its step goes off.
+pub const GEO_QUIET_NS: u64 = 30_000_000_000
 /// A replay that nobody wants any more ends between two steps. When its step takes longer than this, the
 /// process is stopped (`geo_patience`): the next replay must not wait for it.
 pub const GEO_KILL_NS: u64 = 700_000_000
@@ -25,7 +29,8 @@ pub linear struct GeoLink {
     pub exe: str
     pub args: Vec<str>
     pub dir: str
-    pub step_ns: u64
+    pub slow_ns: u64
+    pub quiet_ns: u64
     /// Bytes that came in, and bytes that still go out.
     pub inb: std.bytes.Bytes
     pub outb: std.bytes.Bytes
@@ -41,6 +46,8 @@ pub linear struct GeoLink {
     /// The step that runs (0 = none), and when the process last said something.
     pub step: u64
     pub beat_ns: u64
+    /// When this step started.
+    pub step_at: u64
     /// The replay that runs was told to stop, and when.
     pub stopping: bool
     pub stop_ns: u64
@@ -69,8 +76,8 @@ pub linear struct GeoLink {
 
 pub fn geo_link_new(exe: str, args: Vec<str>, dir: str) -> GeoLink {
     GeoLink {
-        child: .None, exe: exe.clone(), args: args.clone(), dir: dir.clone(), step_ns: GEO_STEP_NS, inb: std.bytes.Bytes.new(), outb: std.bytes.Bytes.new(),
-        n: 0, flying: 0, sent: geo_doc_none().good.clone(), sent_sig: 0, sent_base: 0, seen_ask: 0, sig: 0, step: 0, beat_ns: 0, stopping: false, stop_ns: 0,
+        child: .None, exe: exe.clone(), args: args.clone(), dir: dir.clone(), slow_ns: GEO_SLOW_NS, quiet_ns: GEO_QUIET_NS, inb: std.bytes.Bytes.new(), outb: std.bytes.Bytes.new(),
+        n: 0, flying: 0, sent: geo_doc_none().good.clone(), sent_sig: 0, sent_base: 0, seen_ask: 0, sig: 0, step: 0, beat_ns: 0, step_at: 0, stopping: false, stop_ns: 0,
         since_ns: 0, assets: Map.new(), files: 0, losses: 0, falls: 0, spent_ms: 0.0, killed: false, sent_ns: 0, start_ns: 0, last_ms: 0.0, starts: 0, answers: 0, take_ms: 0.0,
     }
 }
@@ -237,6 +244,7 @@ pub fn geo_listen(mut l: GeoLink, now: u64) -> Option<GeoAns> needs { std.sys.Fs
             if g.to - g.from < 16 { fail GeoBad { msg: "a message is too short" } }
             let n = std.bytes.load_u64_le(l.inb.view_of(), g.from)
             if n == l.flying {
+                l.step_at = now
                 l.step = std.bytes.load_u64_le(l.inb.view_of(), g.from + 8)
                 if g.kind == GEO_STOPPED {
                     l.flying = 0
@@ -244,7 +252,7 @@ pub fn geo_listen(mut l: GeoLink, now: u64) -> Option<GeoAns> needs { std.sys.Fs
                     l.step = 0
                 }
             }
-        } else {
+        } else if g.kind != GEO_ALIVE {
             fail GeoBad { msg: "an unknown message" }
         }
         l.inb.consume(g.to)
@@ -269,6 +277,7 @@ priv fn geo_ask(mut l: GeoLink, s: Session, now: u64) needs { std.sys.Fs } {
     l.sent_base = geo_base_at(s)
     l.step = 0
     l.beat_ns = now
+    l.step_at = now
     l.sent_ns = now
     l.stopping = false
     geo_say(mut l, GEO_REPLAY, geo_req_encode(geo_req_of(s.doc, l.n, l.sent_base)))
@@ -331,7 +340,7 @@ priv fn geo_lost(mut l: GeoLink, mut s: Session, slow: bool) needs { std.sys.Pro
     geo_drop(mut l)
     if blame {
         l.falls = 0
-        geo_step_off(mut s, step, "", if slow { " needs too long. It is off for now." } else { " stopped the geometry engine. It is off for now." })
+        geo_step_off(mut s, step, "", if slow { " gives no sign of life. It is off for now." } else { " stopped the geometry engine. It is off for now." })
         ses_sync(mut s)
         return
     }
@@ -349,9 +358,10 @@ priv fn geo_loss(mut l: GeoLink, mut s: Session) {
     l.losses += 1
     if l.losses < GEO_LOSSES { return }
     s.doc.geo.away = false
+    s.geo_down = true
     s.doc.geo.waiting = false
     s.geo.base_due = false
-    s.say("The geometry engine does not start. A big step can stop the window for a moment")
+    s.say("The geometry engine stopped $GEO_LOSSES times. For this project the window does the work itself: a big step can stop it for a while")
     s.doc.regen()
     geo_after(mut s)
     ses_sync(mut s)
@@ -364,6 +374,7 @@ priv fn geo_patience(l: GeoLink) -> u64 { GEO_KILL_NS + (clampf(l.spent_ms, 0.0,
 pub fn geo_pump(mut l: GeoLink, mut s: Session) -> bool needs { std.sys.Process, std.sys.Fs } {
     if !s.doc.geo.away {
         if l.child is .Some(_) { geo_drop(mut l) }
+        l.losses = 0
         s.geo.busy = false
         return false
     }
@@ -441,7 +452,7 @@ pub fn geo_pump(mut l: GeoLink, mut s: Session) -> bool needs { std.sys.Process,
             l.start_ns = 0
             continue
         }
-        if l.flying != 0 && late > l.beat_ns && late - l.beat_ns > l.step_ns {
+        if l.flying != 0 && late > l.beat_ns && late - l.beat_ns > l.quiet_ns {
             geo_lost(mut l, mut s, true)
             changed = true
         }
@@ -456,7 +467,14 @@ pub fn geo_pump(mut l: GeoLink, mut s: Session) -> bool needs { std.sys.Process,
     s.geo.busy = l.since_ns != 0 && now - l.since_ns > GEO_SHOW_NS
     s.geo.step = l.step
     s.geo.secs = if s.geo.busy { (now - l.since_ns) / 1_000_000_000 } else { 0u64 }
-    changed || s.doc.rev != rev || s.toast_seq != toast || s.geo.busy != was_busy || (s.geo.busy && (s.geo.step != was_step || s.geo.secs != was_secs))
+    // The step that runs, when it is slow and the user has not chosen to wait for it.
+    let slow = s.geo.slow
+    s.geo.slow = 0
+    if s.geo.busy && l.flying != 0 && l.step != 0 && !l.stopping && now > l.step_at && now - l.step_at > l.slow_ns {
+        s.geo.slow = l.step
+        s.geo.secs = (now - l.step_at) / 1_000_000_000
+    }
+    changed || s.geo.slow != slow || s.doc.rev != rev || s.toast_seq != toast || s.geo.busy != was_busy || (s.geo.busy && (s.geo.step != was_step || s.geo.secs != was_secs))
 }
 
 priv fn geo_n_bytes(n: u64) -> Vec<u8> {

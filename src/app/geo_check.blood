@@ -36,6 +36,26 @@ fn geo_until_step(mut l: GeoLink, mut s: Session) -> bool needs { std.sys.Proces
     false
 }
 
+/// The same until step `id` runs.
+fn geo_until(mut l: GeoLink, mut s: Session, id: u64) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    for i in 0..10000u64 {
+        let _ = geo_pump(mut l, mut s)
+        if l.flying != 0 && l.step == id { return true }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    false
+}
+
+/// The arguments of a geometry process with a fault for the test, "" = none.
+fn geo_check_args(dir: str, fault: str) -> Vec<str> {
+    let out: Vec<str> = ["--geo-worker", dir.clone()]
+    if fault != "" {
+        out.push("--geo-test")
+        out.push(fault.clone())
+    }
+    out
+}
+
 /// A heavy model: a solid 4 x 4 Gridfinity bin with 49 round pockets, the rims of the pockets rounded,
 /// and a thread cut into it.
 pub fn geo_heavy_doc() -> Doc {
@@ -222,21 +242,6 @@ pub fn geo_check_main(first: str) -> u8 needs { std.sys.Env, std.sys.Process, st
         let _ = geo_pump(mut l, mut s)
         let _ = geo_pump(mut l, mut s)
         geo_line(l.pid() != 0 && l.pid() != was && s.doc.bodies.len() == heavy.bodies.len(), "killed while idle: process $was, then ${l.pid()}", mut bad)
-        // Killed at a step: the step goes off.
-        s.doc.checkpoint()
-        s.doc.d.features[0].x[2] = "7"
-        s.doc.regen()
-        let on = geo_until_step(mut l, mut s)
-        was = l.pid()
-        let hit = s.doc.index_of(l.step) ?? 0
-        let title = ses_step_title(s, hit)
-        std.sys.Process.kill(was, 9i32) catch { std.os.Errno { .. } => () }
-        std.sys.Clock.sleep(std.time.millis(50))
-        let _ = geo_turns(mut l, mut s, 60000.0)
-        geo_line(on && s.doc.d.features[hit].off && l.pid() != was && s.doc.d.features.len() == heavy.d.features.len(), "killed at '$title': ${s.toast}", mut bad)
-        let _ = s.doc.undo()
-        let _ = geo_turns(mut l, mut s, 60000.0)
-        geo_line(!s.doc.d.features[hit].off && s.doc.bodies.len() == heavy.bodies.len(), "undo turns the step on again", mut bad)
         // Newer cancels older.
         s.doc.checkpoint()
         s.doc.d.features[0].x[2] = "8"
@@ -270,16 +275,54 @@ pub fn geo_check_main(first: str) -> u8 needs { std.sys.Env, std.sys.Process, st
         geo_line(live && !s.live.on && s.doc.d.features.len() == steps && geo_same(s.doc, want) == "", "cancel leaves no live step", mut bad)
         geo_link_close(move l)
     }
-    // A step with a fault, and a step that never ends.
+    // Killed at a step: the step goes off. The process holds that step, so the kill cannot come too late.
+    {
+        let hit = 6u64
+        let l = geo_link_new(exe, geo_check_args(dir, "hang:${heavy.d.features[hit].name}"), dir)
+        let s = geo_fresh(heavy.d, true)
+        let on = geo_until(mut l, mut s, heavy.d.features[hit].id)
+        let was = l.pid()
+        // The next process has no such step.
+        l.args = geo_check_args(dir, "")
+        std.sys.Process.kill(was, 9i32) catch { std.os.Errno { .. } => () }
+        std.sys.Clock.sleep(std.time.millis(50))
+        let _ = geo_turns(mut l, mut s, 60000.0)
+        geo_line(on && s.doc.d.features[hit].off && l.pid() != was && s.doc.d.features.len() == heavy.d.features.len(), "killed at '${heavy.d.features[hit].name}': ${s.toast}", mut bad)
+        let _ = s.doc.undo()
+        let _ = geo_turns(mut l, mut s, 60000.0)
+        geo_line(!s.doc.d.features[hit].off && s.doc.bodies.len() == heavy.bodies.len(), "undo turns the step on again", mut bad)
+        geo_link_close(move l)
+    }
+    // A step with a fault, and a process that stands still: the step goes off.
     for k in 0..2u64 {
         let d = heavy.d.clone()
         d.features[0].name = "Bad one"
-        let hook = if k == 0 { "trap" } else { "hang" }
-        let l = geo_link_new("/bin/sh", ["-c", "BENDWRIGHT_GEO_TEST='$hook:Bad one' exec \"$0\" --geo-worker \"$1\"", exe.clone(), dir.clone()], dir)
-        l.step_ns = 400_000_000
+        let hook = if k == 0 { "trap" } else { "freeze" }
+        let l = geo_link_new(exe, geo_check_args(dir, "$hook:Bad one"), dir)
+        l.quiet_ns = 2_500_000_000
         let s = geo_fresh(d, true)
         let r = geo_turns(mut l, mut s, 20000.0)
         geo_line(r.ok && s.doc.d.features[0].off && s.doc.d.features.len() == d.features.len() && s.doc.geo.away, "$hook: ${s.toast}", mut bad)
+        geo_link_close(move l)
+    }
+    // A step that needs very long while the heart beats: the window asks, and only Cancel ends it.
+    {
+        let d = heavy.d.clone()
+        d.features[0].name = "Slow one"
+        let l = geo_link_new(exe, geo_check_args(dir, "hang:Slow one"), dir)
+        l.quiet_ns = 2_500_000_000
+        l.slow_ns = 1_000_000_000
+        let s = geo_fresh(d, true)
+        let _ = geo_turns(mut l, mut s, 5000.0)
+        let asked = geo_asks(s) && !s.doc.d.features[0].off && l.starts == 1
+        let text = geo_pill_text(s)
+        s.command(CMD_KEEP_WAITING)
+        let _ = geo_turns(mut l, mut s, 300.0)
+        let calm = !geo_asks(s) && s.doc.geo.waiting && l.starts == 1
+        s.command(CMD_CANCEL)
+        l.args = geo_check_args(dir, "")
+        let r = geo_turns(mut l, mut s, 20000.0)
+        geo_line(asked && calm && r.ok && s.doc.d.features[0].off, "slow: '$text', then '${s.toast}'", mut bad)
         geo_link_close(move l)
     }
     // A user who types: a new value each 300 ms while one long step runs.
