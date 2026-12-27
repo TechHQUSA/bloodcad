@@ -46,6 +46,12 @@ Goal 9 has no smallest time for a whole replay, and four of the five projects ta
 trial run before the baseline measured 0.55 ms for the baseplate, 2.5 times the baseline. The cause is not
 known, and it did not come back. When only these small projects fail, run the check again first.
 
+A reviewer's compare run on the same Mac, while other work ran, gave 1.13 to 1.47 times (demo 1.30). The
+whole replay of an example takes under 0.25 ms, so noise can pass the 2 times limit of goal 9. Goal 9 has no
+lower bound for a whole replay. Open for the owner: a bound of 50 ms, as a single step has.
+
+`--old` writes what it measured to `FOLDER/exact_old_now.txt`, never to the recorded list.
+
 ### Fixed set of old projects
 
 | What | Number |
