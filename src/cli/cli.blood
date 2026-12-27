@@ -1,4 +1,4 @@
-/// The command line: `bendwright info`, `export`, `render`, `check`, the maker shortcuts and `set`.
+/// The command line: `bendwright info`, `import`, `export`, `unfold`, `render`, `check`, the maker shortcuts and `set`.
 /// `export` and `check` leave reference bodies out and take each body where it is placed.
 namespace bw
 
@@ -8,7 +8,7 @@ priv const CLI_MAX_SIDE: u64 = 8192
 /// The most width x height x passes of one photo. A desktop computer does 7 to 10 million of these
 /// in a second, so this is about two minutes.
 priv const CLI_MAX_RAYS: u64 = 1000000000
-priv const CLI_MODEL_EXTS: str = ".stl, .3mf or .obj"
+priv const CLI_MODEL_EXTS: str = ".stl, .3mf, .obj, .step, .iges, .brep or .glb"
 
 /// Why a command stopped. Code 1: it failed. Code 2: the command line is wrong.
 struct CliError { pub code: u8, pub msg: str }
@@ -28,14 +28,27 @@ pub fn cli_help() -> str {
       bendwright help                 show this text (also --help, -h)
       bendwright version              show the version
 
-    Look at a model (.bwproj, .stl or .3mf)
-      bendwright info FILE            bodies, groups, reference bodies, sizes, volume,
-                                      triangles, steps and named values
-      bendwright export FILE -o OUT   convert to .stl, .3mf or .obj
+    Look at a model (.bwproj, .stl, .3mf, .step, .iges or .brep)
+      bendwright info FILE [--faces]  bodies, groups, reference bodies, sizes, volume,
+                                      triangles, steps, planes, axes and named values;
+                                      --faces lists the faces of each body with numbers
+      bendwright import FILE -o OUT.bwproj [--reference]
+                                      a project with the bodies of a .step, .iges, .brep,
+                                      .stl or .3mf file; an open surface, and every body
+                                      with --reference, is a reference body
+      bendwright export FILE -o OUT   convert to .stl, .3mf, .obj, .step, .iges, .brep
+                                      or .glb
       bendwright export FILE -o OUT.dxf [--section z=5 | --outline]
                                       a flat drawing (.dxf or .svg): the cut through the
                                       model at x=, y= or z=, or its outline seen from
                                       the top (the default)
+      bendwright unfold FILE -o OUT [--face 3] [--body 1] [-k 0.4] [--paper]
+                                      the flat pattern of a bent sheet as .dxf or .svg
+                                      (with the bend lines) or as a flat body (.stl, ...);
+                                      --face is a number of 'info --faces' or top, bottom,
+                                      left, right, front or back (default: the largest
+                                      flat face that unfolds); -k is the K factor of the bends (0 to
+                                      1); --paper makes a paper net of any body
       bendwright render FILE -o OUT.png [--size 1280x800]
                  [--view iso|front|back|left|right|top|bottom]
                  [--photo] [--passes 64] [--studio blood|daylight|neon]
@@ -46,7 +59,7 @@ pub fn cli_help() -> str {
       bendwright check FILE [--printer NAME] [--material NAME]
                                       is it ready to print?
 
-    Make a part (OUT is .bwproj to keep it editable, or .stl, .3mf, .obj)
+    Make a part (OUT is .bwproj to keep it editable, or a format of 'export')
       bendwright gridfinity [--x 2] [--y 1] [--u 3] [--magnets] [--no-lip] [--solid]
                  [--div-x 1] [--div-y 1] [--baseplate]
                  [--clearance 0.25] [--depth 20]
@@ -57,7 +70,8 @@ pub fn cli_help() -> str {
                                       round:DIAMETERxDEPTH, with @X,Y for its middle
                                       (0,0 is the middle of the bin); --pocket-svg cuts
                                       the outlines of an SVG file; --finger adds finger
-                                      scoops of that width
+                                      scoops of that width; a pocket deeper than the
+                                      bin allows is made shallower, and a note says so
       bendwright bolt M5 [--length 20] [--form metric] -o OUT
       bendwright nut M5 [--clearance 0.15] [--form metric] -o OUT
       bendwright thread [--form trapezoid] [--d 12] [--pitch 3] [--length 40] -o OUT
@@ -85,14 +99,11 @@ priv fn cli_same(a: str, b: str) -> bool {
     a.len() == b.len() && std.bytes.eq_ignore_ascii_case(std.bytes.of_str(a), 0, a.len(), b)
 }
 
-/// True when `path` ends with `ext`, ignoring case.
-priv fn cli_ends(path: str, ext: str) -> bool {
-    path.len() >= ext.len() && std.bytes.eq_ignore_ascii_case(std.bytes.of_str(path), path.len() - ext.len(), path.len(), ext)
-}
-
-priv fn cli_is_model(path: str) -> bool { cli_ends(path, ".stl") || cli_ends(path, ".3mf") || cli_ends(path, ".obj") }
+priv fn cli_is_model(path: str) -> bool { doc_path_ends(path, ".stl") || doc_path_ends(path, ".3mf") || doc_path_ends(path, ".obj") || doc_path_ends(path, ".glb") || cli_is_exact(path) }
+/// The CAD exchange formats: they hold closed bodies only.
+priv fn cli_is_exact(path: str) -> bool { doc_is_step(path) || doc_is_iges(path) || doc_is_brep(path) }
 /// A flat drawing.
-priv fn cli_is_flat(path: str) -> bool { cli_ends(path, ".dxf") || cli_ends(path, ".svg") }
+priv fn cli_is_flat(path: str) -> bool { doc_path_ends(path, ".dxf") || doc_path_ends(path, ".svg") }
 
 /// At most 2 decimals, trailing zeros trimmed.
 priv fn cli_num(x: f64) -> str {
@@ -109,24 +120,6 @@ priv fn cli_line(mut out: str, text: str) {
 priv fn cli_size_text(b: Aabb) -> str {
     let s = b.size()
     "${cli_num(s.x)} x ${cli_num(s.y)} x ${cli_num(s.z)} mm"
-}
-
-/// The file name without folders and without the extension.
-priv fn cli_stem(path: str) -> str {
-    let from: u64 = 0
-    let to = path.len()
-    for i in 0..path.len() {
-        let c = path.byte(i)
-        if c == '/' || c == '\\' {
-            from = i + 1
-            to = path.len()
-        } else if c == '.' {
-            to = i
-        }
-    }
-    if to <= from { return "Part" }
-    let s: view str = path[from..to]
-    s.to_owned()
 }
 
 priv fn cli_solids(parts: [TmfPart]) -> Vec<Solid> {
@@ -166,6 +159,13 @@ priv fn cli_problems(doc: Doc, mut out: str) -> u64 {
         n += 1
     }
     n
+}
+
+/// Appends one line per remark on a step that worked in another way than asked.
+priv fn cli_notes(doc: Doc, mut out: str) {
+    for i in 0..doc.notes.len() {
+        if doc.notes[i] != "" { cli_line(mut out, "Note: ${doc.notes[i]}") }
+    }
 }
 
 // ---------------- arguments ----------------
@@ -269,35 +269,39 @@ priv fn cli_write(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { CliErr
 }
 
 /// Loads any supported model file as solids with names: .bwproj (document, visible bodies, also
-/// the reference bodies), .stl, .3mf.
+/// the reference bodies), .stl, .3mf, .step, .iges, .brep.
 pub fn cli_load(path: str) -> Vec<TmfPart> needs { std.sys.Fs } fails { DocError } {
-    cli_load_parts(path, true)?
+    let notes: Vec<str> = []
+    cli_load_parts(path, true, mut notes)?
 }
 
-/// As `cli_load`; without `refs` the reference bodies of a project are left out.
-priv fn cli_load_parts(path: str, refs: bool) -> Vec<TmfPart> needs { std.sys.Fs } fails { DocError } {
-    if cli_ends(path, ".bwproj") { return cli_doc_parts(doc_load(path)?, refs) }
-    let parts: Vec<TmfPart> = []
-    if cli_ends(path, ".stl") {
-        let bytes = cli_read(path)?
-        let s = stl_decode(bytes) catch { IoError { msg } => fail DocError { msg } }
-        parts.push(TmfPart { name: cli_stem(path), color: CLI_PART_COLOR, solid: move s })
-        return parts
-    }
-    if cli_ends(path, ".3mf") {
-        let bytes = cli_read(path)?
-        let solids = tmf_decode(bytes) catch { IoError { msg } => fail DocError { msg } }
-        for i in 0..solids.len() {
-            parts.push(TmfPart { name: "Part ${i + 1}", color: CLI_PART_COLOR, solid: solids[i].clone() })
+/// As `cli_load`; without `refs` the reference bodies of a project are left out. `notes` gets what
+/// is not in the parts: steps that failed, and faces of a file that cannot be read.
+priv fn cli_load_parts(path: str, refs: bool, mut notes: Vec<str>) -> Vec<TmfPart> needs { std.sys.Fs } fails { DocError } {
+    if doc_path_ends(path, ".bwproj") {
+        let doc = doc_load(path)?
+        for i in 0..doc.errors.len() {
+            if doc.errors[i] != "" { notes.push("Step '${doc.d.features[i].name}' failed: ${doc.errors[i]}") }
         }
-        return parts
+        return cli_doc_parts(doc, refs)
     }
-    fail DocError { msg: "$path is not a .bwproj, .stl or .3mf file" }
+    if !cli_is_exact(path) && !doc_path_ends(path, ".stl") && !doc_path_ends(path, ".3mf") {
+        fail DocError { msg: "$path is not a .bwproj, .stl, .3mf, .step, .iges or .brep file" }
+    }
+    let got = doc_read_meshes(path, cli_read(path)?)?
+    for i in 0..got.notes.len() { notes.push(got.notes[i].clone()) }
+    let parts: Vec<TmfPart> = []
+    for i in 0..got.solids.len() {
+        parts.push(TmfPart { name: got.names[i].clone(), color: CLI_PART_COLOR, solid: std.mem.replace(mut got.solids[i], Solid.new()) })
+    }
+    parts
 }
 
-/// Loads a model that must have something in it.
-priv fn cli_load_shown(path: str, refs: bool) -> Vec<TmfPart> needs { std.sys.Fs } fails { CliError } {
-    let parts = cli_load_parts(path, refs) catch { DocError { msg } => fail cli_failed(msg) }
+/// Loads a model that must have something in it. The notes go to `out`.
+priv fn cli_load_shown(path: str, refs: bool, mut out: str) -> Vec<TmfPart> needs { std.sys.Fs } fails { CliError } {
+    let notes: Vec<str> = []
+    let parts = cli_load_parts(path, refs, mut notes) catch { DocError { msg } => fail cli_failed(msg) }
+    for i in 0..notes.len() { cli_line(mut out, "Note: ${notes[i]}") }
     if parts.len() == 0 { fail cli_failed("$path has no visible bodies") }
     parts
 }
@@ -305,17 +309,39 @@ priv fn cli_load_shown(path: str, refs: bool) -> Vec<TmfPart> needs { std.sys.Fs
 /// Writes the parts in the format named by the extension of `path` (already checked by the caller).
 priv fn cli_write_model(parts: [TmfPart], path: str, mut out: str) needs { std.sys.Fs } fails { CliError } {
     let bytes: Vec<u8> = []
-    if cli_ends(path, ".stl") {
+    if doc_path_ends(path, ".stl") {
         bytes = stl_encode(cli_solids(parts))
-    } else if cli_ends(path, ".obj") {
+    } else if doc_path_ends(path, ".obj") {
         let names: Vec<str> = []
         for i in 0..parts.len() { names.push(parts[i].name.clone()) }
         bytes = obj_encode(cli_solids(parts), names)
+    } else if doc_path_ends(path, ".glb") {
+        bytes = gltf_encode(cli_xparts(parts))
+    } else if cli_is_exact(path) {
+        // These formats hold closed bodies: say which body is not in the file.
+        let good: Vec<XPart> = []
+        for i in 0..parts.len() {
+            let b = stpo_brep(parts[i].solid)
+            if b.ok {
+                good.push(XPart { name: parts[i].name.clone(), color: parts[i].color, solid: parts[i].solid.clone() })
+            } else {
+                cli_line(mut out, "Note: '${parts[i].name}' is left out: ${b.why}")
+            }
+        }
+        if good.len() == 0 { fail cli_failed("Nothing was written to $path: it can hold closed bodies only") }
+        let text = if doc_is_step(path) { stpo_encode(good) } else if doc_is_iges(path) { igso_encode(good) } else { brpo_encode(good) }
+        bytes = std.bytes.of_str(text)
     } else {
-        bytes = tmf_encode(parts, cli_stem(path)) catch { IoError { msg } => fail cli_failed(msg) }
+        bytes = tmf_encode(parts, doc_path_stem(path)) catch { IoError { msg } => fail cli_failed(msg) }
     }
     cli_write(path, bytes)?
     cli_line(mut out, "Wrote $path")
+}
+
+priv fn cli_xparts(parts: [TmfPart]) -> Vec<XPart> {
+    let out: Vec<XPart> = []
+    for i in 0..parts.len() { out.push(XPart { name: parts[i].name.clone(), color: parts[i].color, solid: parts[i].solid.clone() }) }
+    out
 }
 
 // ---------------- render ----------------
@@ -367,15 +393,42 @@ priv fn cli_size_arg(text: str) -> (u64, u64) fails { CliError } {
 
 // ---------------- commands ----------------
 
+/// "(1, 2.5, 0)".
+priv fn cli_v3(p: V3) -> str { "(${expr_fmt(p.x)}, ${expr_fmt(p.y)}, ${expr_fmt(p.z)})" }
+
+priv const CLI_MAX_FACES: u64 = 500
+
+/// The area of every face, in one pass.
+priv fn cli_face_areas(s: Solid) -> Vec<f64> {
+    let area: Vec<f64> = Vec.filled<f64>(s.faces.len(), 0.0)
+    for t in 0..s.ntri() { area[s.tface[t]] = area[s.tface[t]] + s.tri_area(t) }
+    area
+}
+
+/// One line per face, numbered from 1 (the numbers that `unfold --face` takes).
+priv fn cli_faces(s: Solid, mut out: str) {
+    let area = cli_face_areas(s)
+    for i in 0..s.faces.len() {
+        if i >= CLI_MAX_FACES {
+            cli_line(mut out, "    and ${s.faces.len() - i} more faces")
+            return
+        }
+        let f = s.faces[i]
+        let what = if f.kind == PLANE { "flat, normal ${cli_v3(f.n)}" } else if f.kind == CYL { "round, diameter ${cli_num(f.r * 2.0)} mm" } else { "curved" }
+        cli_line(mut out, "    ${i + 1}. $what, ${cli_num(area[i])} mm2")
+    }
+}
+
 priv fn cli_cmd_info(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
-    let a = cli_parse(args, 2, [], [])?
+    let a = cli_parse(args, 2, [], ["--faces"])?
     cli_need(a, 1, "FILE")?
     let path = a.pos[0].clone()
-    let project = cli_ends(path, ".bwproj")
+    let project = doc_path_ends(path, ".bwproj")
     let doc = Doc.new()
     let parts: Vec<TmfPart> = []
     let hidden: u64 = 0
     let refs: u64 = 0
+    let notes: Vec<str> = []
     // Per part: the group of its body.
     let groups: Vec<str> = []
     if project {
@@ -391,7 +444,7 @@ priv fn cli_cmd_info(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails
             }
         }
     } else {
-        parts = cli_load(path) catch { DocError { msg } => fail cli_failed(msg) }
+        parts = cli_load_parts(path, true, mut notes) catch { DocError { msg } => fail cli_failed(msg) }
     }
     cli_line(mut out, path)
     cli_line(mut out, "Bodies: ${parts.len()}")
@@ -402,7 +455,8 @@ priv fn cli_cmd_info(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails
         volume = volume + v
         tris += parts[i].solid.ntri()
         let group = if i < groups.len() && groups[i] != "" { " [group ${groups[i]}]" } else { "" }
-        cli_line(mut out, "  ${parts[i].name}$group: ${cli_size_text(parts[i].solid.bbox())}, ${cli_num(v)} cm3, ${parts[i].solid.ntri()} triangles")
+        cli_line(mut out, "  ${parts[i].name}$group: ${cli_size_text(parts[i].solid.bbox())}, ${cli_num(v)} cm3, ${parts[i].solid.ntri()} triangles${if project || parts[i].solid.is_closed() { "" } else { ", an open surface" }}")
+        if a.has("--faces") { cli_faces(parts[i].solid, mut out) }
     }
     if hidden > 0 { cli_line(mut out, "Hidden bodies (not counted): $hidden") }
     if refs > 0 {
@@ -425,6 +479,7 @@ priv fn cli_cmd_info(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails
     if parts.len() > 0 {
         cli_line(mut out, "Total: ${cli_size_text(cli_bbox(parts))}, ${cli_num(volume)} cm3, $tris triangles")
     }
+    for i in 0..notes.len() { cli_line(mut out, "Note: ${notes[i]}") }
     if !project { return 0u8 }
     cli_line(mut out, "Steps: ${doc.d.features.len()}")
     for i in 0..doc.d.features.len() {
@@ -435,8 +490,20 @@ priv fn cli_cmd_info(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails
             state = "after the history marker"
         } else if doc.errors[i] != "" {
             state = "error: ${doc.errors[i]}"
+        } else if doc.notes[i] != "" {
+            state = "ok. Note: ${doc.notes[i]}"
         }
         cli_line(mut out, "  ${i + 1}. ${doc.d.features[i].name} (${feat_title(doc.d.features[i].kind)}): $state")
+    }
+    let frames = doc.frames()
+    if frames.len() > 0 {
+        cli_line(mut out, "Planes and axes: ${frames.len()}")
+        for i in 0..frames.len() {
+            let name = if doc.index_of(frames[i].id) is .Some(k) { doc.d.features[k].name.clone() } else { "?" }
+            let kind = if frames[i].axis { "axis" } else { "plane" }
+            let way = if frames[i].axis { "direction" } else { "normal" }
+            cli_line(mut out, "  $name ($kind): through ${cli_v3(frames[i].frame.o)}, $way ${cli_v3(frames[i].frame.z)}")
+        }
     }
     if doc.d.params.len() > 0 {
         cli_line(mut out, "Values:")
@@ -459,7 +526,7 @@ priv fn cli_cmd_export(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fai
     for k in ["--section", "--outline"] {
         if a.has(k) { fail cli_usage("The option $k needs a .dxf or .svg file") }
     }
-    let parts = cli_load_shown(a.pos[0], false)?
+    let parts = cli_load_shown(a.pos[0], false, mut out)?
     cli_write_model(parts, to, mut out)?
     0u8
 }
@@ -483,7 +550,7 @@ priv fn cli_export_flat(a: CliArgs, to: str, mut out: str) -> u8 needs { std.sys
     if a.has("--section") && a.has("--outline") { fail cli_usage("Use --section or --outline, not both") }
     let cut = a.has("--section")
     let fr = if cut { cli_section_frame(a.value("--section") ?? "")? } else { Frame.world() }
-    let parts = cli_load_shown(a.pos[0], false)?
+    let parts = cli_load_shown(a.pos[0], false, mut out)?
     let loops: Vec<Vec<V2>> = []
     for i in 0..parts.len() {
         let got = if cut { sec_cut(parts[i].solid, fr) } else { sec_outline(parts[i].solid, fr) }
@@ -493,9 +560,174 @@ priv fn cli_export_flat(a: CliArgs, to: str, mut out: str) -> u8 needs { std.sys
         fail cli_failed(if cut { "The cut at ${a.value("--section") ?? ""} misses the model" } else { "The model has no outline" })
     }
     let none: Vec<Vec<V2>> = []
-    let text = if cli_ends(to, ".dxf") { dxf_export(loops, none) } else { svg_export(loops, none) }
+    let text = if doc_path_ends(to, ".dxf") { dxf_export(loops, none) } else { svg_export(loops, none) }
     cli_write(to, std.bytes.of_str(text))?
     cli_line(mut out, "Wrote $to (${loops.len()} ${if loops.len() == 1 { "outline" } else { "outlines" }}, ${cli_num(sec_area(loops))} mm2)")
+    0u8
+}
+
+/// `import`: a project with one Import step per body of the file.
+priv fn cli_cmd_import(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+    let a = cli_parse(args, 2, ["-o"], ["--reference"])?
+    cli_need(a, 1, "FILE")?
+    let path = a.pos[0].clone()
+    let to = cli_out_path(a)?
+    if !doc_path_ends(to, ".bwproj") { fail cli_usage("'import' writes a .bwproj project, not '$to' (use 'export' to convert a file)") }
+    if doc_path_ends(path, ".bwproj") { fail cli_usage("$path is a project already") }
+    if !cli_is_exact(path) && !doc_path_ends(path, ".stl") && !doc_path_ends(path, ".3mf") { fail cli_usage("'import' reads $DOC_IN_EXTS files, not '$path'") }
+    let data = cli_read(path) catch { DocError { msg } => fail cli_failed(msg) }
+    let doc = Doc.new()
+    let got = doc.import_file(path, data, if a.has("--reference") { DOC_IN_REF } else { DOC_IN_AUTO })
+    if got.err != "" { fail cli_failed("$path: ${got.err}") }
+    for i in 0..got.notes.len() { cli_line(mut out, "Note: ${got.notes[i]}") }
+    let bytes = doc_save_bytes(doc) catch { DocError { msg } => fail cli_failed(msg) }
+    cli_write(to, bytes)?
+    let refs: u64 = 0
+    for i in 0..doc.bodies.len() { if doc.bodies[i].reference { refs += 1 } }
+    let n = doc.bodies.len()
+    cli_line(mut out, "Wrote $to ($n ${if n == 1 { "body" } else { "bodies" }}${if refs > 0 { ", $refs for reference" } else { "" }})")
+    0u8
+}
+
+/// The face that `--face` names: a number from 1, or a side (the largest flat face that looks that way).
+priv fn cli_pick_face(s: Solid, text: str) -> u64 fails { CliError } {
+    let way = zero3()
+    let sides = ["top", "bottom", "left", "right", "front", "back"]
+    let side = NONE
+    for i in 0..sides.len() { if cli_same(text, sides[i]) { side = i } }
+    if side == NONE {
+        let n = std.num.parse_u64(text) catch { _ => fail cli_usage("--face must be a number of 'info --faces', or top, bottom, left, right, front or back, not '$text'") }
+        if n < 1 || n > s.faces.len() { fail cli_failed("The body has no face $n (it has ${s.faces.len()}; see 'info --faces')") }
+        return n - 1
+    }
+    if side == 0 { way = v3(0.0, 0.0, 1.0) }
+    if side == 1 { way = v3(0.0, 0.0, 0.0 - 1.0) }
+    if side == 2 { way = v3(0.0 - 1.0, 0.0, 0.0) }
+    if side == 3 { way = v3(1.0, 0.0, 0.0) }
+    if side == 4 { way = v3(0.0, 0.0 - 1.0, 0.0) }
+    if side == 5 { way = v3(0.0, 1.0, 0.0) }
+    let area = cli_face_areas(s)
+    let best = NONE
+    for i in 0..s.faces.len() {
+        if s.faces[i].kind != PLANE || area[i] <= 0.0 { continue }
+        if s.faces[i].n.dot(way) < 0.9 { continue }
+        // The first of equal faces wins, also when they differ by rounding only.
+        if best == NONE || area[i] > area[best] + 0.000001 { best = i }
+    }
+    if best == NONE { fail cli_failed("The body has no flat face at the $text") }
+    best
+}
+
+/// How many faces `unfold` tries when no face is named.
+priv const CLI_UNFOLD_TRIES: u64 = 6
+
+/// The flat faces, the largest first.
+priv fn cli_flat_faces(s: Solid) -> Vec<u64> {
+    let area = cli_face_areas(s)
+    let out: Vec<u64> = []
+    for _ in 0..CLI_UNFOLD_TRIES {
+        let best = NONE
+        for i in 0..s.faces.len() {
+            if s.faces[i].kind != PLANE || area[i] <= 0.0 { continue }
+            // The first of equal faces wins, also when they differ by rounding only.
+            if best == NONE || area[i] > area[best] + 0.000001 { best = i }
+        }
+        if best == NONE { break }
+        out.push(best)
+        area[best] = 0.0
+    }
+    out
+}
+
+/// The pattern, or none and the reason in `why`.
+priv fn cli_try_unfold(s: Solid, face: u64, k: f64, mut why: str) -> Option<UfPattern> {
+    let p = uf_unfold(s, face, k) catch {
+        UfError { msg } => {
+            why = msg.clone()
+            return .None
+        }
+    }
+    .Some(move p)
+}
+
+/// `unfold`: the flat pattern of one body as a drawing or as a flat body.
+priv fn cli_cmd_unfold(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+    let a = cli_parse(args, 2, ["-o", "--face", "--body", "-k"], ["--paper"])?
+    cli_need(a, 1, "FILE")?
+    let to = cli_out_path(a)?
+    if !cli_is_flat(to) && !cli_is_model(to) { fail cli_usage("Unknown output format for '$to' (use .dxf, .svg, $CLI_MODEL_EXTS)") }
+    let paper = a.has("--paper")
+    if paper && a.has("-k") { fail cli_usage("The option -k does not apply to a paper net") }
+    let k = cli_number(a.value("-k") ?? "0.4", "-k", 0.0, 1.0)?
+    let parts = cli_load_shown(a.pos[0], false, mut out)?
+    let at: u64 = 0
+    if a.value("--body") is .Some(text) {
+        let n = std.num.parse_u64(text) catch { _ => fail cli_usage("--body must be a number from 1, not '$text'") }
+        if n < 1 || n > parts.len() { fail cli_failed("There is no body $n (the model has ${parts.len()}; see 'info')") }
+        at = n - 1
+    } else if parts.len() > 1 {
+        fail cli_failed("The model has ${parts.len()} bodies. Choose one with --body 1 to ${parts.len()} (see 'info').")
+    }
+    let faces: Vec<u64> = []
+    if a.value("--face") is .Some(text) {
+        faces.push(cli_pick_face(parts[at].solid, text)?)
+    } else {
+        faces = cli_flat_faces(parts[at].solid)
+        if faces.len() == 0 { fail cli_failed("The body has no flat face") }
+    }
+    // Without --face the other large flat faces are tried when the largest one does not unfold.
+    let pats: Vec<UfPattern> = []
+    let first = ""
+    let used: u64 = 0
+    for i in 0..faces.len() {
+        if i >= CLI_UNFOLD_TRIES { break }
+        let why = ""
+        if paper {
+            pats = uf_net_try(parts[at].solid, faces[i]) catch {
+                UfError { msg } => {
+                    why = msg.clone()
+                    []
+                }
+            }
+        } else {
+            let one = cli_try_unfold(parts[at].solid, faces[i], k, mut why)
+            if one is .Some(pat) { pats.push(pat.clone()) }
+        }
+        used = faces[i] + 1
+        if why == "" { break }
+        if first == "" { first = why.clone() }
+    }
+    if pats.len() == 0 && first != "" { fail cli_failed(first) }
+    if pats.len() == 0 { fail cli_failed("The body has no face to lay flat") }
+    let loops: Vec<Vec<V2>> = []
+    let bends: Vec<Vec<V2>> = []
+    let lo = v2(1.0e300, 1.0e300)
+    let hi = v2(0.0 - 1.0e300, 0.0 - 1.0e300)
+    for i in 0..pats.len() {
+        for j in 0..pats[i].loops.len() {
+            for p in pats[i].loops[j] {
+                lo = v2(minf(lo.x, p.x), minf(lo.y, p.y))
+                hi = v2(maxf(hi.x, p.x), maxf(hi.y, p.y))
+            }
+            loops.push(pats[i].loops[j].clone())
+        }
+        for j in 0..pats[i].bends.len() { bends.push(pats[i].bends[j].clone()) }
+    }
+    if cli_is_flat(to) {
+        let text = if doc_path_ends(to, ".dxf") { dxf_export(loops, bends) } else { svg_export(loops, bends) }
+        cli_write(to, std.bytes.of_str(text))?
+        cli_line(mut out, "Wrote $to")
+    } else {
+        let flat: Vec<TmfPart> = []
+        for i in 0..pats.len() {
+            let s = uf_body(pats[i])
+            if !s.is_closed() { fail cli_failed("The flat pattern does not make a closed body. Write it as .dxf or .svg.") }
+            flat.push(TmfPart { name: if pats.len() == 1 { "${parts[at].name} flat" } else { "${parts[at].name} flat ${i + 1}" }, color: parts[at].color, solid: move s })
+        }
+        cli_write_model(flat, to, mut out)?
+    }
+    let what = if paper { "${pats.len()} ${if pats.len() == 1 { "piece" } else { "pieces" }}, ${bends.len()} folds" } else { "${cli_num(pats[0].thickness)} mm sheet, ${bends.len()} ${if bends.len() == 1 { "bend" } else { "bends" }}, K factor ${cli_num4(k)}" }
+    cli_line(mut out, "Flat size: ${cli_num(hi.x - lo.x)} x ${cli_num(hi.y - lo.y)} mm, $what, seen from face $used")
     0u8
 }
 
@@ -541,7 +773,7 @@ priv fn cli_cmd_render(args: [str], mut out: str) -> u8 needs { std.sys.Fs, std.
     let a = cli_parse(args, 2, ["-o", "--size", "--view", "--passes", "--studio", "--finish"], ["--photo", "--printed"])?
     cli_need(a, 1, "FILE")?
     let to = cli_out_path(a)?
-    if !cli_ends(to, ".png") { fail cli_usage("Unknown output format for '$to' (use .png)") }
+    if !doc_path_ends(to, ".png") { fail cli_usage("Unknown output format for '$to' (use .png)") }
     let size = cli_size_arg(a.value("--size") ?? "1280x800")?
     let view = cli_view(a.value("--view") ?? "iso")?
     let photo = a.has("--photo")
@@ -558,7 +790,7 @@ priv fn cli_cmd_render(args: [str], mut out: str) -> u8 needs { std.sys.Fs, std.
     let studio = cli_name_index(rt_studio_names(), a.value("--studio") ?? "Blood", "studio")?
     let finishes = rt_finish_names()
     let finish = finishes[cli_name_index(finishes, a.value("--finish") ?? "Satin", "finish")?].clone()
-    let parts = cli_load_shown(a.pos[0], true)?
+    let parts = cli_load_shown(a.pos[0], true, mut out)?
     let png: Vec<u8> = []
     if photo {
         let t0 = std.perf.now_ns()
@@ -604,7 +836,7 @@ priv fn cli_cmd_check(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fail
     let material: u64 = 0
     let parts: Vec<TmfPart> = []
     let broken: u64 = 0
-    if cli_ends(path, ".bwproj") {
+    if doc_path_ends(path, ".bwproj") {
         // A project remembers its printer and material.
         let doc = doc_load(path) catch { DocError { msg } => fail cli_failed(msg) }
         printer = cli_printer_index(doc.d.printer) ?? 0u64
@@ -613,7 +845,7 @@ priv fn cli_cmd_check(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fail
         broken = cli_problems(doc, mut out)
         if parts.len() == 0 { fail cli_failed("$path has no visible bodies") }
     } else {
-        parts = cli_load_shown(path, false)?
+        parts = cli_load_shown(path, false, mut out)?
     }
     printer = asked_printer ?? printer
     material = asked_material ?? material
@@ -646,7 +878,8 @@ priv fn cli_make(move f: Feature, to: str, mut out: str) -> u8 needs { std.sys.F
 /// Writes the project (or its bodies) to `to`. Nothing is written when a step failed.
 priv fn cli_make_doc(doc: Doc, to: str, mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
     if cli_problems(doc, mut out) > 0 { return 1u8 }
-    if cli_ends(to, ".bwproj") {
+    cli_notes(doc, mut out)
+    if doc_path_ends(to, ".bwproj") {
         let bytes = doc_save_bytes(doc) catch { DocError { msg } => fail cli_failed(msg) }
         cli_write(to, bytes)?
         cli_line(mut out, "Wrote $to")
@@ -658,7 +891,7 @@ priv fn cli_make_doc(doc: Doc, to: str, mut out: str) -> u8 needs { std.sys.Fs }
 
 priv fn cli_make_target(a: CliArgs) -> str fails { CliError } {
     let to = cli_out_path(a)?
-    if !cli_is_model(to) && !cli_ends(to, ".bwproj") {
+    if !cli_is_model(to) && !doc_path_ends(to, ".bwproj") {
         fail cli_usage("Unknown output format for '$to' (use .bwproj, $CLI_MODEL_EXTS)")
     }
     to
@@ -713,47 +946,8 @@ priv fn cli_sizes(text: str, n: u64, what: str) -> Vec<f64> fails { CliError } {
     out
 }
 
-/// One pass over a closed outline: a run of points goes when each of them is within `tol` of the
-/// line from the point before the run to the point after it.
-priv fn cli_thin_pass(pts: [V2], tol: f64) -> Vec<V2> {
-    let n = pts.len()
-    let out: Vec<V2> = []
-    if n == 0 { return out }
-    out.push(pts[0])
-    let last: u64 = 0
-    let e: u64 = 2
-    while e <= n {
-        let a = pts[last]
-        let d = pts[e % n].sub(a)
-        let bad = false
-        for k in (last + 1)..e {
-            let far = if d.len() < 0.000000001 { pts[k].dist(a) } else { absf(d.cross(pts[k].sub(a))) / d.len() }
-            if far > tol { bad = true }
-        }
-        if bad {
-            out.push(pts[e - 1])
-            last = e - 1
-        }
-        e += 1
-    }
-    out
-}
-
-/// Thins a closed outline until it has at most `most` points. The tolerance starts at 0.02 mm and
-/// doubles (up to 5 mm). An outline that still has too many points comes back as it is then.
-priv fn cli_thin(pts: [V2], most: u64) -> Vec<V2> {
-    let cur: Vec<V2> = []
-    for i in 0..pts.len() { cur.push(pts[i]) }
-    let tol: f64 = 0.02
-    while cur.len() > most && tol < 5.0 {
-        let next = cli_thin_pass(pts, tol)
-        // An outline that would lose its shape stays as it is.
-        if next.len() < 3 { break }
-        cur = move next
-        tol = tol * 2.0
-    }
-    cur
-}
+/// A pocket outline is thinned to this many points: a bin takes at most `GF_MAX_POCKET_POINTS`.
+priv const CLI_POCKET_POINTS: u64 = 500
 
 /// Puts the pockets of `--pocket` and `--pocket-svg` into the sketch of the bin and sets their depth.
 priv fn cli_pockets(mut f: Feature, a: CliArgs) needs { std.sys.Fs } fails { CliError } {
@@ -815,17 +1009,17 @@ priv fn cli_pockets(mut f: Feature, a: CliArgs) needs { std.sys.Fs } fails { Cli
             }
         }
         let mid = lo.add(hi).scale(0.5)
-        let made: u64 = 0
+        let outlines: Vec<Vec<V2>> = []
         for k in 0..loops.len() {
             if poly_area(loops[k]) <= 0.0 { continue }
-            let pts = cli_thin(loops[k], 500)
-            if pts.len() < 3 || pts.len() > 500 { fail cli_failed("$path: an outline has too many points for a pocket. Make it simpler.") }
+            let pts = skc_thin_to(loops[k], CLI_POCKET_POINTS)
             for q in mut pts { q = q.sub(mid) }
-            if f.sketch.shapes.len() >= GF_MAX_POCKETS { fail cli_failed("$path: a bin takes at most $GF_MAX_POCKETS pockets") }
-            let _ = f.sketch.add(sk_path(pts))
-            made += 1
+            outlines.push(move pts)
         }
-        if made == 0 { fail cli_failed("$path has no closed outline") }
+        let shapes = sk_from_loops(outlines) catch { IoError { msg } => fail cli_failed("$path: $msg") }
+        if shapes.len() == 0 { fail cli_failed("$path has no closed outline") }
+        if f.sketch.shapes.len() + shapes.len() > GF_MAX_POCKETS { fail cli_failed("$path: a bin takes at most $GF_MAX_POCKETS pockets") }
+        for k in 0..shapes.len() { let _ = f.sketch.add(shapes[k].clone()) }
     }
     if f.sketch.shapes.len() == 0 {
         if a.has("--pocket-depth") { fail cli_usage("The option --pocket-depth needs a pocket (--pocket or --pocket-svg)") }
@@ -947,8 +1141,8 @@ priv fn cli_cmd_set(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails 
     if a.pos.len() < 2 { fail cli_usage("Missing FILE.bwproj and NAME=EXPR") }
     let path = a.pos[0].clone()
     let to = a.value("-o") ?? path.clone()
-    if !cli_ends(path, ".bwproj") { fail cli_usage("'set' only works on a .bwproj project") }
-    if !cli_ends(to, ".bwproj") { fail cli_usage("Unknown output format for '$to' (use .bwproj)") }
+    if !doc_path_ends(path, ".bwproj") { fail cli_usage("'set' only works on a .bwproj project") }
+    if !doc_path_ends(to, ".bwproj") { fail cli_usage("Unknown output format for '$to' (use .bwproj)") }
     let names: Vec<str> = []
     let exprs: Vec<str> = []
     for i in 1..a.pos.len() {
@@ -1017,6 +1211,8 @@ priv fn cli_dispatch(args: [str], mut out: str) -> u8 needs { std.sys.Fs, std.ta
         return 0u8
     }
     if cmd == "info" { return cli_cmd_info(args, mut out)? }
+    if cmd == "import" { return cli_cmd_import(args, mut out)? }
+    if cmd == "unfold" { return cli_cmd_unfold(args, mut out)? }
     if cmd == "export" { return cli_cmd_export(args, mut out)? }
     if cmd == "render" { return cli_cmd_render(args, mut out)? }
     if cmd == "check" { return cli_cmd_check(args, mut out)? }
@@ -1070,7 +1266,7 @@ test "cli help names every command and bad usage returns 2" {
         for h in ["help", "--help", "-h"] {
             let r = cli_t(["bendwright", h.clone()])
             assert r.0 == 0u8
-            for c in ["help", "version", "info", "export", "render", "check", "gridfinity", "bolt", "nut", "thread", "magnet", "naca", "box", "printers", "materials", "set"] {
+            for c in ["help", "version", "info", "import", "unfold", "export", "render", "check", "gridfinity", "bolt", "nut", "thread", "magnet", "naca", "box", "printers", "materials", "set"] {
                 assert r.1.contains("bendwright $c")
             }
         }
@@ -1082,7 +1278,7 @@ test "cli help names every command and bad usage returns 2" {
         assert bad.1.contains("Run 'bendwright help' for the list of commands.")
         assert cli_t(["bendwright", "info"]).0 == 2u8
         assert cli_t(["bendwright", "export", "/a.stl"]).0 == 2u8
-        assert cli_t(["bendwright", "export", "/a.stl", "-o", "/a.step"]).0 == 2u8
+        assert cli_t(["bendwright", "export", "/a.stl", "-o", "/a.dwg"]).0 == 2u8
         assert cli_t(["bendwright", "box", "1", "2", "-o", "/b.stl"]).0 == 2u8
         assert cli_t(["bendwright", "box", "1", "-2", "3", "-o", "/b.stl"]).0 == 2u8
         assert cli_t(["bendwright", "box", "1", "nan", "3", "-o", "/b.stl"]).0 == 2u8
@@ -1320,21 +1516,6 @@ test "cli gridfinity clearance, depth and pockets" {
     }
 }
 
-test "cli thins an outline with too many points" {
-    let ring: Vec<V2> = []
-    for i in 0..4000u64 {
-        let a = TAU * i.to_f64() / 4000.0
-        ring.push(v2(30.0 * a.cos(), 30.0 * a.sin()))
-    }
-    let thin = cli_thin(ring, 500)
-    assert thin.len() <= 500 && thin.len() >= 50
-    assert absf(poly_area(thin) - PI * 900.0) < PI * 900.0 * 0.01
-    let few = cli_thin([v2(0.0, 0.0), v2(1.0, 0.0), v2(0.0, 1.0)], 500)
-    assert few.len() == 3
-    let none: Vec<V2> = []
-    assert cli_thin(none, 500).len() == 0
-}
-
 test "cli export skips reference bodies, uses placements, and writes flat drawings" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let doc = Doc.new()
@@ -1388,6 +1569,169 @@ test "cli export skips reference bodies, uses placements, and writes flat drawin
         assert cli_t(["bendwright", "export", "/d.bwproj", "--section", "z=5", "--outline", "-o", "/s.dxf"]).0 == 2u8
         assert cli_t(["bendwright", "export", "/d.bwproj", "--section", "z=5", "-o", "/s.stl"]).0 == 2u8
         assert cli_t(["bendwright", "export", "/d.bwproj", "--outline", "-o", "/s.3mf"]).0 == 2u8
-        assert cli_t(["bendwright", "export", "/d.bwproj", "-o", "/s.step"]).0 == 2u8
+        assert cli_t(["bendwright", "export", "/d.bwproj", "-o", "/s.dwg"]).0 == 2u8
+    }
+}
+
+/// A project with an L of 2 mm sheet (40 x 30 outside, 25 wide) and a box with a hole.
+priv fn cli_test_two() -> Doc {
+    let doc = Doc.new()
+    let f = feat_new(FK_EXTRUDE)
+    f.name = "Bracket"
+    let _ = f.sketch.add(sk_path([v2(0.0, 0.0), v2(40.0, 0.0), v2(40.0, 2.0), v2(2.0, 2.0), v2(2.0, 30.0), v2(0.0, 30.0)]))
+    f.x[0] = "25"
+    let _ = doc.push(move f)
+    let b = feat_new(FK_BOX)
+    b.frame.o = v3(100.0, 0.0, 0.0)
+    let box = doc.push(move b)
+    let h = feat_new(FK_HOLE)
+    h.body = box
+    h.frame.o = v3(100.0, 0.0, 20.0)
+    let _ = doc.push(move h)
+    doc
+}
+
+test "cli export and import: STEP, IGES, BREP and glb" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let doc = cli_test_two()
+        assert doc.error_count() == 0
+        doc_save(doc, "/two.bwproj")?
+        let want: f64 = 0.0
+        for i in 0..doc.bodies.len() { want = want + doc.bodies[i].solid.volume() }
+        for ext in ["step", "stp", "iges", "igs", "brep"] {
+            let w = cli_t(["bendwright", "export", "/two.bwproj", "-o", "/two.$ext"])
+            assert w.0 == 0u8 && w.1 == "Wrote /two.$ext\n"
+            let i = cli_t(["bendwright", "import", "/two.$ext", "-o", "/back.bwproj"])
+            assert i.0 == 0u8 && i.1 == "Wrote /back.bwproj (2 bodies)\n"
+            let back = doc_load("/back.bwproj")?
+            let have: f64 = 0.0
+            for k in 0..back.bodies.len() {
+                assert back.bodies[k].solid.is_closed()
+                have = have + back.bodies[k].solid.volume()
+            }
+            assert absf(have - want) < want * 0.005
+            // Every other command reads these files too.
+            assert cli_t(["bendwright", "info", "/two.$ext"]).1.contains("Bodies: 2")
+            assert cli_t(["bendwright", "export", "/two.$ext", "-o", "/conv.stl"]).0 == 0u8
+            assert absf(stl_decode(std.sys.Fs.read("/conv.stl")?)?.volume() - want) < want * 0.005
+        }
+        assert cli_t(["bendwright", "export", "/two.bwproj", "-o", "/two.glb"]).0 == 0u8
+        let glb = std.sys.Fs.read("/two.glb")?
+        assert glb[0] == 'g' && glb[1] == 'l' && glb[2] == 'T' && glb[3] == 'F'
+        assert cli_t(["bendwright", "box", "10", "20", "30", "-o", "/b.step"]).0 == 0u8
+        let r = cli_t(["bendwright", "import", "/b.step", "--reference", "-o", "/ref.bwproj"])
+        assert r.0 == 0u8 && r.1.contains("(1 body, 1 for reference)")
+        assert cli_t(["bendwright", "info", "/ref.bwproj"]).1.contains("Reference bodies (not counted, not exported): 1")
+        // An open surface: STL can hold it, STEP cannot, and the command says so.
+        let full = prim_box(zero3(), v3(10.0, 10.0, 10.0))
+        let open = Solid.new()
+        for p in full.pos { let _ = open.vert(p) }
+        for f in full.faces { let _ = open.face(f) }
+        for t in 0..(full.ntri() - 2) { open.add_tri(full.tri[t * 3], full.tri[t * 3 + 1], full.tri[t * 3 + 2], full.tface[t]) }
+        std.sys.Fs.write("/open.stl", stl_encode([open.clone()]))?
+        assert cli_t(["bendwright", "info", "/open.stl"]).1.contains(", an open surface")
+        let no = cli_t(["bendwright", "export", "/open.stl", "-o", "/open.step"])
+        assert no.0 == 1u8 && no.1.contains("'open' is left out: the body is not closed") && no.1.contains("Nothing was written to /open.step")
+        assert !std.sys.Fs.exists("/open.step")?
+        std.sys.Fs.write("/mix.3mf", tmf_encode([TmfPart { name: "Whole", color: 0u32, solid: full.clone() }, TmfPart { name: "Open", color: 0u32, solid: open.clone() }], "mix")?)?
+        let mix = cli_t(["bendwright", "export", "/mix.3mf", "-o", "/mix.step"])
+        assert mix.0 == 0u8 && mix.1.contains("Note: 'Part 2' is left out") && mix.1.contains("Wrote /mix.step")
+        let i = cli_t(["bendwright", "import", "/open.stl", "-o", "/open.bwproj"])
+        assert i.0 == 0u8 && i.1.contains("Note: open is an open surface: it is a reference body")
+        // Wrong use and bad files.
+        assert cli_t(["bendwright", "import", "/two.step", "-o", "/x.stl"]).0 == 2u8
+        assert cli_t(["bendwright", "import", "/two.bwproj", "-o", "/x.bwproj"]).0 == 2u8
+        assert cli_t(["bendwright", "import", "/two.dwg", "-o", "/x.bwproj"]).0 == 2u8
+        assert cli_t(["bendwright", "import", "/gone.step", "-o", "/x.bwproj"]).1.contains("Could not read /gone.step")
+        std.sys.Fs.write("/junk.step", std.bytes.of_str("junk"))?
+        let junk = cli_t(["bendwright", "import", "/junk.step", "-o", "/x.bwproj"])
+        assert junk.0 == 1u8 && junk.1.contains("/junk.step: STEP: this is not a STEP file")
+        assert !std.sys.Fs.exists("/x.bwproj")?
+    }
+}
+
+test "cli unfold" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        doc_save(cli_test_two(), "/two.bwproj")?
+        let many = cli_t(["bendwright", "unfold", "/two.bwproj", "-o", "/f.dxf"])
+        assert many.0 == 1u8 && many.1.contains("Choose one with --body 1 to 2")
+        let d = cli_t(["bendwright", "unfold", "/two.bwproj", "--body", "1", "--face", "front", "-o", "/f.dxf"])
+        assert d.0 == 0u8
+        // The flat length is (40 - 2) + (30 - 2) + a quarter turn at 0.4 of 2 mm.
+        assert d.1.contains("67.26") && d.1.contains("2 mm sheet, 1 bend, K factor 0.4")
+        let loops = dxf_import(std.text.from_utf8(std.sys.Fs.read("/f.dxf")?)?)?
+        assert loops.len() >= 1 && absf(poly_area(loops[0]) - (66.0 + PI * 0.4) * 25.0) < 1.0
+        assert cli_t(["bendwright", "unfold", "/two.bwproj", "--body", "1", "-k", "0.5", "-o", "/f.svg"]).1.contains("67.57")
+        assert std.text.from_utf8(std.sys.Fs.read("/f.svg")?)?.contains("<svg")
+        assert cli_t(["bendwright", "unfold", "/two.bwproj", "--body", "1", "-o", "/f.stl"]).0 == 0u8
+        let flat = stl_decode(std.sys.Fs.read("/f.stl")?)?
+        assert flat.is_closed() && absf(flat.volume() - (66.0 + PI * 0.4) * 50.0) < 1.0
+        // A face by its number: the list of 'info --faces' has it.
+        let info = cli_t(["bendwright", "info", "/two.bwproj", "--faces"])
+        assert info.1.contains("    1. flat, normal (") && info.1.contains("round, diameter 5 mm")
+        assert cli_t(["bendwright", "unfold", "/two.bwproj", "--body", "1", "--face", "3", "-o", "/f.stl"]).0 == 0u8
+        assert cli_t(["bendwright", "unfold", "/two.bwproj", "--body", "1", "--face", "99", "-o", "/f.stl"]).1.contains("no face 99")
+        assert cli_t(["bendwright", "unfold", "/two.bwproj", "--body", "1", "--face", "0", "-o", "/f.stl"]).0 == 1u8
+        // A hole in the sheet: without --face the command finds a face that unfolds.
+        let holed = Doc.new()
+        let ex = feat_new(FK_EXTRUDE)
+        let _ = ex.sketch.add(sk_path([v2(0.0, 0.0), v2(40.0, 0.0), v2(40.0, 2.0), v2(2.0, 2.0), v2(2.0, 30.0), v2(0.0, 30.0)]))
+        ex.x[0] = "25"
+        let hid = holed.push(move ex)
+        let hole = feat_new(FK_HOLE)
+        hole.body = hid
+        hole.frame = Frame { o: v3(25.0, 0.0, 12.0), x: V3.axis(0), y: V3.axis(2), z: V3.axis(1).neg() }
+        let _ = holed.push(move hole)
+        assert holed.error_count() == 0
+        doc_save(holed, "/holed.bwproj")?
+        let hf = cli_t(["bendwright", "unfold", "/holed.bwproj", "-o", "/h.dxf"])
+        assert hf.0 == 0u8 && hf.1.contains("67.26 x 25 mm")
+        assert dxf_import(std.text.from_utf8(std.sys.Fs.read("/h.dxf")?)?)?.len() >= 2
+        // A paper net of a cube: six squares.
+        assert cli_t(["bendwright", "box", "10", "10", "10", "-o", "/cube.stl"]).0 == 0u8
+        // A block is not a sheet: no face unfolds, and the reason is the one for the largest face.
+        let block = cli_t(["bendwright", "unfold", "/cube.stl", "-o", "/no.svg"])
+        assert block.0 == 1u8 && block.1.len() > 10
+        assert !std.sys.Fs.exists("/no.svg")?
+        let net = cli_t(["bendwright", "unfold", "/cube.stl", "--paper", "-o", "/net.svg"])
+        assert net.0 == 0u8 && net.1.contains("1 piece, 5 folds")
+        assert cli_t(["bendwright", "unfold", "/cube.stl", "--paper", "-k", "0.3", "-o", "/net.svg"]).0 == 2u8
+        assert cli_t(["bendwright", "unfold", "/cube.stl", "--face", "side", "-o", "/net.svg"]).0 == 2u8
+        assert cli_t(["bendwright", "unfold", "/cube.stl", "-k", "2", "-o", "/net.svg"]).0 == 2u8
+        assert cli_t(["bendwright", "unfold", "/cube.stl", "-o", "/net.pdf"]).0 == 2u8
+        assert cli_t(["bendwright", "unfold", "/cube.stl"]).0 == 2u8
+    }
+}
+
+test "cli info shows planes, axes and notes, and a shallow pocket is said" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let doc = Doc.new()
+        let p = feat_new(FK_PLANE)
+        p.x[0] = "12.5"
+        let _ = doc.push(move p)
+        let x = feat_new(FK_AXIS)
+        x.frame = Frame.from_normal(v3(5.0, 0.0, 0.0), V3.axis(0))
+        let _ = doc.push(move x)
+        doc_save(doc, "/p.bwproj")?
+        let info = cli_t(["bendwright", "info", "/p.bwproj"])
+        assert info.1.contains("Planes and axes: 2\n  Plane 1 (plane): through (0, 0, 12.5), normal (0, 0, 1)\n  Axis 1 (axis): through (5, 0, 0), direction (1, 0, 0)\n")
+        // The bin is hollow: under the cavity there are 1.65 mm for a pocket.
+        let g = cli_t(["bendwright", "gridfinity", "--x", "2", "--pocket", "rect:60x20x12", "--finger", "18", "-o", "/g.bwproj"])
+        assert g.0 == 0u8 && g.1.contains("Note: The pockets are 1.65 mm deep, not 12 mm")
+        assert cli_t(["bendwright", "info", "/g.bwproj"]).1.contains("ok. Note: The pockets are 1.65 mm deep")
+        let s = cli_t(["bendwright", "gridfinity", "--x", "2", "--y", "2", "--solid", "--pocket", "rect:60x20x12", "--finger", "18", "-o", "/g.stl"])
+        assert s.0 == 0u8 && !s.1.contains("Note:")
+        // An SVG outline with thousands of points becomes one pocket.
+        let ring: Vec<V2> = []
+        for i in 0..4000u64 {
+            let t = TAU * i.to_f64() / 4000.0
+            ring.push(v2(50.0 + 10.0 * t.cos(), 10.0 * t.sin()))
+        }
+        std.sys.Fs.write("/ring.svg", std.bytes.of_str(svg_export([ring.clone()], [])))?
+        assert cli_t(["bendwright", "gridfinity", "--solid", "--pocket-svg", "/ring.svg", "-o", "/r.bwproj"]).0 == 0u8
+        let back = doc_load("/r.bwproj")?
+        assert back.error_count() == 0
+        let sh = back.d.features[0].sketch.shapes[0].clone()
+        assert sh.pts.len() <= 500 && absf(poly_area(sh.pts) - PI * 100.0) < 1.0
     }
 }

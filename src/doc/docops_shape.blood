@@ -1,10 +1,10 @@
-/// Steps that use the shape library, the direct face edits and the magnets: Loft, Taper, Threaded
+/// Steps that use the shape library, the direct face edits and the magnets: Sweep, Loft, Taper, Unfold, Threaded
 /// rod, Magnet pocket, Magnet, the face edits, Separate, Sew, Patch, Fill and Align.
 namespace bw
 
 /// True for the step kinds that `dsh_exec` runs.
 pub fn dsh_kind(k: u64) -> bool {
-    if k == FK_LOFT || k == FK_TAPER || k == FK_THREAD || k == FK_MAGNET || k == FK_MAGNET_BODY { return true }
+    if k == FK_SWEEP || k == FK_LOFT || k == FK_UNFOLD || k == FK_TAPER || k == FK_THREAD || k == FK_MAGNET || k == FK_MAGNET_BODY { return true }
     (k >= FK_MOVE_FACE && k <= FK_MOVE_HOLE) || (k >= FK_SEPARATE && k <= FK_ALIGN)
 }
 
@@ -38,15 +38,211 @@ priv fn dsh_section(sk: Sketch, fr: Frame, n: u64) -> ShpSection fails { DocErro
     ShpSection { ring: profs[0].loops[0].clone(), frame: fr }
 }
 
+/// Through the sections in their order: the step's own sketch, then each sketch of `parts` with a
+/// closed shape. A sketch of `parts` that has only an open path is the guide the side follows.
+/// The frames of `parts` are in world coordinates.
 priv fn dsh_loft(f: Feature, bodies: [Body]) -> Solid fails { DocError } {
     let secs: Vec<ShpSection> = []
+    let guide: Vec<V3> = []
+    let guides: u64 = 0
     secs.push(dsh_section(f.sketch, doc_frame(f, bodies), 1)?)
     if f.parts is .Some(ps) {
-        for i in 0..ps.len() { secs.push(dsh_section(ps[i].sketch, doc_square_frame(ps[i].frame), i + 2)?) }
+        for i in 0..ps.len() {
+            let fr = doc_square_frame(ps[i].frame)
+            let open = sk_open_paths(ps[i].sketch)
+            if open.len() > 0 && sk_profiles(ps[i].sketch).len() == 0 {
+                guides += open.len()
+                if guides == 1 {
+                    for p in open[0] { guide.push(fr.at2(p)) }
+                }
+                continue
+            }
+            secs.push(dsh_section(ps[i].sketch, fr, i + 2)?)
+        }
     }
     if secs.len() < 2 { fail DocError { msg: "A loft needs two sketches or more" } }
+    if guides > 1 { fail DocError { msg: "A loft follows one guide path, and this one has $guides. Remove the others." } }
+    if guides == 1 {
+        let g = shp_loft_guided(secs, guide) catch { ShpError { msg } => fail DocError { msg } }
+        return g
+    }
     let s = shp_loft(secs) catch { ShpError { msg } => fail DocError { msg } }
     s
+}
+
+/// True when the sketch has a text shape.
+pub fn doc_has_text(sk: Sketch) -> bool {
+    for i in 0..sk.shapes.len() { if sk.shapes[i].kind == SK_TEXT { return true } }
+    false
+}
+
+/// An outline of a text has one edge id, so its walls come in as one face, which claims to be flat
+/// or round and is neither. This splits such a face at its corners. The new faces keep the tag of
+/// the old one (a face reference then picks the one nearest to its point). A face whose triangles
+/// fit its kind stays as it is.
+pub fn doc_split_bent(mut s: Solid) {
+    let nf = s.faces.len()
+    let bent: Vec<bool> = Vec.filled<bool>(nf, false)
+    let any = false
+    let flat = deg(0.5).cos()
+    for t in 0..s.ntri() {
+        let fi = s.tface[t]
+        let face = s.faces[fi]
+        let n = s.tri_normal(t)
+        let bad = false
+        if n.len() < 0.000000000001 { continue }
+        if face.kind == PLANE { bad = n.norm().dot(face.n) < flat }
+        if face.kind == CYL {
+            for k in 0..3u64 {
+                let d = s.pos[s.tri[t * 3 + k]].sub(face.o)
+                if absf(d.madd(face.n, 0.0 - d.dot(face.n)).len() - face.r) > 0.001 { bad = true }
+            }
+        }
+        if bad {
+            bent[fi] = true
+            any = true
+        }
+    }
+    if !any { return }
+    let g = s.clone()
+    infer_faces(mut g, 30.0)
+    let ng = g.faces.len()
+    let made: Map<u64, u64> = Map.new()
+    let faces: Vec<Face> = []
+    for t in 0..s.ntri() {
+        let old = s.tface[t]
+        let key = if bent[old] { nf + old * ng + g.tface[t] } else { old }
+        let at = made.lookup(key) ?? NONE
+        if at == NONE {
+            at = faces.len()
+            made.insert(key, at)
+            let face = s.faces[old]
+            if bent[old] {
+                let like = g.faces[g.tface[t]]
+                face = Face { feat: face.feat, local: face.local, ..like }
+            }
+            faces.push(face)
+        }
+        s.tface[t] = at
+    }
+    s.faces = move faces
+}
+
+/// The closed path so that it starts at its point nearest to `c`. A sweep moves the profile from
+/// the first point of the path, so that point must be where the profile is.
+priv fn dsh_start_at(path: [V3], c: V3) -> Vec<V3> {
+    let n = path.len()
+    let best: f64 = 1.0e300
+    let bk: u64 = 0
+    let bp = zero3()
+    for k in 0..n {
+        let a = path[k]
+        let d = path[(k + 1) % n].sub(a)
+        let t = if d.len2() > 0.000000000000000001 { clampf(c.sub(a).dot(d) / d.len2(), 0.0, 1.0) } else { 0.0 }
+        let p = a.madd(d, t)
+        if p.dist(c) < best - 0.000000001 {
+            best = p.dist(c)
+            bk = k
+            bp = p
+        }
+    }
+    let out: Vec<V3> = []
+    out.push(bp)
+    for k in 1..=n {
+        let p = path[(bk + k) % n]
+        if p.dist(bp) > 0.000001 { out.push(p) }
+    }
+    out
+}
+
+/// The closed shapes of the step's sketch, moved along the path in `parts[0]`: its first open path,
+/// or its first closed shape when it has no open path or "Closed path" is on. The frame of
+/// `parts[0]` is in world coordinates. An open path starts at its end nearest to the profile.
+priv fn dsh_sweep(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocError } {
+    let profs = doc_profiles(f.sketch)
+    if profs.len() == 0 { fail DocError { msg: "The sketch has no closed shape to sweep" } }
+    let fr = doc_frame(f, bodies)
+    let path: Vec<V3> = []
+    let closed = f.flag_on(0)
+    let given = false
+    if f.parts is .Some(ps) {
+        if ps.len() > 0 {
+            given = true
+            let pf = doc_square_frame(ps[0].frame)
+            let open = sk_open_paths(ps[0].sketch)
+            if open.len() == 0 { closed = true }
+            if closed {
+                let rings = sk_profiles(ps[0].sketch)
+                if rings.len() > 0 && rings[0].loops.len() > 0 {
+                    for p in rings[0].loops[0].pts { path.push(pf.at2(p)) }
+                }
+            } else {
+                for p in open[0] { path.push(pf.at2(p)) }
+            }
+        }
+    }
+    if !given { fail DocError { msg: "A sweep needs a path: a second sketch with an open path or a closed shape" } }
+    if path.len() < 2 { fail DocError { msg: if f.flag_on(0) { "The path sketch has no closed shape" } else { "The path sketch has no path" } } }
+    let box = Aabb.empty()
+    for i in 0..profs.len() {
+        for l in 0..profs[i].loops.len() {
+            for p in profs[i].loops[l].pts { box = box.add(fr.at2(p)) }
+        }
+    }
+    let c = box.center()
+    if closed {
+        path = dsh_start_at(path, c)
+    } else if path[path.len() - 1].dist(c) < path[0].dist(c) - 0.000001 {
+        let back: Vec<V3> = []
+        for i in 0..path.len() { back.push(path[path.len() - 1 - i]) }
+        path = move back
+    }
+    let out = Solid.new()
+    let left = CSG_WORK_STEP
+    let boxes: Vec<Aabb> = []
+    for i in 0..profs.len() {
+        let part = shp_sweep(profs[i], fr, path, closed, v[0], v[1]) catch { ShpError { msg } => fail DocError { msg } }
+        // Parts whose boxes are apart cannot touch: they join without a boolean.
+        let b = part.bbox().grow(0.001)
+        let apart = true
+        for k in 0..boxes.len() { if boxes[k].overlaps(b) { apart = false } }
+        boxes.push(b)
+        if out.is_empty() {
+            out = move part
+        } else if apart {
+            out.append(part)
+        } else {
+            out = doc_csg_in(out, part, CSG_UNION, mut left)?
+        }
+    }
+    out
+}
+
+/// The gap between a part and its flat pattern.
+priv const DSH_UNFOLD_GAP: f64 = 10.0
+
+/// The flat pattern of the sheet body `body`, seen from the face `faces[0]`, as a new body on the
+/// bed to the right of the part. A paper net makes one body per piece. The part stays as it is.
+priv fn dsh_unfold(f: Feature, v: [f64], bodies: [Body], mut step: DocStep) fails { DocError } {
+    let ix = doc_body_at(bodies, f.body)?
+    let seed = doc_ops_faces(f, bodies[ix].solid, true)?
+    let pats: Vec<UfPattern> = []
+    if v[1] > 0.5 {
+        pats = uf_net_try(bodies[ix].solid, seed[0]) catch { UfError { msg } => fail DocError { msg } }
+        if pats.len() > DOC_DERIVED_MAX { fail DocError { msg: "The paper net has ${pats.len()} pieces, and a step makes at most $DOC_DERIVED_MAX bodies" } }
+    } else {
+        pats.push(uf_unfold(bodies[ix].solid, seed[0], v[0]) catch { UfError { msg } => fail DocError { msg } })
+    }
+    if pats.len() == 0 { fail DocError { msg: "This body has no face to lay flat" } }
+    let box = bodies[ix].solid.bbox()
+    let m = M4.translate(v3(box.hi.x + DSH_UNFOLD_GAP, box.lo.y, 0.0))
+    for i in 0..pats.len() {
+        let s = uf_body(pats[i])
+        if !s.is_closed() { fail DocError { msg: "The flat pattern does not make a closed body. Export it as a drawing instead." } }
+        s.transform(m)
+        s.retag(f.id)
+        step.set.push(DocSet { id: doc_derived_id(f.id, i)?, solid: move s })
+    }
 }
 
 priv fn dsh_taper(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocError } {
@@ -375,8 +571,19 @@ priv fn dsh_align(f: Feature, v: [f64], bodies: [Body], mut step: DocStep) fails
 /// Runs one step of a kind for which `dsh_kind` is true.
 pub fn dsh_exec(f: Feature, v: [f64], bodies: [Body], mut step: DocStep) fails { DocError } {
     let k = f.kind
+    if k == FK_UNFOLD {
+        dsh_unfold(f, v, bodies, mut step)?
+        return
+    }
+    if k == FK_SWEEP {
+        let s = dsh_sweep(f, v, bodies)?
+        if doc_has_text(f.sketch) { doc_split_bent(mut s) }
+        doc_apply_shape(f, bodies, move s, mut step)?
+        return
+    }
     if k == FK_LOFT {
         let s = dsh_loft(f, bodies)?
+        if doc_has_text(f.sketch) { doc_split_bent(mut s) }
         doc_apply_shape(f, bodies, move s, mut step)?
         return
     }
