@@ -1,0 +1,341 @@
+/// The geometry process: `bendwright --geo-worker FOLDER`. It reads replays from its input, runs the
+/// steps and writes the results to its output. It ends when its input ends, so it never outlives the window.
+namespace bw
+
+/// The document of the process. Its cache keeps the results between the requests.
+pub struct GeoWork {
+    pub doc: Doc
+    /// The plane and axis results that the window has.
+    pub frames: Map<u64, bool>
+}
+
+pub fn geo_work_new() -> GeoWork { GeoWork { doc: Doc.new(), frames: Map.new() } }
+
+/// Takes a mesh that Import steps name.
+pub fn geo_work_asset(mut w: GeoWork, move a: DocAsset) {
+    let b = move a
+    for i in 0..w.doc.assets.len() {
+        if w.doc.assets[i].key == b.key {
+            w.doc.assets[i] = move b
+            return
+        }
+    }
+    w.doc.assets.push(move b)
+}
+
+/// The bodies of the last replay by their tags.
+priv fn geo_work_shown(doc: Doc, mut out: Map<u64, Solid>) {
+    for b in 0..doc.bodies.len() {
+        if b < doc.srcs.len() { out.insert(doc.srcs[b], doc.bodies[b].solid.clone()) }
+    }
+}
+
+/// Runs a replay. `.None` when `beat` stopped it: `beat` gets the id of each step before it runs.
+/// The answer holds what the window does not have. Only bodies that show go with their mesh.
+pub fn geo_work_run(mut w: GeoWork, move req: GeoReq, beat: (u64) -> bool from { beat }) -> Option<GeoAns> {
+    let r = move req
+    let t0 = std.perf.now_ns()
+    w.doc.d = r.doc.clone()
+    let shown: Map<u64, Solid> = Map.new()
+    let used: Vec<u64> = []
+    let ran: u64 = 0
+    if r.base > 0 {
+        let cursor = w.doc.d.cursor
+        if r.base - 1 < cursor { w.doc.d.cursor = r.base - 1 }
+        let done = doc_replay(mut w.doc, beat)
+        w.doc.d.cursor = cursor
+        if !done { return .None }
+        ran += w.doc.regen_ran
+        geo_work_shown(w.doc, mut shown)
+        let last = w.doc.recent_used.len()
+        if last > 0 { used = w.doc.recent_used[last - 1].clone() }
+    }
+    let done = doc_replay(mut w.doc, beat)
+    if !done { return .None }
+    ran += w.doc.regen_ran
+    geo_work_shown(w.doc, mut shown)
+    let last = w.doc.recent_used.len()
+    if last > 0 {
+        for i in 0..w.doc.recent_used[last - 1].len() { used.push(w.doc.recent_used[last - 1][i]) }
+    }
+    let out = GeoAns { n: r.n, ms: 0.0, ran, far: [], planes: [], steps: [] }
+    for i in 0..w.doc.d.features.len() {
+        if i < w.doc.errors.len() && w.doc.errors[i] != "" { out.far.push(GeoFar { id: w.doc.d.features[i].id, err: w.doc.errors[i].clone() }) }
+    }
+    // The window forgets its planes when it has too many. Then all of them go again.
+    if r.frames < w.frames.len() { w.frames = Map.new() }
+    let pk = w.doc.frame_cache.keys()
+    for i in 0..pk.len() {
+        if w.frames.contains(pk[i]) { continue }
+        w.frames.insert(pk[i], true)
+        if w.doc.frame_cache.lookup(pk[i]) is .Some(fr) { out.planes.push(GeoPlane { key: pk[i], frame: fr }) }
+    }
+    let held: Map<u64, bool> = Map.new()
+    for i in 0..r.full.len() { held.insert(r.full[i], true) }
+    let light: Map<u64, bool> = Map.new()
+    for i in 0..r.light.len() { light.insert(r.light[i], true) }
+    for i in 0..used.len() {
+        let key = used[i]
+        if held.contains(key) { continue }
+        held.insert(key, true)
+        if w.doc.cache.get_view(key) is .Some(st) {
+            let some = false
+            let one = DocStep { set: [], del: st.del.clone(), err: st.err.clone(), note: st.note.clone(), tris: st.tris.clone() }
+            for k in 0..st.set.len() {
+                let mesh = shown.lookup(doc_tag(key, k)) ?? Solid.new()
+                if !mesh.is_empty() { some = true }
+                one.set.push(DocSet { id: st.set[k].id, solid: move mesh })
+            }
+            if some || !light.contains(key) { out.steps.push(GeoStep { key, st: move one }) }
+        }
+    }
+    out.ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+    .Some(move out)
+}
+
+// ---------------- the process ----------------
+
+priv fn geo_send(kind: u32, body: [u8]) -> bool needs { std.sys.Stdio } {
+    let m = geo_pack(kind, body)
+    std.sys.Stdio.write_out(m.view_of()) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn geo_num_bytes(n: u64, id: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_u64_le(n)
+    b.push_u64_le(id)
+    b.into_vec()
+}
+
+/// Reads the content of a message that came as a file, and removes the file.
+pub fn geo_slurp(path: str) -> Vec<u8> needs { std.sys.Fs } fails { GeoBad } {
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail GeoBad { msg: "a mesh file is missing" } }
+    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+    data
+}
+
+/// What waits on the input now, without waiting for more. False when the input ended.
+priv fn geo_peek(mut into: std.bytes.Bytes) -> bool needs { std.os.Libc } {
+    let got = std.sys.read_fd_within(0, "stdin", mut into, 0, false) catch {
+        std.sys.IoError { kind, .. } => { return kind is .TimedOut || kind is .WouldBlock }
+    }
+    got > 0
+}
+
+/// True when the waiting messages hold a stop for replay `n`.
+priv fn geo_stop_asked(data: [u8], n: u64) -> bool {
+    let at: u64 = 0
+    while true {
+        let f = geo_frame(data, at) catch { GeoBad { .. } => return true }
+        if f is .Some(g) {
+            if g.kind == GEO_STOP && g.to - g.from >= 8 && std.bytes.load_u64_le(data, g.from) == n { return true }
+            at = g.to
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+/// For tests of the watchdog: `BENDWRIGHT_GEO_TEST=trap:NAME` stops the process with a fault at the step
+/// with this name, `hang:NAME` never ends there.
+priv fn geo_test_hook(what: str, d: DocData, id: u64) needs { std.sys.Clock } {
+    if what == "" { return }
+    for i in 0..d.features.len() {
+        if d.features[i].id != id { continue }
+        if what == "trap:${d.features[i].name}" {
+            let none: Vec<u64> = []
+            assert none[id] == 0
+        }
+        if what == "hang:${d.features[i].name}" {
+            while true { std.sys.Clock.sleep(std.time.millis(50)) }
+        }
+    }
+}
+
+/// The main loop of the process.
+pub fn geo_worker_main(dir: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    let hook = std.sys.Env.var("BENDWRIGHT_GEO_TEST") ?? ""
+    let w = geo_work_new()
+    let inb = std.bytes.Bytes.new()
+    let files: u64 = 0
+    let me = std.sys.Process.pid()
+    while true {
+        let f = geo_frame(inb.view_of(), 0) catch { GeoBad { .. } => return 3u8 }
+        let .Some(g) = f else {
+            let got = std.sys.Stdio.read_in(mut inb) catch { std.sys.IoError { .. } => return 0u8 }
+            if got == 0 { return 0u8 }
+            continue
+        }
+        let body = inb.view_range(g.from, g.to).to_vec()
+        inb.consume(g.to)
+        let kind = g.kind
+        if kind >= GEO_BY_FILE {
+            kind -= GEO_BY_FILE
+            let path = std.text.from_utf8(body) catch { std.Malformed { .. } => return 3u8 }
+            body = geo_slurp(path) catch { GeoBad { .. } => return 3u8 }
+        }
+        if kind == GEO_ASSET {
+            let a = geo_asset_decode(body) catch { GeoBad { .. } => return 3u8 }
+            geo_work_asset(mut w, move a)
+        } else if kind == GEO_REPLAY {
+            let req = geo_req_decode(body) catch { GeoBad { .. } => return 3u8 }
+            let n = req.n
+            let d = req.doc.clone()
+            let gone = false
+            let ans = geo_work_run(mut w, move req) { id =>
+                // The input ended: the window is gone.
+                if !geo_peek(mut inb) { gone = true }
+                if gone || geo_stop_asked(inb.view_of(), n) { return false }
+                if !geo_send(GEO_BEAT, geo_num_bytes(n, id)) { return false }
+                geo_test_hook(hook, d, id)
+                true
+            }
+            if gone { return 0u8 }
+            if move ans is .Some(a) {
+                // From here on no step is to blame.
+                if !geo_send(GEO_BEAT, geo_num_bytes(n, 0)) { return 0u8 }
+                let out = geo_ans_encode(a)
+                if out.len() > GEO_INLINE && dir != "" {
+                    files += 1
+                    let path = "$dir/geo-$me-$files.tmp"
+                    let wrote = true
+                    std.sys.Fs.write(path, out) catch { std.sys.IoError { .. } => { wrote = false } }
+                    if wrote {
+                        if !geo_send(GEO_DONE + GEO_BY_FILE, std.bytes.of_str(path)) { return 0u8 }
+                        continue
+                    }
+                    std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => () }
+                }
+                if !geo_send(GEO_DONE, out) { return 0u8 }
+            } else if !geo_send(GEO_STOPPED, geo_num_bytes(n, 0)) {
+                return 0u8
+            }
+        }
+    }
+    0u8
+}
+
+/// A request and its answer without a second process, as the tests use it.
+priv fn geo_trip(mut w: GeoWork, mut doc: Doc, base: u64) -> u64 fails { GeoBad } {
+    let sent = geo_req_decode(geo_req_encode(geo_req_of(doc, 1, base)))?
+    let ans = geo_work_run(mut w, move sent) { _ => true }
+    let bytes: u64 = 0
+    if move ans is .Some(a) {
+        let raw = geo_ans_encode(a)
+        bytes = raw.len()
+        geo_take(mut doc, geo_ans_decode(raw)?)
+    }
+    doc.geo.last_word = true
+    doc.regen()
+    doc.geo.last_word = false
+    bytes
+}
+
+/// "" when both documents show the same bodies, bit for bit, with the same errors and notes.
+pub fn geo_same(a: Doc, b: Doc) -> str {
+    if a.bodies.len() != b.bodies.len() { return "${a.bodies.len()} bodies, not ${b.bodies.len()}" }
+    for i in 0..a.bodies.len() {
+        if a.srcs[i] != b.srcs[i] { return "body $i has another tag" }
+        if a.bodies[i].id != b.bodies[i].id || a.bodies[i].name != b.bodies[i].name { return "body $i is another body" }
+        if doc_solid_stamp(a.bodies[i].solid) != doc_solid_stamp(b.bodies[i].solid) { return "body $i has another mesh" }
+    }
+    if a.errors.len() != b.errors.len() { return "another count of steps" }
+    for i in 0..a.errors.len() {
+        if a.errors[i] != b.errors[i] { return "step $i: '${a.errors[i]}', not '${b.errors[i]}'" }
+        if a.notes[i] != b.notes[i] { return "step $i has another note" }
+    }
+    if a.planes.len() != b.planes.len() { return "another count of planes" }
+    ""
+}
+
+/// The same project in the window's way: nothing is in the cache at the start.
+priv fn geo_away_copy(doc: Doc) -> Doc {
+    let far = Doc.new()
+    far.d = doc.d.clone()
+    far.assets = doc.assets.clone()
+    far.geo.away = true
+    far.regen()
+    far
+}
+
+test "geo worker: the demo and three projects come back bit for bit" {
+    provide { std.sys.Host } {
+        for p in 0..4u64 {
+            let doc = if p == 0 {
+                ses_demo_doc()
+            } else if p == 1 {
+                doc_load("examples/gridfinity-bin-2x1.bwproj")?
+            } else if p == 2 {
+                doc_load("examples/m6-nut.bwproj")?
+            } else {
+                doc_load("examples/gridfinity-baseplate-3x2.bwproj")?
+            }
+            let far = geo_away_copy(doc)
+            assert far.geo.waiting
+            let w = geo_work_new()
+            for i in 0..doc.assets.len() { geo_work_asset(mut w, geo_asset_decode(geo_asset_encode(doc.assets[i]))?) }
+            assert geo_trip(mut w, mut far, 0)? > 0
+            assert !far.geo.waiting
+            assert geo_same(far, doc) == ""
+            // Every step came from the other side: the window ran none.
+            far.regen()
+            assert far.regen_ran == 0
+            // What the window holds is not sent again.
+            assert geo_trip(mut w, mut far, 0)? < 200
+        }
+    }
+}
+
+test "geo worker: an error, a plane and the bodies before a step come back too" {
+    let doc = Doc.new()
+    let _ = doc.push(feat_new(FK_BOX))
+    let c = feat_new(FK_CYLINDER)
+    c.op = FOP_CUT
+    c.body = 1
+    c.x[0] = "5"
+    c.x[1] = "40"
+    let _ = doc.push(move c)
+    let bad = feat_new(FK_FILLET)
+    bad.body = 77
+    bad.edges.push(ERef { body: 77, fa: 1, la: 1, fb: 1, lb: 2, p: zero3() })
+    let _ = doc.push(move bad)
+    let c2 = feat_new(FK_CYLINDER)
+    c2.op = FOP_ADD
+    c2.body = 1
+    let _ = doc.push(move c2)
+    assert doc.errors[2] != ""
+    let far = geo_away_copy(doc)
+    let w = geo_work_new()
+    let _ = geo_trip(mut w, mut far, 4)?
+    assert geo_same(far, doc) == ""
+    let before = geo_bodies_before(mut far, 3) ?? []
+    assert before.len() == 1 && before[0].solid.is_closed() && before[0].solid.volume() < doc.bodies[0].solid.volume()
+}
+
+test "geo worker: a stop between two steps keeps the finished steps" {
+    let doc = ses_demo_doc()
+    let far = geo_away_copy(doc)
+    let w = geo_work_new()
+    let seen: u64 = 0
+    let first = geo_work_run(mut w, geo_req_of(far, 1, 0)) { _ =>
+        seen += 1
+        seen < 3
+    }
+    assert first is .None && seen == 3
+    // Two steps ran before the stop. The next replay does not run them again.
+    let again: u64 = 0
+    let second = geo_work_run(mut w, geo_req_of(far, 2, 0)) { _ =>
+        again += 1
+        true
+    }
+    assert second is .Some(_)
+    let fresh: u64 = 0
+    let w2 = geo_work_new()
+    let _ = geo_work_run(mut w2, geo_req_of(far, 1, 0)) { _ =>
+        fresh += 1
+        true
+    }
+    assert again + 2 == fresh
+}

@@ -1,0 +1,389 @@
+/// The messages between the window and its geometry process.
+///
+/// A message is a header of 16 bytes ("GEO1", the kind, the length) and its content. A content of more
+/// than `GEO_INLINE` bytes goes through a file that the reader maps into its memory and removes: a pipe
+/// holds only 64 KB, so a large mesh would need many turns of the main loop. Meshes are `.bwm` bytes.
+namespace bw
+
+/// Window to process.
+pub const GEO_REPLAY: u32 = 1u32
+pub const GEO_ASSET: u32 = 2u32
+pub const GEO_STOP: u32 = 3u32
+/// Process to window: a step starts, the answer, the replay was stopped.
+pub const GEO_BEAT: u32 = 10u32
+pub const GEO_DONE: u32 = 11u32
+pub const GEO_STOPPED: u32 = 12u32
+/// Added to the kind when the content is the path of a file with the real content.
+pub const GEO_BY_FILE: u32 = 256u32
+
+pub const GEO_INLINE: u64 = 49152
+priv const GEO_HEAD: u64 = 16
+/// No message is larger. A larger length means that the bytes are damaged.
+priv const GEO_MOST: u64 = 4294967296
+
+pub struct GeoFrame { pub kind: u32, pub from: u64, pub to: u64 }
+pub struct GeoBad { pub msg: str }
+
+pub fn geo_pack(kind: u32, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(GEO_HEAD + body.len())
+    out.push_str("GEO1")
+    out.push_u32_le(kind)
+    out.push_u64_le(body.len())
+    out.push_bytes(body)
+    out
+}
+
+/// The first whole message in `data` from `at` on.
+pub fn geo_frame(data: [u8], at: u64) -> Option<GeoFrame> fails { GeoBad } {
+    if data.len() < at + GEO_HEAD { return .None }
+    if data[at] != 'G' || data[at + 1] != 'E' || data[at + 2] != 'O' || data[at + 3] != '1' { fail GeoBad { msg: "no message starts here" } }
+    let kind = std.bytes.load_u32_le(data, at + 4)
+    let len = std.bytes.load_u64_le(data, at + 8)
+    if len > GEO_MOST { fail GeoBad { msg: "a message is too long" } }
+    let from = at + GEO_HEAD
+    if data.len() < from + len { return .None }
+    .Some(GeoFrame { kind, from, to: from + len })
+}
+
+// ---------------- reading ----------------
+
+priv fn geo_u64(data: [u8], mut at: u64) -> u64 fails { GeoBad } {
+    if at + 8 > data.len() { fail GeoBad { msg: "a message is too short" } }
+    let x = std.bytes.load_u64_le(data, at)
+    at += 8
+    x
+}
+
+/// A count of things that take at least `each` bytes.
+priv fn geo_count(data: [u8], mut at: u64, each: u64) -> u64 fails { GeoBad } {
+    let n = geo_u64(data, mut at)?
+    if n > (data.len() - at) / each { fail GeoBad { msg: "a list is longer than its message" } }
+    n
+}
+
+priv fn geo_f64(data: [u8], mut at: u64) -> f64 fails { GeoBad } { std.f64.from_bits(geo_u64(data, mut at)?) }
+
+priv fn geo_text(data: [u8], mut at: u64) -> str fails { GeoBad } {
+    let n = geo_count(data, mut at, 1)?
+    let text = std.text.from_utf8_slice(data[at..(at + n)]) catch { std.Malformed { .. } => fail GeoBad { msg: "a text is damaged" } }
+    at += n
+    text
+}
+
+priv fn geo_list(data: [u8], mut at: u64) -> Vec<u64> fails { GeoBad } {
+    let n = geo_count(data, mut at, 8)?
+    let out: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        out.push(std.bytes.load_u64_le(data, at))
+        at += 8
+    }
+    out
+}
+
+priv fn geo_put_text(mut b: std.bytes.Bytes, t: str) {
+    b.push_u64_le(t.len())
+    b.push_str(t)
+}
+
+priv fn geo_put_list(mut b: std.bytes.Bytes, v: [u64]) {
+    b.push_u64_le(v.len())
+    for i in 0..v.len() { b.push_u64_le(v[i]) }
+}
+
+priv fn geo_v3(data: [u8], at: u64) -> V3 {
+    V3 {
+        x: std.f64.from_bits(std.bytes.load_u64_le(data, at)),
+        y: std.f64.from_bits(std.bytes.load_u64_le(data, at + 8)),
+        z: std.f64.from_bits(std.bytes.load_u64_le(data, at + 16)),
+    }
+}
+
+/// Reads `.bwm` bytes from the other process. `doc_bwm_decode` also refuses positions that are too far
+/// away and meshes that are too large for a file; a step result is shown as it is. The indexes are
+/// checked, so damaged bytes cannot cause a fault.
+pub fn geo_mesh(data: [u8]) -> Solid fails { GeoBad } {
+    let bad = "a mesh is damaged"
+    if data.len() < 28 || data[0] != 'B' || data[1] != 'W' || data[2] != 'M' || data[3] != '1' { fail GeoBad { msg: bad.clone() } }
+    let np = std.bytes.load_u64_le(data, 4)
+    let nt = std.bytes.load_u64_le(data, 12)
+    let nf = std.bytes.load_u64_le(data, 20)
+    if np > data.len() || nt > data.len() || nf > data.len() { fail GeoBad { msg: bad.clone() } }
+    if data.len() != 28 + np * 24 + nt * 16 + nf * 73 { fail GeoBad { msg: bad.clone() } }
+    let s = Solid { pos: Vec.with_capacity<V3>(np), tri: Vec.with_capacity<u64>(nt * 3), tface: Vec.with_capacity<u64>(nt), faces: Vec.with_capacity<Face>(nf) }
+    let at: u64 = 28
+    for i in 0..np {
+        s.pos.push(geo_v3(data, at))
+        at += 24
+    }
+    let worst: u64 = 0
+    for i in 0..(nt * 3) {
+        let v = std.bytes.load_u32_le(data, at).to_u64()
+        if v > worst { worst = v }
+        s.tri.push(v)
+        at += 4
+    }
+    if nt > 0 && worst >= np { fail GeoBad { msg: bad.clone() } }
+    worst = 0
+    for i in 0..nt {
+        let f = std.bytes.load_u32_le(data, at).to_u64()
+        if f > worst { worst = f }
+        s.tface.push(f)
+        at += 4
+    }
+    if nt > 0 && worst >= nf { fail GeoBad { msg: bad.clone() } }
+    for i in 0..nf {
+        s.faces.push(Face {
+            feat: std.bytes.load_u64_le(data, at),
+            local: std.bytes.load_u64_le(data, at + 8),
+            kind: data[at + 16],
+            o: geo_v3(data, at + 17),
+            n: geo_v3(data, at + 41),
+            r: std.f64.from_bits(std.bytes.load_u64_le(data, at + 65)),
+        })
+        at += 73
+    }
+    s
+}
+
+// ---------------- the request ----------------
+
+/// A replay to run. `base` is a step index plus one when the bodies before that step are wanted too.
+/// `full` are the results the window holds, `light` those it holds without their meshes, `frames` counts
+/// the plane and axis results it holds.
+pub struct GeoReq { pub n: u64, pub base: u64, pub frames: u64, pub full: Vec<u64>, pub light: Vec<u64>, pub doc: DocData }
+
+pub fn geo_req_encode(r: GeoReq) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(r.n)
+    b.push_u64_le(r.base)
+    b.push_u64_le(r.frames)
+    geo_put_list(mut b, r.full)
+    geo_put_list(mut b, r.light)
+    geo_put_text(mut b, std.json.encode(r.doc))
+    b.into_vec()
+}
+
+pub fn geo_req_decode(data: [u8]) -> GeoReq fails { GeoBad } {
+    let at: u64 = 0
+    let n = geo_u64(data, mut at)?
+    let base = geo_u64(data, mut at)?
+    let frames = geo_u64(data, mut at)?
+    let full = geo_list(data, mut at)?
+    let light = geo_list(data, mut at)?
+    let text = geo_text(data, mut at)?
+    let doc: DocData = std.json.decode(text) catch { std.json.Bad { .. } => fail GeoBad { msg: "the document is damaged" } }
+    GeoReq { n, base, frames, full, light, doc }
+}
+
+/// What a request keeps of the cache of the window's document.
+pub fn geo_req_of(doc: Doc, n: u64, base: u64) -> GeoReq {
+    let r = GeoReq { n, base, frames: doc.frame_cache.len(), full: [], light: [], doc: doc.d.clone() }
+    let keys = doc.cache.keys()
+    for i in 0..keys.len() {
+        if doc.cache.get_view(keys[i]) is .Some(st) {
+            let whole = true
+            for k in 0..st.set.len() { if st.set[k].solid.is_empty() { whole = false } }
+            if whole { r.full.push(keys[i]) } else { r.light.push(keys[i]) }
+        }
+    }
+    r
+}
+
+pub fn geo_asset_encode(a: DocAsset) -> Vec<u8> {
+    let mesh = doc_bwm_encode(a.solid)
+    let b = std.bytes.Bytes.with_capacity(mesh.len() + 64)
+    geo_put_text(mut b, a.key)
+    b.push_byte(if a.baked { 1u8 } else { 0u8 })
+    b.push_bytes(mesh)
+    b.into_vec()
+}
+
+pub fn geo_asset_decode(data: [u8]) -> DocAsset fails { GeoBad } {
+    let at: u64 = 0
+    let key = geo_text(data, mut at)?
+    if at >= data.len() { fail GeoBad { msg: "a mesh is missing" } }
+    let baked = data[at] == 1u8
+    doc_asset_new(key, geo_mesh(data[(at + 1)..data.len()])?, baked)
+}
+
+// ---------------- the answer ----------------
+
+pub struct GeoStep { pub key: u64, pub st: DocStep }
+pub struct GeoPlane { pub key: u64, pub frame: Frame }
+pub struct GeoAns { pub n: u64, pub ms: f64, pub ran: u64, pub far: Vec<GeoFar>, pub planes: Vec<GeoPlane>, pub steps: Vec<GeoStep> }
+
+pub fn geo_ans_encode(a: GeoAns) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(a.n)
+    b.push_u64_le(std.f64.to_bits(a.ms))
+    b.push_u64_le(a.ran)
+    b.push_u64_le(a.far.len())
+    for i in 0..a.far.len() {
+        b.push_u64_le(a.far[i].id)
+        geo_put_text(mut b, a.far[i].err)
+    }
+    b.push_u64_le(a.planes.len())
+    for i in 0..a.planes.len() {
+        let f = a.planes[i].frame
+        b.push_u64_le(a.planes[i].key)
+        for p in [f.o, f.x, f.y, f.z] {
+            b.push_u64_le(std.f64.to_bits(p.x))
+            b.push_u64_le(std.f64.to_bits(p.y))
+            b.push_u64_le(std.f64.to_bits(p.z))
+        }
+    }
+    b.push_u64_le(a.steps.len())
+    for i in 0..a.steps.len() {
+        b.push_u64_le(a.steps[i].key)
+        geo_put_text(mut b, a.steps[i].st.err)
+        geo_put_text(mut b, a.steps[i].st.note)
+        geo_put_list(mut b, a.steps[i].st.del)
+        geo_put_list(mut b, a.steps[i].st.tris)
+        b.push_u64_le(a.steps[i].st.set.len())
+        for k in 0..a.steps[i].st.set.len() {
+            b.push_u64_le(a.steps[i].st.set[k].id)
+            if a.steps[i].st.set[k].solid.is_empty() {
+                b.push_u64_le(0)
+                continue
+            }
+            let mesh = doc_bwm_encode(a.steps[i].st.set[k].solid)
+            b.push_u64_le(mesh.len())
+            b.push_bytes(mesh)
+        }
+    }
+    b.into_vec()
+}
+
+pub fn geo_ans_decode(data: [u8]) -> GeoAns fails { GeoBad } {
+    let at: u64 = 0
+    let out = GeoAns { n: geo_u64(data, mut at)?, ms: geo_f64(data, mut at)?, ran: 0, far: [], planes: [], steps: [] }
+    out.ran = geo_u64(data, mut at)?
+    let nfar = geo_count(data, mut at, 16)?
+    for i in 0..nfar {
+        let id = geo_u64(data, mut at)?
+        out.far.push(GeoFar { id, err: geo_text(data, mut at)? })
+    }
+    let np = geo_count(data, mut at, 104)?
+    for i in 0..np {
+        let key = geo_u64(data, mut at)?
+        out.planes.push(GeoPlane { key, frame: Frame { o: geo_v3(data, at), x: geo_v3(data, at + 24), y: geo_v3(data, at + 48), z: geo_v3(data, at + 72) } })
+        at += 96
+    }
+    let ns = geo_count(data, mut at, 48)?
+    for i in 0..ns {
+        let key = geo_u64(data, mut at)?
+        let st = DocStep.new()
+        st.err = geo_text(data, mut at)?
+        st.note = geo_text(data, mut at)?
+        st.del = geo_list(data, mut at)?
+        st.tris = geo_list(data, mut at)?
+        let nset = geo_count(data, mut at, 16)?
+        for k in 0..nset {
+            let id = geo_u64(data, mut at)?
+            let len = geo_count(data, mut at, 1)?
+            let solid = if len == 0 { Solid.new() } else { geo_mesh(data[at..(at + len)])? }
+            at += len
+            st.set.push(DocSet { id, solid: move solid })
+        }
+        out.steps.push(GeoStep { key, st: move st })
+    }
+    out
+}
+
+/// Puts an answer into the cache of the window's document. A mesh that the cache already holds stays.
+pub fn geo_take(mut doc: Doc, move a: GeoAns) {
+    let got = move a
+    for i in 0..got.steps.len() {
+        let key = got.steps[i].key
+        let st = std.mem.replace(mut got.steps[i].st, DocStep.new())
+        let old = doc.cache.remove(key) ?? DocStep.new()
+        let held: u64 = 0
+        for k in 0..old.set.len() {
+            held += old.set[k].solid.ntri()
+            if k < st.set.len() && st.set[k].solid.is_empty() { st.set[k].solid = std.mem.replace(mut old.set[k].solid, Solid.new()) }
+        }
+        doc.cache_tris = if doc.cache_tris > held { doc.cache_tris - held } else { 0 }
+        for k in 0..st.set.len() { doc.cache_tris += st.set[k].solid.ntri() }
+        doc.cache.insert(key, move st)
+    }
+    for i in 0..got.planes.len() { doc.frame_cache.insert(got.planes[i].key, got.planes[i].frame) }
+    doc.geo.far = std.mem.replace(mut got.far, [])
+    doc.regen_ran = got.ran
+}
+
+/// A hash of what the bodies depend on: names, colours and places of bodies are not part of it.
+pub fn geo_sig(d: DocData) -> u64 {
+    let h = doc_mix(1469598103934665603, d.cursor)
+    for i in 0..d.features.len() {
+        h = doc_mix(h, doc_feat_hash(d.features[i]))
+        h = doc_mix(h, d.features[i].x.len())
+        for k in 0..d.features[i].x.len() { h = doc_mix(doc_hash(h, d.features[i].x[k]), k) }
+    }
+    for i in 0..d.params.len() { h = doc_mix(doc_hash(doc_hash(h, d.params[i].name), d.params[i].expr), i) }
+    h = doc_hash(doc_mix(doc_hash(h, d.printer), 1), d.material)
+    if d.refs is .Some(rs) {
+        for i in 0..rs.len() { h = doc_mix(h, rs[i]) }
+    }
+    h
+}
+
+test "geo wire: numbers of a document keep every bit on the way" {
+    let doc = ses_demo_doc()
+    let f = feat_new(FK_CYLINDER)
+    let third: f64 = 1.0 / 3.0
+    f.frame.o = v3(third * 1000.0, 0.0 - third * 0.000001, 123456.78901234567)
+    let zero: f64 = 0.0
+    f.frame.x = v3(0.0 - zero, 0.0000000000000000000001, 1.0 - third)
+    let _ = doc.d.features.push(move f)
+    let back = geo_req_decode(geo_req_encode(geo_req_of(doc, 7, 3)))?
+    assert back.n == 7 && back.base == 3
+    assert back.doc.features.len() == doc.d.features.len()
+    for i in 0..doc.d.features.len() { assert doc_feat_hash(back.doc.features[i]) == doc_feat_hash(doc.d.features[i]) }
+    assert geo_sig(back.doc) == geo_sig(doc.d)
+}
+
+test "geo wire: damaged bytes are refused, never a fault" {
+    let box = prim_box(v3(0.0, 0.0, 0.0), v3(1.0, 2.0, 3.0))
+    let st = DocStep.new()
+    st.set.push(DocSet { id: 4, solid: move box })
+    st.tris.push(12)
+    st.note = "a note"
+    let a = GeoAns { n: 1, ms: 2.5, ran: 1, far: [], planes: [], steps: [] }
+    a.far.push(GeoFar { id: 9, err: "why" })
+    a.planes.push(GeoPlane { key: 5, frame: Frame.world() })
+    a.steps.push(GeoStep { key: 77, st: move st })
+    let good = geo_ans_encode(a)
+    let back = geo_ans_decode(good)?
+    assert back.steps[0].st.set[0].solid.ntri() == 12 && back.steps[0].st.note == "a note" && back.far[0].err == "why"
+    let refused: u64 = 0
+    for i in 0..good.len() {
+        let cut = good[0..i]
+        let _ = geo_ans_decode(cut) catch { GeoBad { .. } => {
+            refused += 1
+            continue
+        } }
+    }
+    assert refused == good.len()
+    // One byte changed: refused or read, both without a fault.
+    for i in 0..good.len() {
+        let b = good.clone()
+        b[i] = 255u8
+        let _ = geo_ans_decode(b) catch { GeoBad { .. } => { continue } }
+    }
+}
+
+test "geo wire: a message comes out whole or not yet" {
+    let m = geo_pack(GEO_BEAT, std.bytes.of_str("hello"))
+    let v = m.into_vec()
+    for i in 0..v.len() { assert geo_frame(v[0..i], 0)? is .None }
+    let f = geo_frame(v, 0)?
+    assert f is .Some(_)
+    if f is .Some(g) { assert g.kind == GEO_BEAT && g.to - g.from == 5 }
+    v[0] = 0u8
+    let bad = false
+    let _ = geo_frame(v, 0) catch { GeoBad { .. } => {
+        bad = true
+        .None
+    } }
+    assert bad
+}
