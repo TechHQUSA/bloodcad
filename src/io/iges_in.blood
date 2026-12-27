@@ -1,8 +1,9 @@
-/// IGES reader (fixed 80-column text). It reads trimmed surfaces (entity 144): planes, NURBS
-/// surfaces, surfaces of revolution and tabulated cylinders, with outlines of lines, arcs, NURBS
-/// curves and polylines. An IGES file of this kind has no shared edges: two outline curves are
-/// paired when their ends and their middle agree within 0.01 mm, and faces that share an edge make
-/// one body. Lengths come out in millimetres.
+/// IGES reader (fixed 80-column text). It reads trimmed surfaces (entity 144) and solids (entity
+/// 186 with 514, 510, 508, 504, 502) on planes, cylinders, cones, spheres, tori, NURBS surfaces,
+/// surfaces of revolution and tabulated cylinders, with edges that are lines, arcs, NURBS curves
+/// and polylines. Trimmed surfaces have no shared edges: two outline curves are paired when their
+/// ends and their middle agree within 0.01 mm, and faces that share an edge make one body.
+/// Lengths come out in millimetres.
 namespace bw
 
 /// Two points nearer than this (mm) are one point.
@@ -341,6 +342,11 @@ priv struct IgsiCtx {
     /// Edges by the pair of their end points, and how many faces use each edge.
     ekey: Map<u64, Vec<u64>>
     used: Vec<u64>
+    /// For solids (entity 186): the numbers of vertex and edge lists, and what was made of them.
+    lists: Map<u64, Vec<f64>>
+    vmap: Map<u64, u64>
+    emap: Map<u64, u64>
+    fmap: Map<u64, u64>
 }
 
 priv fn igsi_seg_at(s: IgsiSeg, k: f64) -> V3 {
@@ -613,6 +619,134 @@ priv fn igsi_face(f: IgsiFile, mut cx: IgsiCtx, i: u64) -> u64 fails { IoError }
     cx.m.faces.len() - 1
 }
 
+/// `n` numbers from place `at` of the vertex list or edge list `de`.
+priv fn igsi_list(f: IgsiFile, mut cx: IgsiCtx, de: u64, at: u64, n: u64) -> Vec<f64> fails { IoError } {
+    if !cx.lists.contains(de) {
+        let p = igsi_params(f, de)?
+        cx.lists.insert(de, move p)
+    }
+    let out: Vec<f64> = []
+    if cx.lists.get_view(de) is .Some(p) {
+        if at + n > p.len() { fail igsi_bad("a vertex list or an edge list is too short") }
+        for i in 0..n { out.push(p[at + i]) }
+    }
+    out
+}
+
+/// The model point of vertex `idx` (from 1) of the vertex list `de` (entity 502).
+priv fn igsi_topo_vertex(f: IgsiFile, mut cx: IgsiCtx, de: u64, idx: f64) -> u64 fails { IoError } {
+    if f.des[de].kind != 502 || !(idx >= 1.0 && idx <= 4000000.0) { fail igsi_bad("an edge has an end that is not in a vertex list") }
+    let k = idx.to_u64()
+    let key = (de << 32u64) | k
+    if cx.vmap.lookup(key) is .Some(i) { return i }
+    let xyz = igsi_list(f, mut cx, de, 2 + (k - 1) * 3, 3)?
+    let i = cx.w.add(v3(xyz[0], xyz[1], xyz[2]))
+    cx.vmap.insert(key, i)
+    i
+}
+
+/// The model edge of edge `idx` (from 1) of the edge list `de` (entity 504).
+priv fn igsi_topo_edge(f: IgsiFile, mut cx: IgsiCtx, de: u64, idx: f64) -> u64 fails { IoError } {
+    if f.des[de].kind != 504 || !(idx >= 1.0 && idx <= 4000000.0) { fail igsi_bad("a loop has an edge that is not in an edge list") }
+    let k = idx.to_u64()
+    let key = (de << 32u64) | k
+    if cx.emap.lookup(key) is .Some(i) { return i }
+    let e5 = igsi_list(f, mut cx, de, 2 + (k - 1) * 5, 5)?
+    let a = igsi_topo_vertex(f, mut cx, igsi_ptr(f, e5, 1)?, e5[2])?
+    let b = igsi_topo_vertex(f, mut cx, igsi_ptr(f, e5, 3)?, e5[4])?
+    let e = BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a, b }
+    let c = igsi_curve(f, igsi_ptr(f, e5, 0)?)?
+    if !c.ok {
+        if cx.m.skipped.len() < 20 { brl_skip(mut cx.m, "an edge has a curve of a type that is not read; it is straight") }
+    } else if c.c.kind != BRL_LINE {
+        let pa = cx.w.pts[a]
+        let pb = cx.w.pts[b]
+        let period = brl_curve_period(c.c)
+        let t0 = brl_curve_param(c.c, pa)
+        let t1 = brl_curve_param(c.c, pb)
+        let ring = a == b
+        if period > 0.0 {
+            if ring {
+                t1 = t0 + period
+            } else if t1 <= t0 + period * 0.000000001 {
+                t1 += period
+            }
+        } else if ring {
+            t0 = brl_curve_lo(c.c)
+            t1 = brl_curve_hi(c.c)
+        }
+        e = BrlEdge { curve: cx.m.curves.len(), t0, t1, a, b }
+        cx.m.curves.push(c.c.clone())
+    }
+    let i = cx.m.edges.len()
+    cx.m.edges.push(e)
+    cx.used.push(2)
+    cx.emap.insert(key, i)
+    i
+}
+
+/// The model face of a face of a solid (entity 510), or `NONE` when its surface is not read.
+priv fn igsi_topo_face(f: IgsiFile, mut cx: IgsiCtx, de: u64) -> u64 fails { IoError } {
+    if cx.fmap.lookup(de) is .Some(i) { return i }
+    if f.des[de].kind != 510 { fail igsi_bad("a shell has a face that is not readable") }
+    let p = igsi_params(f, de)?
+    let si = igsi_surface(f, mut cx, igsi_ptr(f, p, 1)?)?
+    let out = NONE
+    if si != NONE {
+        let loops: Vec<Vec<BrlUse>> = []
+        let n = igsi_count(p, 2, BRL_MAX_ENTITIES)?
+        for li in 0..n {
+            let ld = igsi_ptr(f, p, 4 + li)?
+            if f.des[ld].kind != 508 { fail igsi_bad("a face has a loop that is not readable") }
+            let lp = igsi_params(f, ld)?
+            let count = igsi_count(lp, 1, BRL_MAX_ENTITIES)?
+            let uses: Vec<BrlUse> = []
+            let at: u64 = 2
+            for k in 0..count {
+                let kind = igsi_at(lp, at)?
+                let extra = igsi_count(lp, at + 4, 1000)?
+                // Kind 1 is a point (a pole): it has no edge.
+                if kind == 0.0 {
+                    let ei = igsi_topo_edge(f, mut cx, igsi_ptr(f, lp, at + 1)?, igsi_at(lp, at + 2)?)?
+                    uses.push(BrlUse { edge: ei, rev: igsi_at(lp, at + 3)? == 0.0 })
+                }
+                at += 5 + extra * 2
+            }
+            if uses.len() > 0 { loops.push(move uses) }
+        }
+        out = cx.m.faces.len()
+        cx.m.faces.push(BrlFace { surf: si, sense: 0u8, loops: move loops })
+    }
+    cx.fmap.insert(de, out)
+    out
+}
+
+priv fn igsi_topo_shell(f: IgsiFile, mut cx: IgsiCtx, de: u64) -> Vec<u64> fails { IoError } {
+    if f.des[de].kind != 514 { fail igsi_bad("a solid has a shell that is not readable") }
+    let p = igsi_params(f, de)?
+    let n = igsi_count(p, 1, BRL_MAX_ENTITIES)?
+    let out: Vec<u64> = []
+    for k in 0..n {
+        let fi = igsi_topo_face(f, mut cx, igsi_ptr(f, p, 2 + k * 2)?)?
+        if fi != NONE { out.push(fi) }
+    }
+    out
+}
+
+/// A solid (entity 186) as one body: its outer shell, then its hollows.
+priv fn igsi_solid(f: IgsiFile, mut cx: IgsiCtx, de: u64) fails { IoError } {
+    let p = igsi_params(f, de)?
+    let body = BrlBody { shells: [] }
+    let outer = igsi_topo_shell(f, mut cx, igsi_ptr(f, p, 1)?)?
+    if outer.len() > 0 { body.shells.push(move outer) }
+    let voids = if p.len() > 3 { igsi_count(p, 3, BRL_MAX_ENTITIES)? } else { 0 }
+    for k in 0..voids {
+        let sh = igsi_topo_shell(f, mut cx, igsi_ptr(f, p, 4 + k * 2)?)?
+        if sh.len() > 0 { body.shells.push(move sh) }
+    }
+    if body.shells.len() > 0 { cx.m.bodies.push(move body) }
+}
+
 priv fn igsi_root(mut parent: Vec<u64>, i: u64) -> u64 {
     let r = i
     while parent[r] != r { r = parent[r] }
@@ -629,20 +763,14 @@ priv fn igsi_root(mut parent: Vec<u64>, i: u64) -> u64 {
 pub fn igsi_decode(text: [u8]) -> BrlModel fails { IoError } {
     let f = igsi_parse(text)?
     let tol = IGSI_PAIR / f.scale
-    let cx = IgsiCtx { m: brl_model_new(), w: Welder.new(tol), tol, ekey: Map.new(), used: [] }
+    let cx = IgsiCtx { m: brl_model_new(), w: Welder.new(tol), tol, ekey: Map.new(), used: [], lists: Map.new(), vmap: Map.new(), emap: Map.new(), fmap: Map.new() }
     let other: u64 = 0
     for i in 0..f.des.len() {
         let kind = f.des[i].kind
         if kind == 144 { let _ = igsi_face(f, mut cx, i)? }
-        if kind == 143 || kind == 186 { other = kind }
+        if kind == 143 { other = kind }
     }
-    if cx.m.faces.len() == 0 {
-        if other != 0 { fail igsi_bad("the file has faces of the type $other only; trimmed surfaces (type 144) are read") }
-        fail igsi_bad("the file has no trimmed surface (type 144) that can be read")
-    }
-    if other != 0 { brl_skip(mut cx.m, "entities of the IGES type $other are not read") }
-    cx.m.points = cx.w.pts.clone()
-    // Faces that share an edge are one body.
+    // Trimmed surfaces that share an edge are one body.
     let nf = cx.m.faces.len()
     let parent: Vec<u64> = Vec.with_capacity<u64>(nf)
     for i in 0..nf { parent.push(i) }
@@ -675,13 +803,24 @@ pub fn igsi_decode(text: [u8]) -> BrlModel fails { IoError } {
         }
         cx.m.bodies[bi].shells[0].push(fi)
     }
+    // Solids bring their own edges and shells.
+    for i in 0..f.des.len() {
+        if f.des[i].kind == 186 { igsi_solid(f, mut cx, i)? }
+    }
+    if cx.m.bodies.len() == 0 {
+        if other != 0 { fail igsi_bad("the file has faces of the type $other only; trimmed surfaces (144) and solids (186) are read") }
+        fail igsi_bad("the file has no trimmed surface (type 144) and no solid (type 186) that can be read")
+    }
+    if other != 0 { brl_skip(mut cx.m, "entities of the IGES type $other are not read") }
+    cx.m.points = cx.w.pts.clone()
     let m = std.mem.replace(mut cx.m, brl_model_new())
     if f.scale != 1.0 { brl_model_scale(mut m, f.scale) }
     brl_model_check(m)?
     m
 }
 
-priv fn igsi_sample(name: str, solids: u64, volume: f64, area: f64, mut bad: u64) needs { std.sys.Fs } {
+priv fn igsi_sample(file: str, solids: u64, volume: f64, area: f64, mut bad: u64) needs { std.sys.Fs } {
+    let name = file.clone()
     let data = std.sys.Fs.read("tests/data/brep/$name.igs") catch { std.sys.IoError { .. } => [] }
     let row = igsi_sample_row(name, data, solids, volume, area) catch { IoError { msg } => "FAIL $name $msg" }
     if row.starts_with("FAIL") { bad += 1 }
@@ -733,4 +872,19 @@ test "igsi reads the unit of the file" {
     assert igsi_test_scale("1H,,1H;,3Ha,b,8Hbox.iges,3Habc,3Habc,32,308,15,308,15,,1.,6,1HM,1,0.01;") == 1000.0
     assert igsi_test_scale(",,3Hbox,8Hbox.iges,3Habc,3Habc,32,308,15,308,15,,1.,3,2HCM,1,0.01;") == 10.0
     assert igsi_test_scale(",,;") == 1.0
+}
+
+// The `_solid` files are the same shapes written by FreeCAD with the IGES preference "BrepMode"
+// on (Mod/Part/IGES), which gives solids (entity 186) in place of trimmed surfaces.
+test "igsi reads solids (entity 186) with their own edges and shells" {
+    let bad: u64 = 0
+    provide { std.sys.Host } {
+        igsi_sample("box_hole_solid", 1, 22429.2037, 5671.2389, mut bad)
+        igsi_sample("cone_solid", 1, 4356.3418, 1585.4065, mut bad)
+        igsi_sample("sphere_solid", 1, 14137.1669, 2827.4334, mut bad)
+        igsi_sample("torus_solid", 1, 9869.6044, 3947.8418, mut bad)
+        igsi_sample("two_solids_solid", 2, 1603.1858, 1002.1239, mut bad)
+        igsi_sample("spline_prism_solid", 1, 10046.4108, 2932.6985, mut bad)
+    }
+    assert bad == 0
 }
