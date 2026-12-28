@@ -83,3 +83,47 @@ State: "open" unless a branch is named.
 - `docs/app-spec.md` lacks the tools-branch behaviours (view turn, axis message, Undo/Redo with an open tool, OK with a field error, "changes nothing", joined Save message, list click, hidden body); the rule near line 101 (an edge within 6 px wins) is not what the code does.
 - `AGENTS.md` kernel map has no row for `src/kernel/meet.blood`, `shell_trace.blood`, `tools/check/pass`.
 - The speed check fails on five replay lines when the machine load is high; one run on a quiet machine is owed.
+
+## Reported in the last rounds of batch 2 (2026-12-28, later)
+
+### Fixed since the list above
+- Lines "Esc with an open edit during a replay" and "A plain command ... costs one undo state": fixed (`b8930dc`, `95de481`): Esc gives back the undo and redo lists exactly.
+- The check mark of a step beside an open sketch works now. The history marker is still silent there.
+- The three Sweep and path faults on placed bodies (items 8a, 8b, 8c), the outline-twice Sweep rule for a new step from an older Extrude, and the `meet.blood` budget are fixed.
+
+### Open: placed bodies while an update waits
+- Other tools read the shown place of a body while an update waits, after Undo or Redo of a placement; `Doc.settle` can then write a wrong Move step. Places: `ses_curve.blood:152`, `ses_live.blood:726, 1060`, `ses_make.blood:220, 334`, `ses_place.blood:112, 131, 164, 301`, `ses_planes.blood:270`. Read in the code; not traced.
+- A step on a face of a placed body, opened again from the list, Result New body: the body jumps once to the first place of the body (x 4 to 14, not 104 to 114). One fix was tried and reverted (`a44dfc7`).
+- A sketch on a face that is opened while an update moves the body shows at the old place until it closes. The step is right.
+- A Sweep or Loft started from a selected face while an update changes that body takes the old outline (z 20, not 33).
+- Editing the sketch of an existing step during an update does not follow its face.
+
+### Open: undo and saved state
+- Save with a failed step below an open tool, then Cancel of the tool: the project says "saved", but the file still has the failed step.
+- Hide a body while the sketch of a changed step is open, then Finish sketch and Cancel: Cancel takes back the Hide, and the step's edit stays.
+- A named value or a rename, changed while the sketch of a step that is not kept yet is open, can make a later Cancel leave that step (read only).
+- `geo_good_sketch` checks step ids, not the plane or body of a new sketch: after Esc a new sketch could point at a plane that only the update had (not confirmed).
+- `geo_good_has` returns false whenever `good_undo.rest` is not empty: a step dropped from mid-history, then Esc in a sketch, may drop the held edit (not confirmed).
+
+### Open: bodies
+- Loft between a round and a square outline: the volume depends on how the ring is given, up to 6 %.
+- A closed sweep path that crosses itself is not checked. Bin pockets ignore holes in a pocket outline.
+- Drop to bed on a reference body leaves a failing step and says nothing.
+- A new step refuses an outline with a spike of no width through another side, although the older body was right.
+- A Revolve of 90 degrees whose two round holes touch takes 1.4 to 1.7 s.
+- Cut with a rod or bolt has no fit clearance; Nut + Cut has no hex pocket.
+- Sketch: a Distance value can make a rounded outline cross itself (Finish says it); two Horizontals flatten a triangle; Vertical on an exactly level side is a conflict.
+
+### Open: window and messages
+- `shell.blood:453, 469` replaces the reason for a refused named value with "check the expression".
+- While the path of a Sweep is drawn, the picture of the profile uses the older rule (the finished step is right).
+- The first push after Undo with 100 redo states of 400 steps and 10 shapes each takes 38.6 ms in the window.
+
+### Decisions that wait for the first public release
+- `DOC_FORMAT` stays 2. An older build does not know `Sketch.rule` and `ref_steps`; if it opens and saves a new project it drops them, and a hole that touches the wall comes back filled (with a note). Not verified that the older build skips unknown keys. Raise the format number before the release.
+- A hole that breaks through the wall by more than 0.00001 mm is joined to the outline, not cut, without a note (the documented sketch rule).
+
+### Tests
+- In `doc_meet_tests.blood` and `doc_w4_tests.blood` the "older body" comes from today's code in old mode, not from the older program. The proof against the older program is `--exact-check --old` and the random comparisons.
+- No test shows that an old step's edit, recovered unchanged, keeps no mark.
+- No test changes `nozzle` through a printer with another nozzle.
