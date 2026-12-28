@@ -85,9 +85,13 @@ pub struct SkRef { pub shape: u64, pub kind: u8, pub index: u64 }
 @derive(std.Json)
 pub struct SkCon { pub id: u64, pub kind: u8, pub a: SkRef, pub b: SkRef, pub value: str }
 
-/// Shape ids are unique and never reused. Constraint ids come from the same counter.
+/// The rule of today for outlines that meet: a shape that touches another one from inside is a hole of it.
+pub const SK_RULE: u64 = 1
+
+/// Shape ids are unique and never reused. Constraint ids come from the same counter. `rule` is `SK_RULE`, or `None` in a
+/// sketch from before that rule: its step keeps every closed body that it had. A sketch that is changed in the editor gets the rule of today.
 @derive(std.Json)
-pub struct Sketch { pub shapes: Vec<SkShape>, pub next_id: u64, pub cons: Option<Vec<SkCon>> }
+pub struct Sketch { pub shapes: Vec<SkShape>, pub next_id: u64, pub cons: Option<Vec<SkCon>>, pub rule: Option<u64> = .None }
 
 /// The most constraints in one sketch.
 pub const SK_MAX_CONS: u64 = 800
@@ -95,7 +99,7 @@ pub const SK_MAX_CONS: u64 = 800
 pub fn skr(shape: u64, kind: u8, index: u64) -> SkRef { SkRef { shape, kind, index } }
 pub fn skr_none() -> SkRef { SkRef { shape: 0, kind: 0u8, index: 0 } }
 
-pub fn Sketch.new() -> Sketch { Sketch { shapes: [], next_id: 1, cons: .None } }
+pub fn Sketch.new() -> Sketch { Sketch { shapes: [], next_id: 1, cons: .None, rule: .Some(SK_RULE) } }
 pub fn Sketch.is_empty(s: Sketch) -> bool { s.shapes.len() == 0 }
 
 /// Adds the shape under a fresh id (`sh.id` is ignored) and returns the id.
@@ -483,22 +487,32 @@ pub fn sk_open_points(sh: SkShape) -> Vec<V2> {
     l.pts.clone()
 }
 
-priv fn sk_box_inside(alo: V2, ahi: V2, blo: V2, bhi: V2) -> bool {
-    alo.x >= blo.x && alo.y >= blo.y && ahi.x <= bhi.x && ahi.y <= bhi.y
-}
-
-priv fn sk_inside(x: Loop2, y: Loop2) -> bool {
-    for p in x.pts {
-        if !poly_contains(y.pts, p) { return false }
-    }
+/// True when all corners of `x` lie in `y`: the rule of older projects for a shape in another one.
+priv fn sk_corners_in(x: [V2], y: [V2]) -> bool {
+    for p in x { if !poly_contains(y, p) { return false } }
     true
 }
 
+/// A quick test for `meet_inside`: an outline with round sides reaches a little further than its points.
+priv fn sk_box_inside(alo: V2, ahi: V2, blo: V2, bhi: V2) -> bool {
+    let d = 0.02 + blo.dist(bhi) * 0.001
+    alo.x >= blo.x - d && alo.y >= blo.y - d && ahi.x <= bhi.x + d && ahi.y <= bhi.y + d
+}
+
 /// One profile per outline with its direct holes, in sketch order. Containment only: a loop at
-/// even depth is an outline, at odd depth a hole in its deepest container. Invalid and open shapes
-/// are skipped; partly overlapping shapes stay separate outlines. A text gives one outline per
-/// letter part, with its holes.
+/// even depth is an outline, at odd depth a hole in its deepest container. A hole can touch the outline
+/// from inside, but not in a sketch from before `SK_RULE`. Invalid and open shapes are skipped; partly overlapping
+/// shapes stay separate outlines. A text gives one outline per letter part, with its holes.
 pub fn sk_profiles(s: Sketch) -> Vec<Profile> {
+    let left = MEET_MAX_WORK
+    let differ = false
+    sk_profiles_by(s, s.rule is .None, mut differ, mut left)
+}
+
+/// The same with one of the two rules. With `corners`, a shape lies in another one when all its corners do: older
+/// projects were built so, and this takes no budget. Without it, `differ` becomes true when that rule gives another answer
+/// for two shapes.
+pub fn sk_profiles_by(s: Sketch, corners: bool, mut differ: bool, mut left: u64) -> Vec<Profile> {
     let loops: Vec<Loop2> = []
     let areas: Vec<f64> = []
     let los: Vec<V2> = []
@@ -520,7 +534,14 @@ pub fn sk_profiles(s: Sketch) -> Vec<Profile> {
     for x in 0..n {
         let c: Vec<u64> = []
         for y in 0..n {
-            if x != y && areas[x] < areas[y] && sk_box_inside(los[x], his[x], los[y], his[y]) && sk_inside(loops[x], loops[y]) { c.push(y) }
+            if x == y || areas[x] >= areas[y] || !sk_box_inside(los[x], his[x], los[y], his[y]) { continue }
+            if corners {
+                if sk_corners_in(loops[x].pts, loops[y].pts) { c.push(y) }
+                continue
+            }
+            let (now, before) = meet_inside(loops[x].pts, loops[y], mut left)
+            if now != before { differ = true }
+            if now { c.push(y) }
         }
         containers.push(move c)
     }
@@ -993,6 +1014,18 @@ pub fn sk_describe(sh: SkShape) -> str {
     if sh.kind == SK_SPLINE { return if sk_is_open(sh) { "Open spline ${sh.pts.len()} points" } else { "Spline ${sh.pts.len()} points" } }
     if sk_is_open(sh) { return "Open path ${sh.pts.len()} points" }
     "Path ${sh.pts.len()} points"
+}
+
+/// The shape that made an edge of a profile, in words.
+pub fn sk_edge_words(s: Sketch, edge: u64) -> str {
+    if edge >= 2 && s.index_of((edge - 2) / 1024) is .Some(i) { return sk_describe(s.shapes[i]) }
+    "A shape"
+}
+
+/// Which two shapes of the sketch meet, and where: "Circle 12 dia and Circle 12 dia touch at 20, 15".
+pub fn sk_meet_words(s: Sketch, p: Profile, m: Meet) -> str {
+    let (a, b) = (sk_edge_words(s, p.loops[m.a].edges[0].id), sk_edge_words(s, p.loops[m.b].edges[0].id))
+    "$b and $a ${if m.cross { "cross" } else { "touch" }} at ${sk_num(m.p.x)}, ${sk_num(m.p.y)}"
 }
 
 /// Outlines for drawing: two points per segment, and each segment's shape id. Open paths and
