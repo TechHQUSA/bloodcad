@@ -31,3 +31,14 @@ The site, the HN post, the social post, the Discord pictures in the Blood theme.
 
 ## 6. Other systems
 Linux build; touch and pen input on the Mac first; iPad build (the iPad 6 as the speed and memory target: 2 GB, no second process); a web build as the "try it" page (one thread); fold phones; Windows when the language marks it stable; move to Blood 0.0.25 with the owner.
+
+## GPU drawing (study of 2026-12-28)
+
+A read-only study with a test program on an Apple M4, Blood 0.0.23 and 0.0.25.
+- The `gpu` package of the language has no backend in either version (only a simulator), and `shader` runs on the processor.
+- The window package has a hook that takes a Metal texture from the program (`ui.Window.bind_external`), on macOS. The iOS and web hosts have no such slot yet.
+- A small Objective-C file behind Blood's FFI drew 500 000 triangles with depth, colour and an id target in 1.6 ms at 1280x800, and one path-trace pass at 1560x1460 in 6.9 ms (the software tracer: 353 ms). The test drew flat shading and a simple light only, and the hook into a real window was read in the source, not run.
+- Expected in the program: the view 10 to 25 times faster on a large model; Photo mode 10 to 30 times.
+- The software renderer stays: the fallback, and the byte-exact reference for the picture checks.
+- Work: the view on macOS 8 to 12 worker-days; Photo mode on macOS 6 to 10; Linux and Windows need their own backends.
+- Owner decisions before any work: an `ffi` block with an Objective-C file in `package.blood` (house rule 6 forbids edits there), and the goal "No GPU requirement for the viewport" (kept by the fallback).
