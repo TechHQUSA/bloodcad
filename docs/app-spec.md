@@ -75,6 +75,7 @@ If the last regen took more than 60 ms, drags update a cheap ghost (lines) and r
 | Curve, Bridge (in a sketch) | The same two tools in the sketch plane, for `SK_CURVE` and `SK_BRIDGE`. The old tool through points is now called Spline. A bridge has no points of its own to drag; its copies and mirrors join the copied shapes. | (in the sketch) |
 | Raise degree, Rebuild | Buttons in the panel of a curve. Raise degree keeps the shape. Rebuild makes a new curve with the degree and spans of the two fields. A bridge has neither. Raise degree is refused when a constraint holds an inner point. | (same step) |
 | Show comb | Button and command: lines out of the curve that is being edited, as long as the curve bends. | |
+| Sweep | The profile is the selected flat face, the sketch of the open Extrude or Revolve, or a new sketch. Then the path is drawn in a plane through the middle of the profile. On a face of a body the shape joins that body, and the body keeps its place. When the sketch of the Extrude stands on a construction plane or a face that is not there, the Extrude stays open: "The model is still updating. Wait a moment, or press Esc to stop it", or "The plane of this sketch is not there. Turn its step on first". | `FK_SWEEP` |
 | Sweep along a 3D curve | Panel row **Path**: "Draw it here" or the name of a 3D curve. The profile must be at an end of the curve. | `FK_SWEEP` with `path` |
 | Push/Pull | Needs one flat face (selected, or the next click). Drag along the normal, or type. | `FK_PUSHPULL` |
 | Round edge, Chamfer | Uses the selected edges; more clicks add or remove edges while the tool is open. | `FK_FILLET`, `FK_CHAMFER` |
@@ -125,10 +126,15 @@ new and has a shape, when an old sketch was changed, or when a section or a prof
 | With an open sketch | What happens |
 |---|---|
 | New, Open, Example, a recent file, Save, Save as, Import, Export | With a shape, a started shape or other work: "Finish or cancel the sketch first", also when an old sketch was not changed. When all shapes were deleted: "The sketch has no shapes now. Undo that, or cancel the sketch first". With nothing in the sketch the command runs. |
-| A click on a step, Delete of a step, a step moved in the list | The same messages. A sketch with nothing in it closes, and the command goes on. |
+| A tool, Hide, Duplicate, a click on a step, Delete of a step, a step moved in the list, the check mark that turns a step off | The same messages. A sketch with nothing in it closes, and the command goes on. (Extrude, Revolve and Sweep use what is drawn: "Draw a closed shape first".) |
+| The check mark that turns a step on | The step goes on and the sketch stays open: it can need the body of that step. Only the sketch of a step that is not kept yet gets the same messages. |
 | Cancel in the box "Working on ..." | Stops the update. The sketch stays as it is. When the model before the update does not have the step of this sketch, the update goes on and the message is "Finish or cancel the sketch first". |
-| Finish of the path of a Sweep, and the body that the Sweep joins is not there yet | "The model is still updating. Finish the sketch when it is there" |
+| Finish of the path of a Sweep, and the body that the Sweep joins is not there | The sketch stays open. While the model is updating: "The model is still updating. Finish the sketch when it is there". Else: "The body of this sweep is not there. Turn its step on first", or "... Its step has an error: repair it first". |
 | Undo in a sketch that came back from a recovery | Takes back what was drawn or clicked since then. After that: "The sketch came back from a recovery. Its earlier steps cannot be undone". Nothing is dropped. |
+
+The sketch of a step opens where its step stands. The document knows the place of a body, so this is right also before the model is
+there. A construction plane or a face comes with the model: the open sketch goes there when the model arrives, and it goes along when
+a named value moves the plane (`ses_sketch_follow`). What is drawn stays as it is in its plane.
 
 ## Viewport drawing (session, into `canvas`)
 
@@ -218,6 +224,8 @@ nowhere else, and it does not change the project file format.
   because there is no question then. Save, New and a discarded sketch take the journal away.
 - **Recover** opens the document and then the sketch, with its plane, its tool and the points of a line that was not finished. Not kept: the
   undo lists, the selection, the numbers of the tools, an open Offset, Mirror or Row, and the open Extrude that the sketch came from.
+- **The question** "Unsaved work found": Enter presses Recover. Esc and a click outside are "Ask next time". Only a click on Discard deletes
+  the work.
 - **A loss has a name:** "Recovered unsaved work. The open sketch could not be brought back". A sketch part that is damaged, or that does not
   fit the document, costs only the sketch. The old folder then stays, and later starts offer it after all other folders, until
   Discard or a Recover that brings everything back.
