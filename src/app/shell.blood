@@ -178,6 +178,8 @@ pub struct Shell {
     pub check_key: str = ""
     /// Where a photo goes when the project has no file yet ("" = the working folder).
     pub photo_dir: str = ""
+    /// The last file that a file panel gave or that was opened, "" = none yet. See `shell_panel_dir`.
+    pub last_file: str = ""
     // what was forwarded to the session (tests read these)
     pub last_cmd: u64 = 0
     pub n_down: u64 = 0
@@ -2355,16 +2357,17 @@ pub fn shell_base_name(path: str) -> str {
     parts[parts.len() - 1].clone()
 }
 
-/// The file name to offer in a save panel: the project name with a new ending.
-pub fn shell_default_name(s: Shell, ext: str) -> str {
-    let stem = "part"
-    if !s.ses.path.is_empty() {
-        stem = shell_base_name(s.ses.path)
-        // An older version could save "part.bloodcad.bloodcad".
-        for _ in 0..4u64 { stem = doc_project_stem(stem) }
-    }
-    "$stem.$ext"
+/// The name of the project without its ending, "part" before its first save.
+fn shell_project_stem(s: Shell) -> str {
+    if s.ses.path.is_empty() { return "part" }
+    let stem = shell_base_name(s.ses.path)
+    // An older version could save "part.bloodcad.bloodcad".
+    for _ in 0..4u64 { stem = doc_project_stem(stem) }
+    stem
 }
+
+/// The file name to offer in a save panel: the project name with a new ending.
+pub fn shell_default_name(s: Shell, ext: str) -> str { "${shell_project_stem(s)}.$ext" }
 
 /// `path` with the ending `ext`. A name that has it, or another one for the same files, stays as it is.
 fn shell_with_ending(path: str, ext: str) -> str {
@@ -2374,13 +2377,32 @@ fn shell_with_ending(path: str, ext: str) -> str {
     "$path.$ext"
 }
 
+/// The folder of the file `path`, "" when there is none or it is gone.
+fn shell_dir_of(path: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.parent(path) catch { std.NotFound { .. } => return "" }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir)) catch { std.sys.IoError { .. } => return "" }
+    if st.kind is .Dir { dir } else { "" }
+}
+
+/// The folder where a file panel starts: that of the project, else that of the last file. `.None`: macOS picks.
+fn shell_panel_dir(s: Shell) -> Option<str> needs { std.sys.Fs } {
+    for file in [s.ses.path.clone(), s.last_file.clone()] {
+        let dir = shell_dir_of(file)
+        if !dir.is_empty() { return .Some(dir) }
+    }
+    .None
+}
+
 pub struct ShellDialogError { pub msg: str }
 
-fn shell_ask_open(title: str, move exts: Vec<str>) -> Option<str> needs { ui.desktop.Host } fails { ShellDialogError } {
+fn shell_ask_open(mut s: Shell, title: str, move exts: Vec<str>) -> Option<str> needs { ui.desktop.Host, std.sys.Fs } fails { ShellDialogError } {
     try {
-        let picked = ui.desktop.Host.open_files(ui.desktop.OpenFileOptions { title: .Some(title.clone()), allowed_extensions: move exts })?
+        let picked = ui.desktop.Host.open_files(ui.desktop.OpenFileOptions { title: .Some(title.clone()), directory: shell_panel_dir(s), allowed_extensions: move exts })?
         if picked is .Some(paths) {
-            if paths.len() > 0 { return .Some(paths[0].clone()) }
+            if paths.len() > 0 {
+                s.last_file = paths[0].clone()
+                return .Some(paths[0].clone())
+            }
         }
         .None
     } catch {
@@ -2394,9 +2416,9 @@ fn shell_ask_open(title: str, move exts: Vec<str>) -> Option<str> needs { ui.des
 /// Asks for a file to write. The panel gets no file type: macOS adds the ending of a type that no program on this Mac
 /// declares once more ("part.bloodcad.bloodcad"). So the file has the name that the panel shows, and `ext` is added here
 /// when the person left it out.
-fn shell_ask_save(title: str, move name: str, ext: str) -> Option<str> needs { ui.desktop.Host, std.sys.Fs } fails { ShellDialogError } {
+fn shell_ask_save(mut s: Shell, title: str, move name: str, ext: str) -> Option<str> needs { ui.desktop.Host, std.sys.Fs } fails { ShellDialogError } {
     let picked = try {
-        ui.desktop.Host.save_file(ui.desktop.SaveFileOptions { title: .Some(title.clone()), default_name: .Some(move name) })?
+        ui.desktop.Host.save_file(ui.desktop.SaveFileOptions { title: .Some(title.clone()), default_name: .Some(move name), directory: shell_panel_dir(s) })?
     } catch {
         ui.desktop.Error.Unsupported => fail ShellDialogError { msg: "the file dialog is not available" }
         ui.desktop.Error.InvalidUrl { message } => fail ShellDialogError { msg: message.clone() }
@@ -2404,6 +2426,7 @@ fn shell_ask_save(title: str, move name: str, ext: str) -> Option<str> needs { u
         ui.desktop.Error.Failed { message } => fail ShellDialogError { msg: message.clone() }
     }
     let .Some(path) = picked else { return .None }
+    s.last_file = path.clone()
     let full = shell_with_ending(path, ext)
     // The panel asked only whether to replace `path`.
     if full != path && (std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }) {
@@ -2487,7 +2510,8 @@ fn shell_save(mut s: Shell, ask: bool, recovery: str) -> bool needs { ui.desktop
         return shell_save_to(mut s, path, recovery)
     }
     try {
-        let picked = shell_ask_save("Save project", shell_default_name(s, "bloodcad"), "bloodcad")?
+        let name = shell_default_name(s, "bloodcad")
+        let picked = shell_ask_save(mut s, "Save project", move name, "bloodcad")?
         if picked is .Some(path) { return shell_save_to(mut s, path, recovery) }
         false
     } catch {
@@ -2506,6 +2530,7 @@ pub fn shell_open_file(mut s: Shell, path: str) -> bool needs { std.sys.Fs } {
         let doc = doc_open(path)?
         s.ses.open_doc(move doc, path.clone())
         s.ses.say("Opened ${shell_base_name(path)}")
+        s.last_file = path.clone()
         shell_recent_add(mut s, path)
         true
     } catch {
@@ -2518,7 +2543,7 @@ pub fn shell_open_file(mut s: Shell, path: str) -> bool needs { std.sys.Fs } {
 
 fn shell_open(mut s: Shell, recovery: str) needs { ui.desktop.Host, std.sys.Fs } {
     try {
-        let picked = shell_ask_open("Open project", ["bloodcad", "bwproj"])?
+        let picked = shell_ask_open(mut s, "Open project", ["bloodcad", "bwproj"])?
         if picked is .Some(path) {
             if shell_open_file(mut s, path) { shell_forget(mut s, recovery) }
         }
@@ -2556,11 +2581,11 @@ pub fn shell_import_file(mut s: Shell, path: str) needs { std.sys.Fs } {
 fn shell_import(mut s: Shell, id: u64) needs { ui.desktop.Host, std.sys.Fs } {
     try {
         let picked = if id == CMD_SK_DAT {
-            shell_ask_open("Import an airfoil into the sketch", ["dat"])?
+            shell_ask_open(mut s, "Import an airfoil into the sketch", ["dat"])?
         } else if id == CMD_SK_IMPORT {
-            shell_ask_open("Import outlines into the sketch", ["svg", "dxf"])?
+            shell_ask_open(mut s, "Import outlines into the sketch", ["svg", "dxf"])?
         } else {
-            shell_ask_open("Import a file", ["step", "stp", "iges", "igs", "brep", "brp", "stl", "3mf", "svg", "dxf", "dat"])?
+            shell_ask_open(mut s, "Import a file", ["step", "stp", "iges", "igs", "brep", "brp", "stl", "3mf", "svg", "dxf", "dat"])?
         }
         if picked is .Some(path) { shell_import_file(mut s, path) }
     } catch {
@@ -2580,7 +2605,8 @@ fn shell_export(mut s: Shell, id: u64) needs { ui.desktop.Host, std.sys.Fs } {
         } else {
             ses_export_data(s.ses, id)?
         }
-        let picked = shell_ask_save("Export", shell_default_name(s, ext), ext)?
+        let name = shell_default_name(s, ext)
+        let picked = shell_ask_save(mut s, "Export", move name, ext)?
         let .Some(path) = picked else { return }
         std.sys.Fs.write(path, data)?
         s.ses.say("Saved ${shell_base_name(path)}")
