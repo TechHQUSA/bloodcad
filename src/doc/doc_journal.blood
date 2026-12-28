@@ -146,6 +146,7 @@ pub fn doc_journal_snap(doc: Doc, dir: str) -> DocJournalJob needs { std.sys.Fs 
     job
 }
 
+/// Fails also when the open sketch does not go into the file. The document is written then.
 pub fn doc_journal_put_all(job: DocJournalJob) needs { std.sys.Fs } fails { DocError } {
     let dir = job.dir.clone()
     std.sys.Fs.make_dir_all("$dir/assets") catch { std.sys.IoError { .. } => fail DocError { msg: "Could not make the recovery folder $dir" } }
@@ -160,14 +161,17 @@ pub fn doc_journal_put_all(job: DocJournalJob) needs { std.sys.Fs } fails { DocE
     }
     let all = DocJournal { doc: job.doc.clone(), meshes: job.meshes.clone(), open_sketch: job.sketch.clone() }
     let text = std.json.encode(all)
-    if text.len() > DOC_JOURNAL_MAX && job.sketch != "" {
-        // The next start reads no larger file: the document goes first.
+    // The next start reads no larger file.
+    let cut = text.len() > DOC_JOURNAL_MAX && job.sketch != ""
+    if cut {
         all.open_sketch = DOC_JOURNAL_NO_SKETCH.clone()
         text = std.json.encode(all)
     }
+    if text.len() > DOC_JOURNAL_MAX { fail DocError { msg: "The project is too large for the recovery file. Save it" } }
     doc_journal_put("$dir/doc.json", std.bytes.of_str(text))?
     // Only now: until here the old `doc.json` could still need the old files.
     doc_journal_sweep(dir, live)
+    if cut { fail DocError { msg: "The open sketch is too large for the recovery file. Finish it, then save" } }
 }
 
 /// Removes the mesh files of a journal that `live` does not name.
@@ -353,14 +357,16 @@ test "journal: a damaged, missing or huge mesh file costs only its own step" {
     }
 }
 
-test "journal: a sketch comes back as it was given, but one that makes the file too large to read stays out" {
+test "journal: a sketch comes back as it was given, but one that makes the file too large to read stays out with a message" {
     provide { std.sys.MemFs } {
         let doc = doc_journal_test_doc(false)
         let kept: Vec<str> = []
         for n in [0u64, 3u64, DOC_JOURNAL_MAX] {
             let job = doc_journal_snap(doc, "jr")
             if n > 0 { job.sketch = "{\"words\":\"${"x".repeat(n)}\"}" }
-            doc_journal_put_all(job)?
+            let why = ""
+            doc_journal_put_all(job) catch { DocError { msg } => { why = msg.clone() } }
+            assert why == if n == DOC_JOURNAL_MAX { "The open sketch is too large for the recovery file. Finish it, then save" } else { "" }
             let lost: Vec<str> = []
             let sketch = ""
             let back = doc_journal_open("jr", mut lost, mut sketch)?
@@ -369,5 +375,18 @@ test "journal: a sketch comes back as it was given, but one that makes the file 
             kept.push(move sketch)
         }
         assert kept == ["", "{\"words\":\"xxx\"}", DOC_JOURNAL_NO_SKETCH.clone()]
+    }
+}
+
+test "journal: a document that is too large to read again does not take the place of the last one" {
+    provide { std.sys.MemFs } {
+        let doc = doc_journal_test_doc(false)
+        doc_journal_write(doc, "jr")?
+        doc.d.features[0].text = "x".repeat(DOC_JOURNAL_MAX)
+        let why = ""
+        doc_journal_write(doc, "jr") catch { DocError { msg } => { why = msg.clone() } }
+        assert why == "The project is too large for the recovery file. Save it"
+        let lost: Vec<str> = []
+        assert doc_journal_recover("jr", mut lost)?.bodies.len() == 2 && lost.len() == 0
     }
 }
