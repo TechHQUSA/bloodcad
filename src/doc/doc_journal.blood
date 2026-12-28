@@ -97,7 +97,17 @@ pub struct DocJournalMesh { pub key: str, pub stamp: u64, pub baked: bool }
 
 /// What `doc.json` of a journal holds.
 @derive(std.Json)
-priv struct DocJournal { pub doc: DocData, pub meshes: Vec<DocJournalMesh> }
+priv struct DocJournal {
+    pub doc: DocData
+    pub meshes: Vec<DocJournalMesh>
+    /// The sketch that was open, in the window's own form. Without one the key is not there, as in an older file.
+    /// It stands last: with damage in it, what stands before it is still a whole file of the older form.
+    @std.Json(raw, omit_empty)
+    pub open_sketch: str
+}
+
+/// The open sketch that a journal names when it cannot hold it, or when it is damaged: a number is no sketch.
+priv const DOC_JOURNAL_NO_SKETCH: str = "0"
 
 /// The name of a mesh file: it holds the content stamp, so another mesh under the same key gets its own file.
 priv fn doc_journal_name(m: DocJournalMesh) -> str {
@@ -120,11 +130,11 @@ pub fn doc_journal_write(doc: Doc, dir: str) needs { std.sys.Fs } fails { DocErr
 }
 
 /// All that a write of the journal needs, so that another thread can do it. A mesh is copied only when
-/// its file is not there yet.
-pub struct DocJournalJob { pub dir: str, pub doc: DocData, pub meshes: Vec<DocJournalMesh>, pub solids: Vec<Solid> }
+/// its file is not there yet. `sketch` is the open sketch as JSON, "" for none.
+pub struct DocJournalJob { pub dir: str, pub doc: DocData, pub meshes: Vec<DocJournalMesh>, pub solids: Vec<Solid>, pub sketch: str }
 
 pub fn doc_journal_snap(doc: Doc, dir: str) -> DocJournalJob needs { std.sys.Fs } {
-    let job = DocJournalJob { dir: dir.clone(), doc: doc.d.clone(), meshes: [], solids: [] }
+    let job = DocJournalJob { dir: dir.clone(), doc: doc.d.clone(), meshes: [], solids: [], sketch: "" }
     for i in 0..doc.assets.len() {
         if !doc_asset_used(doc, doc.assets[i].key) { continue }
         let m = DocJournalMesh { key: doc.assets[i].key.clone(), stamp: doc.assets[i].stamp, baked: doc.assets[i].baked }
@@ -148,7 +158,13 @@ pub fn doc_journal_put_all(job: DocJournalJob) needs { std.sys.Fs } fails { DocE
         if there { continue }
         doc_journal_put(path, doc_bwm_encode(job.solids[i]))?
     }
-    let text = std.json.encode(DocJournal { doc: job.doc.clone(), meshes: job.meshes.clone() })
+    let all = DocJournal { doc: job.doc.clone(), meshes: job.meshes.clone(), open_sketch: job.sketch.clone() }
+    let text = std.json.encode(all)
+    if text.len() > DOC_JOURNAL_MAX && job.sketch != "" {
+        // The next start reads no larger file: the document goes first.
+        all.open_sketch = DOC_JOURNAL_NO_SKETCH.clone()
+        text = std.json.encode(all)
+    }
     doc_journal_put("$dir/doc.json", std.bytes.of_str(text))?
     // Only now: until here the old `doc.json` could still need the old files.
     doc_journal_sweep(dir, live)
@@ -194,17 +210,49 @@ pub fn doc_journal_read(dir: str) -> Doc needs { std.sys.Fs } fails { DocError }
 
 /// The same, and `lost` gets one line for each mesh that could not be brought back.
 pub fn doc_journal_recover(dir: str, mut lost: Vec<str>) -> Doc needs { std.sys.Fs } fails { DocError } {
-    let doc = doc_journal_open(dir, mut lost)?
+    let sketch = ""
+    let doc = doc_journal_open(dir, mut lost, mut sketch)?
     doc.regen()
     doc
 }
 
-/// The same without a replay: the document has no bodies yet.
-pub fn doc_journal_open(dir: str, mut lost: Vec<str>) -> Doc needs { std.sys.Fs } fails { DocError } {
+priv fn doc_journal_decode(raw: Vec<u8>) -> DocJournal fails { DocError } {
+    let text = std.text.from_utf8(raw) catch { std.Malformed { .. } => fail DocError { msg: "The recovery file is damaged" } }
+    std.json.decode(text) catch { std.json.Bad { .. } => fail DocError { msg: "The recovery file is damaged or from a newer version" } }
+}
+
+/// Where the list of the meshes ends in `doc.json`: the document stands before it, the open sketch after it. The
+/// length when there is no such list. (No text of a step can look like the start of the list: in a text there is a
+/// backslash before each quote.)
+priv fn doc_journal_end(raw: [u8]) -> u64 {
+    let start = std.bytes.of_str(",\"meshes\":[")
+    let i = std.bytes.find(raw, 0, raw.len(), start)
+    let quoted = false
+    while i < raw.len() {
+        if raw[i] == ']' && !quoted { return i + 1 }
+        if raw[i] == '"' { quoted = !quoted }
+        i += if raw[i] == '\\' { 2u64 } else { 1u64 }
+    }
+    raw.len()
+}
+
+/// The same without a replay: the document has no bodies yet. `sketch` gets the sketch that was open, "" for none.
+/// Damage in the sketch costs only the sketch: `sketch` is then a text that is none.
+pub fn doc_journal_open(dir: str, mut lost: Vec<str>, mut sketch: str) -> Doc needs { std.sys.Fs } fails { DocError } {
     if !doc_journal_exists(dir) { fail DocError { msg: "There is no recovery file in $dir" } }
     let raw = doc_journal_get("$dir/doc.json", DOC_JOURNAL_MAX) catch { DocError { msg } => fail DocError { msg: "The recovery file cannot be used: $msg" } }
-    let text = std.text.from_utf8(raw) catch { std.Malformed { .. } => fail DocError { msg: "The recovery file is damaged" } }
-    let jr: DocJournal = std.json.decode(text) catch { std.json.Bad { .. } => fail DocError { msg: "The recovery file is damaged or from a newer version" } }
+    let end = doc_journal_end(raw)
+    let jr = doc_journal_decode(raw) catch {
+        DocError { msg } => {
+            let head = raw[0..end].to_vec()
+            head.push('}')
+            let old = doc_journal_decode(head) catch { DocError { .. } => fail DocError { msg: msg.clone() } }
+            DocJournal { open_sketch: DOC_JOURNAL_NO_SKETCH.clone(), ..old }
+        }
+    }
+    sketch = jr.open_sketch.clone()
+    // Something follows the list, but not under the name of the sketch.
+    if sketch == "" && end + 1 < raw.len() { sketch = DOC_JOURNAL_NO_SKETCH.clone() }
     let d = jr.doc.clone()
     if d.format > DOC_FORMAT { fail DocError { msg: "The recovery file was made by a newer BloodCAD" } }
     doc_check_data(mut d)?
@@ -295,5 +343,24 @@ test "journal: a damaged, missing or huge mesh file costs only its own step" {
             none
         } }
         assert why.contains("too large")
+    }
+}
+
+test "journal: a sketch comes back as it was given, but one that makes the file too large to read stays out" {
+    provide { std.sys.MemFs } {
+        let doc = doc_journal_test_doc(false)
+        let kept: Vec<str> = []
+        for n in [0u64, 3u64, DOC_JOURNAL_MAX] {
+            let job = doc_journal_snap(doc, "jr")
+            if n > 0 { job.sketch = "{\"words\":\"${"x".repeat(n)}\"}" }
+            doc_journal_put_all(job)?
+            let lost: Vec<str> = []
+            let sketch = ""
+            let back = doc_journal_open("jr", mut lost, mut sketch)?
+            back.regen()
+            assert lost.len() == 0 && back.bodies.len() == 2
+            kept.push(move sketch)
+        }
+        assert kept == ["", "{\"words\":\"xxx\"}", DOC_JOURNAL_NO_SKETCH.clone()]
     }
 }
