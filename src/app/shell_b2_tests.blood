@@ -318,8 +318,8 @@ priv fn shell_b2_left(home: str) -> str needs { std.sys.Fs } {
 
 test "b2 F28: an empty document without a file has nothing to save" {
     provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
-        // Undo of the only step, another material: no copy, no mark in the title, no question.
-        for start in ["10,113,110", "131,tap:PLA,tap:ABS"] {
+        // A tool that was cancelled, another material, another printer: no copy, no mark in the title, no question.
+        for start in ["10,114", "131,tap:PLA,tap:ABS", "131,tap:Generic 220,tap:Creality K1"] {
             for cmd in [CMD_NEW, CMD_OPEN, CMD_EXAMPLE] {
                 let l = shell_b2_run("$start,look,do:$cmd,look")
                 let n = l.len()
@@ -330,6 +330,69 @@ test "b2 F28: an empty document without a file has nothing to save" {
         // With a step the question comes.
         let l = shell_b2_run("10,113,look,do:$CMD_NEW,look")
         assert l[3].copy && l[3].title == "BloodCAD - not saved" && l[5].dialog == "Save changes?"
+    }
+}
+
+test "b2 F28: a document whose steps were deleted or undone is work while Undo or Redo can bring them back" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        for (way, back) in [("e:0,$CMD_DELETE", CMD_UNDO), ("$CMD_UNDO", CMD_REDO)] {
+            for cmd in [CMD_NEW, CMD_OPEN, CMD_EXAMPLE] {
+                let l = shell_b2_run("10,113,$way,look,do:$cmd,look,tap:Cancel,$back,look")
+                let n = l.len()
+                assert l[n - 6].doc.steps.len() == 0 && l[n - 6].copy && l[n - 6].title == "BloodCAD - not saved"
+                assert l[n - 4].dialog == "Save changes?"
+                assert l[n - 1].dialog == "" && l[n - 1].doc.steps.len() == 1 && l[n - 1].doc.bodies.len() == 1
+            }
+        }
+    }
+}
+
+test "b2 F28: the copy of a document whose steps are all gone holds the last work" {
+    provide { std.sys.MemFs } {
+        for way in 0..7u64 {
+            let home = "/home$way"
+            let s = shell_new(Session.new())
+            s.jdir = "$home/journal-1"
+            if way < 3 || way > 4 {
+                for _ in 0..3u64 { let _ = s.ses.doc.push(feat_new(FK_BOX)) }
+            }
+            if way == 3 { s.ses.import_mesh("cube", prim_box(v3(0.0, 0.0, 0.0), v3(5.0, 5.0, 5.0))) }
+            if way == 4 { assert s.ses.set_param("wall", "2.5") }
+            if way == 0 {
+                for _ in 0..3u64 { s.ses.command(CMD_UNDO) }
+            } else if way == 1 {
+                // Undo of one, then the other two were deleted, one after the other.
+                s.ses.command(CMD_UNDO)
+                for _ in 0..2u64 { s.ses.delete_step(s.ses.doc.d.features[0].id) }
+            } else if way == 2 {
+                // Other work was deleted before. It does not come back.
+                for _ in 0..3u64 { s.ses.delete_step(s.ses.doc.d.features[0].id) }
+                let _ = s.ses.doc.push(feat_new(FK_CYLINDER))
+                s.ses.delete_step(s.ses.doc.d.features[0].id)
+            } else if way == 4 {
+                s.ses.remove_param("wall")
+            } else {
+                while s.ses.doc.d.features.len() > 0 { s.ses.delete_step(s.ses.doc.d.features[0].id) }
+            }
+            // A project with a file, and a new sketch in the empty document, are kept as they are now.
+            if way == 5 { s.ses.path = "/work/lid.bloodcad" }
+            if way == 6 {
+                ses_sketch_on_bed(mut s.ses)
+                let _ = s.ses.sk.sk.add(sk_circle(v2(0.0, 0.0), 5.0))
+            }
+            assert doc_is_blank(s.ses.doc.d) && s.ses.unsaved()
+            let _ = shell_journal_tick(mut s, 1_000_000_000)
+            assert shell_journal_tick(mut s, 2_000_000_000) && doc_journal_exists("$home/journal-1")
+            shell_leave(mut s, "")
+            assert shell_b2_left(home) == "$home/journal-1"
+            let b = shell_w3_start("$home/journal-1", "$home/journal-2", false)
+            let d = b.ses.doc.d.clone()
+            assert b.ses.toast == "Recovered unsaved work" && b.ses.doc.error_count() == 0 && b.ses.unsaved()
+            assert d.features.len() == (if way == 0 { 3u64 } else if way == 1 { 2u64 } else if way < 4 { 1u64 } else { 0u64 })
+            assert b.ses.doc.bodies.len() == d.features.len() && d.params.len() == (if way == 4 { 1u64 } else { 0u64 })
+            assert way != 2 || d.features[0].kind == FK_CYLINDER
+            assert b.ses.path == (if way == 5 { "/work/lid.bloodcad" } else { "" }) && b.ses.sketching == (way == 6)
+        }
     }
 }
 
@@ -354,15 +417,8 @@ test "b2 F28: named values, an open sketch and a project with a file are still k
     assert k.ses.unsaved()
 }
 
-test "b2 F28: the copy goes away with the last step, and an empty copy is not offered" {
+test "b2 F28: an empty copy is not offered" {
     provide { std.sys.MemFs } {
-        let s = shell_b2_box()
-        s.jdir = "/home/journal-1"
-        let _ = shell_journal_tick(mut s, 1_000_000_000)
-        assert shell_journal_tick(mut s, 2_000_000_000) && shell_b2_left("/home") == "/home/journal-1"
-        let _ = s.ses.doc.undo()
-        s.ses.doc.dirty = true
-        assert !shell_journal_tick(mut s, 3_000_000_000) && !doc_journal_exists("/home/journal-1") && shell_b2_left("/home") == ""
         // Copies that an older version left. Only the first one has nothing in it.
         for case in 0..6u64 {
             let home = "/old$case"
