@@ -1,0 +1,269 @@
+/// The arrow keys in the number fields of the window. `ses_nudge.blood` has the numbers and the undo points.
+namespace bw
+
+/// Where the number is: in a field of the panel, in a named value, in the row that adds one, or typed in the view.
+pub const SHN_FIELD: u8 = 0u8
+pub const SHN_VALUE: u8 = 1u8
+pub const SHN_NEW: u8 = 2u8
+pub const SHN_TYPED: u8 = 3u8
+
+@derive(Copy)
+pub struct ShnPress {
+    pub at: u8
+    /// The number of the field in the panel or in the values.
+    pub ix: u64 = 0
+    pub key: NudKey = NudKey { up: true }
+    /// `CMD_UNDO` or `CMD_REDO` after an arrow key in the same field. 0: this is an arrow key.
+    pub cmd: u64 = 0
+}
+
+const SHN_KEYS: [NudKey; 8] = [
+    NudKey { up: true }, NudKey { up: true, shift: true }, NudKey { up: true, opt: true }, NudKey { up: true, shift: true, opt: true }
+    NudKey { up: false }, NudKey { up: false, shift: true }, NudKey { up: false, opt: true }, NudKey { up: false, shift: true, opt: true }
+]
+
+priv fn shn_key(k: NudKey) -> ui.KeyIn { if k.up { ui.KeyIn.Up } else { ui.KeyIn.Down } }
+
+/// What the field shows. A number that is typed and not set yet counts too.
+priv fn shn_draft(s: Shell, at: u8, ix: u64) -> str {
+    if at == SHN_NEW { return s.new_expr.value.clone() }
+    if at == SHN_VALUE { return s.value_fields[ix].value.clone() }
+    s.fields[ix].value.clone()
+}
+
+/// The name of the field, "" when there is none.
+priv fn shn_name(s: Shell, at: u8, ix: u64) -> str {
+    if at == SHN_VALUE { return if ix < s.value_names.len() { s.value_names[ix].clone() } else { "" } }
+    if ix < s.labels.len() { s.labels[ix].clone() } else { "" }
+}
+
+/// True when the arrow keys changed this field last, and nothing is typed in it since. The field's own history starts
+/// again at each press, so Undo in it is then the one of the window.
+priv fn shn_ran(s: Shell, at: u8, ix: u64) -> bool {
+    if at == SHN_FIELD { return s.ses.run.key == nud_field_key(s.ses, ix, s.labels[ix]) && s.fields[ix].value == s.saved[ix] }
+    at == SHN_VALUE && s.ses.run.key == nud_value_key(s.value_names[ix]) && s.value_fields[ix].value == s.value_saved[ix]
+}
+
+/// The keys of the number field that was drawn last. Up and Down go on to move the caret in a formula.
+pub fn shn_keys(s: Shell, mut v: ui.View<ShellMsg>, at: u8, ix: u64) {
+    if nud_is_number(shn_draft(s, at, ix)) {
+        for key in SHN_KEYS { v.on_key(shn_key(key), ui.Mods { shift: key.shift, opt: key.opt }, ShellMsg.Nudge { press: ShnPress { at, ix, key } }) }
+    }
+    if shn_ran(s, at, ix) {
+        let z = ui.KeyIn.Char { ch: 'z' }
+        v.on_key(z, ui.Mods { cmd: true }, ShellMsg.Nudge { press: ShnPress { at, ix, cmd: CMD_UNDO } })
+        v.on_key(z, ui.Mods { cmd: true, shift: true }, ShellMsg.Nudge { press: ShnPress { at, ix, cmd: CMD_REDO } })
+    }
+}
+
+/// The keys of the whole window while a number is typed in the view. A field with the focus takes them first.
+pub fn shn_typed_keys(s: Shell, mut v: ui.View<ShellMsg>) {
+    if s.ses.typed == "" { return }
+    for key in SHN_KEYS { v.key(shn_key(key), ui.Mods { shift: key.shift, opt: key.opt }, ShellMsg.Nudge { press: ShnPress { at: SHN_TYPED, key } }) }
+}
+
+/// Sets the number that the key gives, and selects it: a digit typed next starts a new one. False when the field is gone.
+pub fn shn_on(mut s: Shell, p: ShnPress) -> bool {
+    if p.at == SHN_TYPED {
+        let _ = s.ses.nudge_typed(p.key)
+        return true
+    }
+    if p.at == SHN_NEW {
+        if nud_next(s.new_expr.value, nud_value(), p.key) is .Some(text) {
+            s.new_expr.select_all()
+            let _ = s.new_expr.commit(text, 0)
+            s.new_expr.select_all()
+        }
+        return true
+    }
+    let name = shn_name(s, p.at, p.ix)
+    if name == "" { return true }
+    let draft = shn_draft(s, p.at, p.ix)
+    if p.cmd != 0 {
+        shell_command(mut s, p.cmd)
+    } else if p.at == SHN_VALUE {
+        if !s.ses.nudge_param(name, draft, p.key) { return true }
+        s.value_saved[p.ix] = move draft
+    } else {
+        if !s.ses.nudge_field(p.ix, draft, p.key) { return true }
+        s.saved[p.ix] = move draft
+        // As in `shell_commit_field`.
+        s.panel_rev = std.u64.MAX
+    }
+    shell_sync(mut s)
+    if shn_name(s, p.at, p.ix) != name {
+        s.ses.run = NudRun {}
+        return false
+    }
+    if p.at == SHN_VALUE { s.value_fields[p.ix].select_all() } else { s.fields[p.ix].select_all() }
+    true
+}
+
+// ---- tests -------------------------------------------------------------------
+
+priv fn shn_t_lines(script: str) -> Vec<ShtLine> needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let l = sht_t_run(script, "/t.jsonl").lines
+    for i in 0..l.len() {
+        if l[i].miss != "" { let _ = dbg("${l[i].act}: ${l[i].miss}") }
+        assert l[i].miss == ""
+    }
+    l
+}
+
+priv fn shn_t_wide(l: ShtLine) -> f64 { l.doc.bodies[0].hi.x - l.doc.bodies[0].lo.x }
+
+test "arrow keys: Up and Down in a field of the panel change the size at once, and the field keeps the focus" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        let l = shn_t_lines("10,field:Width,key:up,key:up,key:down,key:up:s,key:down:o,key:up:so,type:7,key:enter,113")
+        // Line 0 is the start, 1 the new box, 2 the click in the field.
+        let want: Vec<str> = ["", "40", "40", "41", "42", "41", "51", "50.9", "51.9"]
+        for i in 1..want.len() {
+            assert l[i].panel.fields[0].value == want[i]
+            let width = std.num.parse_f64(want[i])?
+            assert absf(shn_t_wide(l[i]) - width) < 0.000001
+        }
+        // The whole number stays selected: a typed one replaces it.
+        assert l[10].panel.fields[0].value == "7"
+        // The new box and its sizes are one change.
+        assert l[11].undo == 1 && l[11].doc.bodies.len() == 1
+    }
+}
+
+test "arrow keys: a typed number that is not set yet counts, and Left and Right move the caret" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        let l = shn_t_lines("10,field:Width,type:50,key:up,key:left,type:1,key:enter,field:Depth,key:right,type:5,key:up")
+        // Left goes before the selected 51, Right behind the selected 30.
+        assert l[4].panel.fields[0].value == "51" && l[7].panel.fields[0].value == "151" && l[11].panel.fields[1].value == "306"
+        assert l[11].undo == 1
+        // The press comes back to the number of the model: the field shows it, and the next press goes on from there.
+        let b = shn_t_lines("10,field:Width,type:39,key:up,key:up")
+        assert b[4].panel.fields[0].value == "40" && b[5].panel.fields[0].value == "41"
+        let v = shn_t_lines("tap:wall,type:wall,key:tab,type:14,key:enter,10,set:Width:wall,113,tap:14,type:13,key:up,key:up")
+        assert absf(shn_t_wide(v[11]) - 14.0) < 0.000001 && v[11].undo == v[9].undo && absf(shn_t_wide(v[12]) - 15.0) < 0.000001 && v[12].undo == v[9].undo + 1
+    }
+}
+
+test "arrow keys: Up and Down in a formula move the caret and change nothing" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        let l = shn_t_lines("tap:wall,type:wall,key:tab,type:3,key:enter,10,field:Width,type:2+38,key:enter,field:Width,key:up,type:1,key:enter,field:Width,key:down,type:0,key:enter,field:Width,type:wall,key:up:s,key:down:o,key:enter")
+        assert l[9].panel.fields[0].value == "2+38" && l[11].panel.fields[0].value == "2+38" && l[11].doc.data == l[9].doc.data
+        assert l[13].panel.fields[0].value == "12+38" && l[17].panel.fields[0].value == "12+380"
+        assert l[22].panel.fields[0].value == "wall" && absf(shn_t_wide(l[22]) - 3.0) < 0.000001
+    }
+}
+
+test "arrow keys: Undo in the field takes the presses back, and Redo brings them again" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        // A step that is open again: Undo closes it.
+        let l = shn_t_lines("10,113,e:0,field:Width,key:up,key:up,key:z:c,key:z:cs")
+        assert l[6].panel.fields[0].value == "42" && l[6].undo == 2
+        assert l[7].doc.data == l[2].doc.data && l[7].undo == 1 && l[7].panel.title == ""
+        assert l[8].doc.data != l[2].doc.data && l[8].undo == 2 && absf(shn_t_wide(l[8]) - 42.0) < 0.000001
+        // A digit typed after the presses goes away first, as before.
+        let d = shn_t_lines("10,113,e:0,field:Width,key:up,type:7,key:z:c,key:enter")
+        assert d[8].panel.fields[0].value == "41" && d[8].undo == 2
+        // Nothing of the arrow keys to take back: the field keeps the key.
+        let n = shn_t_lines("10,113,e:0,field:Width,key:z:c,type:39,key:up,key:z:c")
+        for i in 5..9u64 { assert n[i].undo == n[4].undo && n[i].live == n[4].live && n[4].live != 0 && n[i].doc.data == n[4].doc.data }
+        // After presses that did change something it takes these back.
+        let c = shn_t_lines("10,113,e:0,field:Width,key:up,type:40,key:up,key:z:c")
+        assert c[7].panel.fields[0].value == "41" && c[7].undo == 2 && c[8].undo == 1 && c[8].live == 0 && c[8].doc.data == c[2].doc.data
+        // The same step open again after Undo closed it: nothing to take back here either.
+        let r = shn_t_lines("10,113,e:0,field:Width,key:up,key:z:c,e:0,field:Width,key:z:c")
+        assert r[6].live == 0 && r[8].live != 0 && r[9].live == r[8].live && r[9].undo == r[8].undo && r[9].doc.data == r[2].doc.data
+        // The number of sides of the next polygon has no undo point: the shape that is drawn already stays.
+        let p = shn_t_lines("2,at:-:0:0:0,60,at:-:-20:-10:0,at:-:20:10:0,$CMD_SK_POLYGON,field:Sides,key:up,key:z:c")
+        assert p[8].panel.fields[0].value == "7"
+        assert (if p[9].sketch is .Some(sk) { sk.undo } else { NONE }) == 1
+    }
+}
+
+test "arrow keys: a field that went away with the focus in it has nothing to take back when it opens again" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        // The ui package sends no Blur then. An assistive tool presses OK, and Save closes the step from its field.
+        for close in ["voice:113", "key:s:c"] {
+            let l = shn_t_lines("reply:save:/t.bloodcad,10,113,e:0,field:Width,key:up,$close,e:0,field:Width,key:z:c,key:up,key:z:c")
+            assert l[6].undo == 2 && l[7].live == 0 && l[7].undo == 2
+            assert l[9].panel.fields[0].value == "41" && l[10].live == l[9].live && l[10].undo == 2 && l[10].doc.data == l[7].doc.data
+            // A press now is a change of its own.
+            assert l[11].panel.fields[0].value == "42" && l[11].undo == 3 && l[12].live == 0 && l[12].undo == 2 && l[12].doc.data == l[7].doc.data
+        }
+        // Another field takes its place, and the focus stays there: Row of copies has Count where the rectangle had Width.
+        let r = shn_t_lines("2,at:-:0:0:0,60,at:-:-20:-10:0,at:-:20:10:0,66,at:-:0:-10:0,field:Width,key:up,voice:204,key:z:c")
+        assert r[9].panel.fields[0].label == "Width" && r[10].panel.fields[0].label == "Count" && r[11].panel.fields[0].label == "Count"
+        let points: Vec<u64> = []
+        for i in 9..12u64 { points.push(if r[i].sketch is .Some(sk) { sk.undo } else { NONE }) }
+        assert points[0] == 2 && points[2] == points[1]
+    }
+}
+
+test "arrow keys: a named value, and Undo in its field" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        let l = shn_t_lines("tap:wall,type:wall,key:tab,type:3,key:up,key:up:s,key:enter,10,set:Width:wall,113,tap:14,key:up,key:up,key:down:o,key:z:c,key:z:cs,key:z:c,key:down,type:9,key:enter")
+        // The value of the new name goes 3, 4, 14.
+        assert absf(shn_t_wide(l[10]) - 14.0) < 0.000001 && l[11].undo == 2
+        let want: Vec<f64> = [15.0, 16.0, 15.9, 14.0, 15.9, 14.0, 13.0, 13.0, 9.0]
+        let undos: Vec<u64> = [3, 3, 3, 2, 3, 2, 3, 3, 4]
+        for i in 0..want.len() {
+            assert absf(shn_t_wide(l[12 + i]) - want[i]) < 0.000001 && l[12 + i].undo == undos[i]
+        }
+        assert l[17].redo == 1 && l[18].redo == 0
+    }
+}
+
+test "arrow keys: a size in a sketch, and Undo in its field" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        let l = shn_t_lines("2,at:-:0:0:0,60,at:-:-20:-10:0,at:-:20:10:0,66,at:-:0:-10:0,field:Width,key:up,key:up,key:z:c,key:z:cs,key:up,key:enter,key:z:c,key:z:c")
+        let want: Vec<str> = ["40", "41", "42", "40", "42", "43", "43", "42", "40"]
+        let undos: Vec<u64> = [1, 2, 2, 1, 2, 3, 3, 2, 1]
+        for i in 0..want.len() {
+            let count = if l[8 + i].sketch is .Some(sk) { sk.undo } else { NONE }
+            assert l[8 + i].panel.fields[0].value == want[i] && count == undos[i] && l[8 + i].undo == l[7].undo
+        }
+    }
+}
+
+test "arrow keys: they change the number that is typed while a handle is held, and nothing before that" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        let l = shn_t_lines("10,113,at:-:0:0:20,down:-:0:0:20,to:-:0:0:25,key:up,key:3,key:up,key:up:s,key:down:o,to:-:0:0:40,up,key:up,113")
+        // The hand has the size until a number is typed.
+        assert l[6].panel.fields[0].value == l[5].panel.fields[0].value && l[6].doc.data == l[5].doc.data
+        let want: Vec<str> = ["3", "4", "14", "13.9", "13.9", "13.9", "14.9"]
+        for i in 0..want.len() { assert l[7 + i].typed == want[i] && l[7 + i].panel.fields[0].value == want[i] }
+        assert absf(l[14].doc.bodies[0].hi.z - 34.9) < 0.000001 && l[14].undo == 2 && l[14].typed == ""
+        // The view does not move, and the keys do nothing without a number.
+        assert l[14].view.target.dist(l[3].view.target) == 0.0 && l[14].view.yaw == l[3].view.yaw
+        let n = shn_t_lines("10,113,key:up,key:down:s")
+        assert n[4].doc.data == n[2].doc.data && n[4].undo == n[2].undo
+    }
+}
+
+test "arrow keys: a text, a code, a name and the search keep theirs" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        // A text that looks like a number, and the code of an airfoil: Up goes before the first character.
+        let l = shn_t_lines("2,at:-:0:0:0,202,at:-:0:0:0,66,set:Text:20,field:Text,key:up,type:1,key:enter,213,field:NACA code,key:up,key:right,key:back,type:4,key:enter")
+        assert l[10].panel.fields[0].label == "Text" && l[8].panel.fields[0].value == "20" && l[10].panel.fields[0].value == "120"
+        assert l[13].panel.fields[0].value == "2412" && l[17].panel.fields[0].value == "4412"
+        // The name of a new value.
+        let n = shn_t_lines("tap:wall,type:3,key:up,type:w,key:tab,type:5,key:enter,10,set:Width:w3")
+        assert n[9].panel.fields[0].value == "w3" && absf(shn_t_wide(n[9]) - 5.0) < 0.000001
+        // The search: the number typed in the view stays too.
+        let q = shn_t_lines("10,113,at:-:0:0:20,22,key:5,key:space,type:box,key:up,key:down,key:esc,key:up")
+        for i in 5..11u64 { assert q[i].typed == "5" && q[i].doc.data == q[5].doc.data }
+        assert q[11].typed == "6"
+    }
+}
+
+test "arrow keys: another visit of the field is another change, and the window has the keys again when the field is gone" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        let l = shn_t_lines("2,at:-:0:0:0,60,at:-:-20:-10:0,at:-:20:10:0,66,at:-:0:-10:0,field:Width,key:up,key:up,field:Height,field:Width,key:up,key:enter,field:Width,key:up")
+        let undos: Vec<u64> = [2, 2, 2, 2, 3, 3, 3, 4]
+        for i in 0..undos.len() { assert (if l[9 + i].sketch is .Some(sk) { sk.undo } else { NONE }) == undos[i] }
+        assert l[16].panel.fields[0].value == "44"
+        let v = shn_t_lines("tap:wall,type:wall,key:tab,type:3,key:enter,tap:3,key:up,key:up,key:enter,tap:5,key:up")
+        assert v[8].undo == 2 && v[9].undo == 2 && v[11].undo == 3
+        // Undo closes the box: B starts a new one.
+        let b = shn_t_lines("10,field:Width,key:up,key:z:c,key:b")
+        assert b[4].tool == CMD_SELECT && b[4].doc.bodies.len() == 0 && b[5].tool == CMD_BOX
+    }
+}

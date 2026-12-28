@@ -227,6 +227,8 @@ pub enum ShellMsg {
     NewExpr { change: ui.FieldChange }
     ValueAdd
     ValueTab { ix: u64 }
+    /// An arrow key in a number field, or Undo after one (`shell_nudge.blood`).
+    Nudge { press: ShnPress }
     /// Tab in the add row: from the name to the value, or back.
     AddTab { to_value: bool }
     AddClear
@@ -462,9 +464,8 @@ fn shell_commit_value(mut s: Shell, ix: u64) {
     let name = s.value_names[ix].clone()
     s.value_saved[ix] = text.clone()
     shell_note(mut s, "value $name $text")
-    if !s.ses.set_param(name, text) {
-        s.ses.say("Could not set $name: check the expression")
-    }
+    // The session says why it refuses one.
+    let _ = s.ses.set_param(name, text)
 }
 
 fn shell_add_value(mut s: Shell) {
@@ -478,8 +479,6 @@ fn shell_add_value(mut s: Shell) {
     if s.ses.set_param(name, expr) {
         s.new_name.set("")
         s.new_expr.set("")
-    } else {
-        s.ses.say("Could not add $name: check the name and the expression")
     }
 }
 
@@ -688,8 +687,10 @@ pub fn shell_on(mut s: Shell, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) 
         }
         .FieldBlur { ix } => {
             shell_commit_field(mut s, ix)
+            s.ses.run = NudRun {}
             if ix < s.fields.len() { shell_unselect(mut s.fields[ix]) }
         }
+        .Nudge { press } => { if !shn_on(mut s, press) { cmds.focus(shell_vp_id()) } }
         // The first click takes the whole number, so that the typed one replaces it. A second one places the caret.
         // A text keeps the caret where the click was.
         .FieldFocus { ix } => {
@@ -740,6 +741,7 @@ pub fn shell_on(mut s: Shell, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) 
         }
         .ValueBlur { ix } => {
             shell_commit_value(mut s, ix)
+            s.ses.run = NudRun {}
             if ix < s.value_fields.len() { shell_unselect(mut s.value_fields[ix]) }
         }
         .ValueFocus { ix } => {
@@ -1715,6 +1717,7 @@ fn shell_draw_field(s: Shell, mut v: ui.View<ShellMsg>, i: u64, f: SesField) {
                     v.on_key(ui.KeyIn.Enter, ui.Mods {}, ShellMsg.FieldCommit { ix: i })
                     v.on_key(ui.KeyIn.Escape, ui.Mods {}, ShellMsg.FieldRevert { ix: i })
                     v.on_key(ui.KeyIn.Tab, ui.Mods {}, ShellMsg.FieldTab { ix: i })
+                    if f.nud.by > 0.0 { shn_keys(s, mut v, SHN_FIELD, i) }
                     v.on_input { move e =>
                         if e.kind is .Blur { .Send(ShellMsg.FieldBlur { ix: i }) } else if e.kind is .Focus { .Send(ShellMsg.FieldFocus { ix: i }) } else { .Pass }
                     }
@@ -1737,14 +1740,13 @@ fn shell_draw_panel(s: Shell, mut v: ui.View<ShellMsg>, p: SesPanel) {
         }
         return
     }
+    // The same place with and without the tools under it: a field keeps the focus, and Tab finds the next one.
+    shell_draw_panel_body(s, mut v, p)
     if !p.more.is_empty() {
         // The panel of an imported body comes with the tools for it.
-        v.col("morebox", ui.Box { gap: 6.0 }) { mut v => shell_draw_panel_body(s, mut v, p) }
         shell_heading(mut v, "moreh", "More tools for this", "", s.ses.theme)
         v.col("more", ui.Box { gap: 6.0 }) { mut v => shell_draw_buttons(mut v, p.more, s.ses.theme) }
-        return
     }
-    shell_draw_panel_body(s, mut v, p)
 }
 
 fn shell_draw_panel_body(s: Shell, mut v: ui.View<ShellMsg>, p: SesPanel) {
@@ -1832,7 +1834,7 @@ fn shell_draw_check(s: Shell, mut v: ui.View<ShellMsg>, lines: Vec<SesLine>) {
 
 fn shell_draw_values(s: Shell, mut v: ui.View<ShellMsg>, values: Vec<ShellValueRow>) {
     v.col("values", ui.Box { gap: 4.0 }) { mut v =>
-        shell_heading(mut v, "h", "Values", if values.is_empty() { "" } else { "${values.len()}" }, s.ses.theme)
+        shell_heading(mut v, "h", "Named values", if values.is_empty() { "" } else { "${values.len()}" }, s.ses.theme)
         for i in 0..values.len() {
             v.row_at("v", i, ui.Box { gap: 5.0, align: .Center }) { mut v =>
                 v.col("n", ui.Box { w: .Fixed { pt: 72.0 } }) { mut v =>
@@ -1845,6 +1847,7 @@ fn shell_draw_values(s: Shell, mut v: ui.View<ShellMsg>, values: Vec<ShellValueR
                         v.on_key(ui.KeyIn.Enter, ui.Mods {}, ShellMsg.ValueCommit { ix: i })
                         v.on_key(ui.KeyIn.Escape, ui.Mods {}, ShellMsg.ValueRevert { ix: i })
                         v.on_key(ui.KeyIn.Tab, ui.Mods {}, ShellMsg.ValueTab { ix: i })
+                        shn_keys(s, mut v, SHN_VALUE, i)
                         v.on_input { move e =>
                             if e.kind is .Blur { .Send(ShellMsg.ValueBlur { ix: i }) } else if e.kind is .Focus { .Send(ShellMsg.ValueFocus { ix: i }) } else { .Pass }
                         }
@@ -1859,21 +1862,22 @@ fn shell_draw_values(s: Shell, mut v: ui.View<ShellMsg>, values: Vec<ShellValueR
         v.row("add", ui.Box { gap: 5.0, align: .Center }) { mut v =>
             v.col("n", ui.Box { w: .Fixed { pt: 90.0 } }) { mut v =>
                 let spec = shell_field_spec(mut v, s.new_name.value, s.ses.theme)
-                v.text_field("name", "Name", s.new_name, spec, { move c => ShellMsg.NewName { change: move c } })
+                v.text_field("name", "wall", s.new_name, spec, { move c => ShellMsg.NewName { change: move c } })
                 v.on_key(ui.KeyIn.Enter, ui.Mods {}, ShellMsg.ValueAdd)
                 v.on_key(ui.KeyIn.Escape, ui.Mods {}, ShellMsg.AddClear)
                 v.on_key(ui.KeyIn.Tab, ui.Mods {}, ShellMsg.AddTab { to_value: true })
             }
             v.col("e", ui.Box { w: .Fill }) { mut v =>
                 let spec = shell_field_spec(mut v, s.new_expr.value, s.ses.theme)
-                v.text_field("expr", "Value", s.new_expr, spec, { move c => ShellMsg.NewExpr { change: move c } })
+                v.text_field("expr", "2.4 or width / 2", s.new_expr, spec, { move c => ShellMsg.NewExpr { change: move c } })
                 v.on_key(ui.KeyIn.Enter, ui.Mods {}, ShellMsg.ValueAdd)
                 v.on_key(ui.KeyIn.Escape, ui.Mods {}, ShellMsg.AddClear)
                 v.on_key(ui.KeyIn.Tab, ui.Mods {}, ShellMsg.AddTab { to_value: false })
+                shn_keys(s, mut v, SHN_NEW, 0)
             }
             shell_button(mut v, "go", "Add", false, .Hug, ShellMsg.ValueAdd, s.ses.theme)
         }
-        shell_wrapped(mut v, "help", "Name, then a number or formula. Use names in sizes.", 11.0, shell_rgb(s.ses.theme.dim), 264.0)
+        if values.is_empty() { shell_wrapped(mut v, "help", "Give a size a name, then type the name in any size field", 11.0, shell_rgb(s.ses.theme.dim), 230.0) }
         if !s.view.value_error.is_empty() { shell_wrapped(mut v, "err", s.view.value_error, 11.0, shell_rgb(s.ses.theme.bad), 264.0) }
     }
 }
@@ -2277,6 +2281,7 @@ fn shell_keys(s: Shell, mut v: ui.View<ShellMsg>) {
         v.key(ui.KeyIn.Char { ch: c }, plain, ShellMsg.Type { ch: c })
     }
     v.key(ui.KeyIn.Tab, plain, ShellMsg.Type { ch: 9 })
+    shn_typed_keys(s, mut v)
     v.key(ui.KeyIn.Escape, plain, ShellMsg.Cmd { id: CMD_CANCEL })
     v.key(ui.KeyIn.Enter, plain, ShellMsg.Cmd { id: CMD_ACCEPT })
     v.key(ui.KeyIn.Backspace, plain, ShellMsg.Cmd { id: CMD_DELETE })
@@ -2357,6 +2362,19 @@ fn shell_hover_tip(mut s: Shell, w: ui.Scene<ShellMsg>) -> bool {
             tip = "Theme: click for the next one"
             x = r.x
             y = r.y - 32.0
+        }
+    }
+    // The two fields of a new named value, while they are empty. For the one that has the focus the tip would be in the way.
+    let news: Vec<ui.Id> = [shell_new_name_id(), shell_new_expr_id()]
+    let empty: Vec<bool> = [s.new_name.value.is_empty(), s.new_expr.value.is_empty()]
+    let helps: Vec<str> = ["The name of a size: letters and digits, such as wall", "The size: a number, or a formula with other names, such as width / 2"]
+    for i in 0..news.len() {
+        if at == news[i] && empty[i] && w.focused() != news[i] && !s.palette && s.confirm == 0 {
+            if w.rect_of(news[i]) is .Some(r) {
+                tip = helps[i].clone()
+                x = r.x
+                y = r.y - 32.0
+            }
         }
     }
     if tip == s.tip && x == s.tip_x && y == s.tip_y { return false }
@@ -3139,6 +3157,7 @@ fn shell_live(file: str, own: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host
     let s = shell_new(Session.new())
     s.ses.theme = thm_named(theme_name)
     let quality = shell_quality_load(mut s.ses, dir)
+    let pad = shp_load(mut s.ses, dir)
     if std.os.macos() { s.chrome_left = 66.0 }
     // An estimate until the first layout: the window without the side panels and bars.
     let ps = sh.pixel_size()
@@ -3173,16 +3192,24 @@ fn shell_live(file: str, own: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host
     let told = btn_log_on()
     if told { std.sys.Stdio.eprintln("a11y: the log is on") }
     let said: Vec<str> = []
+    // The view moves to a new view, unless the person asked the system for less motion.
+    s.ses.glide = mot_wanted()
+    let moving = false
     w.invalidate()
     while open {
-        // Photo mode works between the events: no wait while passes remain.
-        let idle: u64 = if s.todo != 0 || s.ses.photo_busy() { 0 } else if geo_busy(link, s.ses) { 8 } else { 100 }
+        // Photo mode works between the events: no wait while passes remain. The same while the view moves.
+        let idle: u64 = if s.todo != 0 || moving || s.ses.photo_busy() { 0 } else if geo_busy(link, s.ses) { 8 } else { 100 }
         let wait = shell_wait_ms(w, w.now_ns, idle)
         open = if told {
-            btn_log_poll(wait, mut ev, mut w, mut sh, mut s, mut said)
+            let on = btn_log_poll(wait, mut ev, mut w, mut sh, mut s, mut said)
+            let seen: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 64u64)
+            shp_seen(mut s.ses, mut seen)
+            on
         } else {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 64u64)
-            sh.poll_inputs_with(wait, mut into, mut w, mut s, unused, shell_draw, shell_on)
+            let on = sh.poll_inputs_with(wait, mut into, mut w, mut s, unused, shell_draw, shell_on)
+            shp_seen(mut s.ses, mut into)
+            on
         }
         for i in 0..said.len() { std.sys.Stdio.eprintln(said[i]) }
         if !open { break }
@@ -3198,6 +3225,7 @@ fn shell_live(file: str, own: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host
         if geo_pump(mut link, mut s.ses) { changed = true }
         if shell_fit_viewport(mut s, mut w, sh) { changed = true }
         let now = std.perf.now_ns()
+        moving = s.ses.tick(now)
         if s.ses.photo_on() {
             // One slice of the photo, then events again. The session limits how often the picture changes.
             soft_since = 0
@@ -3227,6 +3255,7 @@ fn shell_live(file: str, own: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host
         if shell_hover_tip(mut s, w) { changed = true }
         // A new photo quality and a new theme are kept for the next start.
         shell_quality_keep(s.ses, dir, mut quality)
+        shp_keep(s.ses, dir, mut pad)
         if s.ses.theme.name != theme_name {
             theme_name = s.ses.theme.name.clone()
             thm_settings_save(dir, theme_name)

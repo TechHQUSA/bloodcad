@@ -1,0 +1,123 @@
+/// A move of the view from one camera to another (`mot_`). Everything here is a function of the time.
+///
+/// The picture depends on the clock, not on a count of frames. A slow machine shows fewer pictures of the same move, and
+/// after one turn of the window's loop that took too long the next picture is the end picture. `ses_go` starts a move,
+/// `Session.tick` gives it the time, `Session.render` draws its camera.
+namespace bw
+
+/// How long a move lasts, in ms: to a view, Fit and the turn of a sketch, and one step of the zoom keys.
+pub const MOT_LEN: f64 = 280.0
+pub const MOT_ZOOM_LEN: f64 = 150.0
+/// More time than this between two turns of the loop (fewer than 30 pictures per second) ends the move.
+pub const MOT_SLOW_NS: u64 = 33_300_000
+
+@derive(Copy)
+pub struct Mot {
+    pub from: Camera
+    pub to: Camera
+    /// The clock at the first turn of the loop after the command, and at the last one. 0 = there was none yet.
+    pub start_ns: u64
+    pub last_ns: u64
+    pub len_ms: f64
+}
+
+/// Which part of the way a move has at the part `u` of its time. It starts fast and ends slowly.
+pub fn mot_ease(u: f64) -> f64 {
+    let left = 1.0 - clampf(u, 0.0, 1.0)
+    1.0 - left * left * left
+}
+
+priv fn mot_ms(from_ns: u64, to_ns: u64) -> f64 { if to_ns > from_ns { (to_ns - from_ns).to_f64() / 1000000.0 } else { 0.0 } }
+
+/// The camera of the move at the time `now_ns`. Before its first turn that is the start.
+pub fn mot_at(m: Mot, now_ns: u64) -> Camera {
+    let e = if m.start_ns == 0 { 0.0 } else { mot_ease(mot_ms(m.start_ns, now_ns) / m.len_ms) }
+    // The short way round.
+    let turn = m.to.yaw - m.from.yaw
+    turn = turn - std.f64.round(turn / TAU) * TAU
+    Camera {
+        target: m.from.target.madd(m.to.target.sub(m.from.target), e)
+        yaw: m.from.yaw + turn * e
+        pitch: m.from.pitch + (m.to.pitch - m.from.pitch) * e
+        dist: m.from.dist * std.f64.pow(m.to.dist / m.from.dist, e)
+        ..m.to
+    }
+}
+
+/// True when the end picture is due at the time `now_ns`: the time is over, or the last turn took too long.
+pub fn mot_done(m: Mot, now_ns: u64) -> bool {
+    if m.start_ns == 0 { return false }
+    mot_ms(m.start_ns, now_ns) >= m.len_ms || (now_ns > m.last_ns && now_ns - m.last_ns > MOT_SLOW_NS)
+}
+
+/// False when the person asked the system for less motion: then the view jumps. An answer that is not there means no.
+pub fn mot_wanted() -> bool needs { std.sys.Process } {
+    if !std.os.macos() { return true }
+    let cmd = std.sys.command("/usr/bin/defaults")
+    for a in ["read", "com.apple.universalaccess", "reduceMotion"] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 1_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return true }
+    mot_answer(out.stdout)
+}
+
+priv fn mot_answer(printed: str) -> bool { printed.trim() != "1" }
+
+priv fn mot_t_move() -> Mot {
+    let from = Camera { target: v3(1.0, 2.0, 3.0), yaw: 3.0, pitch: 0.5, dist: 100.0, fov: 35.0, ortho: false }
+    let to = Camera { target: v3(0.0 - 9.0, 22.0, 3.0), yaw: 0.0 - 3.0, pitch: 0.0 - 0.7, dist: 400.0, fov: 50.0, ortho: true }
+    Mot { from, to, start_ns: 5_000_000_000, last_ns: 5_000_000_000, len_ms: MOT_LEN }
+}
+
+test "camera move: it starts fast and ends slowly" {
+    assert mot_ease(0.0) == 0.0 && mot_ease(1.0) == 1.0 && mot_ease(0.0 - 3.0) == 0.0 && mot_ease(7.0) == 1.0
+    // At a quarter of the time it is 58 % of the way.
+    assert absf(mot_ease(0.25) - 0.578125) < EPS
+    let last: f64 = 0.0
+    let step: f64 = 1.0
+    for k in 1..101u64 {
+        let e = mot_ease(k.to_f64() / 100.0)
+        assert e > last && e - last < step
+        step = e - last
+        last = e
+    }
+}
+
+test "camera move: the way from one camera to the other" {
+    let m = mot_t_move()
+    // Half of the way in a line is at this part of the time.
+    let half = 1.0 - std.f64.pow(0.5, 1.0 / 3.0)
+    let c = mot_at(m, m.start_ns + (half * MOT_LEN * 1000000.0).round().to_u64())
+    let near: f64 = 0.0001
+    assert c.target.dist(v3(0.0 - 4.0, 12.0, 3.0)) < near && absf(c.pitch + 0.1) < near
+    // The yaw goes the short way round, through the back, and the distance by the ratio.
+    assert absf(c.yaw - PI) < near && absf(c.dist - 200.0) < near
+    // The lens and flat or perspective are those of the end from the start.
+    let a = mot_at(m, m.start_ns)
+    assert a.target.dist(m.from.target) < EPS && a.yaw == 3.0 && a.pitch == 0.5 && a.dist == 100.0 && a.fov == 50.0 && a.ortho
+    let b = mot_at(m, m.start_ns + 280_000_000)
+    assert b.target.dist(m.to.target) < EPS && b.forward().dist(m.to.forward()) < EPS && absf(b.dist - 400.0) < near && b.fov == 50.0 && b.ortho
+    // Many whole turns away is the same view.
+    let far = Mot { from: Camera { yaw: 40.0 * TAU + 0.1, ..m.from }, to: Camera { yaw: 0.0, ..m.to }, ..m }
+    for k in 0..29u64 { assert absf(mot_at(far, m.start_ns + k * 10_000_000).yaw - 40.0 * TAU) < 0.1 + near }
+}
+
+test "camera move: before its first turn it stands at the start, and a clock that goes back is no fault" {
+    let m = Mot { start_ns: 0, last_ns: 0, ..mot_t_move() }
+    assert !mot_done(m, 9_000_000_000) && mot_at(m, 9_000_000_000).pitch == 0.5
+    let k = mot_t_move()
+    assert !mot_done(k, 4_000_000_000) && mot_at(k, 4_000_000_000).pitch == 0.5
+}
+
+test "camera move: it is over after its time, or after one turn that took too long" {
+    let m = Mot { last_ns: 5_270_000_000, ..mot_t_move() }
+    assert !mot_done(m, 5_279_000_000) && mot_done(m, 5_280_000_000) && mot_done(m, 5_999_000_000)
+    let k = Mot { last_ns: 5_100_000_000, ..mot_t_move() }
+    assert !mot_done(k, 5_133_300_000) && mot_done(k, 5_133_300_001)
+}
+
+test "camera move: only a 1 of the system means less motion" {
+    assert !mot_answer("1\n") && !mot_answer("1")
+    assert mot_answer("0\n") && mot_answer("") && mot_answer("Could not find key 'reduceMotion'")
+    // No answer, as on a computer where nobody set it.
+    provide { std.sys.Process.Test } { assert mot_wanted() }
+}

@@ -1,0 +1,177 @@
+/// The touch pad in the window. `ses_pad.blood` has the settings, `ses_wheel` moves the view.
+namespace bw
+
+/// Gives the session the settings of the last run. Returns them.
+pub fn shp_load(mut s: Session, dir: str) -> PadSet needs { std.sys.Fs } {
+    s.pad = thm_pad_load(dir)
+    s.pad
+}
+
+/// Saves the settings when they are not `saved` any more.
+pub fn shp_keep(s: Session, dir: str, mut saved: PadSet) needs { std.sys.Fs } {
+    if s.pad.two == saved.two && s.pad.reverse == saved.reverse { return }
+    saved = s.pad
+    thm_pad_save(dir, saved)
+}
+
+/// What an event of the window says about a swipe that the view does not get: its stage, and a press beside the view.
+pub fn shp_note(mut s: Session, ev: ui.engine.HostEvent) {
+    if ev.kind == ui.engine.EV_DOWN { pad_end(mut s) }
+    if ev.kind != ui.engine.EV_SCROLL || !ui.engine.wheel_precise(ev.mods) { return }
+    let coasts = ui.engine.wheel_momentum_phase(ev.mods) is .Began | .Changed | .Stationary
+    let up = ui.engine.wheel_phase(ev.mods) is .Ended | .Cancelled
+    pad_swiped(mut s, if coasts { PAD_COASTS } else if up { PAD_UP } else { PAD_ON })
+}
+
+/// The events of one turn of the window's loop, after the view had them. Marks them as read (kind 0).
+pub fn shp_seen(mut s: Session, mut evs: [ui.engine.HostEvent]) {
+    for ev in mut evs {
+        if ev.kind == 0u32 { return }
+        shp_note(mut s, ev)
+        ev = ui.engine.HostEvent { kind: 0u32, ..ev }
+    }
+}
+
+// ---------------- tests ----------------
+
+priv fn shp_t_event(kind: u32, mods: u32) -> ui.engine.HostEvent { ui.engine.HostEvent { kind, mods, a: 160, b: 80, t_ns: 0u64 } }
+
+/// The bits of a scroll: the phase of the fingers, and the phase of the rest after they left the pad.
+priv fn shp_t_bits(fingers: ui.ScrollPhase, rest: ui.ScrollPhase, precise: bool) -> u32 { ui.engine.pack_wheel_mods(ui.Mods {}, fingers, rest, precise) }
+
+/// One turn of the window's loop with these events.
+priv fn shp_t_turn(mut s: Session, mut evs: buf<ui.engine.HostEvent>, some: Vec<ui.engine.HostEvent>) {
+    for i in 0..some.len() { evs[i] = some[i] }
+    let all: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut evs, 0u64, 8u64)
+    shp_seen(mut s, mut all)
+}
+
+test "touch pad: the events of the window give the stage of a swipe, and a press anywhere ends the rest" {
+    let s = Session.new()
+    let evs = std.buf.filled<ui.engine.HostEvent>(8, shp_t_event(0u32, 0u32))
+    let on: Vec<ui.engine.HostEvent> = []
+    for phase in [ui.ScrollPhase.MayBegin, ui.ScrollPhase.Began, ui.ScrollPhase.Changed] { on.push(shp_t_event(ui.engine.EV_SCROLL, shp_t_bits(phase, .None, true))) }
+    let up = shp_t_event(ui.engine.EV_SCROLL, shp_t_bits(.Ended, .None, true))
+    let rest = shp_t_event(ui.engine.EV_SCROLL, shp_t_bits(.None, .Changed, true))
+    let press = shp_t_event(ui.engine.EV_DOWN, 0u32)
+    shp_t_turn(mut s, mut evs, on)
+    assert s.swipe.stage == PAD_ON
+    // The events are read once: the buffer is empty after the turn.
+    for i in 0..8u64 { assert evs[i].kind == 0u32 }
+    let _ = pad_move(mut s, SesMods.none())
+    shp_t_turn(mut s, mut evs, [up])
+    assert s.swipe.stage == PAD_UP && s.swipe.what == PAD_ORBIT
+    for phase in [ui.ScrollPhase.Began, ui.ScrollPhase.Changed, ui.ScrollPhase.Stationary] {
+        shp_t_turn(mut s, mut evs, [shp_t_event(ui.engine.EV_SCROLL, shp_t_bits(.None, phase, true))])
+        assert s.swipe.stage == PAD_COASTS && s.swipe.what == PAD_ORBIT
+    }
+    // A move, a key, the wheel of a mouse and a turn without an event are no end of it. A press is.
+    let other: Vec<ui.engine.HostEvent> = [shp_t_event(ui.engine.EV_MOVE, 0u32), shp_t_event(ui.engine.EV_KEY, 0u32), shp_t_event(ui.engine.EV_SCROLL, shp_t_bits(.None, .None, false))]
+    shp_t_turn(mut s, mut evs, other)
+    shp_t_turn(mut s, mut evs, [])
+    assert s.swipe.stage == PAD_COASTS && s.swipe.what == PAD_ORBIT
+    shp_t_turn(mut s, mut evs, [rest, press, rest])
+    assert s.swipe.stage == PAD_COASTS && s.swipe.what == PAD_NONE
+    shp_t_turn(mut s, mut evs, [shp_t_event(ui.engine.EV_SCROLL, shp_t_bits(.None, .Ended, true))])
+    assert s.swipe.stage == PAD_ON
+    // The fingers stop the rest and swipe again.
+    shp_t_turn(mut s, mut evs, [rest, press])
+    shp_t_turn(mut s, mut evs, on)
+    assert s.swipe.stage == PAD_ON
+    // A mouse that scrolls finely but has no stages.
+    shp_t_turn(mut s, mut evs, [up, shp_t_event(ui.engine.EV_SCROLL, shp_t_bits(.None, .None, true))])
+    assert s.swipe.stage == PAD_ON
+}
+
+/// The pointer in the middle of the 3D view, and a part of a swipe.
+priv fn shp_t_at(kind: u32) -> ui.engine.HostEvent { ui.engine.HostEvent { kind, mods: 0u32, a: 9600, b: 6400, t_ns: 0u64 } }
+priv fn shp_t_swipe(fingers: ui.ScrollPhase, rest: ui.ScrollPhase) -> ui.engine.HostEvent { shp_t_event(ui.engine.EV_SCROLL, shp_t_bits(fingers, rest, true)) }
+
+/// One turn of the window's loop, as `shell_run` does it: the events wait in the queue of the window.
+priv fn shp_t_poll(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut evs: buf<ui.engine.HostEvent>, some: Vec<ui.engine.HostEvent>) needs { ui.WindowHost, ui.desktop.Host } {
+    for i in 0..some.len() { assert sh.post_event(some[i].kind, some[i].mods, some[i].a, some[i].b) }
+    let all: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut evs, 0u64, 64u64)
+    assert sh.poll_inputs_with(0, mut all, mut w, mut s, ui.OutlineText {}, shell_draw, shell_on)
+    // The view had them, and they are all still there.
+    for i in 0..some.len() { assert all[i].kind == some[i].kind && all[i].mods == some[i].mods }
+    assert all[some.len()].kind == 0u32
+    shp_seen(mut s.ses, mut all)
+}
+
+/// The first turns of a window that has a queue of its own but is not on the screen: they lay it out.
+priv fn shp_t_start(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window) needs { ui.WindowHost, ui.desktop.Host } {
+    s.ses.set_viewport(700.0, 730.0, 1.0)
+    for i in 1..4u64 {
+        w.input_with(mut s, .Tick { now_ns: i * 400_000_000 }, shell_draw, shell_on)
+        let _ = w.step_host_with(s, mut sh, shell_draw)
+    }
+}
+
+test "touch pad: the loop of the window leaves its events for the touch pad, so a press ends the rest of a swipe" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        // A system without windows.
+        if ui.host_capabilities().is_empty() { return }
+        let sh = ui.Window.open(1200.0, 800.0, "BloodCAD", .Dark, ui.SurfaceMode.Headless {})
+        defer sh.close()
+        let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+        let s = shell_new(Session.new())
+        shp_t_start(mut s, mut w, mut sh)
+        let evs = std.buf.filled<ui.engine.HostEvent>(64, shp_t_event(0u32, 0u32))
+        shp_t_poll(mut s, mut w, mut sh, mut evs, [shp_t_at(ui.engine.EV_MOVE), shp_t_swipe(.Began, .None), shp_t_swipe(.Changed, .None)])
+        let yaw = s.ses.cam.yaw
+        assert s.n_wheel == 2 && s.ses.swipe.stage == PAD_ON && yaw != Session.new().cam.yaw
+        shp_t_poll(mut s, mut w, mut sh, mut evs, [shp_t_swipe(.Ended, .None)])
+        shp_t_poll(mut s, mut w, mut sh, mut evs, [shp_t_swipe(.None, .Began), shp_t_swipe(.None, .Changed)])
+        assert s.ses.swipe.stage == PAD_COASTS && s.ses.cam.yaw != yaw
+        // A press in the view, and the rest of the swipe in the same turn and in the next one.
+        yaw = s.ses.cam.yaw
+        shp_t_poll(mut s, mut w, mut sh, mut evs, [shp_t_at(ui.engine.EV_DOWN), shp_t_at(ui.engine.EV_UP), shp_t_swipe(.None, .Changed)])
+        shp_t_poll(mut s, mut w, mut sh, mut evs, [shp_t_swipe(.None, .Changed)])
+        assert s.n_down == 1 && s.n_wheel == 7 && s.ses.cam.yaw == yaw
+    }
+}
+
+test "touch pad: two fingers to the right and down take the model to the right and down in the window" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory } {
+        if ui.host_capabilities().is_empty() { return }
+        for shift in [false, true] {
+            let sh = ui.Window.open(1200.0, 800.0, "BloodCAD", .Dark, ui.SurfaceMode.Headless {})
+            defer sh.close()
+            let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+            let s = shell_new(Session.new())
+            shp_t_start(mut s, mut w, mut sh)
+            let evs = std.buf.filled<ui.engine.HostEvent>(64, shp_t_event(0u32, 0u32))
+            // In front of the middle of the view.
+            let p = s.ses.cam.target.madd(s.ses.cam.forward(), 0.0 - 25.0)
+            let bits = ui.engine.pack_wheel_mods(ui.Mods { shift }, .Changed, .None, true)
+            // The Mac gives sixteenths of a point, more than 0 to the right and down (`shell_mac.m`, NSEventTypeScrollWheel).
+            let was = s.ses.cam.project(p, 700.0, 730.0)
+            shp_t_poll(mut s, mut w, mut sh, mut evs, [shp_t_at(ui.engine.EV_MOVE), ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: bits, a: 480, b: 0, t_ns: 0u64 }])
+            let right = s.ses.cam.project(p, 700.0, 730.0)
+            assert right.x > was.x + 5.0
+            shp_t_poll(mut s, mut w, mut sh, mut evs, [ui.engine.HostEvent { kind: ui.engine.EV_SCROLL, mods: bits, a: 0, b: 480, t_ns: 0u64 }])
+            assert s.n_wheel == 2 && s.ses.cam.project(p, 700.0, 730.0).y > right.y + 5.0
+            assert (s.ses.cam.target.dist(Session.new().cam.target) > 1.0) == shift
+        }
+    }
+}
+
+test "touch pad: the next start has the settings of the last one, and a file is written only after a change" {
+    provide { std.sys.MemFs } {
+        let s = Session.new()
+        let saved = shp_load(mut s, "/h")
+        shp_keep(s, "/h", mut saved)
+        assert s.pad.two == PAD_ORBIT && !s.pad.reverse && !std.sys.Fs.exists("/h/settings.json")?
+        s.command(CMD_PAD_TWO)
+        s.command(CMD_PAD_REVERSE)
+        shp_keep(s, "/h", mut saved)
+        assert saved.two == PAD_PAN && saved.reverse
+        let next = Session.new()
+        let _ = shp_load(mut next, "/h")
+        assert next.pad.two == PAD_PAN && next.pad.reverse
+        // Nothing new: the file stays as it is.
+        std.sys.write_text("/h/settings.json", "{\"theme\":\"Bone\"}")?
+        shp_keep(s, "/h", mut saved)
+        assert std.sys.Fs.read_text("/h/settings.json")? == "{\"theme\":\"Bone\"}"
+    }
+}

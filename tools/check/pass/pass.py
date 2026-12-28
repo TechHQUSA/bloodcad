@@ -531,7 +531,7 @@ def doc_diff(a, b):
 
 def state_key(d, but=()):
     """Everything a person would see change."""
-    skip = ("n", "act", "miss", "asked", "files", "seen", "hint_room") + tuple(but)
+    skip = ("n", "act", "miss", "asked", "files", "seen", "hint_room", "shown") + tuple(but)
     return {k: v for k, v in d.items() if k not in skip}
 
 

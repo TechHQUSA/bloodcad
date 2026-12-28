@@ -233,31 +233,16 @@ priv fn ses_grab_centre(s: Session) -> V3 {
     s.live.pivot.add(v3(s.live.start_vals[0], s.live.start_vals[1], s.live.start_vals[2]))
 }
 
-/// An axis this close to the line from the eye (the square of the sine, about 11 degrees) is too short on the
-/// screen to drag along it: a few points would be many millimetres.
-priv const SES_IN_LINE: f64 = 0.04
-
-/// True when the axis through `o` points at the eye, or away from it.
-pub fn ses_in_line(s: Session, o: V3, axis: V3) -> bool {
+/// How far a pointer movement goes along the unit `dir` through `o`, in mm. A direction that points at the viewer (or
+/// away) has almost no length on the screen: then up on the screen is out.
+pub fn ses_drag_along(s: Session, o: V3, dir: V3, delta: V2) -> f64 {
     let v = rs_view(s.cam, s.vw, s.vh)
-    let look = if v.persp { o.sub(v.eye).norm() } else { v.f }
-    let c = look.dot(axis.norm())
-    1.0 - c * c < SES_IN_LINE
-}
-
-/// Screen movement turned into millimetres along the world axis through `o`. 0 for an axis in line with the eye.
-pub fn ses_along_axis(s: Session, o: V3, axis: V3, delta: V2) -> f64 {
-    if ses_in_line(s, o, axis) { return 0.0 }
     let a = s.cam.project(o, s.vw, s.vh)
-    // 10 mm. When they are less than a point on the screen, a piece of 100 points in the scale of the view.
-    let far = 100.0 * rs_view(s.cam, s.vw, s.vh).pixel_mm(s.cam.dist)
-    for len in [10.0f64, far] {
-        let b = s.cam.project(o.madd(axis, len), s.vw, s.vh)
-        let d = v2(b.x - a.x, b.y - a.y)
-        let l2 = d.dot(d)
-        if l2 >= 1.0 { return delta.dot(d) / l2 * len }
-    }
-    0.0
+    let b = s.cam.project(o.madd(dir, 10.0), s.vw, s.vh)
+    let d = v2(b.x - a.x, b.y - a.y)
+    // 10 mm as deep in the view as `o`: less than a quarter of it shows.
+    if d.len() * v.pixel_mm(a.z) < 2.5 { return (0.0 - delta.y) * v.pixel_mm(s.cam.dist) }
+    delta.dot(d) / d.dot(d) * 10.0
 }
 
 /// Writes the values of the Move step and replays (later, on release, when a replay is slow).
@@ -309,14 +294,7 @@ pub fn ses_grab_to(mut s: Session, x: f64, y: f64) {
     let step = ses_grid_step(s)
     if s.live.grab == 1 {
         if s.live.axis < 3 {
-            let axis = V3.axis(s.live.axis)
-            let blind = ses_in_line(s, centre, axis)
-            if blind && !s.live.told {
-                let names: Vec<str> = ["X", "Y", "Z"]
-                s.say("${names[s.live.axis]} is in line with your view. Turn the view to move along it, or type the distance")
-            }
-            s.live.told = blind
-            vals[s.live.axis] += ses_snap_value(s, ses_along_axis(s, centre, axis, delta), step)
+            vals[s.live.axis] += ses_snap_value(s, ses_drag_along(s, centre, V3.axis(s.live.axis), delta), step)
         } else {
             let normal = if absf(s.cam.forward().z) < 0.15 { s.cam.forward() } else { V3.axis(2) }
             let (ro0, rd0) = s.cam.ray(s.live.start.x, s.live.start.y, s.vw, s.vh)
@@ -377,7 +355,6 @@ pub fn ses_lock_axis(mut s: Session, axis: u64) {
     // After a change in the panel, measure from the values as they are now.
     if !s.live.follow { ses_grab_restart(mut s) }
     s.live.axis = next
-    s.live.told = false
     s.live.follow = true
     let at = s.live.start
     let had = s.live.have_start
@@ -465,15 +442,7 @@ pub fn ses_arrow_hit(s: Session, x: f64, y: f64) -> bool {
 
 /// Drags the arrow: `from` is the arrow at the start of the drag, `flip0` the direction flag then.
 pub fn ses_arrow_drag(mut s: Session, from: SesArrow, flip0: bool, delta: V2) {
-    if ses_in_line(s, from.o, from.dir) {
-        if !s.ptr.told { s.say("The arrow is in line with your view. Turn the view to drag it, or type the size") }
-        s.ptr.told = true
-        return
-    }
-    if ses_step_index(s) is .Some(i) {
-        let moved = ses_along_axis(s, from.o, from.dir, delta)
-        ses_arrow_to(mut s, i, from.value + moved, flip0)
-    }
+    if ses_step_index(s) is .Some(i) { ses_arrow_to(mut s, i, from.value + ses_drag_along(s, from.o, from.dir, delta), flip0) }
 }
 
 /// Sets the length of the arrow of step `i` (its first size), snapped.
@@ -493,20 +462,24 @@ pub fn ses_arrow_to(mut s: Session, i: u64, want: f64, flip0: bool) {
         }
         value = ses_snap_value(s, value, step)
         if kind == FK_EXTRUDE { value = maxf(value, step) }
-        let text = expr_fmt(value)
-        if text == s.doc.d.features[i].x[0] && flip == s.doc.d.features[i].flag_on(1) { return }
-        ses_touch(mut s)
-        s.doc.d.features[i].x[0] = move text
-        s.live.bad.clear()
-        s.live.errs.clear()
-        if kind == FK_EXTRUDE && s.doc.d.features[i].flag.len() > 1 { s.doc.d.features[i].flag[1] = flip }
-        if s.doc.regen_ms > 60.0 && !s.doc.geo.away {
-            s.live.pending = true
-        } else {
-            s.doc.regen()
-        }
-        s.view_dirty = true
+        ses_arrow_write(mut s, i, expr_fmt(value), flip)
     }
+}
+
+/// Writes the first size of step `i`, and the direction flag of an Extrude. A slow model is replayed at the release.
+pub fn ses_arrow_write(mut s: Session, i: u64, text: str, flip: bool) {
+    if text == s.doc.d.features[i].x[0] && flip == s.doc.d.features[i].flag_on(1) { return }
+    ses_touch(mut s)
+    s.doc.d.features[i].x[0] = text.clone()
+    s.live.bad.clear()
+    s.live.errs.clear()
+    if s.doc.d.features[i].kind == FK_EXTRUDE && s.doc.d.features[i].flag.len() > 1 { s.doc.d.features[i].flag[1] = flip }
+    if s.doc.regen_ms > 60.0 && !s.doc.geo.away {
+        s.live.pending = true
+    } else {
+        s.doc.regen()
+    }
+    s.view_dirty = true
 }
 
 // ---------------- typed sizes ----------------
@@ -568,12 +541,19 @@ pub fn ses_apply_typed(mut s: Session) {
         let kind = s.doc.d.features[i].kind
         for k in 0..vals.len() {
             if vals[k] is .Some(x) {
+                // A typed size is wanted exactly: no search for the largest one that works, now or at the release.
+                ses_pull_fit_stop(mut s)
                 if kind == FK_EXTRUDE && k == 0 && x < 0.0 {
                     // A negative distance goes the other way.
                     if !s.doc.d.features[i].flag_on(1) { ses_toggle_flag(mut s, 1) }
                     ses_set_slot(mut s, 0, expr_fmt(0.0 - x))
                 } else {
                     ses_set_slot(mut s, k, expr_fmt(x))
+                }
+                // Refused, or the size that the drag had already: the drag is not replayed yet.
+                if s.live.pending {
+                    s.live.pending = false
+                    s.doc.regen()
                 }
             }
         }
