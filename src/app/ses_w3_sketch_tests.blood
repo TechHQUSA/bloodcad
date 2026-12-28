@@ -520,3 +520,817 @@ test "sketch round corner: a radius set later keeps the arc smooth, also without
     let (lo, hi) = sk_shape_bbox(sh)
     assert lo.len() < 0.001 && hi.dist(v2(40.0, 20.0)) < 0.001
 }
+
+/// A sketch on the bed with one rectangle, drawn with the Rectangle tool. The tool is still on.
+priv fn ses_sk_drawn() -> Session {
+    let s = ses_sk_new([])
+    s.command(CMD_SK_RECT)
+    ses_sk_drag(mut s, v2(0.0 - 10.0, 0.0 - 10.0), v2(10.0, 10.0))
+    assert s.sketching && s.sk.tool == CMD_SK_RECT && s.sk.sk.shapes.len() == 1
+    s
+}
+
+test "sketch cancel: Esc ends the tool, and then the window must ask before the shapes go" {
+    let s = ses_sk_drawn()
+    let was = std.json.encode(s.sk.sk)
+    s.toast = ""
+    s.command(CMD_CANCEL)
+    assert s.sketching && s.sk.tool == CMD_SK_PICK && s.tool == CMD_SK_PICK
+    assert s.toast.contains("shapes stay") && s.request == 0
+    // As often as it is pressed: nothing goes without an answer.
+    for i in 0..3u64 {
+        s.command(CMD_CANCEL)
+        assert s.sketching && s.request == CMD_CANCEL
+        s.request = 0
+        assert std.json.encode(s.sk.sk) == was && s.sk.undo.len() == 1
+    }
+    s.command(CMD_UNDO)
+    assert s.sketching && s.sk.sk.is_empty()
+    s.command(CMD_REDO)
+    s.command(CMD_SK_FINISH)
+    assert ses_w3_good(s) && s.doc.bodies.len() == 1
+}
+
+test "sketch cancel: an old sketch asks when it was changed, and only then" {
+    let s = ses_sk_drawn()
+    s.command(CMD_SK_FINISH)
+    s.command(CMD_ACCEPT)
+    let id = s.doc.d.features[0].id
+    s.click_step(id)
+    s.command(CMD_EDIT_SKETCH)
+    assert s.sketching && s.sk.edit_step == id
+    s.command(CMD_CANCEL)
+    assert !s.sketching && s.request == 0
+    // A tool that drew nothing ends first. Then the sketch closes.
+    s.click_step(id)
+    s.command(CMD_EDIT_SKETCH)
+    s.command(CMD_SK_CIRCLE)
+    s.command(CMD_CANCEL)
+    assert s.sketching && s.sk.tool == CMD_SK_PICK
+    s.command(CMD_CANCEL)
+    assert !s.sketching && s.request == 0
+    s.click_step(id)
+    s.command(CMD_EDIT_SKETCH)
+    ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+    s.set_field(0, "30")
+    assert s.sk.undo.len() == 1
+    s.command(CMD_CANCEL)
+    assert s.sketching && s.sk.sel.len() == 0 && s.request == 0
+    s.command(CMD_CANCEL)
+    assert s.sketching && s.request == CMD_CANCEL && s.sk.undo.len() == 1
+    s.request = 0
+    // The change was taken back: there is nothing to lose.
+    s.command(CMD_UNDO)
+    s.command(CMD_CANCEL)
+    assert !s.sketching && s.request == 0
+}
+
+test "sketch cancel: an old sketch asks also when all its shapes were deleted, and the file commands wait" {
+    for pockets in [false, true] {
+        let s = Session.new()
+        if pockets {
+            s.set_viewport(900.0, 600.0, 1.0)
+            s.command(CMD_VIEW_TOP)
+            s.command(CMD_GF_BIN)
+            s.command(CMD_GF_POCKETS)
+            s.command(CMD_SK_RECT)
+            ses_sk_drag(mut s, v2(0.0 - 10.0, 0.0 - 10.0), v2(10.0, 10.0))
+        } else {
+            s = ses_sk_drawn()
+        }
+        s.command(CMD_SK_FINISH)
+        s.command(CMD_ACCEPT)
+        s.click_step(s.doc.d.features[0].id)
+        s.command(if pockets { CMD_GF_POCKETS } else { CMD_EDIT_SKETCH })
+        assert s.sketching && s.sk.pockets == pockets && s.sk.sk.shapes.len() == 1
+        s.command(CMD_SK_PICK)
+        ses_sk_select(mut s, skr(s.sk.sk.shapes[0].id, SES_SK_ALL, 0), false)
+        s.command(CMD_DELETE)
+        assert s.sk.sk.is_empty() && s.sk.undo.len() == 1
+        for file in [CMD_NEW, CMD_OPEN, CMD_IMPORT, CMD_SAVE, CMD_PHOTO, 0u64] {
+            s.toast = ""
+            if file == 0 { s.import_mesh("cube", prim_box(v3(0.0, 0.0, 0.0), v3(5.0, 5.0, 5.0))) } else { s.command(file) }
+            assert s.sketching && s.request == 0 && !s.photo_on() && s.toast == "Finish or cancel the sketch first"
+        }
+        s.command(CMD_CANCEL)
+        assert s.sketching && s.request == CMD_CANCEL
+        s.request = 0
+        s.answer_cancel(false)
+        // The shape comes back with Undo. Then there is nothing to lose.
+        s.command(CMD_UNDO)
+        assert s.sketching && s.sk.sk.shapes.len() == 1
+        s.command(CMD_CANCEL)
+        assert !s.sketching && s.request == 0 && s.doc.d.features[0].sketch.shapes.len() == 1
+    }
+}
+
+test "sketch cancel: the answer closes the sketch, or keeps it and its undo list" {
+    let s = ses_sk_drawn()
+    s.command(CMD_CANCEL)
+    s.command(CMD_CANCEL)
+    s.request = 0
+    s.answer_cancel(false)
+    assert s.sketching && s.sk.sk.shapes.len() == 1 && s.sk.undo.len() == 1 && s.tool == CMD_SK_PICK
+    let rev = s.panel_rev
+    s.answer_cancel(true)
+    assert !s.sketching && s.tool == CMD_SELECT && s.doc.d.features.len() == 0 && s.doc.undo_stack.len() == 0
+    // The panel and the hint know it at once.
+    assert s.panel_rev != rev && s.hint == ses_hint(s)
+    // Without a sketch the answer does nothing.
+    s.answer_cancel(true)
+    assert !s.sketching
+    // An empty sketch closes at the first Esc, also with a tool on and after its only shape was deleted.
+    let e = ses_sk_drawn()
+    e.command(CMD_DELETE)
+    assert e.sk.sk.is_empty() && e.sk.tool == CMD_SK_RECT
+    e.command(CMD_CANCEL)
+    assert !e.sketching && e.request == 0
+}
+
+test "sketch cancel: the first section of a Loft and the profile of a Sweep are work too" {
+    for cmd in [CMD_LOFT, CMD_SWEEP] {
+        let s = Session.new()
+        s.set_viewport(900.0, 600.0, 1.0)
+        s.command(CMD_VIEW_TOP)
+        s.command(cmd)
+        assert s.sketching
+        // Nothing is drawn yet: this one closes at once.
+        s.command(CMD_CANCEL)
+        assert !s.sketching && s.request == 0
+        s.command(cmd)
+        ses_sk_drag(mut s, v2(0.0 - 10.0, 0.0 - 10.0), v2(10.0, 10.0))
+        s.command(CMD_SK_FINISH)
+        assert s.sketching && s.sk.sk.is_empty() && s.sk.loft.len() == 1
+        // The path of a Sweep has its first point already: that goes first.
+        if cmd == CMD_SWEEP { s.command(CMD_CANCEL) }
+        assert s.sk.pts.len() == 0 && s.request == 0
+        s.command(CMD_CANCEL)
+        assert s.sketching && s.request == CMD_CANCEL && s.sk.loft.len() == 1
+        s.request = 0
+        s.answer_cancel(false)
+        assert s.sketching && s.sk.loft.len() == 1 && s.tool == s.sk.tool
+        s.answer_cancel(true)
+        assert !s.sketching && s.tool == CMD_SELECT
+    }
+    // A section that starts from a face, and one more section of a step: the model has them all.
+    let b = ses_w3_box()
+    ses_w3_face(mut b, V3.axis(2))
+    b.command(CMD_LOFT)
+    assert b.sketching && b.sk.loft.len() == 1
+    b.command(CMD_CANCEL)
+    assert !b.sketching && b.request == 0
+}
+
+test "sketch: New, Open, Import, Save, the example and Photo mode wait for a section or a profile that no step has" {
+    for cmd in [CMD_LOFT, CMD_SWEEP] {
+        for file in [CMD_NEW, CMD_OPEN, CMD_IMPORT, CMD_SAVE, CMD_EXAMPLE, CMD_PHOTO, 0u64] {
+            let s = Session.new()
+            s.set_viewport(900.0, 600.0, 1.0)
+            s.command(CMD_VIEW_TOP)
+            s.command(cmd)
+            ses_sk_drag(mut s, v2(0.0 - 10.0, 0.0 - 10.0), v2(10.0, 10.0))
+            s.command(CMD_SK_FINISH)
+            // The path of a Sweep has its first point already: this takes it away.
+            if cmd == CMD_SWEEP { s.command(CMD_CANCEL) }
+            assert s.sketching && s.sk.sk.is_empty() && s.sk.pts.len() == 0 && s.sk.loft.len() == 1 && s.request == 0
+            s.toast = ""
+            // A mesh can also come in without the command.
+            if file == 0 { s.import_mesh("cube", prim_box(v3(0.0, 0.0, 0.0), v3(5.0, 5.0, 5.0))) } else { s.command(file) }
+            assert s.sketching && s.sk.loft.len() == 1 && s.request == 0 && !s.photo_on() && s.doc.d.features.len() == 0
+            assert s.toast == "Finish or cancel the sketch first"
+        }
+    }
+    // The section comes from a face, so the model has it: nothing waits.
+    let b = ses_w3_box()
+    ses_w3_face(mut b, V3.axis(2))
+    b.command(CMD_LOFT)
+    assert b.sketching && b.sk.loft.len() == 1
+    b.command(CMD_NEW)
+    assert b.request == CMD_NEW
+    b.import_mesh("cube", prim_box(v3(0.0, 0.0, 0.0), v3(5.0, 5.0, 5.0)))
+    assert !b.sketching && b.doc.bodies.len() == 2
+}
+
+test "sketch cancel: a Sweep from a new open Extrude asks before the shapes go, one from an old step does not" {
+    for old in [false, true] {
+        let s = ses_sk_drawn()
+        s.command(CMD_SK_FINISH)
+        if old {
+            s.command(CMD_ACCEPT)
+            s.click_step(s.doc.d.features[0].id)
+        }
+        assert s.live.on && s.live.is_new == !old
+        s.command(CMD_SWEEP)
+        // The sketch of a new Extrude is only here now. An old step keeps it.
+        assert s.sketching && s.sk.stage == SES_STAGE_PATH && s.sk.loft.len() == 1
+        assert s.doc.d.features.len() == if old { 1u64 } else { 0u64 }
+        s.command(CMD_CANCEL)
+        assert s.sketching && s.sk.pts.len() == 0 && s.request == 0
+        s.command(CMD_CANCEL)
+        if old {
+            assert !s.sketching && s.request == 0 && s.doc.bodies.len() == 1
+            continue
+        }
+        assert s.sketching && s.request == CMD_CANCEL && s.sk.loft.len() == 1
+        s.request = 0
+        s.answer_cancel(false)
+        // The path can still be drawn. (From above its plane is only a line.)
+        s.command(CMD_VIEW_ISO)
+        s.command(CMD_SK_GUIDE)
+        ses_sk_click(mut s, v2(0.0, 0.0), false)
+        ses_sk_click(mut s, v2(0.0, 30.0), false)
+        s.command(CMD_ACCEPT)
+        s.command(CMD_SK_FINISH)
+        assert ses_w3_good(s) && s.doc.bodies.len() == 1
+    }
+}
+
+test "sketch line path: lines that cross make no shape, the points stay and a message says what to do" {
+    // Two halves that take each other away, two halves of different sizes, and a small loop at one corner.
+    let paths: Vec<Vec<V2>> = [
+        [v2(0.0 - 10.0, 0.0 - 10.0), v2(10.0, 10.0), v2(10.0, 0.0 - 10.0), v2(0.0 - 10.0, 10.0)],
+        [v2(0.0 - 10.0, 0.0 - 10.0), v2(10.0, 20.0), v2(10.0, 0.0 - 10.0), v2(0.0 - 10.0, 10.0)],
+        [v2(0.0 - 20.0, 0.0 - 20.0), v2(20.0, 0.0 - 20.0), v2(20.0, 20.0), v2(15.0, 25.0), v2(25.0, 15.0), v2(0.0 - 20.0, 20.0)],
+    ]
+    for i in 0..paths.len() {
+        // A shape that is there already must not go on alone.
+        let s = ses_sk_new([sk_circle(v2(60.0, 0.0), 5.0)])
+        s.command(CMD_SK_LINE)
+        for p in paths[i] { ses_sk_click(mut s, p, false) }
+        let n = paths[i].len()
+        assert s.sk.pts.len() == n
+        for way in 0..4u64 {
+            s.toast = ""
+            if way == 0 { s.command(CMD_ACCEPT) }
+            if way == 1 { ses_sk_click(mut s, paths[i][0], false) }
+            if way == 2 { s.command(CMD_SK_FINISH) }
+            if way == 3 { s.command(CMD_SWEEP) }
+            assert s.sketching && s.sk.pts.len() == n && s.sk.sk.shapes.len() == 1 && s.sk.undo.len() == 0 && s.sk.stage == SES_STAGE_NONE
+            assert s.toast.contains("cross") && s.toast.contains("Backspace")
+        }
+        // The message is right: without the last point (or the last two) the path closes.
+        s.command(CMD_DELETE)
+        if n == 6 { s.command(CMD_DELETE) }
+        s.command(CMD_ACCEPT)
+        assert s.sk.pts.len() == 0 && s.sk.sk.shapes.len() == 2 && sk_valid(s.sk.sk.shapes[1])
+        s.command(CMD_SK_FINISH)
+        assert ses_w3_good(s) && s.doc.bodies.len() == 1
+    }
+}
+
+test "sketch line path: points on one line stay too, and lines that only touch close" {
+    let s = ses_sk_new([])
+    s.command(CMD_SK_LINE)
+    for p in [v2(0.0 - 10.0, 0.0), v2(0.0, 0.0), v2(10.0, 0.0)] { ses_sk_click(mut s, p, false) }
+    s.command(CMD_ACCEPT)
+    assert s.sk.pts.len() == 3 && s.sk.sk.is_empty() && s.toast.contains("one line")
+    ses_sk_click(mut s, v2(5.0, 12.0), false)
+    s.command(CMD_ACCEPT)
+    assert s.sk.pts.len() == 0 && s.sk.sk.shapes.len() == 1
+    // A spline that closes to nothing keeps its points as well.
+    let c = ses_sk_new([])
+    c.command(CMD_SK_SPLINE)
+    let bow = [v2(0.0 - 10.0, 0.0 - 10.0), v2(10.0, 10.0), v2(10.0, 0.0 - 10.0), v2(0.0 - 10.0, 10.0)]
+    for p in bow { ses_sk_click(mut c, p, false) }
+    ses_sk_click(mut c, bow[0], false)
+    assert c.sk.pts.len() == 4 && c.sk.sk.is_empty() && c.toast.contains("cross")
+    // It is a good open spline all the same.
+    c.command(CMD_ACCEPT)
+    assert c.sk.pts.len() == 0 && c.sk.sk.shapes.len() == 1 && sk_is_open(c.sk.sk.shapes[0])
+    // A corner on another side touches it and does not cross it.
+    let t = ses_sk_new([])
+    t.command(CMD_SK_LINE)
+    for p in [v2(0.0, 0.0), v2(20.0, 0.0), v2(20.0, 20.0), v2(10.0, 0.0), v2(0.0, 20.0)] { ses_sk_click(mut t, p, false) }
+    t.command(CMD_ACCEPT)
+    assert t.sk.pts.len() == 0 && t.sk.sk.shapes.len() == 1
+    // The path of a sweep is an open line: it may cross itself, as before.
+    let w = ses_sk_new([sk_circle(v2(0.0, 0.0), 2.0)])
+    w.command(CMD_SWEEP)
+    w.command(CMD_VIEW_FRONT)
+    assert w.sk.stage == SES_STAGE_PATH && w.sk.pts.len() == 1
+    for p in [v2(0.0, 30.0), v2(30.0, 30.0), v2(0.0 - 20.0, 10.0)] { ses_sk_click(mut w, p, false) }
+    w.command(CMD_ACCEPT)
+    assert !w.sketching && w.doc.d.features.len() == 1 && w.doc.d.features[0].kind == FK_SWEEP
+}
+
+/// Two open lines, the first one held by Fix on its side.
+priv fn ses_sk_fixed_line() -> Session {
+    let s = ses_sk_new([sk_open_path([v2(0.0 - 30.0, 0.0 - 20.0), v2(10.0, 0.0 - 14.0)]), sk_open_path([v2(0.0 - 30.0, 10.0), v2(4.0, 24.0)])])
+    ses_sk_select(mut s, skr(1, SKR_SIDE, 0), false)
+    s.command(ses_con_cmd(SKC_FIX))
+    s
+}
+
+test "sketch drag: a fixed line stays, a message says so, and undo and redo stay as they were" {
+    // The line by its side, and by one end.
+    for from in [v2(0.0 - 10.0, 0.0 - 17.0), v2(10.0, 0.0 - 14.0)] {
+        let s = ses_sk_fixed_line()
+        // One change that Undo took back: Redo still has it after the drag.
+        s.command(CMD_SK_CIRCLE)
+        ses_sk_drag(mut s, v2(40.0, 40.0), v2(45.0, 40.0))
+        s.command(CMD_UNDO)
+        s.command(CMD_SK_PICK)
+        let undo = s.sk.undo.len()
+        assert undo == 1 && s.sk.redo.len() == 1 && s.sk.sk.shapes.len() == 2
+        s.toast = ""
+        let said = s.toast_seq
+        ses_sk_drag(mut s, from, v2(0.0, 0.0))
+        assert s.sk.undo.len() == undo && s.sk.redo.len() == 1
+        assert s.sk.sk.shapes[0].pts[0].dist(v2(0.0 - 30.0, 0.0 - 20.0)) == 0.0 && s.sk.sk.shapes[0].pts[1].dist(v2(10.0, 0.0 - 14.0)) == 0.0
+        // Said once for the whole drag.
+        assert std.text.starts_with(s.toast, "This line is fixed.") && s.toast_seq == said + 1
+        s.command(CMD_REDO)
+        assert s.sk.sk.shapes.len() == 3
+        s.command(CMD_UNDO)
+        // The message is right: a click on the mark and Delete free the line.
+        s.command(CMD_SK_PICK)
+        let mark = ses_con_marks(s)[0]
+        assert s.toast.contains(mark.text) && mark.text == "FIX"
+        s.pointer_down(mark.x, mark.y, SesMods.none(), 1)
+        s.pointer_up(mark.x, mark.y)
+        s.command(CMD_DELETE)
+        assert sk_cons(s.sk.sk).len() == 0
+        let n = s.sk.undo.len()
+        s.toast = ""
+        ses_sk_drag(mut s, from, v2(0.0, 0.0))
+        assert s.sk.undo.len() == n + 1 && s.toast == "" && s.sk.sk.shapes[0].pts[1].dist(v2(10.0, 0.0 - 14.0)) > 5.0
+    }
+}
+
+test "sketch drag: what the constraints put back is no change, and a drag that moves is one step" {
+    // The centre of the first circle is fixed, and the second one shares it.
+    let s = ses_sk_new([sk_circle(v2(0.0, 0.0), 10.0), sk_circle(v2(0.0, 0.0), 20.0), sk_circle(v2(50.0, 0.0), 5.0)])
+    ses_sk_select(mut s, skr(1, SKR_CENTRE, 0), false)
+    s.command(ses_con_cmd(SKC_FIX))
+    ses_sk_select(mut s, skr(1, SKR_RADIUS, 0), false)
+    ses_sk_select(mut s, skr(2, SKR_RADIUS, 0), true)
+    s.command(ses_con_cmd(SKC_CONCENTRIC))
+    assert sk_cons(s.sk.sk).len() == 2
+    let undo = s.sk.undo.len()
+    // Both are selected, so the drag takes both.
+    ses_sk_drag(mut s, v2(20.0, 0.0), v2(40.0, 15.0))
+    assert s.sk.undo.len() == undo && s.toast.contains("One of these shapes is fixed")
+    // The second one alone: it is not fixed, but it stays with the first one.
+    ses_sk_select(mut s, skr_none(), false)
+    ses_sk_drag(mut s, v2(20.0, 0.0), v2(40.0, 15.0))
+    assert s.sk.undo.len() == undo && s.sk.sk.shapes[1].a.len() == 0.0
+    assert s.toast.contains("constraints") && !s.toast.contains("fixed")
+    // The fixed one.
+    ses_sk_drag(mut s, v2(10.0, 0.0), v2(30.0, 15.0))
+    assert s.sk.undo.len() == undo && s.sk.sk.shapes[0].a.len() == 0.0
+    assert s.toast.contains("shape is fixed")
+    // A free one: one step for the whole drag, and one Undo takes all of it back.
+    s.toast = ""
+    ses_sk_drag(mut s, v2(55.0, 0.0), v2(75.0, 30.0))
+    assert s.sk.undo.len() == undo + 1 && s.toast == "" && s.sk.sk.shapes[2].a.dist(v2(70.0, 30.0)) < 0.5
+    s.command(CMD_UNDO)
+    assert s.sk.sk.shapes[2].a.dist(v2(50.0, 0.0)) == 0.0
+}
+
+test "sketch drag: no message when the part moves later in the same drag" {
+    // One end fixed, the line level: the other end can go sideways only.
+    let s = ses_sk_new([sk_open_path([v2(0.0, 0.0), v2(20.0, 0.0)])])
+    ses_sk_select(mut s, skr(1, SKR_POINT, 0), false)
+    s.command(ses_con_cmd(SKC_FIX))
+    ses_sk_select(mut s, skr(1, SKR_SIDE, 0), false)
+    s.command(ses_con_cmd(SKC_HORIZONTAL))
+    s.command(ses_con_cmd(SKC_DISTANCE))
+    s.command(CMD_CANCEL)
+    let undo = s.sk.undo.len()
+    s.toast = ""
+    // Its length is set too: nothing can move.
+    ses_sk_drag(mut s, v2(20.0, 0.0), v2(30.0, 12.0))
+    assert s.sk.undo.len() == undo && s.sk.sk.shapes[0].pts[1].dist(v2(20.0, 0.0)) == 0.0
+    assert s.toast.contains("this point") && s.toast.contains("that way") && !s.toast.contains("fixed")
+    // Without the length it goes sideways, also when the pointer went up first.
+    let _ = s.sk.sk.remove_con(sk_cons(s.sk.sk)[2].id)
+    s.toast = ""
+    let a = ses_sk_at(s, v2(20.0, 0.0))
+    s.pointer_move(a.x, a.y)
+    s.pointer_down(a.x, a.y, SesMods.none(), 1)
+    for p in [v2(20.0, 6.0), v2(20.0, 12.0), v2(28.0, 12.0), v2(35.0, 12.0)] {
+        let m = ses_sk_at(s, p)
+        s.pointer_move(m.x, m.y)
+    }
+    let b = ses_sk_at(s, v2(35.0, 12.0))
+    s.pointer_up(b.x, b.y)
+    assert s.sk.sk.shapes[0].pts[1].dist(v2(35.0, 0.0)) < 0.5
+    assert s.sk.undo.len() == undo + 1 && s.toast == ""
+}
+
+test "sketch drag: what can still go another way is not called fixed" {
+    // A corner of a rectangle with another corner fixed and its width set: up and down only.
+    let s = ses_sk_new([sk_rect(v2(0.0, 0.0), v2(20.0, 10.0)), sk_open_path([v2(0.0, 0.0 - 20.0), v2(10.0, 0.0 - 20.0)]), sk_circle(v2(40.0, 0.0 - 20.0), 5.0)])
+    ses_sk_select(mut s, skr(1, SKR_POINT, 0), false)
+    s.command(ses_con_cmd(SKC_FIX))
+    ses_sk_select(mut s, skr(1, SKR_SIDE, 0), false)
+    s.command(ses_con_cmd(SKC_DISTANCE))
+    // A circle that is level with the end of a fixed line: sideways only.
+    ses_sk_select(mut s, skr(2, SKR_SIDE, 0), false)
+    s.command(ses_con_cmd(SKC_FIX))
+    ses_sk_select(mut s, skr(2, SKR_POINT, 1), false)
+    ses_sk_select(mut s, skr(3, SKR_CENTRE, 0), true)
+    s.command(ses_con_cmd(SKC_HORIZONTAL))
+    s.command(CMD_CANCEL)
+    assert sk_cons(s.sk.sk).len() == 4 && s.sk.solve.failed.len() == 0
+    let undo = s.sk.undo.len()
+    s.toast = ""
+    ses_sk_drag(mut s, v2(20.0, 10.0), v2(32.0, 10.0))
+    assert s.sk.undo.len() == undo && s.sk.sk.shapes[0].b.dist(v2(20.0, 10.0)) < 0.001
+    assert s.toast.contains("this point") && s.toast.contains("that way") && !s.toast.contains("fixed") && !s.toast.contains("Delete")
+    s.toast = ""
+    ses_sk_drag(mut s, v2(20.0, 10.0), v2(20.0, 18.0))
+    assert s.sk.undo.len() == undo + 1 && s.toast == "" && s.sk.sk.shapes[0].b.dist(v2(20.0, 18.0)) < 0.5
+    ses_sk_drag(mut s, v2(45.0, 0.0 - 20.0), v2(45.0, 0.0 - 8.0))
+    assert s.sk.undo.len() == undo + 1 && s.sk.sk.shapes[2].a.dist(v2(40.0, 0.0 - 20.0)) < 0.001
+    assert s.toast.contains("this shape") && s.toast.contains("that way") && !s.toast.contains("in place") && !s.toast.contains("Delete")
+    s.toast = ""
+    ses_sk_drag(mut s, v2(45.0, 0.0 - 20.0), v2(60.0, 0.0 - 20.0))
+    assert s.sk.undo.len() == undo + 2 && s.toast == "" && s.sk.sk.shapes[2].a.dist(v2(55.0, 0.0 - 20.0)) < 0.5
+}
+
+test "sketch drag: a fixed part holds its whole shape in every direction, and the message says how to free it" {
+    let bow = sk_path([v2(0.0, 0.0), v2(20.0, 0.0), v2(20.0, 12.0), v2(0.0, 12.0)])
+    bow.bulge = .Some([0.0, 0.4, 0.0, 0.0])
+    let shapes: Vec<SkShape> = [
+        sk_rect(v2(0.0, 0.0), v2(20.0, 12.0)), sk_rrect(v2(0.0, 0.0), v2(20.0, 12.0), 3.0), sk_polygon(v2(0.0, 0.0), 10.0, 4, PI * 0.25),
+        sk_slot(v2(0.0, 0.0), v2(20.0, 0.0), 8.0), sk_circle(v2(0.0, 0.0), 10.0), sk_open_path([v2(0.0, 0.0), v2(20.0, 0.0)]), move bow,
+    ]
+    // A place on the outline that is not the fixed part.
+    let from = [v2(10.0, 0.0), v2(10.0, 0.0), v2(0.0, 10.0 * 0.5f64.sqrt()), v2(10.0, 8.0), v2(10.0, 0.0), v2(10.0, 0.0), v2(10.0, 0.0)]
+    for i in 0..shapes.len() {
+        for k in 0..8u64 {
+            let s = ses_sk_new([shapes[i].clone()])
+            ses_sk_select(mut s, if shapes[i].kind == SK_CIRCLE { skr(1, SKR_CENTRE, 0) } else { skr(1, SKR_POINT, 0) }, false)
+            s.command(ses_con_cmd(SKC_FIX))
+            assert sk_cons(s.sk.sk).len() == 1
+            s.command(CMD_CANCEL)
+            let undo = s.sk.undo.len()
+            s.toast = ""
+            let turn = TAU * k.to_f64() / 8.0
+            ses_sk_drag(mut s, from[i], from[i].add(v2(turn.cos(), turn.sin()).scale(9.0)))
+            assert "$i $k ${s.sk.undo.len() - undo}: ${s.toast}" == "$i $k 0: A part of this shape is fixed. Click its FIX mark and press Delete to free it"
+            // The fixed point itself. (The corner of a polygon takes the whole shape.)
+            if shapes[i].kind == SK_CIRCLE || shapes[i].kind == SK_POLYGON { continue }
+            let at = sks_point(s.sk.sk, skr(1, SKR_POINT, 0)) ?? v2(99.0, 99.0)
+            s.toast = ""
+            ses_sk_drag(mut s, at, at.add(v2(turn.cos(), turn.sin()).scale(9.0)))
+            assert "$i $k ${s.sk.undo.len() - undo}: ${s.toast}" == "$i $k 0: This point is fixed. Click its FIX mark and press Delete to free it"
+        }
+    }
+}
+
+test "sketch drag: a drag that moves nothing is no change to an old sketch" {
+    let s = ses_sk_fixed_line()
+    s.sk.undo.clear()
+    s.sk.edit_step = 1
+    ses_sk_drag(mut s, v2(0.0 - 10.0, 0.0 - 17.0), v2(0.0, 0.0))
+    s.command(CMD_CANCEL)
+    s.command(CMD_CANCEL)
+    assert !s.sketching && s.request == 0
+}
+
+/// A path on the corners of a fixed rectangle, with an arc on its second and its fourth side.
+priv fn ses_sk_held_arcs(bulge: f64) -> Session {
+    let ring = sk_path([v2(0.0, 0.0), v2(80.0, 0.0), v2(80.0, 40.0), v2(0.0, 40.0)])
+    ring.bulge = .Some([0.0, bulge, 0.0, bulge])
+    let s = ses_sk_new([sk_rect(v2(0.0, 0.0), v2(80.0, 40.0)), move ring])
+    let cons: Vec<SkCon> = []
+    for k in [0u64, 2u64] { cons.push(SkCon { id: 90 + k, kind: SKC_FIX, a: skr(1, SKR_POINT, k), b: skr_none(), value: "" }) }
+    for k in 0..4u64 { cons.push(SkCon { id: 80 + k, kind: SKC_COINCIDENT, a: skr(1, SKR_POINT, k), b: skr(2, SKR_POINT, k), value: "" }) }
+    s.sk.sk.cons = .Some(move cons)
+    assert ses_solve(mut s, skr_none())
+    s
+}
+
+test "sketch drag: the centre of each arc of a path moves, also when its corners are held" {
+    for side in [1u64, 3u64] {
+        let s = ses_sk_held_arcs(0.5)
+        let was = s.sk.sk.shapes[1].clone()
+        let c = sks_point(s.sk.sk, skr(2, SKR_CENTRE, side)) ?? v2(0.0, 0.0)
+        let to = v2(c.x + 3.0, c.y)
+        ses_sk_drag(mut s, c, to)
+        assert ses_ref_same(s.sk.hov, skr(2, SKR_CENTRE, side)) && s.sk.sel.len() == 1
+        // Only the arc can give way, and that is a change like any other.
+        assert (sks_point(s.sk.sk, skr(2, SKR_CENTRE, side)) ?? c).dist(to) < 0.01
+        for k in 0..4u64 { assert s.sk.sk.shapes[1].pts[k].dist(was.pts[k]) < 0.001 }
+        assert s.sk.undo.len() == 1 && s.toast == ""
+        s.command(CMD_UNDO)
+        assert skc_bulge(s.sk.sk.shapes[1], side) == 0.5
+        // To the side it cannot go: that is no step, and a message says why.
+        ses_sk_drag(mut s, c, v2(c.x, c.y + 6.0))
+        assert s.sk.undo.len() == 0 && skc_bulge(s.sk.sk.shapes[1], side) == 0.5
+        assert s.toast.contains("this shape") && s.toast.contains("that way") && !s.toast.contains("in place")
+    }
+}
+
+test "sketch drag: a slow drag adds up" {
+    // The arc is nearly flat: one small step of its centre changes the arc less than the solver is exact.
+    let s = ses_sk_held_arcs(0.01)
+    let c = sks_point(s.sk.sk, skr(2, SKR_CENTRE, 1)) ?? v2(0.0, 0.0)
+    assert c.x < 0.0 - 900.0
+    let a = ses_sk_at(s, c)
+    s.pointer_move(a.x, a.y)
+    s.pointer_down(a.x, a.y, SesMods.none(), 1)
+    s.ptr.moved = true
+    for i in 1..81u64 {
+        let m = ses_sk_at(s, v2(c.x + 0.25 * i.to_f64(), c.y))
+        s.pointer_move(m.x, m.y)
+    }
+    let b = ses_sk_at(s, v2(c.x + 20.0, c.y))
+    s.pointer_up(b.x, b.y)
+    assert absf((sks_point(s.sk.sk, skr(2, SKR_CENTRE, 1)) ?? c).x - c.x - 20.0) < 1.0
+    assert s.sk.undo.len() == 1 && s.toast == ""
+}
+
+test "sketch drag: a press or a drag inside one snap step says nothing" {
+    let nearly: f64 = 20.000003
+    let s = ses_sk_new([sk_rect(v2(0.0, 0.0), v2(nearly, 10.0)), sk_open_path([v2(0.0, 0.0 - 5.0), v2(20.0, 0.0 - 5.0)])])
+    ses_sk_select(mut s, skr(2, SKR_SIDE, 0), false)
+    s.command(ses_con_cmd(SKC_FIX))
+    s.snap_on = true
+    s.cam.dist = s.cam.dist * 0.04
+    assert ses_grid_step(s) == 0.5
+    let undo = s.sk.undo.len()
+    s.toast = ""
+    // A side and a corner of the free rectangle, then the fixed line.
+    for from in [v2(10.0, 0.0), v2(nearly, 10.0), v2(10.0, 0.0 - 5.0)] {
+        for far in [0.0f64, 0.1, 0.2] {
+            let p = ses_sk_at(s, from)
+            let q = ses_sk_at(s, v2(from.x + far, from.y))
+            assert far == 0.0 || q.dist(p) > 4.0
+            ses_sk_drag(mut s, from, v2(from.x + far, from.y))
+            assert "${from.y} $far: ${s.toast}" == "${from.y} $far: "
+            assert s.sk.undo.len() == undo && s.sk.sk.shapes[0].b.x == nearly
+        }
+    }
+}
+
+test "sketch size: a size that the constraints refuse is no step, Redo stays, and a message says so" {
+    // A fixed radius refuses the size. A radius with a value puts the old size back.
+    for kind in [SKC_FIX, SKC_RADIUS] {
+        let s = ses_sk_new([sk_circle(v2(0.0, 0.0), 10.0)])
+        ses_sk_select(mut s, skr(1, SKR_RADIUS, 0), false)
+        s.command(ses_con_cmd(kind))
+        // One change that Undo took back.
+        s.command(CMD_SK_CIRCLE)
+        ses_sk_drag(mut s, v2(40.0, 40.0), v2(45.0, 40.0))
+        s.command(CMD_UNDO)
+        s.command(CMD_SK_PICK)
+        ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+        let undo = s.sk.undo.len()
+        assert undo == 1 && s.sk.redo.len() == 1 && s.sk.sk.shapes.len() == 1
+        s.toast = ""
+        s.set_field(0, "30")
+        assert "$kind ${s.sk.undo.len()} ${s.sk.redo.len()} ${s.toast}" == "$kind 1 1 The constraints of the sketch do not allow this size"
+        assert s.sk.sk.shapes[0].r == 10.0 && s.sk.solve.failed.len() == 0
+        s.command(CMD_REDO)
+        assert s.sk.sk.shapes.len() == 2
+        // Its place is free: that is one step, and Undo takes it back.
+        ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+        s.toast = ""
+        s.set_field(1, "7")
+        assert s.sk.undo.len() == 3 && s.sk.redo.len() == 0 && s.toast == "" && ses_w3_near(s.sk.sk.shapes[0].a.x, 7.0, 0.0001)
+        s.command(CMD_UNDO)
+        assert s.sk.sk.shapes[0].a.x == 0.0 && s.sk.redo.len() == 1
+    }
+}
+
+test "sketch size: every size of every shape is one step, and a value that changes nothing is none" {
+    let bow = sk_path([v2(0.0, 0.0), v2(20.0, 0.0), v2(20.0, 12.0), v2(0.0, 12.0)])
+    bow.bulge = .Some([0.0, 0.4, 0.0, 0.0])
+    let shapes: Vec<SkShape> = [
+        sk_rect(v2(0.0, 0.0), v2(20.0, 12.0)), sk_rrect(v2(0.0, 0.0), v2(20.0, 12.0), 3.0), sk_polygon(v2(0.0, 0.0), 10.0, 6, 0.2),
+        sk_slot(v2(0.0, 0.0), v2(20.0, 0.0), 8.0), sk_circle(v2(0.0, 0.0), 10.0), sk_text(v2(0.0, 0.0), 10.0, 0.1, "Ab"),
+        sk_open_path([v2(0.0, 0.0), v2(20.0, 5.0)]), sk_spline([v2(0.0, 0.0), v2(20.0, 5.0), v2(10.0, 20.0)], true), move bow,
+    ]
+    let seen: u64 = 0
+    for i in 0..shapes.len() {
+        let n = sk_dims(shapes[i]).len()
+        for k in 0..n {
+            let s = ses_sk_new([shapes[i].clone()])
+            ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+            // The first field of a text is its words.
+            let field = if shapes[i].kind == SK_TEXT { k + 1 } else { k }
+            let want = std.f64.round(sk_dims(s.sk.sk.shapes[0])[k].value) + 1.0
+            s.toast = ""
+            for again in 0..2u64 {
+                s.set_field(field, "$want")
+                assert "$i $k $again ${s.sk.undo.len()} ${s.toast}" == "$i $k $again 1 "
+                assert ses_w3_near(sk_dims(s.sk.sk.shapes[0])[k].value, want, 0.0001)
+            }
+            seen += 1
+        }
+    }
+    assert seen > 25
+    // The corners are as round as they can be, and a polygon has whole sides.
+    for one in [(sk_rrect(v2(0.0, 0.0), v2(20.0, 12.0), 6.0), 2u64, "9"), (sk_polygon(v2(0.0, 0.0), 10.0, 6, 0.0), 0u64, "6.2")] {
+        let s = ses_sk_new([one.0.clone()])
+        s.command(CMD_SK_CIRCLE)
+        ses_sk_drag(mut s, v2(40.0, 40.0), v2(45.0, 40.0))
+        s.command(CMD_UNDO)
+        s.command(CMD_SK_PICK)
+        ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+        s.toast = ""
+        s.set_field(one.1, one.2)
+        assert "${s.sk.undo.len()} ${s.sk.redo.len()} ${s.toast}" == "0 1 That size does not work"
+    }
+}
+
+test "sketch import: the status line says what the panel says after SVG, DXF and an airfoil file" {
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100mm\" height=\"100mm\" viewBox=\"0 0 100 100\"><path d=\"M60 60 L80 60 L80 90 L60 90 Z\"/></svg>"
+    let dat = "Flat plate\n1.0 0.0\n0.5 0.1\n0.0 0.0\n0.5 -0.1\n1.0 0.0\n"
+    for foil in [false, true] {
+        for open in [true, false] {
+            let s = Session.new()
+            s.set_viewport(700.0, 600.0, 1.0)
+            if open { ses_sketch_on_bed(mut s) }
+            s.command(if open { CMD_SK_RECT } else { CMD_VIEW_TOP })
+            assert s.sketching == open && s.hint == ses_hint(s)
+            let before = s.hint.clone()
+            let rev = s.panel_rev
+            assert if foil { s.import_airfoil("plate.dat", dat) } else { s.import_outline("part.svg", svg) }
+            assert s.sketching && s.sk.sk.shapes.len() == 1
+            assert s.hint == s.panel().hint && s.hint != before && !s.hint.contains("draw a shape")
+            assert s.panel_rev > rev
+        }
+    }
+    // A full sketch takes nothing, and says so.
+    let f = ses_sk_new([])
+    for i in 0..SK_MAX_SHAPES { let _ = f.sk.sk.add(sk_circle(v2(i.to_f64() * 3.0, 0.0), 1.0)) }
+    assert !f.import_airfoil("plate.dat", dat) && f.toast.contains("at most")
+    assert f.sk.sk.shapes.len() == SK_MAX_SHAPES && f.hint == ses_hint(f)
+}
+
+/// Lines 1 and 2 are parallel, line 3 is not. Shapes 4 and 5 are circles, 6 is a rectangle, 7 a slot.
+priv fn ses_sk_parts() -> Session {
+    ses_sk_new([
+        sk_open_path([v2(0.0, 0.0), v2(20.0, 0.0)]),
+        sk_open_path([v2(0.0, 10.0), v2(30.0, 10.0)]),
+        sk_open_path([v2(0.0, 20.0), v2(15.0, 30.0)]),
+        sk_circle(v2(50.0, 0.0), 5.0),
+        sk_circle(v2(70.0, 0.0), 8.0),
+        sk_rect(v2(0.0, 40.0), v2(20.0, 55.0)),
+        sk_slot(v2(40.0, 40.0), v2(60.0, 40.0), 4.0),
+    ])
+}
+
+/// Selects the parts, gives the command and returns what the session says.
+priv fn ses_sk_ask(mut s: Session, sel: [SkRef], kind: u8) -> str {
+    ses_sk_select(mut s, skr_none(), false)
+    for r in sel { ses_sk_select(mut s, r, true) }
+    s.toast = ""
+    s.command(ses_con_cmd(kind))
+    s.toast.clone()
+}
+
+test "sketch constraints: the message says what this constraint takes, and that is true" {
+    let p = skr(1, SKR_POINT, 0)
+    let q = skr(2, SKR_POINT, 1)
+    let l = skr(1, SKR_SIDE, 0)
+    let m = skr(2, SKR_SIDE, 0)
+    let n = skr(3, SKR_SIDE, 0)
+    let c = skr(4, SKR_RADIUS, 0)
+    let d = skr(5, SKR_RADIUS, 0)
+    let far = skr(3, SKR_POINT, 1)
+    let kinds = [SKC_COINCIDENT, SKC_HORIZONTAL, SKC_VERTICAL, SKC_PARALLEL, SKC_PERPENDICULAR, SKC_EQUAL, SKC_DISTANCE, SKC_ANGLE, SKC_RADIUS, SKC_FIX, SKC_TANGENT, SKC_MIDPOINT, SKC_CONCENTRIC]
+    // The words of the message, and for each of them parts that must go together.
+    let words: Vec<Vec<str>> = [
+        ["points of two shapes", "a point and a line or circle"], ["a line", "two points"], ["a line", "two points"], ["two lines"], ["two lines"],
+        ["two lines", "two circles"], ["a line", "two points", "a point and a line", "two parallel lines"], ["two lines that are not parallel"],
+        ["a circle"], ["a point", "a line", "a circle"], ["a line and a circle", "two circles"], ["a point and a line"], ["two circles"],
+    ]
+    let good: Vec<Vec<Vec<SkRef>>> = [
+        [[p, q], [far, l], [far, c]], [[n], [p, q]], [[n], [p, q]], [[l, n]], [[l, n]],
+        [[l, n], [c, d]], [[l], [p, q], [far, l], [l, m]], [[l, n]],
+        [[c]], [[p], [l], [c]], [[l, c], [c, d]], [[far, l]], [[c, d]],
+    ]
+    // Nothing, and parts that do not go together.
+    let bad: Vec<Vec<Vec<SkRef>>> = [
+        [[], [p], [l, m]], [[], [p], [c]], [[], [p], [c]], [[], [l], [p, q]], [[], [l], [l, m, n]],
+        [[], [l], [l, c]], [[], [p], [l, n]], [[], [l], [l, m]],
+        [[], [l], [p]], [[]], [[], [l], [l, m]], [[], [p], [l, m]], [[], [c], [l, m]],
+    ]
+    let all: Vec<str> = []
+    for i in 0..kinds.len() {
+        let name = ses_con_name(kinds[i])
+        for k in 0..bad[i].len() {
+            let s = ses_sk_parts()
+            let said = ses_sk_ask(mut s, bad[i][k], kinds[i])
+            assert std.text.starts_with(said, "$name takes ") && !said.contains("does not fit")
+            for w in 0..words[i].len() { assert "$name: ${words[i][w]} ${said.contains(words[i][w])}" == "$name: ${words[i][w]} true" }
+            assert sk_cons(s.sk.sk).len() == 0 && s.sk.undo.len() == 0
+            if k == 0 { all.push(move said) }
+        }
+        for k in 0..good[i].len() {
+            let s = ses_sk_parts()
+            let _ = ses_sk_ask(mut s, good[i][k], kinds[i])
+            assert "$name $k: ${sk_cons(s.sk.sk).len()}" == "$name $k: 1"
+        }
+    }
+    // One text for each kind.
+    for i in 0..all.len() { for k in 0..i { assert all[i] != all[k] } }
+    // A point goes on a line with another command.
+    let s = ses_sk_parts()
+    assert ses_sk_ask(mut s, [far, l], SKC_ON_LINE).contains("Coincident")
+}
+
+test "sketch constraints: one that is there already says so, and changes nothing" {
+    let p = skr(1, SKR_POINT, 0)
+    let q = skr(2, SKR_POINT, 1)
+    let l = skr(1, SKR_SIDE, 0)
+    let m = skr(2, SKR_SIDE, 0)
+    let n = skr(3, SKR_SIDE, 0)
+    let c = skr(4, SKR_RADIUS, 0)
+    let d = skr(5, SKR_RADIUS, 0)
+    let far = skr(3, SKR_POINT, 1)
+    let kinds = [SKC_HORIZONTAL, SKC_VERTICAL, SKC_HORIZONTAL, SKC_PARALLEL, SKC_PERPENDICULAR, SKC_EQUAL, SKC_DISTANCE, SKC_ANGLE, SKC_RADIUS, SKC_FIX, SKC_FIX, SKC_FIX, SKC_TANGENT, SKC_MIDPOINT, SKC_CONCENTRIC, SKC_COINCIDENT, SKC_COINCIDENT]
+    let sels: Vec<Vec<SkRef>> = [[n], [n], [p, q], [l, n], [l, n], [c, d], [l], [l, n], [c], [l], [p], [c], [l, c], [far, l], [c, d], [p, q], [far, l]]
+    let want = [
+        "This line is horizontal already", "This line is vertical already", "These points are horizontal already", "These lines are parallel already",
+        "These lines are perpendicular already", "These circles are equal already", "This distance is set already. Click its number to change it",
+        "This angle is set already. Click its number to change it", "This radius is set already. Click its number to change it",
+        "This line is fixed already", "This point is fixed already", "This circle is fixed already", "These parts are tangent already",
+        "This point is in the middle of the line already", "These circles are concentric already", "These points are coincident already", "These parts are coincident already",
+    ]
+    for i in 0..kinds.len() {
+        let s = ses_sk_parts()
+        let _ = ses_sk_ask(mut s, sels[i], kinds[i])
+        assert "$i ${sk_cons(s.sk.sk).len()} ${s.sk.undo.len()}" == "$i 1 1"
+        assert ses_sk_ask(mut s, sels[i], kinds[i]) == want[i]
+        assert sk_cons(s.sk.sk).len() == 1 && s.sk.undo.len() == 1
+    }
+}
+
+test "sketch constraints: parts of one shape that hold each other get their own message" {
+    let s = ses_sk_parts()
+    // The sides of a rectangle, one or more.
+    let sides: Vec<Vec<SkRef>> = [[skr(6, SKR_SIDE, 0)], [skr(6, SKR_SIDE, 1)], [skr(6, SKR_SIDE, 0), skr(6, SKR_SIDE, 1)]]
+    for kind in [SKC_HORIZONTAL, SKC_VERTICAL] {
+        for i in 0..sides.len() { assert ses_sk_ask(mut s, sides[i], kind).contains("sides of a rectangle") }
+        assert ses_sk_ask(mut s, [skr(6, SKR_POINT, 0), skr(6, SKR_POINT, 2)], kind).contains("another shape")
+    }
+    for kind in [SKC_PARALLEL, SKC_PERPENDICULAR, SKC_ANGLE] { assert ses_sk_ask(mut s, [skr(6, SKR_SIDE, 0), skr(6, SKR_SIDE, 1)], kind).contains("another shape") }
+    // An end of a line and the line itself, two corners, the two ends of a slot.
+    for kind in [SKC_DISTANCE, SKC_COINCIDENT, SKC_MIDPOINT] { assert ses_sk_ask(mut s, [skr(1, SKR_POINT, 0), skr(1, SKR_SIDE, 0)], kind).contains("another shape") }
+    assert ses_sk_ask(mut s, [skr(6, SKR_POINT, 0), skr(6, SKR_POINT, 1)], SKC_COINCIDENT).contains("another shape")
+    for kind in [SKC_TANGENT, SKC_CONCENTRIC, SKC_EQUAL] { assert ses_sk_ask(mut s, [skr(7, SKR_RADIUS, 0), skr(7, SKR_RADIUS, 1)], kind).contains("another shape") }
+    // A part of a shape that is gone: every kind still says what it takes.
+    for i in 1..14u64 {
+        s.sk.sel = [skr(99, SKR_SIDE, 0), skr(99, SKR_SIDE, 1)]
+        s.command(ses_con_cmd(i.to_u8()))
+        assert s.toast.contains(" takes ")
+    }
+    assert sk_cons(s.sk.sk).len() == 0 && s.sk.undo.len() == 0
+}
+
+test "sketch: Remove constraint and Round corner say why they do nothing" {
+    // Nothing is drawn.
+    let s = ses_sk_new([])
+    for cmd in [CMD_SK_CORNER, CMD_SK_OFFSET, CMD_SK_MIRROR, CMD_SK_ROW, CMD_SK_ROUND] {
+        s.toast = ""
+        s.command(cmd)
+        assert "$cmd ${s.toast}" == "$cmd Draw a shape first"
+        assert s.sk.op == 0
+    }
+    s.toast = ""
+    s.command(CMD_SK_CON_DELETE)
+    assert s.toast.contains("no constraint") && s.sk.undo.len() == 0
+    // A constraint is there, but it is not picked.
+    let t = ses_sk_fixed_line()
+    t.toast = ""
+    t.command(CMD_SK_CON_DELETE)
+    assert t.toast.contains("Click a constraint") && sk_cons(t.sk.sk).len() == 1 && t.sk.undo.len() == 1
+    let mark = ses_con_marks(t)[0]
+    t.pointer_down(mark.x, mark.y, SesMods.none(), 1)
+    t.pointer_up(mark.x, mark.y)
+    t.toast = ""
+    t.command(CMD_SK_CON_DELETE)
+    assert t.toast == "" && sk_cons(t.sk.sk).len() == 0
+}
+
+test "sketch: Enter with too few points says what is missing, for every drawing tool" {
+    for cmd in [CMD_SK_LINE, CMD_SK_GUIDE, CMD_SK_SPLINE, CMD_SK_CURVE, CMD_SK_ARC, CMD_SK_RECT, CMD_SK_CIRCLE, CMD_SK_POLYGON, CMD_SK_SLOT, CMD_SK_RRECT] {
+        let s = ses_sk_new([])
+        s.command(cmd)
+        ses_sk_click(mut s, v2(5.0, 5.0), false)
+        let n = s.sk.pts.len()
+        s.toast = ""
+        s.command(CMD_ACCEPT)
+        assert "$cmd $n ${s.sk.pts.len()} ${s.sk.sk.shapes.len()}" == "$cmd 1 1 0"
+        assert "$cmd ${s.toast != ""}" == "$cmd true"
+        assert s.sketching
+    }
+    // Two points make a line, and a closed path needs one more.
+    let s = ses_sk_new([])
+    s.command(CMD_SK_LINE)
+    ses_sk_click(mut s, v2(0.0, 0.0), false)
+    ses_sk_click(mut s, v2(20.0, 0.0), false)
+    s.toast = ""
+    s.command(CMD_ACCEPT)
+    assert s.toast.contains("3 points") && s.sk.pts.len() == 2 && s.sk.sk.is_empty()
+    ses_sk_click(mut s, v2(20.0, 20.0), false)
+    s.toast = ""
+    s.command(CMD_ACCEPT)
+    assert s.toast == "" && s.sk.sk.shapes.len() == 1
+}
