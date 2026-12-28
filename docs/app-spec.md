@@ -113,14 +113,16 @@ Nothing selected: the size of everything.
 ## Sketch mode: leave, undo, keep
 
 An open sketch is not in the undo list of the document, and not in the project file. It holds work (`ses_sketch_has_work`) when it is
-new and has a shape, when an old sketch was changed, or when a section or a profile was drawn before it.
+new and has a shape, when Undo or Redo can change it, or when a section or a profile was drawn before it. So a sketch whose shapes were
+all deleted or undone holds work, and an old sketch whose change was undone too.
 
 `Esc` takes back one thing at each press, in this order:
 
 1. The half-drawn shape, the typed digits, or the first end of a bridge.
 2. An open edit (Offset, Mirror, Row), or the selected constraint.
 3. The selection.
-4. The tool, when there are shapes: "Your shapes stay. Press Finish sketch to use them, or Esc again to leave".
+4. The tool, when there are shapes: "Your shapes stay. Press Finish sketch to use them, or Esc again to leave". Also when they were all
+   deleted or undone: "The sketch has no shapes now. Press Redo, or press Esc again to leave" (or "Undo that, ...").
 5. The sketch. With work the window first asks "Discard the sketch changes?". Only a click on Discard loses the work: Enter, Esc and a
    click outside keep the sketch open.
 
@@ -229,6 +231,8 @@ nowhere else, and it does not change the project file format.
 - **All steps were deleted or undone** in a document without a file: it is work while Undo or Redo can bring a step or a named value back.
   New and Open ask. The copy has no undo list, so it holds the last work: the newest state that holds something. Steps that were deleted one
   after the other come back together. The copy never goes back past an edit: a step that was deleted before the last edit stays away.
+- **All shapes of the open sketch were deleted or undone:** the copy holds the last ones, by the same rule. But when the document has them,
+  because it is the sketch of a step, the copy holds the sketch as it is. A change that was undone stays undone.
 - **Write:** 250 ms after the last change, on a thread, and never while the button is held. The window writes it once more when it closes,
   because there is no question then. Save, New and a discarded sketch take the journal away.
 - **Recover** opens the document and then the sketch, with its plane, its tool and the points of a line that was not finished. Not kept: the

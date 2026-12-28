@@ -847,6 +847,148 @@ test "b2 sketch: a new sketch whose shapes were deleted or undone stays open, an
     assert b.sketching && b.sk.pockets && b.sk.redo.len() == 1 && b.toast == "Finish or cancel the sketch first"
 }
 
+test "b2 sketch: Esc in a sketch with something in Undo or Redo ends the tool, then asks, and loses nothing" {
+    // A new sketch: 0 its shape was undone, 1 deleted. An old one: 2 its change was undone, 3 all its shapes were
+    // deleted. 4: the second section of a Loft, undone.
+    for way in 0..5u64 {
+        for tool in [CMD_SK_RECT, CMD_SK_PICK] {
+            let s = ses_w3_open(shell_b2_two())
+            if way == 2 || way == 3 {
+                s.click_step(s.doc.d.features[0].id)
+                s.command(CMD_EDIT_SKETCH)
+            } else if way == 4 {
+                s.command(CMD_LOFT)
+                shell_b2_change(mut s, 0)
+                s.command(CMD_SK_FINISH)
+                assert s.sk.loft.len() == 1
+            } else {
+                shell_b2_on_bed(mut s)
+            }
+            let first = s.sk.sk.shapes.len()
+            if way == 1 || way == 3 {
+                if way == 1 { shell_b2_change(mut s, 0) }
+                s.command(CMD_SK_PICK)
+                ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+                s.command(CMD_DELETE)
+            } else {
+                shell_b2_change(mut s, 0)
+                s.command(CMD_UNDO)
+            }
+            assert s.sketching && s.sk.sk.is_empty() == (way != 2) && s.sk.undo.len() + s.sk.redo.len() > 0
+            s.command(tool)
+            assert s.unsaved() && s.sk.tool == tool
+            let was = std.json.encode(s.doc.d)
+            if tool != CMD_SK_PICK {
+                s.command(CMD_CANCEL)
+                assert s.sketching && s.sk.tool == CMD_SK_PICK && s.request == 0
+                let next = if way == 1 || way == 3 { "Undo that" } else { "Press Redo" }
+                assert s.toast == if way == 2 { "Your shapes stay. Press Finish sketch to use them, or Esc again to leave" } else { "The sketch has no shapes now. $next, or press Esc again to leave" }
+            }
+            s.command(CMD_CANCEL)
+            assert s.sketching && s.request == CMD_CANCEL
+            s.request = 0
+            s.answer_cancel(false)
+            s.command(if way == 1 || way == 3 { CMD_UNDO } else { CMD_REDO })
+            assert s.sketching && s.sk.sk.shapes.len() == if way == 3 { first } else { first + 1 }
+            s.answer_cancel(true)
+            assert !s.sketching && std.json.encode(s.doc.d) == was && !s.unsaved() == !s.doc.dirty
+        }
+    }
+    // A sketch in which nothing was drawn still closes at once.
+    for old in [false, true] {
+        let s = ses_w3_open(shell_b2_two())
+        if old {
+            s.click_step(s.doc.d.features[0].id)
+            s.command(CMD_EDIT_SKETCH)
+        } else {
+            shell_b2_on_bed(mut s)
+            s.command(CMD_SK_RECT)
+        }
+        s.command(CMD_CANCEL)
+        assert !s.sketching && s.request == 0 && !s.unsaved()
+    }
+}
+
+test "b2 sketch: the copy of a sketch whose shapes were deleted or undone holds the last ones, but never goes back past an edit" {
+    provide { std.sys.MemFs } {
+        let wrong = ""
+        for way in 0..10u64 {
+            // The window closes, or it stops without an end.
+            for crash in [false, true] {
+                let s = shell_new(ses_w3_open(shell_b2_two()))
+                let id = s.ses.doc.d.features[0].id
+                s.jdir = "/j/a"
+                if way == 5 {
+                    s.ses.command(CMD_LOFT)
+                    shell_b2_change(mut s.ses, 0)
+                    s.ses.command(CMD_SK_FINISH)
+                } else if way == 6 {
+                    // The first pockets of a bin: the document has no shape for them.
+                    s.ses.command(CMD_GF_BIN)
+                    s.ses.command(CMD_ACCEPT)
+                    s.ses.click_step(s.ses.doc.d.features[2].id)
+                    s.ses.command(CMD_GF_POCKETS)
+                    assert s.ses.sketching && s.ses.sk.pockets
+                } else if way == 7 || way == 8 {
+                    s.ses.click_step(id)
+                    s.ses.command(CMD_EDIT_SKETCH)
+                } else {
+                    shell_b2_on_bed(mut s.ses)
+                }
+                let own = std.json.encode(s.ses.sk.sk.shapes)
+                let del: u64 = 0
+                if way != 8 { shell_b2_change(mut s.ses, 0) }
+                let want = std.json.encode(s.ses.sk.sk.shapes)
+                if way == 1 || way == 8 {
+                    del = 1
+                } else if way == 2 || way == 3 {
+                    // A second shape. In way 2 the first one goes, and then the second one gets another size.
+                    s.ses.command(CMD_SK_CIRCLE)
+                    for p in [v2(60.0, 0.0), v2(65.0, 0.0)] { ses_w3_sk(mut s.ses, p) }
+                    assert s.ses.sk.sk.shapes.len() == 2
+                    want = std.json.encode(s.ses.sk.sk.shapes)
+                    del = 2
+                }
+                s.ses.command(CMD_SK_PICK)
+                for k in 0..del {
+                    ses_sk_select(mut s.ses, skr(1, SES_SK_ALL, 0), false)
+                    if way == 2 && k == 1 {
+                        s.ses.set_field(0, "14")
+                        want = std.json.encode(s.ses.sk.sk.shapes)
+                        assert s.ses.sk.sk.shapes.len() == 1 && s.ses.sk.sk.shapes[0].r == 7.0
+                    }
+                    s.ses.command(CMD_DELETE)
+                }
+                if del == 0 { s.ses.command(CMD_UNDO) }
+                if way == 4 || way == 9 {
+                    // A line is started then: with two points it is the last work.
+                    s.ses.command(CMD_SK_LINE)
+                    for k in 0..(if way == 4 { 2u64 } else { 1u64 }) { ses_w3_sk(mut s.ses, v2(20.0 * k.to_f64(), 40.0)) }
+                    if way == 4 { want = "[]" }
+                }
+                if way == 7 { want = own.clone() }
+                if way == 8 { want = "[]" }
+                assert s.ses.sk.sk.is_empty() == (way != 7) && s.ses.unsaved()
+                if crash {
+                    let _ = shell_journal_tick(mut s, 1_000_000_000)
+                    let _ = shell_journal_tick(mut s, 2_000_000_000)
+                } else {
+                    shell_leave(mut s, "")
+                }
+                let b = shell_w3_start("/j/a", "/j/b", false)
+                let got = std.json.encode(b.ses.sk.sk.shapes)
+                if !b.ses.sketching || got != want { wrong.push("\n$way $crash: $got") }
+                if way == 4 && b.ses.sk.pts.len() != 2 { wrong.push("\n$way $crash: ${b.ses.sk.pts.len()} points") }
+                if way == 5 && b.ses.sk.loft.len() != 1 { wrong.push("\n$way $crash: no first section") }
+                // It is work here too. But an old sketch whose change was undone is as its step has it.
+                if ses_sketch_unsaved(b.ses) != (way != 7) { wrong.push("\n$way $crash: unsaved ${ses_sketch_unsaved(b.ses)}") }
+                for dir in ["/j/a", "/j/b"] { shell_journal_clear(dir) }
+            }
+        }
+        assert wrong == ""
+    }
+}
+
 /// Every command that starts a tool or works on bodies, but not Extrude and Revolve: they finish a sketch.
 priv fn shell_b2_tools() -> Vec<u64> {
     let out: Vec<u64> = [CMD_DUPLICATE, CMD_HIDE]

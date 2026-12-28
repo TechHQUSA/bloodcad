@@ -556,10 +556,22 @@ pub fn ses_sketch_delete(mut s: Session) {
     s.say("Pick a shape to delete it")
 }
 
-/// True when leaving the sketch now loses something that was drawn: the shapes of a new sketch, a change to an old
-/// one (also when all its shapes were deleted), or the section or profile that was drawn before this sketch.
+/// True when Undo or Redo of the open sketch can change something.
+priv fn ses_sketch_can_turn(s: Session) -> bool { s.sk.undo.len() > 0 || s.sk.redo.len() > 0 }
+
+/// True when leaving the sketch now loses something that was drawn: the shapes of a new sketch, a change (also one that
+/// was undone, and shapes that were deleted: Undo or Redo brings them back), or the section or profile that was drawn
+/// before this sketch.
 pub fn ses_sketch_has_work(s: Session) -> bool {
-    s.sk.brought || (if s.sk.edit_step == 0 { !s.sk.sk.is_empty() } else { s.sk.undo.len() > 0 })
+    s.sk.brought || ses_sketch_can_turn(s) || (s.sk.edit_step == 0 && !s.sk.sk.is_empty())
+}
+
+/// What brings shapes into a sketch that has none now.
+fn ses_sketch_next(s: Session) -> str {
+    if s.sk.redo.len() > 0 { return "Press Redo" }
+    // After a recovery Undo goes back to what came back, and not more.
+    let undo = if s.sk.back is .Some((steps, _)) { s.sk.undo.len() > steps } else { s.sk.undo.len() > 0 }
+    if undo { "Undo that" } else { "Draw one" }
 }
 
 /// Esc: drops the half-drawn shape first, then an open edit, then the selection, then ends the tool, then leaves
@@ -584,9 +596,9 @@ pub fn ses_sketch_cancel(mut s: Session) {
         s.view_dirty = true
         return
     }
-    if s.sk.tool != CMD_SK_PICK && !s.sk.sk.is_empty() {
+    if s.sk.tool != CMD_SK_PICK && (!s.sk.sk.is_empty() || ses_sketch_can_turn(s)) {
         ses_sketch_set_tool(mut s, CMD_SK_PICK)
-        s.say("Your shapes stay. Press Finish sketch to use them, or Esc again to leave")
+        s.say(if s.sk.sk.is_empty() { "The sketch has no shapes now. ${ses_sketch_next(s)}, or press Esc again to leave" } else { "Your shapes stay. Press Finish sketch to use them, or Esc again to leave" })
         return
     }
     if ses_sketch_has_work(s) {
@@ -1260,9 +1272,33 @@ pub fn ses_sketch_unsaved(s: Session) -> bool {
     s.sketching && (ses_sketch_has_work(s) || (ses_is_point_tool(s.sk.tool) && s.sk.pts.len() > 1))
 }
 
+/// The parts of a drawing: its shapes and its constraints.
+priv fn ses_drawn_parts(k: Sketch) -> Vec<str> {
+    let out: Vec<str> = []
+    if k.is_empty() { return out }
+    for i in 0..k.shapes.len() { out.push(std.json.encode(k.shapes[i])) }
+    if k.cons is .Some(cs) { for i in 0..cs.len() { out.push(std.json.encode(cs[i])) } }
+    out
+}
+
+/// State `i` of the Redo and Undo lists of the sketch, from the newest one back.
+priv fn ses_sketch_state(k: SesSketchState, i: u64) -> Sketch {
+    let ahead = k.redo.len()
+    if i < ahead { k.redo[i].clone() } else { k.undo[ahead + k.undo.len() - 1 - i].clone() }
+}
+
+/// The copy has no Undo and no Redo. So when all shapes were deleted or undone, it holds the last ones: their place for
+/// `ses_sketch_state`. None: it holds the drawing as it is now. That has shapes or an unfinished line, or the document
+/// has the shapes that were deleted.
+priv fn ses_kept_state(k: SesSketchState) -> Option<u64> {
+    if !k.sk.is_empty() || (ses_is_point_tool(k.tool) && k.pts.len() > 1) { return .None }
+    if k.edit_step != 0 && k.undo.len() > 0 && !k.undo[0].is_empty() { return .None }
+    doc_newest_work(k.redo.len() + k.undo.len()) { i => ses_drawn_parts(ses_sketch_state(k, i)) }
+}
+
 fn ses_kept_step(k: SesSketchState) -> Feature {
     let f = feat_new(FK_EXTRUDE)
-    f.sketch = k.sk.clone()
+    f.sketch = if ses_kept_state(k) is .Some(i) { ses_sketch_state(k, i) } else { k.sk.clone() }
     f.frame = k.frame
     f.body = k.body
     if k.plane != 0 { f.plane = .Some(k.plane) }
@@ -1287,7 +1323,8 @@ pub fn ses_sketch_kept(s: Session) -> Option<SesKept> {
     .Some(SesKept {
         step: move step, home, tool: s.sk.tool, pts: s.sk.pts.clone(), marks: s.sk.marks.clone()
         revolve: s.sk.revolve, pockets: s.sk.pockets, stage: s.sk.stage, side: s.sk.side
-        edit_step: s.sk.edit_step, edit_part: s.sk.edit_part, changed: s.sk.edit_step != 0 && s.sk.undo.len() > 0
+        edit_step: s.sk.edit_step, edit_part: s.sk.edit_part
+        changed: s.sk.edit_step != 0 && (s.sk.undo.len() > 0 || ses_kept_state(s.sk) is .Some(_))
         lofting: s.sk.lofting, brought: s.sk.brought, loft_step: s.sk.loft_step, loft_body: s.sk.loft_body
         up_from, up: s.sk.up, clean: !s.doc.dirty
     })
