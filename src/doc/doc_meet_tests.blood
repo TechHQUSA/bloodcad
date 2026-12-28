@@ -138,7 +138,7 @@ test "meet: holes that are apart in the sketch and run into each other in a draf
     let twice = ((16.0 * 16.0 * 16.0 - 512.0) + (std.f64.pow(4.0 * r + 8.0, 3.0) - 128.0 * r)) / 6.0
     let both = 64.0 * std.f64.pow(1.0 + r, 3.0) / (6.0 * (2.0 + r))
     let want = 38400.0 - 3200.0 + 256.0 / 3.0 - twice + both
-    let old = doc_way_solid(f, [4.0, 45.0], [], DocWay.of(f.sketch, true))?
+    let old = doc_way_solid(f, [4.0, 45.0], [], DocWay.of(f.sketch, true, MEET_MAX_WORK))?
     assert old.is_closed() && absf(old.volume() - (want - both)) < 0.001
     let doc = Doc.new()
     let _ = doc.push(f.clone())
@@ -178,7 +178,7 @@ test "meet: holes that cannot be cut out are refused with the names of two of th
     let c = doc_mt_touching(1.0)[0].clone()
     let sk = Sketch.new()
     for i in 0..c.shapes.len() { let _ = sk.add(c.shapes[i].clone()) }
-    let way = DocWay.of(sk, false)
+    let way = DocWay.of(sk, false, MEET_MAX_WORK)
     let inside_out = prim_cylinder(Frame.world(), 5.0, 5.0)
     inside_out.flip()
     let left = CSG_WORK
@@ -346,7 +346,7 @@ priv fn doc_mt_scene_problem(kind: u64, shapes: [SkShape]) -> str {
     if s.closed_problem() != "" { return "${s.closed_problem()}" }
     // A boolean joins points nearer than 0.00001 mm.
     if absf(s.volume() - want) > 0.01 { return "volume ${s.volume()} for $want" }
-    let old = doc_way_solid(f, [10.0, 0.0], [], DocWay.of(f.sketch, true)) catch { DocError { .. } => Solid.new() }
+    let old = doc_way_solid(f, [10.0, 0.0], [], DocWay.of(f.sketch, true, MEET_MAX_WORK)) catch { DocError { .. } => Solid.new() }
     if old.is_closed() && absf(old.volume() - want) <= 0.000001 && !doc_mt_same(s, old) { return "another mesh than before" }
     // A step of an older project keeps every closed body, also a wrong one, and says so.
     f.sketch.rule = .None
@@ -509,4 +509,223 @@ test "meet: a new sketch has the rule of today, also after it is saved" {
     let back = doc_load_bytes(doc_save_bytes(doc)?)?
     assert doc.d.features[0].sketch.rule is .Some(SK_RULE) && back.d.features[0].sketch.rule is .Some(SK_RULE)
     assert doc_mt_same(back.bodies[0].solid, doc.bodies[0].solid)
+}
+
+/// A closed shape without a clear inside, what a step says about it, and the place in the sketch.
+priv struct DocMtBad { pub shape: SkShape, pub words: str, pub at: str }
+
+priv fn doc_mt_bad() -> Vec<DocMtBad> {
+    let eight: Vec<V2> = [v2(20.0, 0.0), v2(40.0, 10.0), v2(60.0, 0.0), v2(60.0, 10.0), v2(40.0, 0.0), v2(20.0, 11.0)]
+    let star: Vec<V2> = []
+    for i in 0..5u64 {
+        let a = PI * 0.5 + i.to_f64() * TAU * 0.4
+        star.push(v2(40.0 + 15.0 * a.cos(), 15.0 + 15.0 * a.sin()))
+    }
+    // The corners 0 and 2 are on one place, as near as the solver puts them.
+    let joined: Vec<V2> = [v2(20.0, 0.0), v2(40.0, 0.0), v2(20.0, 0.0000005), v2(20.0, 20.0)]
+    [
+        // One corner dragged over the side across.
+        DocMtBad { shape: sk_path([v2(20.0, 5.0), v2(60.0, 5.0), v2(60.0, 10.0), v2(50.0, 0.0), v2(20.0, 10.0)]), words: "Path 5 points crosses itself", at: " at 55, 5" },
+        // Two equal halves: the areas are 0 together.
+        DocMtBad { shape: sk_path([v2(20.0, 0.0), v2(40.0, 0.0), v2(20.0, 20.0), v2(40.0, 20.0)]), words: "Path 4 points crosses itself", at: " at 30, 10" },
+        DocMtBad { shape: sk_path(star), words: "Path 5 points crosses itself", at: " at " },
+        DocMtBad { shape: sk_spline(eight, true), words: "Spline 6 points crosses itself", at: " at " },
+        DocMtBad { shape: sk_curve(eight, 3, true), words: "Curve 6 points crosses itself", at: " at " },
+        DocMtBad { shape: sk_path(joined), words: "Path 4 points has no area", at: "" },
+        DocMtBad { shape: sk_spline(joined, true), words: "Spline 4 points has no area", at: "" },
+    ]
+}
+
+/// A Loft of 10 mm between a plate and this shape. With `turn` the shape is the first section.
+priv fn doc_mt_bad_loft(shape: SkShape, turn: bool) -> Feature {
+    let a = Sketch.new()
+    let b = Sketch.new()
+    let _ = a.add(doc_mt_rect(20.0, 0.0, 60.0, 20.0))
+    let _ = b.add(shape.clone())
+    let f = feat_new(FK_LOFT)
+    f.sketch = if turn { b.clone() } else { a.clone() }
+    f.parts = .Some([FeatPart { frame: Frame { o: v3(0.0, 0.0, 10.0), ..Frame.world() }, sketch: if turn { a } else { b } }])
+    f
+}
+
+/// A bin with a pocket of this shape and a round one.
+priv fn doc_mt_bad_bin(shape: SkShape) -> Feature {
+    let f = feat_new(FK_GF_BIN)
+    let near = shape.clone()
+    sk_move(mut near, v2(0.0 - 40.0, 0.0 - 10.0))
+    let _ = f.sketch.add(near)
+    let _ = f.sketch.add(doc_mt_circle(0.0 - 15.0, 0.0 - 12.0, 2.0))
+    f
+}
+
+test "meet: a step refuses an outline that crosses itself or has no area, and names it" {
+    let bad = doc_mt_bad()
+    for i in 0..bad.len() {
+        let shape = bad[i].shape
+        let why = "${bad[i].words}${bad[i].at}"
+        let said: Vec<str> = []
+        for way in [DOC_MT_UP, DOC_MT_ROUND, DOC_MT_QUARTER, DOC_MT_ALONG] {
+            said.push(doc_mt_words(doc_mt_step(way, [shape.clone()])))
+            // It is no hole either.
+            said.push(doc_mt_words(doc_mt_step(way, [doc_mt_rect(15.0, 0.0 - 5.0, 65.0, 35.0), shape.clone()])))
+        }
+        let bin = doc_mt_words(doc_mt_bad_bin(shape))
+        assert bin.starts_with(bad[i].words) && bin.ends_with(". Move a point first")
+        for k in 0..said.len() { assert "$k ${said[k].starts_with(why) && said[k].ends_with(". Move a point first")} ${said[k]}" == "$k true ${said[k]}" }
+        for keeps in [true, false] {
+            for turn in [false, true] {
+                let loft = doc_mt_bad_loft(shape, turn)
+                loft.flag = [keeps]
+                let words = doc_mt_words(loft)
+                let at: u64 = if turn { 1 } else { 2 }
+                assert "${words.starts_with("Sketch $at: $why") && words.ends_with(". Move a point first")} $words" == "true $words"
+            }
+        }
+    }
+}
+
+/// The same step in an older project.
+priv fn doc_mt_aged(f: Feature) -> Feature {
+    let g = f.clone()
+    g.sketch.rule = .None
+    if g.parts is .Some(ps) {
+        let next: Vec<FeatPart> = []
+        for i in 0..ps.len() { next.push(FeatPart { frame: ps[i].frame, sketch: Sketch { rule: .None, ..ps[i].sketch.clone() } }) }
+        g.parts = .Some(move next)
+    }
+    g
+}
+
+/// The body that the older program made of a Loft without holes, or an empty one.
+priv fn doc_mt_old_loft(f: Feature) -> Solid {
+    let secs: Vec<ShpSection> = []
+    let sks: Vec<FeatPart> = [FeatPart { frame: f.frame, sketch: f.sketch.clone() }]
+    if f.parts is .Some(ps) { for i in 0..ps.len() { sks.push(ps[i].clone()) } }
+    for i in 0..sks.len() {
+        let profs = doc_profiles(sks[i].sketch)
+        if profs.len() == 0 { return Solid.new() }
+        secs.push(ShpSection { ring: profs[0].loops[0].clone(), frame: sks[i].frame })
+    }
+    shp_loft(secs) catch { ShpError { .. } => Solid.new() }
+}
+
+test "meet: a step of an older project keeps the closed body of an outline that crosses itself, and says so" {
+    // Extrude, Revolve and Sweep, then Loft, then the pockets of a bin.
+    let kept: Vec<u64> = [0, 0, 0]
+    let bad = doc_mt_bad()
+    for i in 0..bad.len() {
+        let shape = bad[i].shape
+        let why = "${bad[i].words}${bad[i].at}"
+        for way in [DOC_MT_UP, DOC_MT_ROUND, DOC_MT_QUARTER, DOC_MT_ALONG] {
+            let f = doc_mt_aged(doc_mt_step(way, [shape.clone()]))
+            let v: Vec<f64> = if way == DOC_MT_UP { [10.0, 0.0] } else if way == DOC_MT_ALONG { [0.0, 1.0] } else if way == DOC_MT_ROUND { [360.0] } else { [90.0] }
+            let old = doc_way_solid(f, v, [], DocWay.of(f.sketch, true, MEET_MAX_WORK)) catch { DocError { .. } => Solid.new() }
+            let doc = Doc.new()
+            let _ = doc.push(move f)
+            if old.is_closed() {
+                kept[0] += 1
+                assert doc.errors[0] == "" && doc.notes[0].starts_with(why) && doc_mt_same(doc.bodies[0].solid, old)
+            } else {
+                assert doc.errors[0].starts_with(why)
+            }
+        }
+        for turn in [false, true] {
+            let f = doc_mt_aged(doc_mt_bad_loft(shape, turn))
+            let old = doc_mt_old_loft(f)
+            let said = "Sketch ${if turn { 1u64 } else { 2u64 }}: $why"
+            let doc = Doc.new()
+            let _ = doc.push(move f)
+            if old.is_closed() {
+                kept[1] += 1
+                assert doc.errors[0] == "" && doc.notes[0].starts_with(said) && doc_mt_same(doc.bodies[0].solid, old)
+            } else {
+                assert doc.errors[0].starts_with(said)
+            }
+        }
+        // The bin itself refuses most of them, with the reason that it always had.
+        let doc = Doc.new()
+        let _ = doc.push(doc_mt_aged(doc_mt_bad_bin(shape)))
+        if doc.errors[0] == "" {
+            kept[2] += 1
+            assert doc.bodies.len() == 1 && doc.bodies[0].solid.is_closed() && doc.notes[0].starts_with(bad[i].words)
+        } else {
+            assert doc.errors[0].starts_with("A pocket ")
+        }
+    }
+    assert "${kept[0]} ${kept[1]} ${kept[2]}" == "17 10 2"
+}
+
+test "meet: a step of an older project takes the closed body of today when holes touch beside an outline that crosses itself" {
+    // Small, so that the holes have few sides.
+    let plate = doc_mt_touching(0.25)[0]
+    let bad = doc_mt_bad()
+    let late: u64 = 0
+    let refused: u64 = 0
+    for i in 0..bad.len() {
+        let why = "${bad[i].words}${bad[i].at}"
+        let both = plate.shapes.clone()
+        both.push(bad[i].shape.clone())
+        let ways: Vec<u64> = if i == 0 { [DOC_MT_UP, DOC_MT_ROUND, DOC_MT_QUARTER, DOC_MT_ALONG] } else { [DOC_MT_UP, DOC_MT_ALONG] }
+        for way in ways {
+            let f = doc_mt_aged(doc_mt_step(way, both))
+            let v: Vec<f64> = if way == DOC_MT_UP { [10.0, 0.0] } else if way == DOC_MT_ALONG { [0.0, 1.0] } else if way == DOC_MT_ROUND { [360.0] } else { [90.0] }
+            let old = doc_way_solid(f, v, [], DocWay.of(f.sketch, true, MEET_MAX_WORK)) catch { DocError { .. } => Solid.new() }
+            let now = doc_way_solid(f, v, [], DocWay.of(f.sketch, false, MEET_MAX_WORK)) catch { DocError { .. } => Solid.new() }
+            assert old.is_closed() == (way == DOC_MT_ROUND)
+            let doc = Doc.new()
+            let _ = doc.push(move f)
+            if old.is_closed() || now.is_closed() {
+                assert doc.errors[0] == "" && doc.notes[0].starts_with(why) && doc.notes[0].ends_with(". Move a point first")
+                assert doc_mt_same(doc.bodies[0].solid, if old.is_closed() { old } else { now })
+                // The first two outlines have no area in sum, so a step leaves them out.
+                assert i > 1 || absf(doc.bodies[0].solid.volume() - doc_mt_volume(way, plate)) < 0.00001
+                if !old.is_closed() { late += 1 }
+            } else {
+                refused += 1
+                assert doc.errors[0].starts_with(why)
+            }
+            // A new step refuses them all.
+            doc.d.features[0].sketch.rule = .Some(SK_RULE)
+            doc.regen()
+            assert doc.errors[0].starts_with(why)
+        }
+    }
+    assert "$late $refused" == "12 3"
+}
+
+test "meet: a step builds next to a flat shape and next to a shape that it does not take, as before" {
+    let plate = doc_mt_rect(20.0, 0.0, 60.0, 30.0)
+    let flat = sk_path([v2(25.0, 5.0), v2(30.0, 5.0), v2(35.0, 5.0)])
+    let doc = Doc.new()
+    let _ = doc.push(doc_mt_step(DOC_MT_UP, [plate.clone(), flat]))
+    assert doc.errors[0] == "" && absf(doc.bodies[0].solid.volume() - 12000.0) < 0.000001
+    // A Loft without "Keep the holes" takes only the first outline, and one from before that switch too.
+    let star = doc_mt_bad()[2].shape.clone()
+    let sk = Sketch.new()
+    let _ = sk.add(plate.clone())
+    let _ = sk.add(star)
+    let old: Vec<bool> = []
+    for flags in [old, [false]] {
+        let loft = feat_new(FK_LOFT)
+        loft.flag = flags.clone()
+        loft.sketch = sk.clone()
+        loft.parts = .Some([FeatPart { frame: Frame { o: v3(0.0, 0.0, 10.0), ..Frame.world() }, sketch: sk.clone() }])
+        let d2 = Doc.new()
+        let _ = d2.push(move loft)
+        assert d2.errors[0] == "" && absf(d2.bodies[0].solid.volume() - 12000.0) < 0.000001
+    }
+}
+
+test "meet: a file with an outline that crosses itself opens, and its step works again when the point is moved back" {
+    let doc = Doc.new()
+    let bad = doc_mt_bad()[0].clone()
+    let _ = doc.push(doc_mt_step(DOC_MT_UP, [bad.shape.clone()]))
+    let _ = doc.push(feat_new(FK_BOX))
+    let again = doc_load_bytes(doc_save_bytes(doc)?)?
+    assert again.d.features.len() == 2 && again.bodies.len() == 1
+    assert again.errors[0] == "${bad.words}${bad.at}. Move a point first" && again.errors[1] == ""
+    again.d.features[0].sketch.shapes[0].pts[3] = v2(50.0, 8.0)
+    again.regen()
+    assert again.error_count() == 0 && again.bodies.len() == 2
+    assert again.bodies[0].solid.problem() == "" && absf(again.bodies[0].solid.volume() - 1600.0) < 0.000001
 }

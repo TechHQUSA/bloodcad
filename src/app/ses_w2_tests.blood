@@ -479,6 +479,91 @@ test "w2: loft between the selected faces of two bodies" {
     assert all > 24000.0 + 4000.0 + 20000.0
 }
 
+/// The flat face of body `b` that looks up (or down), as a click at `p` selects it.
+priv fn ses_w2_flat(s: Session, b: u64, up: bool, p: V3) -> SesSel {
+    let at = NONE
+    for i in 0..s.doc.bodies[b].solid.faces.len() {
+        let f = s.doc.bodies[b].solid.faces[i]
+        if f.kind == PLANE && f.n.z * (if up { 1.0 } else { 0.0 - 1.0 }) > 0.9 && absf(f.o.z - p.z) < 0.001 { at = i }
+    }
+    ses_sel_face(s.doc.bodies[b], at, p)
+}
+
+/// A plate of 10 mm with these shapes at the height `z`.
+priv fn ses_w2_slab(sk: Sketch, z: f64) -> Feature {
+    let e = feat_new(FK_EXTRUDE)
+    e.x[0] = "10"
+    e.sketch = sk.clone()
+    e.frame.o = v3(0.0, 0.0, z)
+    e
+}
+
+test "w2: loft between picked faces keeps their holes" {
+    // The plate and its holes, in both orders: the first border of a face can be a hole.
+    let shapes: Vec<SkShape> = [sk_rect(v2(0.0 - 30.0, 0.0 - 20.0), v2(30.0, 20.0)), sk_circle(v2(12.0, 5.0), 6.0), sk_rect(v2(0.0 - 20.0, 0.0 - 10.0), v2(0.0 - 10.0, 10.0))]
+    for turn in 0..3u64 {
+        for up in [true, false] {
+            let sk = Sketch.new()
+            for k in 0..3u64 { let _ = sk.add(shapes[(k + turn) % 3].clone()) }
+            let doc = Doc.new()
+            let _ = doc.push(ses_w2_slab(sk, 0.0))
+            let _ = doc.push(ses_w2_slab(sk, 40.0))
+            let s = ses_w2_open(move doc)
+            // From the lower plate to the upper one, and from the upper one to the lower one.
+            let low = ses_w2_flat(s, 0, true, v3(0.0, 0.0, 10.0))
+            let high = ses_w2_flat(s, 1, false, v3(0.0, 0.0, 40.0))
+            s.sel = if up { [low, high] } else { [high, low] }
+            s.command(CMD_LOFT)
+            assert ses_w2_last(s).kind == FK_LOFT && ses_w2_good(s) && s.doc.bodies.len() == 3
+            assert ses_w2_near(ses_w2_vol(s, 2), sk_area(sk) * 30.0, 0.01) && sk_area(sk) < 2400.0 - 300.0
+        }
+    }
+}
+
+test "w2: loft and sweep from a face in two parts take the part that was clicked" {
+    // A slot from end to end cuts the top in two. The right part has a hole.
+    let doc = ses_w2_box_doc()
+    let cut = feat_new(FK_EXTRUDE)
+    cut.op = FOP_CUT
+    cut.body = 1
+    cut.x[0] = "10"
+    cut.frame.o = v3(0.0, 0.0, 20.0)
+    let _ = cut.sketch.add(sk_rect(v2(0.0 - 2.0, 0.0 - 20.0), v2(2.0, 20.0)))
+    let _ = cut.sketch.add(sk_rect(v2(8.0, 0.0 - 5.0), v2(14.0, 5.0)))
+    let _ = doc.push(move cut)
+    let top = Sketch.new()
+    let _ = top.add(sk_rect(v2(2.0, 0.0 - 15.0), v2(20.0, 15.0)))
+    let _ = top.add(sk_rect(v2(8.0, 0.0 - 5.0), v2(14.0, 5.0)))
+    let _ = doc.push(ses_w2_slab(top, 50.0))
+    let s = ses_w2_open(move doc)
+    let was = ses_w2_vol(s, 0)
+    s.sel = [ses_w2_flat(s, 0, true, v3(5.0, 0.0, 20.0)), ses_w2_flat(s, 1, false, v3(5.0, 0.0, 50.0))]
+    s.command(CMD_LOFT)
+    assert ses_w2_good(s) && ses_w2_near(ses_w2_vol(s, 2), (18.0 * 30.0 - 60.0) * 30.0, 0.01)
+    s.command(CMD_CANCEL)
+    // The left part has no hole, so that loft says what to do. Without the holes it is a loft of the outlines.
+    s.sel = [ses_w2_flat(s, 0, true, v3(0.0 - 9.0, 0.0, 20.0)), ses_w2_flat(s, 1, false, v3(5.0, 0.0, 50.0))]
+    s.command(CMD_LOFT)
+    assert s.panel().error == "Sketch 1 and 2 need the same number of holes, or switch off Keep the holes"
+    s.toggle_flag(0)
+    assert ses_w2_good(s) && ses_w2_near(ses_w2_vol(s, 2), 18.0 * 30.0 * 30.0, 0.01)
+    s.command(CMD_CANCEL)
+    // A Sweep of each part, 30 mm up.
+    for x in [5.0f64, 0.0f64 - 9.0] {
+        s.sel = [ses_w2_flat(s, 0, true, v3(x, 0.0, 20.0))]
+        s.command(CMD_SWEEP)
+        assert s.sketching && s.sk.loft.len() == 1
+        let mid = s.sk.frame.o
+        assert mid.dist(v3(if x > 0.0 { 11.0 } else { 0.0 - 11.0 }, 0.0, 20.0)) < 0.000001
+        ses_w2_click(mut s, mid.add(v3(0.0, 0.0, 30.0)))
+        s.command(CMD_SK_FINISH)
+        assert ses_w2_last(s).kind == FK_SWEEP && ses_w2_good(s)
+        assert ses_w2_near(ses_w2_vol(s, 0) - was, if x > 0.0 { 480.0 * 30.0 } else { 540.0 * 30.0 }, 0.01)
+        s.command(CMD_CANCEL)
+        assert ses_w2_near(ses_w2_vol(s, 0), was, 0.000001)
+    }
+}
+
 test "w2: pockets of a Gridfinity bin are drawn in its top" {
     let s = ses_w2_open(Doc.new())
     s.command(CMD_GF_BIN)
@@ -709,6 +794,65 @@ test "w2: a look at the sketch of an older step changes nothing, a change of it 
     }
 }
 
+/// The sections and the guide of the first step, without its own sketch.
+priv fn ses_w2_parts(s: Session) -> Vec<FeatPart> { if s.doc.d.features[0].parts is .Some(ps) { ps.clone() } else { [] } }
+
+test "w2: one more section and no guide leave the other sketches of an older loft as they were" {
+    // Section 2 crosses itself. An older loft keeps its body as long as nobody changes a sketch, but a loft of today refuses it.
+    let bow = Sketch.new()
+    let _ = bow.add(sk_path([v2(0.0 - 10.0, 0.0 - 10.0), v2(10.0, 0.0 - 10.0), v2(10.0, 10.0), v2(5.0, 0.0 - 12.0), v2(0.0 - 10.0, 10.0)]))
+    bow.rule = .None
+    let side = Sketch.new()
+    let _ = side.add(sk_open_path([v2(10.0, 0.0), v2(16.0, 15.0), v2(10.0, 30.0)]))
+    side.rule = .None
+    let top = FeatPart { frame: Frame { o: v3(0.0, 0.0, 30.0), ..Frame.world() }, sketch: move bow }
+    let guide = FeatPart { frame: Frame { y: V3.axis(2), z: V3.axis(0).cross(V3.axis(2)), ..Frame.world() }, sketch: move side }
+    for guide_first in [false, true] {
+        for guided in [true, false] {
+            let l = feat_new(FK_LOFT)
+            let _ = l.sketch.add(sk_rect(v2(0.0 - 10.0, 0.0 - 10.0), v2(10.0, 10.0)))
+            l.sketch.rule = .None
+            l.parts = .Some(if !guided { [top.clone()] } else if guide_first { [guide.clone(), top.clone()] } else { [top.clone(), guide.clone()] })
+            let doc = Doc.new()
+            let id = doc.push(move l)
+            let s = ses_w2_open(move doc)
+            assert s.doc.error_count() == 0 && s.doc.notes[0].contains("crosses itself")
+            let was = ses_w2_bytes(s)
+            // Add section moves the guide to the front.
+            s.click_step(id)
+            s.command(CMD_LOFT_ADD)
+            let _ = s.sk.sk.add(sk_rect(v2(0.0 - 10.0, 0.0 - 10.0), v2(10.0, 10.0)))
+            s.command(CMD_SK_FINISH)
+            s.command(CMD_ACCEPT)
+            let parts = ses_w2_parts(s)
+            assert !s.sketching && !s.live.on && s.doc.error_count() == 0 && parts.len() == if guided { 3 } else { 2 }
+            assert s.doc.d.features[0].sketch.rule is .None && parts[parts.len() - 1].sketch.rule is .Some(SK_RULE)
+            for k in 0..parts.len() - 1 { assert parts[k].sketch.rule is .None }
+            assert ses_w2_near(s.doc.bodies[0].solid.bbox().hi.z, 50.0, 0.000001)
+            // Without the new section the body is the old one.
+            let _ = parts.pop()?
+            let short = s.doc.d.clone()
+            short.features[0].parts = .Some(move parts)
+            let again = Doc.new()
+            again.d = move short
+            again.regen()
+            assert again.error_count() == 0 && stl_encode([again.bodies[0].solid.clone()]) == was
+            assert s.doc.undo() && ses_w2_bytes(s) == was
+            if !guided { continue }
+            // An empty guide takes the guide away.
+            s.click_step(id)
+            s.command(CMD_LOFT_GUIDE)
+            assert s.sketching && s.sk.sk.shapes.len() == 1
+            let _ = s.sk.sk.remove(s.sk.sk.shapes[0].id)
+            s.command(CMD_SK_FINISH)
+            s.command(CMD_ACCEPT)
+            let left = ses_w2_parts(s)
+            assert !s.sketching && s.doc.error_count() == 0 && left.len() == 1
+            assert s.doc.d.features[0].sketch.rule is .None && left[0].sketch.rule is .None && s.doc.notes[0].contains("crosses itself")
+        }
+    }
+}
+
 test "w2: groups, reference bodies and bake" {
     let s = ses_w2_two(60.0)
     let a = s.doc.bodies[0].id
@@ -791,6 +935,46 @@ test "w2: tools for two bodies use a placed body where it stands" {
     assert ses_w2_good(a)
     assert ses_w2_near(a.doc.bodies[0].bbox().center().x, 70.0, 0.001)
     assert ses_w2_near(a.doc.bodies[1].bbox().center().x, 70.0, 0.001)
+}
+
+test "w2: tools use a placed reference body where it stands" {
+    // Sew leaves the reference body as it is.
+    let s = ses_w2_two_placed(40.0)
+    let b = s.doc.bodies[1].id
+    s.doc.set_body_reference(b, true)
+    s.doc.regen()
+    let steps = s.doc.d.features.len()
+    for finish in [CMD_CANCEL, CMD_ACCEPT] {
+        s.sel = [ses_sel_body(s.doc.bodies[0].id), ses_sel_body(b)]
+        s.command(CMD_SEW)
+        assert ses_w2_good(s)
+        assert s.doc.bodies.len() == 2 && ses_w2_near(ses_w2_vol(s, 0), 48000.0, 0.001)
+        assert s.doc.bodies[1].reference && ses_w2_near(s.doc.bodies[1].bbox().lo.x, 20.0, 0.000001)
+        s.command(finish)
+        if finish == CMD_CANCEL { assert s.doc.bodies[1].is_placed() && s.doc.d.features.len() == steps }
+    }
+    assert !s.doc.bodies[1].is_placed() && s.doc.d.features.len() == steps + 2 && s.doc.error_count() == 0
+    // A tool that would change it still gives the reason, and it stays where it is.
+    s.sel = [ses_sel_body(b)]
+    s.command(CMD_SHELL)
+    assert s.doc.errors[steps + 2] == "This is a reference body. A step cannot change it."
+    s.command(CMD_CANCEL)
+    assert s.doc.error_count() == 0 && ses_w2_near(s.doc.bodies[1].bbox().lo.x, 20.0, 0.000001)
+    let a = ses_w2_two_placed(70.0)
+    a.doc.set_body_reference(b, true)
+    a.doc.regen()
+    a.command(CMD_ALIGN)
+    assert ses_w2_good(a)
+    assert ses_w2_near(a.doc.bodies[0].bbox().center().x, 70.0, 0.001) && ses_w2_near(a.doc.bodies[1].bbox().center().x, 70.0, 0.001)
+    let p = ses_w2_two_placed(70.0)
+    p.doc.set_body_reference(b, true)
+    p.doc.regen()
+    p.sel.clear()
+    ses_w2_click(mut p, v3(70.0, 0.0, 20.0))
+    p.command(CMD_PLANE)
+    assert ses_w2_good(p) && ses_w2_field(mut p, "Offset", "4")
+    let fr = p.doc.frame_of(ses_w2_last(p).id) ?? Frame.world()
+    assert ses_w2_near(fr.o.x, 70.0, 0.001) && ses_w2_near(fr.o.z, 24.0, 0.001) && fr.z.z > 0.999
 }
 
 test "w2: a magnet pocket lands on the clicked point of a placed and turned body" {

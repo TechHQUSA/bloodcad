@@ -120,11 +120,16 @@ priv fn meet_find(s: MeetSides, own: bool, mut out: Vec<MeetAt>, mut left: u64) 
     false
 }
 
-/// The parts of an outline between the places `cuts`, each a side number plus a part of that side. Gives one point halfway
-/// of each part. A part without a length is left out.
-priv fn meet_parts(pts: [V2], mut cuts: Vec<f64>, mut left: u64) -> Vec<V2> {
+/// A part of an outline between two places where it meets something: it starts at `from`, and halfway it is the straight
+/// piece from `a` to `b`.
+@derive(Copy)
+priv struct MeetPart { pub from: V2, pub a: V2, pub b: V2 }
+
+/// The parts of an outline between the places `cuts`, each a side number plus a part of that side. A part without a length
+/// is left out.
+priv fn meet_parts(pts: [V2], mut cuts: Vec<f64>, mut left: u64) -> Vec<MeetPart> {
     let n = pts.len()
-    let out: Vec<V2> = []
+    let out: Vec<MeetPart> = []
     // The parts together go once around the outline.
     if !meet_spend(mut left, 4 * n + 20 * cuts.len()) { return out }
     cuts.sort()
@@ -144,12 +149,11 @@ priv fn meet_parts(pts: [V2], mut cuts: Vec<f64>, mut left: u64) -> Vec<V2> {
             at = stop
         }
         if len <= MEET_TOL { continue }
-        // The middle of the straight piece halfway.
         let gone: f64 = 0.0
         for q in 1..ends.len() {
             gone += ends[q - 1].dist(ends[q])
             if gone >= len * 0.5 || q + 1 == ends.len() {
-                out.push(ends[q - 1].add(ends[q]).scale(0.5))
+                out.push(MeetPart { from: ends[0], a: ends[q - 1], b: ends[q] })
                 break
             }
         }
@@ -167,8 +171,9 @@ priv fn meet_beside(x: [V2], y: [V2], mut left: u64) -> Vec<V2> {
     let cuts: Vec<f64> = []
     for m in at { cuts.push(if s.of[m.i] == 0 { m.i.to_f64() + m.t } else { m.j.to_f64() + m.u }) }
     let out: Vec<V2> = []
-    for mid in meet_parts(x, mut cuts, mut left) {
+    for part in meet_parts(x, mut cuts, mut left) {
         if !meet_spend(mut left, y.len()) { break }
+        let mid = part.a.add(part.b).scale(0.5)
         if shp_loop_dist(y, mid) > MEET_TOL { out.push(mid) }
     }
     out
@@ -264,6 +269,43 @@ pub fn meet_loops(p: Profile, mut left: u64) -> Vec<Meet> {
     out
 }
 
+/// How often an outline goes round `p`, counter-clockwise counted up.
+priv fn meet_turns(pts: [V2], p: V2) -> i64 {
+    let w: i64 = 0
+    let a = pts[pts.len() - 1]
+    for b in pts {
+        if (a.y > p.y) != (b.y > p.y) && (b.sub(a).cross(p.sub(a)) > 0.0) == (b.y > a.y) { w += if b.y > a.y { 1 } else { -1 } }
+        a = b
+    }
+    w
+}
+
+/// Where an outline crosses itself or goes round twice: then it has no clear inside. `None` when it is good. It may
+/// touch itself, also along a side.
+pub fn meet_crosses(pts: [V2], mut left: u64) -> Option<V2> {
+    let s = MeetSides { p: [], to: [], of: [] }
+    s.add(pts)
+    let at: Vec<MeetAt> = []
+    if meet_find(s, true, mut at, mut left) { return .Some(s.at(at[at.len() - 1].i, at[at.len() - 1].t)) }
+    let cuts: Vec<f64> = []
+    for m in at {
+        cuts.push(m.i.to_f64() + m.t)
+        cuts.push(m.j.to_f64() + m.u)
+    }
+    let turn: i64 = if poly_area(pts) < 0.0 { -1 } else { 1 }
+    for part in meet_parts(pts, mut cuts, mut left) {
+        if !meet_spend(mut left, 2 * pts.len()) { break }
+        // A good outline goes round a place beside it once or not at all.
+        let side = part.b.sub(part.a).norm().perp().scale(3.0 * MEET_TOL)
+        let mid = part.a.add(part.b).scale(0.5)
+        for p in [mid.add(side), mid.sub(side)] {
+            let n = meet_turns(pts, p) * turn
+            if n < 0 || n > 1 { return .Some(part.from) }
+        }
+    }
+    .None
+}
+
 /// A profile in parts that can be made into solids: first the outline with the holes that meet nothing, then the
 /// other holes as outlines, in groups that do not meet each other. `meets` is what `meet_loops` gives; its search has paid
 /// for them, and this looks at each one twice.
@@ -325,34 +367,118 @@ test "meet: an outline can touch the border of another one from inside" {
     }
 }
 
-test "meet: no loop of the search goes on when the budget is at its end" {
-    // Two outlines of 1000 corners, the second in the first and in touch with it, and a plate with 40 holes in a chain.
-    let big: Vec<V2> = []
-    let small: Vec<V2> = []
-    for i in 0..1000u64 {
-        let a = TAU * i.to_f64() / 1000.0
-        big.push(v2(50.0 * a.cos(), 50.0 * a.sin()))
-        small.push(v2(10.0 + 40.0 * a.cos(), 40.0 * a.sin()))
+/// `n` corners on a circle.
+priv fn meet_test_ring(c: V2, r: f64, n: u64) -> Vec<V2> {
+    let out: Vec<V2> = []
+    for i in 0..n {
+        let a = TAU * i.to_f64() / n.to_f64()
+        out.push(v2(c.x + r * a.cos(), c.y + r * a.sin()))
     }
-    let outer = loop_points(big, 2)
+    out
+}
+
+/// An up and down line of 1000 sides between the heights `lo` and `hi`, with two corners below it.
+priv fn meet_test_saw(lo: f64, hi: f64, below: f64) -> Vec<V2> {
+    let out: Vec<V2> = [v2(1000.0, below), v2(0.0, below)]
+    for i in 0..1001u64 { out.push(v2(i.to_f64(), if i % 2 == 0 { lo } else { hi })) }
+    out
+}
+
+test "meet: each loop of a search takes a step from the budget for each side that it looks at" {
+    let ring = meet_test_ring(v2(0.0, 0.0), 50.0, 1000)
+    let round = loop_points(ring, 2)
+    let far = meet_test_ring(v2(200.0, 0.0), 50.0, 1000)
+    // The name, the steps, and the sides that the loops look at.
+    let rows: Vec<(str, u64, u64)> = []
     let left = MEET_MAX_WORK
-    let (now, corners) = meet_inside(small, outer, mut left)
-    let used = MEET_MAX_WORK - left
-    // Each corner looks at each side: a million looks, half a step each.
-    assert "$now $corners ${used > 500000 && used < 700000}" == "true false true"
-    let p = Profile.of(loop_rect(v2(0.0, 0.0), v2(500.0, 30.0), 2))
-    for i in 0..40u64 { p.add(loop_rect(v2(5.0 + 10.0 * i.to_f64(), 5.0), v2(15.0 + 10.0 * i.to_f64(), 10.0), i + 3).reversed()) }
-    let all = MEET_MAX_WORK
-    assert meet_loops(p, mut all).len() == 39
-    let need = MEET_MAX_WORK - all
-    for part in 1..20u64 {
-        let few = used * part / 20
-        let _ = meet_inside(small, outer, mut few)
+    assert meet_in(ring, v2(0.0, 0.0), mut left)
+    rows.push(("a point in an outline", MEET_MAX_WORK - left, 500))
+    left = MEET_MAX_WORK
+    assert !meet_holds(round, v2(60.0, 0.0), mut left)
+    rows.push(("a point on the border", MEET_MAX_WORK - left, 500 + 2 * 1000))
+    left = MEET_MAX_WORK
+    assert !meet_near(ring, far, mut left)
+    rows.push(("the box of an outline", MEET_MAX_WORK - left, 1000))
+    // The lists and the sort: about 10 looks each.
+    let at: Vec<MeetAt> = []
+    let s = MeetSides { p: [], to: [], of: [] }
+    s.add(ring)
+    left = MEET_MAX_WORK
+    assert !meet_find(s, true, mut at, mut left) && at.len() == 0
+    rows.push(("sides in order", MEET_MAX_WORK - left, 20 * 1000))
+    // Long sides beside each other: each one looks at all that come after it.
+    let fan: Vec<V2> = []
+    for i in 0..1000u64 { fan.push(v2((i / 2).to_f64() * 0.01 + if i % 2 == 0 { 0.0 } else { 100.0 }, if i % 2 == 0 { 0.0 } else { 100.0 })) }
+    let t = MeetSides { p: [], to: [], of: [] }
+    t.add(fan)
+    left = MEET_MAX_WORK
+    assert !meet_find(t, false, mut at, mut left) && at.len() == 0
+    rows.push(("sides beside each other", MEET_MAX_WORK - left, 20 * 1000 + 1000 * 1000 / 2))
+    let cuts: Vec<f64> = [0.0, 500.0]
+    left = MEET_MAX_WORK
+    assert meet_parts(ring, mut cuts, mut left).len() == 2
+    rows.push(("parts of an outline", MEET_MAX_WORK - left, 4 * 1000))
+    let square: Vec<V2> = [v2(0.0, 0.0), v2(30.0, 0.0), v2(30.0, 30.0), v2(0.0, 30.0)]
+    let many: Vec<f64> = []
+    for i in 0..1000u64 { many.push(i.to_f64() * 0.004) }
+    left = MEET_MAX_WORK
+    assert meet_parts(square, mut many, mut left).len() == 1000
+    rows.push(("places on an outline", MEET_MAX_WORK - left, 20 * 1000))
+    // A strip through 1000 sides: 2000 places, and each part of it looks at all sides.
+    let saw = meet_test_saw(0.0, 10.0, 0.0 - 10.0)
+    let strip: Vec<V2> = [v2(0.0 - 5.0, 4.0), v2(1005.0, 4.0), v2(1005.0, 6.0), v2(0.0 - 5.0, 6.0)]
+    left = MEET_MAX_WORK
+    assert meet_beside(strip, saw, mut left).len() == 2000
+    rows.push(("parts beside an outline", MEET_MAX_WORK - left, 2000 * 1003))
+    // All corners in the other outline, and all on its border: then both areas are measured.
+    left = MEET_MAX_WORK
+    assert meet_inside(meet_test_ring(v2(0.0, 0.0), 40.0, 1000), round, mut left) == (true, true)
+    rows.push(("corners in an outline", MEET_MAX_WORK - left, 1000 * 1000 / 2))
+    let same: Vec<V2> = [v2(30.0, 0.0), v2(0.0, 0.0)]
+    for i in 0..998u64 { same.push(v2(30.0 * i.to_f64() / 997.0, 30.0)) }
+    left = MEET_MAX_WORK
+    assert meet_inside(same, loop_points(square, 2), mut left) == (false, false)
+    rows.push(("corners on the border", MEET_MAX_WORK - left, 998 * (3 + 3 + 8) + 1000))
+    // The saw as a hole that goes over both long sides of a plate: 2000 places, each one with a part of it.
+    let p = Profile.of(loop_rect(v2(0.0 - 5.0, 4.0), v2(1005.0, 6.0), 2))
+    p.add(loop_points(meet_test_saw(0.0, 10.0, 12.0), 3).reversed())
+    left = MEET_MAX_WORK
+    assert meet_loops(p, mut left).len() == 1
+    rows.push(("a hole over the wall", MEET_MAX_WORK - left, 2 * 20 * 1007 + 2000 * (8 + 20 + 4 + 3) + 4 * 1003))
+    // The lower tips of the saw touch its own bottom: 499 triangles, and each part of the outline looks at all sides.
+    left = MEET_MAX_WORK
+    assert meet_crosses(meet_test_saw(0.0, 10.0, 0.0), mut left) is .None
+    rows.push(("an outline that touches itself", MEET_MAX_WORK - left, 1000 * 2 * 1003))
+    for i in 0..rows.len() {
+        let (what, used, looks) = rows[i].clone()
+        assert "$what: $used of $looks ${used >= looks && used <= looks + looks / 2}" == "$what: $used of $looks true"
+    }
+}
+
+test "meet: a search stops when its budget is at the end, and its answer is not complete then" {
+    let ring = loop_points(meet_test_ring(v2(0.0, 0.0), 50.0, 1000), 2)
+    let small = meet_test_ring(v2(10.0, 0.0), 40.0, 1000)
+    // 40 holes in a chain.
+    let chain = Profile.of(loop_rect(v2(0.0, 0.0), v2(500.0, 30.0), 2))
+    for i in 0..40u64 { chain.add(loop_rect(v2(5.0 + 10.0 * i.to_f64(), 5.0), v2(15.0 + 10.0 * i.to_f64(), 10.0), i + 3).reversed()) }
+    let twice = meet_test_ring(v2(0.0, 0.0), 50.0, 500)
+    for i in 0..500u64 { twice.push(twice[i]) }
+    let a = MEET_MAX_WORK
+    let b = MEET_MAX_WORK
+    let c = MEET_MAX_WORK
+    assert meet_inside(small, ring, mut a) == (true, false) && meet_loops(chain, mut b).len() == 39 && meet_crosses(twice, mut c).is_some()
+    for part in 1..18u64 {
+        // The corners take nine tenths of it.
+        let few = (MEET_MAX_WORK - a) * part / 20
+        assert meet_inside(small, ring, mut few) == (false, false)
         assert few == 0
-        few = need * part / 20
-        let _ = meet_loops(p, mut few)
+        few = (MEET_MAX_WORK - b) * part / 20
+        assert meet_loops(chain, mut few).len() < 39
         assert few == 0
     }
+    // Only a look from beside the outline finds that it goes round twice.
+    let few = (MEET_MAX_WORK - c) / 2
+    assert meet_crosses(twice, mut few) is .None && few == 0
 }
 
 test "meet: holes touch or share an area" {
@@ -377,4 +503,48 @@ test "meet: holes touch or share an area" {
     let count = ""
     for i in 0..parts.len() { count.push("${parts[i].loops.len()} ") }
     assert count == "2 3 1 1 "
+}
+
+test "meet: an outline that crosses itself or goes round twice is found, and one that only touches itself is good" {
+    let star: Vec<V2> = []
+    for i in 0..5u64 {
+        let a = PI * 0.5 + i.to_f64() * TAU * 0.4
+        star.push(v2(20.0 * a.cos(), 20.0 * a.sin()))
+    }
+    // The outline, whether it is good, and a place where it is not.
+    let cases: Vec<(str, Vec<V2>, bool)> = [
+        ("square", [v2(0.0, 0.0), v2(20.0, 0.0), v2(20.0, 20.0), v2(0.0, 20.0)], true),
+        ("corner on a side", [v2(0.0, 0.0), v2(20.0, 0.0), v2(20.0, 20.0), v2(10.0, 0.0), v2(0.0, 20.0)], true),
+        ("corner on a corner", [v2(0.0, 0.0), v2(10.0, 10.0), v2(20.0, 0.0), v2(20.0, 20.0), v2(10.0, 10.0), v2(0.0, 20.0)], true),
+        ("spike out", [v2(0.0, 0.0), v2(20.0, 0.0), v2(20.0, 10.0), v2(30.0, 10.0), v2(20.0, 10.0), v2(20.0, 20.0), v2(0.0, 20.0)], true),
+        ("spike of a side", [v2(0.0, 0.0), v2(30.0, 0.0), v2(20.0, 0.0), v2(20.0, 20.0), v2(0.0, 20.0)], true),
+        ("a point twice", [v2(0.0, 0.0), v2(20.0, 0.0), v2(20.0, 0.0), v2(20.0, 20.0), v2(0.0, 20.0)], true),
+        ("slit", [v2(0.0, 0.0), v2(20.0, 0.0), v2(20.0, 20.0), v2(0.0, 20.0), v2(0.0, 10.0), v2(10.0, 10.0), v2(0.0, 10.0)], true),
+        ("slit to a hole", [v2(0.0, 0.0), v2(20.0, 0.0), v2(20.0, 20.0), v2(0.0, 20.0), v2(0.0, 10.0), v2(10.0, 10.0), v2(12.0, 12.0), v2(12.0, 8.0), v2(10.0, 10.0), v2(0.0, 10.0)], true),
+        ("flat", [v2(0.0, 0.0), v2(20.0, 0.0), v2(0.0, 0.0), v2(0.0, 20.0)], true),
+        ("bow tie", [v2(0.0, 0.0), v2(20.0, 0.0), v2(0.0, 20.0), v2(20.0, 20.0)], false),
+        ("a dragged corner", [v2(0.0, 0.0), v2(40.0, 0.0), v2(40.0, 5.0), v2(30.0, 0.0 - 5.0), v2(0.0, 5.0)], false),
+        ("crosses in a corner", [v2(0.0, 0.0), v2(10.0, 10.0), v2(20.0, 20.0), v2(20.0, 0.0), v2(10.0, 10.0), v2(0.0, 20.0)], false),
+        ("a flat bridge between two squares", [v2(0.0, 0.0), v2(10.0, 0.0), v2(10.0, 10.0), v2(20.0, 10.0), v2(20.0, 20.0), v2(10.0, 20.0), v2(10.0, 5.0), v2(0.0, 5.0)], true),
+        ("star", star, false),
+        ("twice round", [v2(0.0, 0.0), v2(20.0, 0.0), v2(20.0, 20.0), v2(0.0, 20.0), v2(0.0, 0.0), v2(20.0, 0.0), v2(20.0, 20.0), v2(0.0, 20.0)], false),
+        ("a loop inside", [v2(0.0, 0.0), v2(20.0, 0.0), v2(20.0, 20.0), v2(0.0, 20.0), v2(0.0, 10.0), v2(12.0, 8.0), v2(12.0, 12.0), v2(0.0, 5.0)], false),
+    ]
+    for i in 0..cases.len() {
+        let (what, pts, good) = cases[i].clone()
+        // From each start, in both directions, turned, and with an error like that of a solved sketch.
+        for from in 0..pts.len() {
+            for way in 0..4u64 {
+                let ring: Vec<V2> = []
+                for k in 0..pts.len() {
+                    let p = pts[(from + if way % 2 == 0 { k } else { pts.len() - k }) % pts.len()]
+                    if way >= 2 { p = v2(p.x * 0.8 - p.y * 0.6 + (k * 7 % 5).to_f64() * 0.0000005, p.x * 0.6 + p.y * 0.8 + (k * 3 % 7).to_f64() * 0.0000005) }
+                    ring.push(p)
+                }
+                let left = MEET_MAX_WORK
+                let found = meet_crosses(ring, mut left).is_some()
+                assert "$what from $from way $way: $found" == "$what from $from way $way: ${!good}"
+            }
+        }
+    }
 }
