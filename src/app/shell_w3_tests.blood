@@ -873,6 +873,121 @@ test "w3 sketch: a path or a guide stays in its plane, when its body has another
     }
 }
 
+/// An Extrude or a Revolve whose sketch is on the bed (0, 1), on a plane of a body that got another place after it (2),
+/// on a face of a body at its first place (3) or of a placed one (4), or on the bed with a body that was placed (5).
+priv fn shell_w3_stood(n: u64) -> Session {
+    let s = shell_w3_case(if n == 5 { 0u64 } else { n })
+    s.command(CMD_SK_FINISH)
+    s.command(CMD_ACCEPT)
+    let far = Frame.from_normal(v3(60.0, 10.0, 5.0), v3(1.0, 0.0, 1.0).norm())
+    if n == 2 || n == 5 { assert s.doc.try_place(s.doc.d.features[0].id, far) == "" }
+    s
+}
+
+/// Sweep on the open step, a path of 30 out of its sketch, OK. `mid`: the model comes while the path is open. Gives the
+/// new step and the box of its body, or what went wrong; "waits: " in front when Sweep had to wait for the model.
+priv fn shell_w3_swept(mut l: GeoLink, mut w: GeoWork, mut s: Session, mid: bool) -> str {
+    let out = ""
+    let was = std.json.encode(s.doc.d)
+    assert s.live.on
+    s.toast = ""
+    s.command(CMD_SWEEP)
+    if s.toast == "The model is still updating. Wait a moment, or press Esc to stop it" {
+        // Where the sketch stands comes with the model. Until then nothing changes.
+        assert s.live.on && !s.sketching && std.json.encode(s.doc.d) == was
+        out.push("waits: ")
+        shell_w3_answer(mut l, mut w, mut s)
+        s.command(CMD_SWEEP)
+    }
+    if !s.sketching || s.sk.stage != SES_STAGE_PATH { return "no path: ${s.toast}" }
+    s.sk.pts.push(v2(0.0, 30.0))
+    if mid { shell_w3_answer(mut l, mut w, mut s) }
+    s.command(CMD_SK_FINISH)
+    if s.sketching {
+        assert s.toast == "The model is still updating. Finish the sketch when it is there"
+        shell_w3_answer(mut l, mut w, mut s)
+        s.command(CMD_SK_FINISH)
+    }
+    shell_w3_answer(mut l, mut w, mut s)
+    s.command(CMD_ACCEPT)
+    let i = s.doc.d.features.len() - 1
+    if s.sketching || s.live.on || s.doc.geo.waiting || s.doc.error_count() != 0 { return "not done: ${s.toast} ${s.doc.errors}" }
+    let b = ses_find_body(s.doc.bodies, if s.doc.d.features[i].op == FOP_NEW { s.doc.d.features[i].id } else { s.doc.d.features[i].body }) ?? 0
+    out.push("${std.json.encode(s.doc.d.features[i])} ${std.json.encode(ses_shown_box(s.doc.bodies[b]))}")
+    out
+}
+
+test "w3 sketch: Sweep takes the sketch of an Extrude from where it shows, also before the model is there" {
+    provide { std.sys.Host } {
+        let l = geo_link_new("", [], "")
+        let w = geo_work_new()
+        let wrong = ""
+        let waits: Vec<u64> = []
+        provide { std.sys.MemFs } {
+            for n in 0..6u64 {
+                // The step from the list. Then a new one, that a sketch from a recovery just made.
+                for fresh in [false, true] {
+                    if fresh && n == 5 { continue }
+                    let want = ""
+                    for how in 0..3u64 {
+                        let s = Session.new()
+                        if fresh {
+                            let a = shell_new(shell_w3_case(n))
+                            if n == 2 { assert a.ses.doc.try_place(a.ses.doc.d.features[0].id, Frame.from_normal(v3(60.0, 10.0, 5.0), v3(1.0, 0.0, 1.0).norm())) == "" }
+                            a.jdir = "/j/a"
+                            shell_leave(mut a, "")
+                            let b = shell_w3_start("/j/a", "/j/b", how > 0)
+                            s = std.mem.replace(mut b.ses, Session.new())
+                            shell_journal_clear("/j/b")
+                            s.command(CMD_SK_FINISH)
+                        } else {
+                            let d = Doc.new()
+                            d.d = shell_w3_stood(n).doc.d.clone()
+                            s.set_viewport(900.0, 600.0, 1.0)
+                            s.doc.geo.away = how > 0
+                            s.open_doc(move d, "/p.bloodcad")
+                            s.click_step(s.doc.d.features[s.doc.d.features.len() - 1].id)
+                        }
+                        assert s.doc.geo.waiting == (how > 0)
+                        let got = shell_w3_swept(mut l, mut w, mut s, how == 2)
+                        if how == 0 { want = got.clone() }
+                        if got.starts_with("waits: ") && how == 1 && !fresh { waits.push(n) }
+                        if got.replace("waits: ", "") != want || !want.contains("Sweep") { wrong.push("\n$n $fresh $how: $got\n     not $want") }
+                    }
+                }
+            }
+        }
+        geo_link_close(move l)
+        assert wrong == ""
+        // Only these need the model: on a plane, and on a face.
+        assert waits == [2, 3, 4]
+    }
+}
+
+test "w3 sketch: Sweep on an Extrude whose plane or face went away says so, and the Extrude stays open" {
+    for n in [2u64, 3, 4] {
+        let s = shell_w3_stood(n)
+        let last = s.doc.d.features[s.doc.d.features.len() - 1].id
+        // The plane of case 2, the block under the face of the other two.
+        let need = s.doc.d.features[if n == 2 { 1u64 } else { 0u64 }].id
+        s.toggle_step(need)
+        assert s.doc.error_count() > 0
+        s.click_step(last)
+        assert s.live.on && s.live.step == last
+        let was = std.json.encode(s.doc.d)
+        s.command(CMD_SWEEP)
+        let what = if n == 2 { "plane" } else { "face" }
+        assert s.toast == "The $what of this sketch is not there. Turn its step on first"
+        assert s.live.on && s.live.step == last && !s.sketching && std.json.encode(s.doc.d) == was
+        // As it says.
+        s.command(CMD_CANCEL)
+        s.toggle_step(need)
+        s.click_step(last)
+        s.command(CMD_SWEEP)
+        assert s.sketching && s.sk.stage == SES_STAGE_PATH && s.doc.error_count() == 0
+    }
+}
+
 test "w3 sketch: a Sweep on a face of a placed body stands on that face, and the body keeps its place" {
     let far = Frame.from_normal(v3(60.0, 10.0, 5.0), v3(1.0, 0.0, 1.0).norm())
     for way in ["face", "open Extrude", "drawn"] {
