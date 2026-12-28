@@ -635,3 +635,89 @@ test "b2 sketch: a step that did not work when its empty sketch opened does not 
     assert !s.sketching && s.live.on && s.live.step == s.doc.d.features[0].id
     assert s.doc.error_count() == 0 && std.json.encode(s.doc.d.features[1]) == was
 }
+
+/// An open sketch while the model is updating. 0: after a change of a step. 1: in a project that was just opened.
+/// 2: as 1, and its slow step is known. 3: the sketch of a new step that is not made yet. 4: the sketch of a step whose
+/// height was just changed.
+priv fn shell_b2_busy(mut l: GeoLink, mut w: GeoWork, case: u64) -> Session {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    s.doc.geo.away = true
+    s.open_doc(shell_b2_file(), "")
+    let hole = s.doc.d.features[1].id
+    if case == 2 { s.geo.step = hole }
+    if case == 0 || case >= 3 { shell_w3_answer(mut l, mut w, mut s) }
+    if case == 0 {
+        s.click_step(hole)
+        s.set_field(0, "7")
+        s.command(CMD_ACCEPT)
+    }
+    if case >= 3 {
+        ses_w3_face(mut s, V3.axis(2))
+        s.command(CMD_SKETCH)
+        let _ = s.sk.sk.add(sk_rect(v2(0.0 - 15.0, 0.0 - 10.0), v2(0.0 - 10.0, 10.0)))
+        s.command(CMD_SK_FINISH)
+        assert s.live.on && s.live.is_new && s.doc.geo.waiting
+    }
+    if case == 4 {
+        shell_w3_answer(mut l, mut w, mut s)
+        s.command(CMD_ACCEPT)
+        s.click_step(s.doc.d.features[2].id)
+        s.set_field(0, "3")
+    }
+    if case >= 3 {
+        s.command(CMD_EDIT_SKETCH)
+        assert s.sk.held.on && s.sk.edit_step == s.doc.d.features[2].id
+        ses_sketch_mark(mut s)
+        s.sk.sk.shapes[0].b = v2(0.0 - 5.0, 10.0)
+    } else {
+        ses_sketch_on_bed(mut s)
+        let _ = s.sk.sk.add(sk_rect(v2(0.0, 50.0), v2(20.0, 60.0)))
+        // A line that is not finished.
+        s.command(CMD_SK_LINE)
+        s.sk.pts = [v2(0.0, 0.0), v2(5.0, 0.0)]
+    }
+    assert s.sketching && s.doc.geo.waiting && ses_sketch_unsaved(s)
+    s
+}
+
+test "b2 sketch: Cancel in the box of a running update stops the update, and the sketch stays as it is" {
+    provide { std.sys.Host } {
+        let l = geo_link_new("", [], "")
+        let w = geo_work_new()
+        for case in 0..5u64 {
+            let s = shell_b2_busy(mut l, mut w, case)
+            let good = std.json.encode(s.doc.geo.good)
+            let now = std.json.encode(s.doc.d)
+            let kept = std.json.encode(ses_kept_step(s.sk))
+            let pts = s.sk.pts.len()
+            s.toast = ""
+            s.stop_update()
+            assert s.sketching && s.request == 0 && std.json.encode(ses_kept_step(s.sk)) == kept && s.sk.pts.len() == pts
+            if case == 3 {
+                // Without the update there is no step for this sketch.
+                assert s.doc.geo.waiting && std.json.encode(s.doc.d) == now && s.toast == "Finish or cancel the sketch first"
+                shell_w3_answer(mut l, mut w, mut s)
+            } else if case == 2 {
+                assert s.toast == "Stopped. Cylinder 1 is off for now." && s.doc.d.features[1].off
+                shell_w3_answer(mut l, mut w, mut s)
+            } else {
+                assert !s.doc.geo.waiting && s.toast.starts_with("Stopped. The model is ")
+                assert std.json.encode(s.doc.d) == if case == 1 { now } else { good }
+            }
+            // The sketch goes on, and one Undo takes back what it made.
+            let was = std.json.encode(s.doc.d)
+            s.sk.pts.clear()
+            s.command(CMD_SK_FINISH)
+            shell_w3_answer(mut l, mut w, mut s)
+            s.command(CMD_ACCEPT)
+            shell_w3_answer(mut l, mut w, mut s)
+            assert !s.sketching && !s.live.on && s.doc.error_count() == 0 && s.doc.d.features.len() == 3
+            assert s.doc.d.features[2].sketch.shapes[0].b.x == (if case >= 3 { 0.0 - 5.0 } else { 20.0 })
+            s.command(CMD_UNDO)
+            shell_w3_answer(mut l, mut w, mut s)
+            assert (std.json.encode(s.doc.d) == was) == (case != 3)
+        }
+        geo_link_close(move l)
+    }
+}
