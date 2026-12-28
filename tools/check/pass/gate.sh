@@ -7,7 +7,8 @@
 # 1.10 times the turn of today's window.
 # Exit code: 0 PASS, 1 FAIL, 2 not measured.
 # Nothing else may work on the machine. Before each run the script waits until the load of the last minute is under
-# LOAD (6), for at most WAIT seconds (1800). It prints that load beside each number.
+# LOAD (6), for at most WAIT seconds (1800). It prints that load beside each number. After the lines that count,
+# --bench goes on with photo mode. That would only heat the machine for the next run, so the script stops it there.
 # BIN is the program (out/bloodcad_next), OUT the folder of the picture and the output (out/gate), RUNS the runs (3).
 cd "$(dirname "$0")/../../.." || exit 2
 BIN="${BIN:-out/bloodcad_next}"
@@ -37,16 +38,22 @@ one() {
     set -- "$1" "$2" "$3" --shot "$OUT/gate.png" --demo --mac --bench --size "$2" --headless-daemon
     cores=$1 size=$2 view=$3
     shift 3
+    : >"$log"
     if [ "$cores" = slow ]; then
-        taskpolicy -c background "$BIN" "$@" >"$log" 2>&1
+        taskpolicy -c background "$BIN" "$@" >"$log" 2>&1 &
     else
-        "$BIN" "$@" >"$log" 2>&1
+        "$BIN" "$@" >"$log" 2>&1 &
     fi
+    pid=$!
+    # "view" is the first line after "turn".
+    while kill -0 "$pid" 2>/dev/null && ! grep -q '^view ' "$log"; do sleep 0.5; done
+    kill "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
     code=$?
     turn=$(awk '$1 == "turn" && $3 == "ms" { print $2 }' "$log")
     # "view 1560 x 1412 px, scale 2": the table of the design has points.
     seen=$(awk '$1 == "view" && $7 > 0 { print $2 / $7 "x" $4 / $7; exit }' "$log")
-    if [ "$code" != 0 ] || [ -z "$turn" ] || [ "$seen" != "$view" ]; then
+    if [ -z "$turn" ] || [ "$seen" != "$view" ]; then
         echo "gate: $cores $size: exit $code, turn '$turn', view '$seen' and not $view. See $log" >&2
         exit 2
     fi
@@ -54,6 +61,9 @@ one() {
     echo "$cores cores, window $size, view $view: turn $turn ms (load $NOW, after it $(load))"
 }
 
+pid=
+trap '[ -z "$pid" ] || kill "$pid" 2>/dev/null' EXIT
+trap 'exit 2' INT TERM
 : >"$OUT/turns.txt"
 run=1
 while [ "$run" -le "$RUNS" ]; do
