@@ -2,7 +2,7 @@
 /// document stays as it was.
 ///
 /// Three ways to leave an open step:
-/// - OK (`ses_ok`): the tool stays open and shows the reason beside the button.
+/// - OK (`ses_ok`): the tool stays open and shows the reason beside the button, also when a field has an error.
 /// - another command (`ses_accept`): the step goes away with a message.
 /// - its own sketch opens (`ses_close_held`): the step waits, and comes back open after the sketch.
 /// While the geometry process works the result is not known: OK waits for it, and `ses_checks_run`
@@ -90,9 +90,25 @@ pub fn ses_close(mut s: Session) {
     if !s.sketching { s.tool = CMD_SELECT }
 }
 
+/// The first field of the open tool that shows an error: its text is not in the step. "" = none.
+priv fn ses_bad_field(s: Session) -> str {
+    let p = ses_panel(s)
+    for i in 0..p.fields.len() { if p.fields[i].error != "" { return "the field ${p.fields[i].label} has an error" } }
+    ""
+}
+
 /// OK: keeps the step, or leaves the tool open with the reason. While a replay runs it waits.
 pub fn ses_ok(mut s: Session) {
     ses_run_pending(mut s)
+    if s.live.on {
+        let bad = ses_bad_field(s)
+        if bad != "" {
+            s.live.refused = move bad
+            s.live.follow = false
+            s.view_dirty = true
+            return
+        }
+    }
     if s.live.on && s.live.checkpointed && s.live.step != 0 && s.doc.geo.waiting {
         s.geo.accept = true
         s.live.follow = false
@@ -106,8 +122,108 @@ pub fn ses_ok(mut s: Session) {
         s.view_dirty = true
         return
     }
+    if ses_half_picked(s) {
+        ses_say_missed(mut s)
+        return
+    }
+    let idle = ses_idle_text(mut s)
     ses_close(mut s)
+    if idle != "" { s.say(idle) }
 }
+
+/// True while a tool that needs two bodies or faces has only one.
+priv fn ses_half_picked(s: Session) -> bool {
+    if !s.live.on || s.live.step != 0 || s.sel.len() == 0 { return false }
+    let kind = ses_kind_of_tool(s.live.tool)
+    kind == FK_MERGE_FACES || kind == FK_ALIGN || kind == FK_SEW || kind == FK_COMBINE
+}
+
+// ---------------- a step that changes nothing ----------------
+
+/// What to say when the open step is kept but does nothing, or leaves one of its sizes out. "" = nothing.
+priv fn ses_idle_text(mut s: Session) -> str {
+    if !s.live.on || !s.live.checkpointed || s.live.step == 0 || s.geo.base_due { return "" }
+    let i = s.doc.index_of(s.live.step) ?? NONE
+    if i == NONE || i >= s.doc.d.cursor || s.doc.d.features[i].off { return "" }
+    if ses_step_idle(mut s, i) { return "${ses_live_name(s)} changes nothing. Undo drops it, a click on it in the list opens it" }
+    if s.doc.d.features[i].kind == FK_HOLE { ses_hole_idle(s, i) } else { "" }
+}
+
+/// The size of the hole of step `i` that cuts nothing.
+priv fn ses_hole_idle(s: Session, i: u64) -> str {
+    let d = ses_slot_value(s, i, 0)
+    let wide = ses_slot_value(s, i, 2)
+    let deep = ses_slot_value(s, i, 3)
+    let sink = ses_slot_value(s, i, 4)
+    if (wide > 0.0) != (deep > 0.0) { return "The counterbore is left out: it needs a width and a depth" }
+    if wide > 0.0 && wide <= d { return "The counterbore is left out: it must be wider than the hole" }
+    if sink > 0.0 && sink <= d { return "The countersink is left out: it must be wider than the hole" }
+    if sink > 0.0 && wide > 0.0 { return "The countersink is left out: the hole has a counterbore" }
+    ""
+}
+
+/// True when the model is the same with and without the open step (one of them is step `at`).
+priv fn ses_step_idle(mut s: Session, at: u64) -> bool {
+    // A plane, an axis and a curve are no bodies. A copy that stays on its body is a new body.
+    let kind = s.doc.d.features[at].kind
+    if kind == FK_PLANE || kind == FK_AXIS || kind == FK_CURVE || s.live.copied is .Some(_) { return false }
+    let ids = s.live.many.clone()
+    if ids.len() == 0 { ids.push(s.live.step) }
+    let last = at
+    let touched: Vec<u64> = []
+    for id in ids {
+        let i = s.doc.index_of(id) ?? NONE
+        if i == NONE || i >= s.doc.d.cursor || i >= s.doc.writes.len() { return false }
+        if i > last { last = i }
+        for b in s.doc.writes[i].set { if !touched.contains(b) { touched.push(b) } }
+    }
+    if last + 1 == s.doc.d.cursor { return ses_same_bodies(s.live.base, s.doc.bodies, touched) }
+    // An older step: its result is in the cache, because the steps after it are built.
+    if geo_bodies_before(mut s.doc, last + 1) is .Some(after) { return ses_same_bodies(s.live.base, after, touched) }
+    false
+}
+
+/// True when `a` and `b` are the same bodies. Only the ones in `touched` can have another shape.
+priv fn ses_same_bodies(a: [Body], b: [Body], touched: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].id != b[i].id || a[i].hidden != b[i].hidden || a[i].reference != b[i].reference { return false } }
+    for i in 0..a.len() {
+        let mine = false
+        for id in touched { if id == a[i].id { mine = true } }
+        if !mine { continue }
+        // A step on a body that was placed takes the placement into the steps. It shows in the same place.
+        if a[i].is_placed() || b[i].is_placed() {
+            if !ses_same_solid(a[i].placed(), b[i].placed()) { return false }
+        } else if !ses_same_solid(a[i].solid, b[i].solid) {
+            return false
+        }
+    }
+    true
+}
+
+/// True when two solids have the same shape in the same place. The order of the triangles does not count.
+priv fn ses_same_solid(a: Solid, b: Solid) -> bool {
+    if a.faces.len() != b.faces.len() { return false }
+    let p = a.bbox()
+    let q = b.bbox()
+    let size = maxf(p.diag(), 1.0)
+    let near = size * 0.000000001
+    if p.lo.dist(q.lo) > near || p.hi.dist(q.hi) > near { return false }
+    if absf(a.area() - b.area()) > near * size || absf(a.volume() - b.volume()) > near * size * size { return false }
+    // A hole that moved can leave all of that as it was, but not the corners.
+    ses_corner_sum(a) == ses_corner_sum(b)
+}
+
+/// One number for all corners of a solid, the same in every order.
+@overflow(wrap)
+priv fn ses_corner_sum(a: Solid) -> u64 {
+    let sum: u64 = 0
+    // Cells of 0.0001 mm. The shift keeps round sizes away from the walls of the cells.
+    for p in a.pos { sum = sum + hash3(ses_corner_cell(p.x), ses_corner_cell(p.y), ses_corner_cell(p.z)) }
+    sum
+}
+
+priv fn ses_corner_cell(x: f64) -> i64 { (x * 10000.0 + 0.3183).floor().to_i64() }
 
 /// Another command takes over: keeps the open step, or drops it with a message when it does not work.
 pub fn ses_accept(mut s: Session) {
@@ -127,11 +243,17 @@ pub fn ses_accept(mut s: Session) {
             if why != "" {
                 let name = ses_live_name(s)
                 ses_cancel(mut s)
-                s.say("$name was not kept. $why.")
+                ses_say_dropped(mut s, name, why)
             }
         }
     }
     ses_close(mut s)
+}
+
+/// Says that a step was dropped. What else this action says does not cover it.
+priv fn ses_say_dropped(mut s: Session, name: str, why: str) {
+    s.say("$name was not kept. $why.")
+    s.dropped = s.toast.clone()
 }
 
 priv fn ses_live_name(s: Session) -> str {
@@ -178,7 +300,7 @@ pub fn ses_close_held(mut s: Session) -> SesHeld {
 pub fn ses_held_begin(mut s: Session, move h: SesHeld) -> SesHeld {
     if h.on { return h }
     let out = SesHeld { on: true, is_new: false, redo: s.doc.redo_stack.clone(), was_dirty: s.doc.dirty }
-    s.doc.checkpoint()
+    ses_point(mut s)
     out
 }
 
@@ -249,8 +371,12 @@ priv fn ses_check_drop(mut s: Session, edit: [SesCheck]) {
             s.doc.geo.moves -= 1
         }
         for j in 0..edit.len() { ses_check_fix(mut s.doc.d, edit[j]) }
+        s.doc.dirty = true
         s.doc.regen()
+        // The point of this edit is one of those that the full list gave up: the points after it hold its steps.
+        if at == NONE { s.gave.list.clear() }
     }
+    ses_points_back(mut s)
     if s.live.on {
         let i = ses_step_index(s) ?? s.doc.d.cursor
         s.live.base = ses_bodies_before(mut s, i)
@@ -289,7 +415,7 @@ pub fn ses_checks_run(mut s: Session) {
         let name = "The step"
         if s.doc.index_of(list[at].id) is .Some(i) { name = ses_step_title(s, i) }
         ses_check_drop(mut s, list[at..next])
-        s.say("$name was not kept. $why.")
+        ses_say_dropped(mut s, name, why)
     }
 }
 

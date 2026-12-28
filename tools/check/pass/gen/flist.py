@@ -1,6 +1,7 @@
 """The faults of the program: one entry for each row of the table in docs/click-through.md, worst first.
 mkfaults.py makes tools/check/pass/faults.txt from it and mkdoc.py makes the document: change a fault here, not there.
 The number of a fault is its place in this list. A fault that is fixed keeps its entry until all of them are fixed."""
+import re
 
 # What a finding of a normal run can be, when it is no fault: kind, commands, reason, part (see the head of pass.py).
 RIGHT = [
@@ -229,6 +230,7 @@ f("loft-front", "Major", "Sketch, Loft, Sweep, Loft guide: the plane is seen fro
   [2, 150, 173, 181], "shapes(L[-1]) == 0 and said(3, -1) == ''",
   _seen,
   more=[("Sweep", "121,128,173,60,pull:-:-10:0:5:10:0:15,look" + _edge, "shapes(L[-1]) == 0 and said(3, -1) == ''"),
+        ("Sketch, flat", "121,128,2,at:-:45:0:10,60,pull:-:-10:0:5:10:0:15,look" + _edge, "L[4].sketch is None and L[4].tool == 2 and said(3, 4) == ''"),
         ("Sketch, perspective", "121,2,at:-:45:0:10,60,pull:-:-10:0:5:10:0:15,look" + _edge, "shapes(L[6]) == 0 and L[6].sketch.clicked == 1 and not straight(L[6]) and said(3, 6) == ''"),
         ("Loft, Right", "124,128,150,60,pull:-:0:-10:5:0:10:15,look" + _edge, "shapes(L[-1]) == 0 and said(3, -1) == ''"),
         ("Sweep path, Top flat", "125,128,173,61,pull:-:0:0:0:5:0:0,67,at:-:0:0:0,at:-:30:0:0,at:-:30:20:0", "all(l.sketch.clicked == 1 and l.toast == '' for l in L[7:])", "straight(L[6]) or 'view' in said(6, -1)"),
@@ -350,7 +352,7 @@ f("thin-face", "Minor", "Select and Tilt face: a click on a narrow face",
   "len(L[-1].sel) == 1 and L[-1].sel[0].kind == 'face' and near(L[-1].sel[0].normal.y, -1)",
   more=[("then Push/Pull", "10,set:Height:5,113,114,at:-:0:-15:2.5,22,look", "L[-1].tool == 22 and L[-1].live == 0 and L[-1].toast == ''", "L[-1].tool == 22 and L[-1].live != 0"),
         ("Tilt face", "10,set:Height:5,113,114,158,at:-:0:-15:2.5,look", "L[-1].tool == 158 and L[-1].live == 0 and L[-1].toast == ''", "L[-1].tool == 158 and L[-1].live != 0"),
-        ("8 mm", "10,set:Height:8,113,114,at:-:0:-15:4,look", "L[-1].sel[0].kind == 'edge'")],
+        ("8 mm", "10,set:Height:8,113,114,at:-:0:-15:4,look", "L[-1].sel[0].kind == 'edge'", "L[-1].sel[0].kind == 'face' and near(L[-1].sel[0].normal.y, -1)")],
   explains=["WANT | 1 | thin plate"])
 
 f("tips", "Minor", "Top bar in the macOS window: no tips",
@@ -439,16 +441,15 @@ f("letters", "Minor", "Text in a sketch: letters outside of ASCII",
 
 f("no-change", "Minor", "OK for a step that changes nothing",
   FACE + ",160,look,113",
-  "The step is kept without a message: Remove feature on a plain face, Split outside of the body, Mirror of a body in the middle, a counterbore smaller than its hole, Move face on a round wall, Row pattern with Count 1. Lay flat says \"Turned for printing\" for a body that lies flat already, and for a reference body, where its step has an error. Ungroup without a group makes an undo point. Merge faces with one face closes.",
+  "The step is kept without a message: Remove feature on a plain face, Split outside of the body, Mirror of a body in the middle, a counterbore smaller than its hole, Row pattern with Count 1. Lay flat says \"Turned for printing\" for a body that lies flat already, and for a reference body, where its step has an error. Ungroup without a group makes an undo point. Merge faces with one face closes.",
   "A message says that nothing changed.",
   "`src/app/ses_accept.blood:86-102` (`ses_ok`) does not compare the bodies before and after",
   "At OK compare the bodies with those before the step and say \"This step changes nothing\"",
-  [37, 34, 26, 155, 160, 35, 46, 178, 159], "len(L[-1].doc.steps) == 2 and near(L[-1].doc.bodies[0].volume, 24000) and said(4, -1) == ''",
+  [37, 34, 26, 160, 35, 46, 178, 159], "len(L[-1].doc.steps) == 2 and near(L[-1].doc.bodies[0].volume, 24000) and said(4, -1) == ''",
   "said(4, -1) != ''",
   more=[("Split", "10,113,37,set:Offset:100,113", "len(L[-1].doc.steps) == 2 and near(L[-1].doc.bodies[0].volume, 24000) and said(3, -1) == ''", "said(3, -1) != ''"),
         ("Mirror", "10,113,34,113", "len(L[-1].doc.steps) == 2 and near(L[-1].doc.bodies[0].volume, 24000) and len(L[-1].doc.bodies) == 1 and said(3, -1) == ''", "said(3, -1) != ''"),
         ("Hole", FACE + ",26,set:Diameter:8,look,set:Counterbore width:5,set:Counterbore depth:4,look,113", "near(L[-1].doc.bodies[0].volume, L[6].doc.bodies[0].volume, 0.001) and said(7, -1) == ''", "said(7, -1) != ''"),
-        ("Move face", BOSS + ",at:-:-4.52:-6.6:25,155,look,113", "near(L[-1].doc.bodies[0].volume, L[-5].doc.bodies[0].volume, 0.001) and len(L[-1].doc.steps) == 3 and said(-3, -1) == ''", "said(-3, -1) != ''"),
         ("Row pattern", "10,113,35,set:Count:1,113", "len(L[-1].doc.steps) == 2 and near(L[-1].doc.bodies[0].volume, 24000) and said(3, -1) == ''", "said(3, -1) != ''"),
         ("Lay flat", "10,113,46", "L[-1].toast == 'Turned for printing' and len(L[-1].doc.steps) == 2 and L[-1].doc.bodies[0].lo.x == L[-2].doc.bodies[0].lo.x and L[-1].doc.bodies[0].hi.z == L[-2].doc.bodies[0].hi.z", "said(-1) not in ('', 'Turned for printing')"),
         ("Lay flat, a reference body", "10,113,180,46", "said(-1) == 'Turned for printing' and L[-1].doc.steps[-1].error != ''", "said(-1) not in ('', 'Turned for printing')"),
@@ -785,6 +786,25 @@ f("ref-steps", "Major", "Reference on a body that a step changed",
 
 NUM = {x["key"]: i + 1 for i, x in enumerate(F)}
 assert len(NUM) == len(F)
+
+STATES = ("CANCEL", "UNDO", "REDO", "NOT THE SAME")
+
+
+def other_state(findings, kinds, num=NUM):
+    """The faults of this list that explain why Cancel, Undo or Redo gave another state in a run. `findings` is the text
+    of findings.txt and `kinds` the counts of the same run. It stops when no fault explains one of them, or only a fault
+    that the scripts of that run did not find any more."""
+    there = {int(n) for n in re.findall(r"^FAULT +faults (\d+) ", findings, re.M)}
+    found = re.findall(rf"^({'|'.join(STATES)}) +(.+)\n.*\n(?: +<- (.+)\n)?", findings, re.M)
+    assert len(found) == sum(kinds.get(k, 0) for k in STATES), "findings.txt and totals.json are not from the same run"
+    out = set()
+    for kind, what, why in found:
+        ours = {n for key, n in num.items() if f"F{n} {key}" in why.split(", ") and (not there or n in there)}
+        assert ours or why.startswith("right: "), f"{kind} {what}\nCancel, Undo or Redo gave another state, and no open fault of the list explains it"
+        out |= ours
+    return sorted(out)
+
+
 # {key} in a text is the number of that fault.
 for x in F:
     for k in ("happens", "should", "cause", "fix"):

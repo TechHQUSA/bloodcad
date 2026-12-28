@@ -112,6 +112,14 @@ fixed = ? Is it so in the live window?
 STILL = "== 1 there\nkind = fault\nfixed = L[-1].dialog != ''\n-- it | 940 | len(L[-1].doc.bodies) == 1\n"
 
 
+def fault_list():
+    """gen/flist.py as a module."""
+    spec = importlib.util.spec_from_file_location("flist", os.path.join(HERE, "gen", "flist.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 class Pass(unittest.TestCase):
     def go(self, groups, *args, busy=False):
         """The exit code and what the runner prints. `busy`: another run has the folder."""
@@ -178,6 +186,32 @@ class Pass(unittest.TestCase):
         code, out = self.go({"one": "== 941 Data\nkind = now\n"}, "one")
         self.assertEqual(code, 0, out)
         self.assertIn("UNDO          one 941 Data / main: not the earlier state: the project data differs", self.findings)
+
+    def test_what_the_document_says_about_undo(self):
+        """mkdoc.py: a run where Undo is not exact stops it, but not when an open fault of the list explains the run."""
+        m = fault_list()
+        data, kinds, num = "== 941 Data\nkind = now\n", {"UNDO": 1}, {"there": 1, "gone": 2}
+        rule = STILL.replace("-- it", "explains = UNDO | 941 | / main:\n-- it")
+
+        def says(kinds=kinds):
+            return m.other_state(self.findings, kinds, num)
+
+        self.go({"one": data}, "one")
+        self.assertRaisesRegex(AssertionError, "UNDO one 941 Data / main: .*\n.*no open fault", says)
+        self.assertRaisesRegex(AssertionError, "not from the same run", says, {})
+        self.go({"one": data, "faults": rule}, "one")
+        self.assertEqual(says(), [1])
+        # The scripts of the faults ran too: the fault must still be there.
+        self.go({"one": data, "faults": rule}, "one", "faults")
+        self.assertEqual(says(), [1])
+        gone = rule.replace("== 1 there", "== 2 gone").replace("doc.bodies) == 1", "doc.bodies) == 7") + STILL
+        self.go({"one": data, "faults": gone}, "one", "faults")
+        self.assertRaisesRegex(AssertionError, "no open fault", says)
+        # No fault at all, for a reason that stands in the list.
+        self.go({"one": data, "faults": "right = UNDO | 941 | the test wants it | / main:\n" + STILL}, "one")
+        self.assertEqual(says(), [])
+        self.go({"one": ONE + GOOD}, "one")
+        self.assertEqual(says({"WANT": 3}), [])
 
     def test_a_command_without_a_button_is_skipped(self):
         code, out = self.go({"one": "== 947 Bare\nkind = now\nundos = 0\n"}, "one")

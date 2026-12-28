@@ -197,6 +197,20 @@ pub fn ses_waits_name(s: Session) -> str {
     if t == CMD_MOVE { "Move" } else if t == CMD_ROTATE { "Turn" } else if t == CMD_SCALE { "Scale" } else if t == CMD_PLACE { "Place" } else { "" }
 }
 
+/// True while a tool for one whole body waits for it. A click in the view and one in the list both start it.
+pub fn ses_waits_body(s: Session) -> bool {
+    if !s.live.on || s.live.step != 0 { return false }
+    let kind = ses_kind_of_tool(s.live.tool)
+    kind == FK_SHELL || kind == FK_OFFSET || kind == FK_MIRROR || kind == FK_PATTERN || kind == FK_CIRCULAR || kind == FK_SPLIT
+}
+
+/// True while a tool waits for an edge or a face: a whole body is not enough for it.
+pub fn ses_waits_part(s: Session) -> bool {
+    if !s.live.on || s.live.step != 0 { return false }
+    let kind = ses_kind_of_tool(s.live.tool)
+    kind == FK_FILLET || kind == FK_CHAMFER || kind == FK_PUSHPULL || kind == FK_HOLE || kind == FK_THREAD_HOLE || kind == FK_MAGNET
+}
+
 /// The selected planes and axes, without the bodies.
 pub fn ses_sel_frames(s: Session) -> Vec<SesSel> {
     let out: Vec<SesSel> = []
@@ -213,24 +227,39 @@ pub fn ses_take_body(mut s: Session, x: f64, y: f64) {
     ses_go_on_with(mut s, s.live.base[hit.bi].id)
 }
 
-/// Move, Turn, Scale or Place waited for a body and goes on with `id`. A selected axis stays, because the
-/// body turns about it.
+/// A tool waited for a body and goes on with `id`, as if the body was selected first. A selected axis or plane
+/// stays: the body turns about it, or it is the mirror plane.
 pub fn ses_go_on_with(mut s: Session, id: u64) {
     let cmd = s.live.tool
     let sel = ses_sel_frames(s)
     sel.push(ses_sel_body(id))
     s.sel = move sel
     if cmd == CMD_PLACE { ses_place_start(mut s) } else { ses_start_tool(mut s, cmd) }
-    // The list has the hidden bodies too. What moves must show. It is a part of this edit, so Cancel and Undo
-    // hide the body again.
-    if s.live.on && ses_find_body(s.doc.bodies, id) is .Some(b) {
-        if s.doc.bodies[b].hidden {
-            ses_touch(mut s)
-            s.doc.set_body_hidden(id, false)
-            s.check_key = ""
-            s.view_dirty = true
-            s.say("${s.doc.bodies[b].name} was hidden and shows now. Cancel hides it again")
-        }
+    // Place, and a Move step that opened again, add no step.
+    ses_show_edited(mut s, [id])
+}
+
+/// The list has the hidden bodies too. What the open tool changes must show. It is a part of this edit, so Cancel
+/// and Undo hide the bodies again.
+pub fn ses_show_edited(mut s: Session, ids: [u64]) {
+    if !s.live.on { return }
+    let names: Vec<str> = []
+    for id in ids {
+        let .Some(b) = ses_find_body(s.doc.bodies, id) else { continue }
+        if !s.doc.bodies[b].hidden { continue }
+        ses_touch(mut s)
+        s.doc.set_body_hidden(id, false)
+        // The tool can take its faces and edges now.
+        if ses_find_body(s.live.base, id) is .Some(k) { s.live.base[k].hidden = false }
+        names.push(s.doc.bodies[b].name.clone())
+    }
+    if names.len() == 0 { return }
+    s.check_key = ""
+    s.view_dirty = true
+    if names.len() == 1 {
+        s.say("${names[0]} was hidden and shows now. Cancel hides it again")
+    } else {
+        s.say("${std.text.join(names, ", ")} were hidden and show now. Cancel hides them again")
     }
 }
 
@@ -335,6 +364,7 @@ pub fn ses_place_set(mut s: Session, k: u64, text: str) {
         s.live.bad.push("")
         s.live.errs.push("")
     }
+    s.live.refused = ""
     let err = ""
     let x = expr_eval(text, s.doc.env) catch {
         ExprError { msg } => {
@@ -355,6 +385,7 @@ pub fn ses_place_set(mut s: Session, k: u64, text: str) {
 pub fn ses_place_panel(s: Session, mut p: SesPanel) {
     p.title = if s.live.places.len() > 1 { "Place ${s.live.places.len()} bodies" } else { "Place" }
     p.hint = "Move the mouse, click to keep. X, Y, Z lock an axis, R turns. Place adds no step: it only sets where the body stands."
+    if s.live.refused != "" { p.error = "Not kept: ${s.live.refused}. Change it, or press Cancel." }
     p.buttons.push(ses_button(CMD_ACCEPT, "OK", true))
     p.buttons.push(ses_button(CMD_CANCEL, "Cancel", false))
     if s.live.grab == 2 { p.buttons.push(ses_button(CMD_MOVE, "Move", false)) } else { p.buttons.push(ses_button(CMD_ROTATE, "Turn", false)) }
@@ -418,6 +449,12 @@ pub fn ses_body_command(mut s: Session, cmd: u64) {
         for i in 0..ids.len() { s.doc.set_body_group(ids[i], name) }
         s.say("$name has ${ids.len()} ${if ids.len() == 1 { "body" } else { "bodies" }}")
     } else if cmd == CMD_UNGROUP {
+        let any = false
+        for i in 0..ids.len() { if ses_find_body(s.doc.bodies, ids[i]) is .Some(b) { if s.doc.bodies[b].group != "" { any = true } } }
+        if !any {
+            s.say(if ids.len() == 1 { "This body is in no group" } else { "These bodies are in no group" })
+            return
+        }
         s.doc.checkpoint()
         for i in 0..ids.len() { s.doc.set_body_group(ids[i], "") }
     } else if cmd == CMD_REFERENCE {

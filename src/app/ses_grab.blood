@@ -54,9 +54,14 @@ priv fn ses_grab_name(s: Session, cmd: u64, more: u64) -> str {
     "$word${top + 1 + more}"
 }
 
-/// One Move step per body, all in one undo point. They turn and grow about their common middle.
+/// Starts the tool on several selected bodies. While a replay runs these can still change.
 priv fn ses_start_grab_many(mut s: Session, cmd: u64, ids: [u64], axis: Option<u64>) {
     if geo_not_yet(mut s) { return }
+    ses_grab_each(mut s, cmd, ids, axis)
+}
+
+/// One Move step per body, all in one undo point. They turn and grow about their common middle.
+pub fn ses_grab_each(mut s: Session, cmd: u64, ids: [u64], axis: Option<u64>) {
     ses_begin(mut s, cmd)
     let fs: Vec<Feature> = []
     for id in ids {
@@ -178,6 +183,7 @@ priv fn ses_start_grab_on(mut s: Session, cmd: u64, reopen: bool) {
         s.live.base = s.doc.bodies.clone()
         s.live.base_meshes = ses_meshes_now(mut s)
         s.geo.base_due = s.doc.geo.waiting
+        s.hover = ses_sel_none()
         s.tool = cmd
         let f = feat_new(FK_MOVE)
         f.body = id
@@ -228,14 +234,31 @@ priv fn ses_grab_centre(s: Session) -> V3 {
     s.live.pivot.add(v3(s.live.start_vals[0], s.live.start_vals[1], s.live.start_vals[2]))
 }
 
-/// Screen movement turned into millimetres along the world axis through `o`.
+/// An axis this close to the line from the eye (the square of the sine, about 11 degrees) is too short on the
+/// screen to drag along it: a few points would be many millimetres.
+priv const SES_IN_LINE: f64 = 0.04
+
+/// True when the axis through `o` points at the eye, or away from it.
+pub fn ses_in_line(s: Session, o: V3, axis: V3) -> bool {
+    let v = rs_view(s.cam, s.vw, s.vh)
+    let look = if v.persp { o.sub(v.eye).norm() } else { v.f }
+    let c = look.dot(axis.norm())
+    1.0 - c * c < SES_IN_LINE
+}
+
+/// Screen movement turned into millimetres along the world axis through `o`. 0 for an axis in line with the eye.
 pub fn ses_along_axis(s: Session, o: V3, axis: V3, delta: V2) -> f64 {
+    if ses_in_line(s, o, axis) { return 0.0 }
     let a = s.cam.project(o, s.vw, s.vh)
-    let b = s.cam.project(o.madd(axis, 10.0), s.vw, s.vh)
-    let d = v2(b.x - a.x, b.y - a.y)
-    let l2 = d.dot(d)
-    if l2 < 1.0 { return 0.0 }
-    delta.dot(d) / l2 * 10.0
+    // 10 mm. When they are less than a point on the screen, a piece of 100 points in the scale of the view.
+    let far = 100.0 * rs_view(s.cam, s.vw, s.vh).pixel_mm(s.cam.dist)
+    for len in [10.0f64, far] {
+        let b = s.cam.project(o.madd(axis, len), s.vw, s.vh)
+        let d = v2(b.x - a.x, b.y - a.y)
+        let l2 = d.dot(d)
+        if l2 >= 1.0 { return delta.dot(d) / l2 * len }
+    }
+    0.0
 }
 
 /// Writes the values of the Move step and replays (later, on release, when a replay is slow).
@@ -287,7 +310,14 @@ pub fn ses_grab_to(mut s: Session, x: f64, y: f64) {
     let step = ses_grid_step(s)
     if s.live.grab == 1 {
         if s.live.axis < 3 {
-            vals[s.live.axis] += ses_snap_value(s, ses_along_axis(s, centre, V3.axis(s.live.axis), delta), step)
+            let axis = V3.axis(s.live.axis)
+            let blind = ses_in_line(s, centre, axis)
+            if blind && !s.live.told {
+                let names: Vec<str> = ["X", "Y", "Z"]
+                s.say("${names[s.live.axis]} is in line with your view. Turn the view to move along it, or type the distance")
+            }
+            s.live.told = blind
+            vals[s.live.axis] += ses_snap_value(s, ses_along_axis(s, centre, axis, delta), step)
         } else {
             let normal = if absf(s.cam.forward().z) < 0.15 { s.cam.forward() } else { V3.axis(2) }
             let (ro0, rd0) = s.cam.ray(s.live.start.x, s.live.start.y, s.vw, s.vh)
@@ -338,38 +368,31 @@ pub fn ses_lock_axis(mut s: Session, axis: u64) {
         s.say(if ses_waits_name(s) != "" { "Click a body first" } else if moves { "Press G, R or S first. The lock works while the body follows the mouse" } else { "A lock works in Move, Turn, Scale and Place. Start one of them first" })
         return
     }
+    // Pressing the same axis again frees it.
+    let next = if s.live.axis == axis { 3u64 } else { axis }
+    let split = s.live.grab == 3 && next < 3 && ses_step_turns(s)
+    // Several bodies cannot start their next step while a replay runs. What was typed or moved stays, so the same
+    // press works a moment later.
+    let several = split && s.live.many.len() > 0
+    if several && geo_not_yet(mut s) { return }
     // After a change in the panel, measure from the values as they are now.
     if !s.live.follow { ses_grab_restart(mut s) }
-    // Pressing the same axis again frees it.
-    let was = s.live.axis
-    s.live.axis = if was == axis { 3u64 } else { axis }
+    s.live.axis = next
+    s.live.told = false
     s.live.follow = true
     let at = s.live.start
     let had = s.live.have_start
+    // They need the values from before the scale at once. These steps ran before, so the window can run them.
+    let away = if several { geo_here_begin(mut s) } else { false }
     if ses_step_index(s) is .Some(_) || ses_placing(s) {
         ses_write_move(mut s, s.live.start_vals.clone())
-    }
-    let split = s.live.grab == 3 && s.live.axis < 3 && ses_step_turns(s)
-    if split && s.live.many.len() > 0 && geo_not_yet(mut s) {
-        // Several bodies cannot start their next step while a replay runs. The tool goes on from the values that
-        // the replay is for, so the next press works.
-        s.live.axis = was
-        ses_grab_restart(mut s)
-        s.view_dirty = true
-        return
     }
     if split {
         // The turn stays in its own step, and the scale goes on in the next one.
         let typed = s.typed.clone()
-        let held = std.mem.replace(mut s.live.copied, .None)
-        let copied: Option<SesCopied> = .None
-        if held is .Some(c) {
-            // Cancel takes this step back with the copy, so it also puts back what its undo point cost.
-            let all = c.clone()
-            all.lost.append_move(std.mem.replace(mut s.live.lost, []))
-            copied = .Some(move all)
-        }
+        let copied = std.mem.replace(mut s.live.copied, .None)
         ses_accept(mut s)
+        if several { geo_here_end(mut s, away) }
         ses_start_grab_on(mut s, CMD_SCALE, false)
         if !s.live.on { return }
         // Still the Move of Duplicate: Cancel takes back the turn and the copy too.
@@ -443,6 +466,11 @@ pub fn ses_arrow_hit(s: Session, x: f64, y: f64) -> bool {
 
 /// Drags the arrow: `from` is the arrow at the start of the drag, `flip0` the direction flag then.
 pub fn ses_arrow_drag(mut s: Session, from: SesArrow, flip0: bool, delta: V2) {
+    if ses_in_line(s, from.o, from.dir) {
+        if !s.ptr.told { s.say("The arrow is in line with your view. Turn the view to drag it, or type the size") }
+        s.ptr.told = true
+        return
+    }
     if ses_step_index(s) is .Some(i) {
         let moved = ses_along_axis(s, from.o, from.dir, delta)
         ses_arrow_to(mut s, i, from.value + moved, flip0)

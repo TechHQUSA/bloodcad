@@ -1440,20 +1440,34 @@ test "live: with several bodies a lock that needs a second step waits for the re
             assert s.toast_seq > said && s.toast.starts_with("The model is still updating")
             // Nothing changed, and the tool still knows the copies.
             assert s.live.on && s.tool == CMD_SCALE && s.live.axis == 3 && std.json.encode(s.doc.d) == now && s.doc.undo_stack.len() == points
+            // The way of the mouse stays too, and the next one goes on from it.
+            s.pointer_move(500.0, 300.0)
+            s.pointer_move(620.0, 300.0)
+            let far = std.json.encode(s.doc.d)
+            assert far != now
+            s.command(CMD_AXIS_X)
+            assert s.live.axis == 3 && s.live.follow && std.json.encode(s.doc.d) == far
+            s.pointer_move(500.0, 300.0)
+            assert std.json.encode(s.doc.d) == now
+            // So does a typed size.
+            s.type_char('2')
+            let big = std.json.encode(s.doc.d)
+            assert big != now && s.typed == "2"
+            s.command(CMD_AXIS_X)
+            assert s.live.axis == 3 && s.live.follow && s.typed == "2" && std.json.encode(s.doc.d) == big && s.doc.undo_stack.len() == points
         }
         if way % 2 == 1 {
             // The same press works when the results are there.
             ses_lv_results(mut s)
             if n == 2 {
-                // The lock starts from the values before the scale. When their result is gone it has to wait for
-                // them, so the tool stays there until they are back.
-                s.type_char('2')
-                assert !s.doc.geo.waiting && std.json.encode(s.doc.d) != now
+                // The lock starts from the values before the scale, also when their result is gone.
                 ses_lv_forget(mut s, 2)
                 s.command(CMD_AXIS_X)
-                assert s.live.on && s.doc.geo.waiting && s.live.axis == 3 && s.live.follow && s.typed == "" && std.json.encode(s.doc.d) == now
-                ses_lv_results(mut s)
-                s.command(CMD_AXIS_X)
+                assert !s.doc.geo.waiting && s.typed == "2"
+                for k in 0..2u64 {
+                    // Scale X of the new step, and Scale of both.
+                    assert ses_slot_text(s, 6 + k, 8) == "2" && ses_slot_text(s, 6 + k, 6) == "1" && ses_slot_text(s, 4 + k, 6) == "1"
+                }
             }
             assert s.live.on && s.live.axis == 0 && ses_lv_good(s) && s.doc.d.features.len() == 2 + 3 * n
         }
@@ -1620,10 +1634,13 @@ priv fn ses_lv_fill(mut s: Session) {
 
 priv fn ses_lv_oldest(s: Session) -> str { "${s.doc.undo_stack.len()} states from ${s.doc.undo_stack[0].params[0].expr}" }
 
-/// The value of `n` in every state of the undo list, oldest first.
+/// Every state of the undo list, oldest first: the value of `n`, and a number made from the whole document.
 priv fn ses_lv_states(s: Session) -> str {
     let out = ""
-    for k in 0..s.doc.undo_stack.len() { out.push("${s.doc.undo_stack[k].params[0].expr} ") }
+    for k in 0..s.doc.undo_stack.len() {
+        let d = s.doc.undo_stack[k].clone()
+        out.push("${d.params[0].expr}:${doc_hash(0, std.json.encode(d))} ")
+    }
     out
 }
 
@@ -1718,4 +1735,1317 @@ test "live: Duplicate and Bake of several bodies cost no more undo points than o
     t.command(CMD_BAKE)
     assert t.toast.contains("cannot be baked") && std.json.encode(t.doc.d) == was && ses_lv_good(t)
     assert ses_lv_oldest(t) == list
+}
+
+test "live: Esc after the step's own sketch gives back the old states of a full undo list" {
+    // The sketch changes a step that works. A step that does not work opens its sketch again. The sketch opens while
+    // the geometry process works on the step.
+    for way in 0..3u64 {
+        let s = ses_lv_box()
+        let f = feat_new(FK_REVOLVE)
+        f.op = FOP_CUT
+        f.body = s.doc.bodies[0].id
+        let _ = f.sketch.add(sk_rect(v2(5.0, 0.0 - 20.0), v2(15.0, 20.0)))
+        let id = s.doc.push(move f)
+        assert ses_lv_good(s)
+        ses_lv_fill(mut s)
+        s.doc.dirty = false
+        let was = std.json.encode(s.doc.d)
+        let list = ses_lv_states(s)
+        s.click_step(id)
+        if way == 2 {
+            s.doc.geo.away = true
+            assert ses_lv_set(mut s, "Angle", "180") && s.doc.geo.waiting
+        }
+        s.command(CMD_EDIT_SKETCH)
+        assert s.sketching
+        if way < 2 {
+            // Across the axis, where Revolve cannot work.
+            s.sk.sk.shapes[0].a = if way == 0 { v2(6.0, 0.0 - 20.0) } else { v2(0.0 - 50.0, 0.0 - 20.0) }
+            s.command(CMD_SK_FINISH)
+            assert s.live.on && (s.doc.error_count() == 0) == (way == 0)
+        }
+        if way == 1 { s.command(CMD_EDIT_SKETCH) }
+        if way > 0 { s.command(CMD_CANCEL) }
+        assert !s.sketching && s.live.on && std.json.encode(s.doc.d) != was
+        s.command(CMD_CANCEL)
+        assert !s.live.on && !s.doc.geo.waiting && std.json.encode(s.doc.d) == was && !s.doc.dirty
+        assert ses_lv_states(s) == list
+    }
+}
+
+test "live: Esc gives back only the old states that its own edit cost" {
+    let s = ses_lv_pair()
+    ses_lv_fill(mut s)
+    // The Box is kept, so its old state is gone. Two steps back, there is room in the list.
+    s.command(CMD_BOX)
+    s.command(CMD_ACCEPT)
+    s.command(CMD_UNDO)
+    s.command(CMD_UNDO)
+    let list = ses_lv_states(s)
+    assert s.doc.undo_stack.len() == 98 && s.doc.redo_stack.len() == 2
+    s.command(CMD_BOX)
+    s.command(CMD_CANCEL)
+    assert ses_lv_states(s) == list && s.doc.redo_stack.len() == 2
+    // The same for a step that opens from the list.
+    s.click_step(s.doc.d.features[0].id)
+    assert ses_lv_set(mut s, "Width", "41") && s.doc.undo_stack.len() == 99
+    s.command(CMD_CANCEL)
+    assert ses_lv_states(s) == list && s.doc.redo_stack.len() == 2
+}
+
+test "live: steps that go back when their results come give back the old states of a full undo list" {
+    // After the Shell that will fail: nothing, a tool that is open when the results come, one that was kept, or one
+    // kept and one open. The list must be as if the Shell was never there.
+    for way in 0..4u64 {
+        let ends: Vec<str> = []
+        for shell in [false, true] {
+            let s = ses_lv_pair()
+            ses_lv_fill(mut s)
+            s.doc.dirty = false
+            let was = std.json.encode(s.doc.d)
+            let list = ses_lv_states(s)
+            s.doc.geo.away = true
+            if shell {
+                s.command(CMD_SHELL)
+                assert ses_lv_set(mut s, "Wall", "6") && s.doc.geo.waiting
+            }
+            s.command(if way == 0 { CMD_SELECT } else { CMD_SPHERE })
+            if way > 1 { s.command(CMD_ACCEPT) }
+            if way == 3 { s.command(CMD_CONE) }
+            if shell {
+                assert s.doc.geo.waiting
+                ses_lv_results(mut s)
+                assert s.toast.contains("(Box 2)")
+            }
+            assert ses_lv_good(s) && !s.doc.geo.waiting
+            ends.push(ses_lv_oldest(s))
+            if way == 0 { assert std.json.encode(s.doc.d) == was && !s.doc.dirty }
+            // The open tool goes back too.
+            if way == 1 || way == 3 {
+                s.command(CMD_CANCEL)
+                ends[ends.len() - 1].push(", then ${ses_lv_oldest(s)}")
+            }
+            if way < 2 { assert ses_lv_states(s) == list }
+            // The list takes no more than it can hold.
+            s.command(CMD_UNDO)
+            s.command(CMD_REDO)
+            assert s.doc.undo_stack.len() == 100
+        }
+        assert ends[1] == ends[0]
+    }
+    // A tool that was undone before the results come: the state with the Shell in it is no use for Redo, so all is
+    // as it was at first.
+    let s = ses_lv_pair()
+    ses_lv_fill(mut s)
+    let was = std.json.encode(s.doc.d)
+    let list = ses_lv_states(s)
+    s.doc.geo.away = true
+    s.command(CMD_SHELL)
+    assert ses_lv_set(mut s, "Wall", "6") && s.doc.geo.waiting
+    s.command(CMD_SPHERE)
+    s.command(CMD_UNDO)
+    ses_lv_results(mut s)
+    assert s.toast.contains("(Box 2)") && std.json.encode(s.doc.d) == was && ses_lv_states(s) == list && s.doc.redo_stack.len() == 0
+}
+
+test "live: Esc that stops the geometry process gives back the old states of a full undo list" {
+    // One tool that waits, then one more tool that was kept while the process works, then two.
+    for more in 0..3u64 {
+        let s = ses_lv_pair()
+        ses_lv_fill(mut s)
+        s.doc.dirty = false
+        let was = std.json.encode(s.doc.d)
+        let list = ses_lv_states(s)
+        s.doc.geo.away = true
+        s.doc.regen()
+        s.command(CMD_SHELL)
+        for k in 0..more {
+            s.command(if k == 0 { CMD_SPHERE } else { CMD_CONE })
+            s.command(CMD_ACCEPT)
+        }
+        assert s.doc.geo.waiting && s.doc.undo_stack.len() == 100 && ses_lv_states(s) != list
+        s.command(CMD_CANCEL)
+        assert !s.doc.geo.waiting && std.json.encode(s.doc.d) == was && ses_lv_good(s)
+        assert ses_lv_states(s) == list
+    }
+}
+
+test "live: a step that cannot go to its new place gives back the old state of a full undo list" {
+    for away in [false, true] {
+        let doc = Doc.new()
+        let b = feat_new(FK_BOX)
+        for k in 0..3u64 { b.x[k] = "10" }
+        let one = doc.push(move b)
+        let grow = feat_new(FK_OFFSET)
+        grow.body = one
+        grow.x[0] = "10"
+        let _ = doc.push(move grow)
+        let shell = feat_new(FK_SHELL)
+        shell.body = one
+        shell.x[0] = "6"
+        let id = doc.push(move shell)
+        let s = ses_lv_new()
+        s.open_doc(move doc, "")
+        assert ses_lv_good(s)
+        ses_lv_fill(mut s)
+        s.doc.dirty = false
+        let was = std.json.encode(s.doc.d)
+        let list = ses_lv_states(s)
+        s.doc.geo.away = away
+        s.doc.regen()
+        // In front of Grow the walls are too thick for the box.
+        let went = s.move_step(id, 1)
+        assert went == away && s.doc.geo.waiting == away
+        if away { ses_lv_results(mut s) }
+        assert s.toast.contains("cannot go there") && std.json.encode(s.doc.d) == was && !s.doc.dirty && ses_lv_good(s)
+        assert ses_lv_states(s) == list
+    }
+}
+
+test "live: a late result leaves no gap in a full undo list when a plain command came in between" {
+    let s = ses_lv_pair()
+    ses_lv_fill(mut s)
+    s.doc.geo.away = true
+    s.command(CMD_SHELL)
+    assert ses_lv_set(mut s, "Wall", "6") && s.doc.geo.waiting
+    s.command(CMD_SPHERE)
+    s.command(CMD_ACCEPT)
+    s.toggle_body_hidden(s.doc.bodies[0].id)
+    assert s.doc.geo.waiting && s.doc.undo_stack.len() == 100
+    ses_lv_results(mut s)
+    assert s.toast.contains("(Box 2)") && ses_lv_good(s)
+    // Each filled state counts one further than the one before it. The last ones have the last value.
+    let n: f64 = 0.0
+    for k in 0..s.doc.undo_stack.len() {
+        let x = std.num.parse_f64(s.doc.undo_stack[k].params[0].expr) ?? 0.0
+        assert k == 0 || x == n + 1.0 || x == 119.0
+        n = x
+    }
+}
+
+// ---------------- F12: a movement in line with the eye ----------------
+
+/// Drags the arrow of the open tool by `dx`, `dy` points, in four moves.
+priv fn ses_lv_drag_arrow(mut s: Session, dx: f64, dy: f64) -> bool {
+    let .Some(a) = ses_arrow(s) else { return false }
+    let q = s.cam.project(ses_arrow_tip(s, a), s.vw, s.vh)
+    s.pointer_move(q.x, q.y)
+    s.pointer_down(q.x, q.y, SesMods.none(), 1)
+    for k in 1..5u64 {
+        let t = k.to_f64() / 4.0
+        s.pointer_move(q.x + dx * t, q.y + dy * t)
+    }
+    s.pointer_up(q.x + dx, q.y + dy)
+    true
+}
+
+test "live: a drag of an arrow in line with the view says so once, and a typed size works" {
+    // Push/Pull, Move face and Plane on the face that looks at the eye, in the views that look straight at it.
+    let views: Vec<u64> = [CMD_VIEW_TOP, CMD_VIEW_FRONT, CMD_VIEW_RIGHT]
+    let spots: Vec<V3> = [v3(0.0, 0.0, 20.0), v3(0.0, 0.0 - 15.0, 10.0), v3(20.0, 0.0, 10.0)]
+    let cmds: Vec<u64> = [CMD_PUSHPULL, CMD_MOVE_FACE, CMD_PLANE]
+    for flat in [false, true] {
+        for v in 0..3u64 {
+            for cmd in cmds {
+                let s = ses_lv_box()
+                s.command(views[v])
+                if flat { s.command(CMD_ORTHO) }
+                ses_lv_click(mut s, spots[v], false, 1)
+                s.command(cmd)
+                let was = ses_slot_text(s, s.doc.d.features.len() - 1, 0)
+                let said = s.toast_seq
+                assert ses_lv_drag_arrow(mut s, 0.0, 0.0 - 60.0)
+                assert s.toast_seq == said + 1 && s.toast.contains("Turn the view")
+                assert s.live.on && ses_slot_text(s, s.doc.d.features.len() - 1, 0) == was
+                // The next drag says it again.
+                assert ses_lv_drag_arrow(mut s, 40.0, 0.0) && s.toast_seq == said + 2
+                s.type_char('7')
+                assert ses_slot_text(s, s.doc.d.features.len() - 1, 0) == "7"
+                // From the side the same arrow works.
+                s.command(CMD_VIEW_ISO)
+                let told = s.toast_seq
+                assert ses_lv_drag_arrow(mut s, 30.0, 0.0 - 60.0) && s.toast_seq == told && ses_slot_text(s, s.doc.d.features.len() - 1, 0) != "7"
+            }
+        }
+    }
+}
+
+test "live: an axis lock in line with the view says so once, for Move and Place" {
+    for cmd in [CMD_MOVE, CMD_PLACE] {
+        let s = ses_lv_box()
+        s.sel = [ses_sel_body(s.doc.bodies[0].id)]
+        s.command(CMD_VIEW_TOP)
+        s.command(cmd)
+        s.pointer_move(450.0, 300.0)
+        let said = s.toast_seq
+        s.command(CMD_AXIS_Z)
+        for k in 1..5u64 { s.pointer_move(450.0, 300.0 - 20.0 * k.to_f64()) }
+        assert s.toast_seq == said + 1 && s.toast.contains("Z ") && s.toast.contains("Turn the view")
+        assert ses_lv_near(ses_shown_box(s.doc.bodies[0]).lo.z, 0.0, 0.000001)
+        // The view turns while the tool is open: the lock works.
+        s.command(CMD_VIEW_FRONT)
+        s.pointer_move(450.0, 300.0)
+        s.pointer_move(450.0, 200.0)
+        assert s.toast_seq == said + 1 && absf(ses_shown_box(s.doc.bodies[0]).lo.z) > 1.0
+        // And back: it says so again.
+        s.command(CMD_VIEW_TOP)
+        s.pointer_move(450.0, 210.0)
+        s.pointer_move(450.0, 220.0)
+        assert s.toast_seq == said + 2
+        // A typed distance works in every view. It goes on from where the turn of the view left the body.
+        let z = ses_shown_box(s.doc.bodies[0]).lo.z
+        s.type_char('8')
+        assert ses_lv_near(ses_shown_box(s.doc.bodies[0]).lo.z, z + 8.0, 0.000001)
+        // An axis that lies across the view says nothing.
+        s.command(CMD_CANCEL)
+        s.sel = [ses_sel_body(s.doc.bodies[0].id)]
+        s.command(cmd)
+        s.pointer_move(450.0, 300.0)
+        s.command(CMD_AXIS_X)
+        s.pointer_move(500.0, 300.0)
+        assert s.toast_seq == said + 2 && absf(ses_shown_box(s.doc.bodies[0]).center().x) > 1.0
+    }
+}
+
+test "live: the arrow works also when the view is very far away" {
+    let s = ses_lv_box()
+    ses_lv_click(mut s, v3(0.0, 0.0, 20.0), false, 1)
+    s.command(CMD_PUSHPULL)
+    s.command(CMD_VIEW_FRONT)
+    // 10 mm are less than one point on the screen.
+    s.cam.dist = 20000.0
+    let a = s.cam.project(v3(0.0, 0.0, 0.0), s.vw, s.vh)
+    let b = s.cam.project(v3(0.0, 0.0, 10.0), s.vw, s.vh)
+    assert v2(a.x, a.y).dist(v2(b.x, b.y)) < 1.0
+    let said = s.toast_seq
+    let was = ses_slot_value(s, 1, 0)
+    assert ses_lv_drag_arrow(mut s, 0.0, 0.0 - 50.0)
+    // 50 points up, in the scale of the view.
+    let mm = 50.0 * rs_view(s.cam, s.vw, s.vh).pixel_mm(20000.0)
+    assert s.toast_seq == said && ses_lv_near(ses_slot_value(s, 1, 0) - was, mm, mm * 0.02)
+}
+
+// ---------------- F14: a sketch plane seen from its edge ----------------
+
+/// A press at `a`, a drag to `b`, both points in space.
+priv fn ses_lv_pull(mut s: Session, a: V3, b: V3) {
+    let p = s.cam.project(a, s.vw, s.vh)
+    let q = s.cam.project(b, s.vw, s.vh)
+    s.pointer_move(p.x, p.y)
+    s.pointer_down(p.x, p.y, SesMods.none(), 1)
+    for k in 1..5u64 {
+        let t = k.to_f64() / 4.0
+        s.pointer_move(p.x + (q.x - p.x) * t, p.y + (q.y - p.y) * t)
+    }
+    s.pointer_up(q.x, q.y)
+}
+
+/// The view looks straight at the plane of the open sketch.
+priv fn ses_lv_straight(s: Session) -> bool { s.sketching && absf(s.cam.forward().dot(s.sk.frame.z)) > 0.9999 }
+
+/// Leaves the open sketch and answers that what was drawn is not needed.
+priv fn ses_lv_leave_sketch(mut s: Session) {
+    for _ in 0..5u64 {
+        if !s.sketching { return }
+        s.command(CMD_CANCEL)
+        if s.request == CMD_CANCEL {
+            s.request = 0
+            s.answer_cancel(true)
+        }
+    }
+}
+
+priv fn ses_lv_same_turn(a: Camera, b: Camera) -> bool { a.yaw == b.yaw && a.pitch == b.pitch }
+
+test "live: a sketch on a plane seen from its edge turns the view to it and gives the view back" {
+    let views: Vec<u64> = [CMD_VIEW_FRONT, CMD_VIEW_RIGHT, CMD_VIEW_BACK, CMD_VIEW_LEFT]
+    for flat in [false, true] {
+        for view in views {
+            for cmd in [CMD_LOFT, CMD_SWEEP, CMD_SKETCH] {
+                let s = ses_lv_box()
+                // Sketch: the top of the box. Loft and Sweep start on the bed.
+                if cmd == CMD_SKETCH { ses_lv_click(mut s, v3(0.0, 0.0, 20.0), false, 1) }
+                s.command(view)
+                if flat { s.command(CMD_ORTHO) }
+                let was = s.cam
+                s.command(cmd)
+                assert ses_lv_straight(s) && s.sk.frame.z.z > 0.99
+                s.command(CMD_SK_RECT)
+                let z = s.sk.frame.o.z
+                ses_lv_pull(mut s, v3(60.0, 30.0, z), v3(80.0, 45.0, z))
+                assert s.sk.sk.shapes.len() == 1
+                let (lo, hi) = sk_bbox(s.sk.sk)
+                assert ses_lv_near(hi.x - lo.x, 20.0, 1.0) && ses_lv_near(hi.y - lo.y, 15.0, 1.0)
+                // Zoom and pan stay as they are now. Only the turn goes back.
+                s.wheel(450.0, 300.0, 0.0, 1.0, false, SesMods.none())
+                let dist = s.cam.dist
+                ses_lv_leave_sketch(mut s)
+                assert !s.sketching && ses_lv_same_turn(s.cam, was) && s.cam.dist == dist
+            }
+        }
+    }
+}
+
+test "live: a Sweep or a Loft from the front goes through all its sketches, then the first view is back" {
+    let s = ses_lv_new()
+    s.command(CMD_VIEW_FRONT)
+    let front = s.cam
+    s.command(CMD_SWEEP)
+    s.command(CMD_SK_RECT)
+    ses_lv_pull(mut s, v3(0.0 - 5.0, 0.0 - 5.0, 0.0), v3(5.0, 5.0, 0.0))
+    s.command(CMD_SK_FINISH)
+    // The path stands on the profile. From the top it would be a line.
+    assert ses_lv_straight(s) && absf(s.sk.frame.z.z) < 0.01
+    ses_lv_click(mut s, v3(0.0, 0.0, 40.0), false, 1)
+    s.command(CMD_SK_FINISH)
+    assert !s.sketching && s.tool == CMD_SWEEP && ses_lv_same_turn(s.cam, front)
+    assert ses_lv_near(ses_lv_size(s, 0).z, 40.0, 1.0)
+    s.command(CMD_ACCEPT)
+
+    let t = ses_lv_new()
+    t.command(CMD_VIEW_RIGHT)
+    let right = t.cam
+    t.command(CMD_LOFT)
+    for _ in 0..2u64 {
+        assert ses_lv_straight(t) && t.sk.frame.z.z > 0.99
+        t.command(CMD_SK_RECT)
+        let z = t.sk.frame.o.z
+        ses_lv_pull(mut t, v3(0.0 - 10.0, 0.0 - 10.0, z), v3(10.0, 10.0, z))
+        t.command(CMD_SK_FINISH)
+    }
+    assert !t.sketching && t.tool == CMD_LOFT && ses_lv_same_turn(t.cam, right) && ses_lv_near(ses_lv_size(t, 0).z, 20.0, 0.001)
+    // The guide stands upright: from the top it is a line.
+    t.command(CMD_VIEW_TOP)
+    let top = t.cam
+    t.command(CMD_LOFT_GUIDE)
+    assert ses_lv_straight(t) && absf(t.sk.frame.z.z) < 0.01
+    ses_lv_leave_sketch(mut t)
+    assert !t.sketching && ses_lv_same_turn(t.cam, top)
+}
+
+test "live: a sketch does not turn the view back when the person turned it" {
+    let s = ses_lv_new()
+    s.command(CMD_VIEW_FRONT)
+    s.command(CMD_LOFT)
+    assert ses_lv_straight(s)
+    s.command(CMD_VIEW_ISO)
+    let iso = s.cam
+    s.command(CMD_SK_RECT)
+    ses_lv_pull(mut s, v3(0.0 - 10.0, 0.0 - 10.0, 0.0), v3(10.0, 10.0, 0.0))
+    // The height of the next plane does not turn the view either.
+    s.command(CMD_SK_FINISH)
+    s.command(CMD_VIEW_FRONT)
+    let front = s.cam
+    assert ses_lv_set(mut s, "Height above", "35") && ses_lv_same_turn(s.cam, front)
+    s.command(CMD_VIEW_ISO)
+    ses_lv_leave_sketch(mut s)
+    assert !s.sketching && ses_lv_same_turn(s.cam, iso)
+}
+
+test "live: in a view along the sketch plane a drag says so and turns the view, then it draws" {
+    for flat in [false, true] {
+        for cmd in [CMD_SK_RECT, CMD_SK_CIRCLE, CMD_SK_LINE] {
+            let s = ses_lv_new()
+            s.command(CMD_LOFT)
+            s.command(cmd)
+            s.command(CMD_VIEW_FRONT)
+            if flat { s.command(CMD_ORTHO) }
+            let said = s.toast_seq
+            // A click: nothing is drawn, and the message says why.
+            s.pointer_move(500.0, 400.0)
+            s.pointer_down(500.0, 400.0, SesMods.none(), 1)
+            s.pointer_up(500.0, 400.0)
+            assert s.toast_seq == said + 1 && s.toast.contains("turn") && s.sk.pts.len() == 0 && s.sk.sk.shapes.len() == 0
+            // A drag: the same, once, and the view turns.
+            let was = s.cam
+            s.pointer_down(500.0, 400.0, SesMods.none(), 1)
+            for k in 1..7u64 { s.pointer_move(500.0, 400.0 + 10.0 * k.to_f64()) }
+            s.pointer_up(500.0, 460.0)
+            assert s.toast_seq == said + 2 && s.sk.pts.len() == 0 && s.sk.sk.shapes.len() == 0 && s.cam.pitch > was.pitch + 0.3
+            if cmd == CMD_SK_LINE { continue }
+            ses_lv_pull(mut s, v3(0.0 - 10.0, 0.0 - 10.0, 0.0), v3(10.0, 10.0, 0.0))
+            assert s.toast_seq == said + 2 && s.sk.sk.shapes.len() == 1
+        }
+    }
+}
+
+test "live: Sketch and a click beside the model in a view along the bed draws on the bed" {
+    for flat in [false, true] {
+        for view in [CMD_VIEW_FRONT, CMD_VIEW_LEFT] {
+            for y in [100.0f64, 500.0] {
+                let s = ses_lv_box()
+                s.command(view)
+                if flat { s.command(CMD_ORTHO) }
+                let was = s.cam
+                s.command(CMD_SKETCH)
+                assert !s.sketching && s.tool == CMD_SKETCH
+                s.pointer_move(850.0, y)
+                s.pointer_down(850.0, y, SesMods.none(), 1)
+                s.pointer_up(850.0, y)
+                assert ses_lv_straight(s) && s.sk.frame.z.z > 0.99 && absf(s.sk.frame.o.z) < 0.000001
+                ses_lv_leave_sketch(mut s)
+                assert ses_lv_same_turn(s.cam, was)
+            }
+        }
+    }
+}
+
+// ---------------- F37: Undo and Redo with a tool open ----------------
+
+/// Two boxes, one beside the other. Nothing is selected and there is nothing to redo.
+priv fn ses_lv_two() -> Session {
+    let s = ses_lv_box()
+    s.command(CMD_BOX)
+    s.command(CMD_ACCEPT)
+    s.sel.clear()
+    s
+}
+
+/// The tools that wait for a click when nothing is selected.
+priv fn ses_lv_waiting() -> Vec<u64> {
+    [CMD_SKETCH, CMD_PUSHPULL, CMD_FILLET, CMD_CHAMFER, CMD_SHELL, CMD_HOLE, CMD_COMBINE, CMD_MOVE, CMD_ROTATE, CMD_SCALE, CMD_PLACE, CMD_MIRROR, CMD_PATTERN,
+        CMD_SPLIT, CMD_CURVE, CMD_MOVE_FACE, CMD_MERGE, CMD_ALIGN, CMD_FILL]
+}
+
+test "live: Redo with nothing to redo leaves the open tool as it is" {
+    // A new shape, a Move that follows the mouse, a changed step, a typed size.
+    for cmd in [CMD_CYLINDER, CMD_MOVE, CMD_FILLET] {
+        let s = ses_lv_box()
+        if cmd == CMD_MOVE { s.sel = [ses_sel_body(s.doc.bodies[0].id)] }
+        s.command(cmd)
+        if cmd == CMD_FILLET { ses_lv_click(mut s, v3(0.0, 0.0 - 15.0, 20.0), false, 1) }
+        if cmd == CMD_MOVE {
+            s.pointer_move(450.0, 300.0)
+            s.pointer_move(500.0, 300.0)
+        }
+        assert s.live.on && s.live.step != 0
+        let was = std.json.encode(s.doc.d)
+        let step = s.live.step
+        let follow = s.live.follow
+        let depth = s.doc.undo_stack.len()
+        let said = s.toast_seq
+        s.command(CMD_REDO)
+        assert s.toast_seq == said + 1 && s.tool == cmd && s.live.on && s.live.step == step && s.live.follow == follow
+        assert std.json.encode(s.doc.d) == was && s.doc.undo_stack.len() == depth
+        // The tool goes on, and Cancel still takes its step back.
+        s.command(CMD_CANCEL)
+        if s.live.on { s.command(CMD_CANCEL) }
+        assert s.doc.d.features.len() == 1 && s.doc.undo_stack.len() == 1
+    }
+    for cmd in ses_lv_waiting() {
+        let s = ses_lv_two()
+        s.command(cmd)
+        let on = s.live.on
+        s.command(CMD_REDO)
+        assert s.tool == cmd && s.live.on == on && s.doc.bodies.len() == 2
+    }
+}
+
+test "live: Undo with a tool that waits only closes the tool, the next Undo takes the last step back" {
+    let waited: u64 = 0
+    for cmd in ses_lv_waiting() {
+        let s = ses_lv_two()
+        let was = std.json.encode(s.doc.d)
+        let depth = s.doc.undo_stack.len()
+        s.command(cmd)
+        // Combine takes the only two bodies at once.
+        if s.live.on && s.live.step != 0 { continue }
+        waited += 1
+        let said = s.toast_seq
+        s.command(CMD_UNDO)
+        assert s.tool == CMD_SELECT && !s.live.on && !s.sketching && s.toast_seq == said
+        assert std.json.encode(s.doc.d) == was && s.doc.undo_stack.len() == depth && s.doc.redo_stack.len() == 0
+        s.command(CMD_UNDO)
+        assert s.doc.bodies.len() == 1 && s.doc.redo_stack.len() == 1
+        // There is something to redo now: it comes back, also with a tool that waits. (With one body some tools
+        // start at once.)
+        s.command(cmd)
+        if s.live.on && s.live.step != 0 { continue }
+        s.command(CMD_REDO)
+        assert std.json.encode(s.doc.d) == was && s.doc.redo_stack.len() == 0
+    }
+    assert waited + 1 >= ses_lv_waiting().len()
+}
+
+test "live: Undo with an open step still takes the step back, and Redo brings it" {
+    let s = ses_lv_box()
+    s.command(CMD_CYLINDER)
+    s.command(CMD_UNDO)
+    assert s.doc.bodies.len() == 1 && s.tool == CMD_SELECT
+    s.command(CMD_REDO)
+    assert s.doc.bodies.len() == 2
+    // Place changes the document without a step.
+    s.sel = [ses_sel_body(s.doc.bodies[0].id)]
+    s.command(CMD_PLACE)
+    s.pointer_move(450.0, 300.0)
+    s.pointer_move(520.0, 300.0)
+    assert s.live.on && s.live.step == 0 && s.doc.bodies[0].is_placed()
+    s.command(CMD_UNDO)
+    assert !s.live.on && !s.doc.bodies[0].is_placed() && s.doc.bodies.len() == 2
+    // A step that was only opened: Undo takes back what was done last.
+    s.click_step(s.doc.d.features[0].id)
+    s.command(CMD_UNDO)
+    assert s.doc.bodies.len() == 1
+}
+
+// ---------------- F32: OK while a field shows an error ----------------
+
+/// The text of the panel field `label` and its error.
+priv fn ses_lv_field(s: Session, label: str) -> (str, str) {
+    let p = s.panel()
+    for i in 0..p.fields.len() { if p.fields[i].label == label { return (p.fields[i].value.clone(), p.fields[i].error.clone()) } }
+    ("", "")
+}
+
+test "live: OK while a field shows an error leaves the tool open and names the field" {
+    let cmds: Vec<u64> = [CMD_BOX, CMD_MOVE, CMD_PLACE, CMD_PATTERN, CMD_PUSHPULL]
+    let labels: Vec<str> = ["Width", "Move X", "Move X", "Count", "Distance"]
+    let good: Vec<str> = ["55", "5", "5", "3", "4"]
+    for k in 0..cmds.len() {
+        for bad in ["1e9", "wide"] {
+            let s = ses_lv_box()
+            s.sel = [ses_sel_body(s.doc.bodies[0].id)]
+            if cmds[k] == CMD_PUSHPULL { ses_lv_click(mut s, v3(0.0, 0.0, 20.0), false, 1) }
+            s.command(cmds[k])
+            assert ses_lv_set(mut s, labels[k], bad) && ses_lv_field(s, labels[k]).1 != ""
+            let was = std.json.encode(s.doc.d)
+            let depth = s.doc.undo_stack.len()
+            s.command(CMD_ACCEPT)
+            assert s.live.on && s.tool == cmds[k] && std.json.encode(s.doc.d) == was && s.doc.undo_stack.len() == depth
+            assert s.panel().error.contains(labels[k]) && ses_lv_field(s, labels[k]).0 == bad && ses_lv_field(s, labels[k]).1 != ""
+            // Another text: the old answer goes. A good one: OK closes the tool.
+            assert ses_lv_set(mut s, labels[k], "2e9") && !s.panel().error.contains(labels[k])
+            assert ses_lv_set(mut s, labels[k], good[k]) && s.panel().error == ""
+            s.command(CMD_ACCEPT)
+            assert !s.live.on && s.tool == CMD_SELECT && ses_lv_good(s)
+        }
+    }
+}
+
+test "live: the old number in a field with an error takes the error and the answer of OK away" {
+    let s = ses_lv_box()
+    s.click_step(s.doc.d.features[0].id)
+    assert ses_lv_set(mut s, "Width", "1e9")
+    s.command(CMD_ACCEPT)
+    assert s.live.on && s.panel().error != ""
+    assert ses_lv_set(mut s, "Width", "40") && ses_lv_field(s, "Width").1 == "" && s.panel().error == ""
+    s.command(CMD_ACCEPT)
+    assert !s.live.on && s.doc.undo_stack.len() == 1
+    // Digits that were typed in the view, then Enter.
+    ses_lv_click(mut s, v3(0.0, 0.0, 20.0), false, 1)
+    s.command(CMD_PUSHPULL)
+    for _ in 0..8u64 { s.type_char('9') }
+    assert ses_lv_field(s, "Distance").1 != ""
+    s.command(CMD_ACCEPT)
+    assert s.live.on && s.panel().error.contains("Distance")
+    // Another command takes over and Cancel gives up: both work as before.
+    s.command(CMD_CANCEL)
+    assert !s.live.on && s.doc.d.features.len() == 1
+}
+
+// ---------------- F34: OK for a step that changes nothing ----------------
+
+/// Presses OK. True when a message with `want` came with it.
+priv fn ses_lv_ok_says(mut s: Session, want: str) -> bool {
+    let said = s.toast_seq
+    s.command(CMD_ACCEPT)
+    let ok = !s.live.on && s.toast_seq == said + 1 && s.toast.contains(want)
+    if !ok { let _ = dbg("${s.toast_seq - said} messages, '${s.toast}', not '$want'") }
+    ok
+}
+
+/// Presses OK. True when the tool closed without a message.
+priv fn ses_lv_ok_quiet(mut s: Session) -> bool {
+    let said = s.toast_seq
+    s.command(CMD_ACCEPT)
+    let ok = !s.live.on && s.toast_seq == said
+    if !ok { let _ = dbg("'${s.toast}'") }
+    ok
+}
+
+test "live: OK for a step that changes nothing says so and keeps the step" {
+    for cmd in [CMD_DEFEATURE, CMD_SPLIT, CMD_MIRROR, CMD_PATTERN, CMD_CIRCULAR, CMD_MOVE, CMD_ROTATE, CMD_SCALE, CMD_BOX, CMD_CYLINDER] {
+        let s = ses_lv_box()
+        if cmd == CMD_DEFEATURE { ses_lv_click(mut s, v3(0.0, 0.0, 20.0), false, 1) } else { s.sel = [ses_sel_body(s.doc.bodies[0].id)] }
+        s.command(cmd)
+        if cmd == CMD_SPLIT { assert ses_lv_set(mut s, "Offset", "100") }
+        if cmd == CMD_PATTERN || cmd == CMD_CIRCULAR { assert ses_lv_set(mut s, "Count", "1") }
+        if cmd == CMD_BOX || cmd == CMD_CYLINDER {
+            // A cut beside the body.
+            ses_lv_click(mut s, v3(70.0, 0.0, 0.0), false, 1)
+            assert ses_lv_choose(mut s, "Result", "Cut")
+        }
+        let name = s.doc.d.features[1].name.clone()
+        assert ses_lv_ok_says(mut s, "$name changes nothing")
+        assert s.doc.d.features.len() == 2 && s.doc.undo_stack.len() == 2 && ses_lv_near(ses_lv_vol(s, 0), 24000.0, 0.001)
+        // Opened again and left as it is: nothing to say.
+        s.click_step(s.doc.d.features[1].id)
+        assert s.live.on && ses_lv_ok_quiet(mut s)
+    }
+    // An older step that was changed: the steps after it do not count.
+    let s = ses_lv_box()
+    s.sel = [ses_sel_body(s.doc.bodies[0].id)]
+    s.command(CMD_PATTERN)
+    assert ses_lv_set(mut s, "Step X", "60") && ses_lv_ok_quiet(mut s)
+    s.command(CMD_BOX)
+    assert ses_lv_ok_quiet(mut s)
+    s.click_step(s.doc.d.features[1].id)
+    assert ses_lv_set(mut s, "Count", "1") && ses_lv_ok_says(mut s, "changes nothing")
+    s.click_step(s.doc.d.features[1].id)
+    assert ses_lv_set(mut s, "Count", "2") && ses_lv_ok_quiet(mut s)
+    // A hole that lies beside the body after the body got smaller.
+    let h = ses_lv_box()
+    ses_lv_click(mut h, v3(12.0, 0.0, 20.0), false, 1)
+    h.command(CMD_HOLE)
+    assert h.doc.d.features.len() == 2 && ses_lv_ok_quiet(mut h)
+    h.click_step(h.doc.d.features[0].id)
+    assert ses_lv_set(mut h, "Width", "16") && ses_lv_ok_quiet(mut h)
+    h.click_step(h.doc.d.features[1].id)
+    assert ses_lv_set(mut h, "Diameter", "4") && ses_lv_ok_says(mut h, "changes nothing")
+}
+
+test "live: with the geometry process OK waits for the result, then says that the step changes nothing" {
+    for older in [false, true] {
+        let s = ses_lv_box()
+        s.sel = [ses_sel_body(s.doc.bodies[0].id)]
+        s.command(CMD_PATTERN)
+        if older {
+            assert ses_lv_set(mut s, "Step X", "60") && ses_lv_ok_quiet(mut s)
+            s.command(CMD_BOX)
+            assert ses_lv_ok_quiet(mut s)
+            s.click_step(s.doc.d.features[1].id)
+        }
+        s.doc.geo.away = true
+        assert ses_lv_set(mut s, "Count", "1") && s.doc.geo.waiting
+        let said = s.toast_seq
+        s.command(CMD_ACCEPT)
+        assert s.live.on && s.toast_seq == said
+        ses_lv_results(mut s)
+        assert !s.live.on && s.toast_seq == said + 1 && s.toast.contains("changes nothing")
+        assert s.doc.d.features.len() == if older { 3 } else { 2 }
+    }
+}
+
+test "live: OK for a step that changes something says nothing, also when the sizes are the same after it" {
+    // A square plate with two holes. A turn of 90 degrees gives the same box, volume, area and number of faces.
+    let s = ses_lv_new()
+    s.command(CMD_BOX)
+    assert ses_lv_set(mut s, "Depth", "40") && ses_lv_set(mut s, "Height", "5")
+    s.command(CMD_ACCEPT)
+    for x in [0.0f64 - 10.0, 10.0] {
+        ses_lv_click(mut s, v3(x, 0.0, 5.0), false, 1)
+        s.command(CMD_HOLE)
+        assert ses_lv_ok_quiet(mut s)
+    }
+    s.sel = [ses_sel_body(s.doc.bodies[0].id)]
+    s.command(CMD_ROTATE)
+    assert ses_lv_set(mut s, "Turn Z", "90") && ses_lv_ok_quiet(mut s)
+    // A turn of 180 degrees gives the same plate.
+    s.sel = [ses_sel_body(s.doc.bodies[0].id)]
+    s.command(CMD_ROTATE)
+    assert ses_lv_set(mut s, "Turn Z", "180")
+    let _ = ses_lv_ok_says(mut s, "changes nothing")
+    // One hole goes to where the other side of a plate with one hole is.
+    let t = ses_lv_box()
+    ses_lv_click(mut t, v3(10.0, 0.0, 20.0), false, 1)
+    t.command(CMD_HOLE)
+    assert ses_lv_ok_quiet(mut t)
+    t.sel = [ses_sel_body(t.doc.bodies[0].id)]
+    t.command(CMD_ROTATE)
+    assert ses_lv_set(mut t, "Turn Z", "180") && ses_lv_ok_quiet(mut t)
+    // The round wall of a boss: Move face moves the whole boss.
+    let b = ses_lv_box()
+    ses_lv_click(mut b, v3(0.0, 0.0, 20.0), false, 1)
+    b.command(CMD_CYLINDER)
+    assert ses_lv_set(mut b, "Diameter", "16") && ses_lv_choose(mut b, "Result", "Add") && ses_lv_ok_quiet(mut b)
+    let vol = ses_lv_vol(b, 0)
+    ses_lv_click(mut b, v3(0.0 - 4.52, 0.0 - 6.6, 25.0), false, 1)
+    b.command(CMD_MOVE_FACE)
+    assert b.doc.d.features.len() == 3 && ses_lv_near(ses_lv_vol(b, 0), vol, 0.001) && ses_lv_ok_quiet(mut b)
+    // A very small round edge.
+    let r = ses_lv_box()
+    ses_lv_click(mut r, v3(0.0, 0.0 - 15.0, 20.0), false, 1)
+    r.command(CMD_FILLET)
+    assert ses_lv_set(mut r, "Radius", "0.05") && ses_lv_ok_quiet(mut r)
+}
+
+test "live: OK for a hole names the size that cuts nothing" {
+    let labels: Vec<str> = ["Counterbore width", "Counterbore depth", "Countersink width"]
+    // Per case: the three sizes for a hole of 8 mm, and the word in the message, "" = no message.
+    let cases: Vec<[str; 4]> = [
+        ["0", "0", "0", ""], ["12", "4", "0", ""], ["0", "0", "12", ""],
+        ["5", "4", "0", "counterbore"], ["8", "4", "0", "counterbore"], ["12", "0", "0", "counterbore"], ["0", "4", "0", "counterbore"], ["0", "0", "6", "countersink"], ["12", "4", "14", "countersink"],
+    ]
+    for i in 0..cases.len() {
+        let s = ses_lv_box()
+        ses_lv_click(mut s, v3(0.0, 0.0, 20.0), false, 1)
+        s.command(CMD_HOLE)
+        assert ses_lv_set(mut s, "Diameter", "8")
+        for k in 0..3u64 { assert ses_lv_set(mut s, labels[k], cases[i][k]) }
+        if cases[i][3] == "" { assert ses_lv_ok_quiet(mut s) } else { assert ses_lv_ok_says(mut s, cases[i][3]) }
+        assert s.doc.d.features.len() == 2 && ses_lv_good(s)
+    }
+}
+
+test "live: Lay flat adds no step for a body that lies flat or is a reference body" {
+    let s = ses_lv_box()
+    s.command(CMD_BOX)
+    s.command(CMD_UNDO)
+    s.doc.dirty = false
+    s.sel = [ses_sel_body(s.doc.bodies[0].id)]
+    let was = std.json.encode(s.doc.d)
+    let said = s.toast_seq
+    s.command(CMD_ORIENT)
+    assert s.toast_seq == said + 1 && !s.toast.contains("Turned")
+    assert std.json.encode(s.doc.d) == was && s.doc.undo_stack.len() == 1 && s.doc.redo_stack.len() == 1 && !s.doc.dirty
+    // Two bodies that lean: one of them is a reference body. Steps cannot turn it.
+    let t = ses_lv_leaning()
+    let id = t.doc.bodies[1].id
+    let sel = t.sel.clone()
+    t.sel = [ses_sel_body(id)]
+    t.command(CMD_REFERENCE)
+    let n = t.doc.d.features.len()
+    let depth = t.doc.undo_stack.len()
+    t.sel = [ses_sel_body(id)]
+    t.command(CMD_ORIENT)
+    assert t.toast.contains("reference") && t.doc.d.features.len() == n && t.doc.undo_stack.len() == depth
+    t.sel = sel.clone()
+    t.command(CMD_ORIENT)
+    assert t.toast.contains("reference") && t.doc.d.features.len() == n + 1 && t.doc.undo_stack.len() == depth + 1
+    assert t.doc.errors[n] == "" && ses_lv_near(ses_lv_size(t, 0).z, 20.0, 0.000001)
+}
+
+test "live: Ungroup without a group says so and makes no undo point" {
+    let s = ses_lv_box()
+    s.sel = [ses_sel_body(s.doc.bodies[0].id)]
+    let said = s.toast_seq
+    let depth = s.doc.undo_stack.len()
+    s.command(CMD_UNGROUP)
+    assert s.toast_seq == said + 1 && s.doc.undo_stack.len() == depth
+    s.command(CMD_GROUP)
+    assert s.doc.bodies[0].group != "" && s.doc.undo_stack.len() == depth + 1
+    s.command(CMD_UNGROUP)
+    assert s.doc.bodies[0].group == "" && s.doc.undo_stack.len() == depth + 2
+}
+
+test "live: OK with half of what a tool needs says what is missing and leaves the tool open" {
+    for cmd in [CMD_MERGE, CMD_ALIGN, CMD_SEW, CMD_COMBINE] {
+        let s = ses_lv_two()
+        s.command(CMD_BOX)
+        s.command(CMD_ACCEPT)
+        s.sel.clear()
+        // The third body: Combine takes the only two bodies at once.
+        s.command(cmd)
+        assert s.live.on && s.live.step == 0 && s.sel.len() == 0
+        ses_lv_click(mut s, v3(0.0, 0.0, 20.0), false, 1)
+        assert s.live.on && s.live.step == 0 && s.sel.len() == 1
+        let said = s.toast_seq
+        s.command(CMD_ACCEPT)
+        assert s.live.on && s.tool == cmd && s.toast_seq == said + 1 && s.sel.len() == 1
+        s.command(CMD_CANCEL)
+        assert !s.live.on && s.doc.d.features.len() == 3
+        // With nothing picked OK closes the tool, as before.
+        s.sel.clear()
+        s.command(cmd)
+        s.command(CMD_ACCEPT)
+        assert !s.live.on && s.tool == CMD_SELECT
+    }
+}
+
+// ---------------- F36: Save with a step that does not work ----------------
+
+/// A saved box with a Round edge step that is too large for it. With `away` its result is not known yet.
+priv fn ses_lv_too_round(away: bool) -> Session {
+    let s = ses_lv_box()
+    s.path = "/work/lid.bloodcad"
+    s.doc.dirty = false
+    ses_lv_click(mut s, v3(0.0, 0.0 - 15.0, 20.0), false, 1)
+    s.doc.geo.away = away
+    s.command(CMD_FILLET)
+    if !ses_lv_set(mut s, "Radius", "50") { let _ = dbg("no radius") }
+    s
+}
+
+/// What the window does for Save.
+priv fn ses_lv_save(mut s: Session) {
+    s.command(CMD_SAVE)
+    if s.request != CMD_SAVE { let _ = dbg("request ${s.request}") }
+    s.request = 0
+    s.saved("/work/lid.bloodcad")
+    s.say("Saved lid.bloodcad")
+}
+
+test "live: Save with an open step that does not work says that it saved, and which step was dropped" {
+    let s = ses_lv_too_round(false)
+    ses_lv_save(mut s)
+    assert !s.live.on && s.doc.d.features.len() == 1 && !s.doc.dirty
+    assert s.toast.starts_with("Saved lid.bloodcad") && s.toast.contains("Round edge 1 was not kept")
+    // It says that once.
+    ses_lv_save(mut s)
+    assert s.toast == "Saved lid.bloodcad"
+    // A step that works.
+    let t = ses_lv_too_round(false)
+    assert ses_lv_set(mut t, "Radius", "2")
+    ses_lv_save(mut t)
+    assert t.toast == "Saved lid.bloodcad" && t.doc.d.features.len() == 2
+    // The person closes the file panel without a name: the next message stands alone.
+    let u = ses_lv_too_round(false)
+    u.path = ""
+    u.command(CMD_SAVE)
+    assert u.request == CMD_SAVE_AS && u.toast.contains("Round edge 1 was not kept")
+    u.request = 0
+    let said = u.toast_seq
+    u.command(CMD_REDO)
+    assert u.toast_seq == said + 1 && !u.toast.contains("Round edge")
+}
+
+test "live: the message of a command does not cover the message about the step that it dropped" {
+    let s = ses_lv_too_round(false)
+    s.command(CMD_ORIENT)
+    assert s.toast.contains("better way up") && s.toast.contains("Round edge 1 was not kept")
+    let t = ses_lv_too_round(false)
+    t.command(CMD_DROP)
+    assert t.toast.contains("rests on the bed") && t.toast.contains("Round edge 1 was not kept")
+}
+
+test "live: Save before the result is known: the project is not saved any more when the step is taken back" {
+    let s = ses_lv_too_round(true)
+    ses_lv_save(mut s)
+    assert s.doc.geo.waiting && s.doc.d.features.len() == 2 && !s.doc.dirty
+    ses_lv_results(mut s)
+    // The file has the step, the project has not.
+    assert s.doc.d.features.len() == 1 && s.toast.contains("Round edge 1 was not kept") && s.doc.dirty
+    // The same with another step after it.
+    let t = ses_lv_too_round(true)
+    t.command(CMD_SPHERE)
+    ses_lv_save(mut t)
+    ses_lv_results(mut t)
+    assert t.doc.d.features.len() == 2 && t.toast.contains("Round edge 1 was not kept") && t.doc.dirty
+    // A step that works: the project stays saved.
+    let u = ses_lv_too_round(true)
+    assert ses_lv_set(mut u, "Radius", "2")
+    ses_lv_save(mut u)
+    ses_lv_results(mut u)
+    assert u.doc.d.features.len() == 2 && !u.doc.dirty && ses_lv_good(u)
+}
+
+// ---------------- a tool that waits, and the list of bodies ----------------
+
+test "live: Combine shows a hidden body that it changes, and Cancel hides it again" {
+    for done in [CMD_CANCEL, CMD_UNDO] {
+        let s = ses_lv_two()
+        let a = s.doc.bodies[0].id
+        let b = s.doc.bodies[1].id
+        s.toggle_body_hidden(a)
+        let was = std.json.encode(s.doc.d)
+        let depth = s.doc.undo_stack.len()
+        s.command(CMD_COMBINE)
+        s.click_body(a, false)
+        s.click_body(b, false)
+        assert s.live.step != 0 && s.doc.bodies.len() == 1 && s.doc.bodies[0].id == a && !s.doc.bodies[0].hidden
+        assert s.toast.contains("hidden")
+        if done == CMD_UNDO {
+            s.command(CMD_ACCEPT)
+            assert !s.live.on && !s.doc.bodies[0].hidden && s.doc.undo_stack.len() == depth + 1
+        }
+        s.command(done)
+        assert !s.live.on && std.json.encode(s.doc.d) == was && s.doc.undo_stack.len() == depth
+        assert s.doc.bodies.len() == 2 && s.doc.bodies[0].hidden && !s.doc.bodies[1].hidden
+    }
+}
+
+/// The document after `cmd` on the second of two boxes. `how`: 0 = picked in the list, then the tool, 1 = the tool, then
+/// the list, 2 = the tool, then a click in the view. With `hide` the box is hidden before.
+priv fn ses_lv_body_tool(cmd: u64, how: u64, hide: bool) -> Session {
+    let s = ses_lv_two()
+    let id = s.doc.bodies[1].id
+    let mid = ses_shown_box(s.doc.bodies[1]).center()
+    if hide { s.toggle_body_hidden(id) }
+    if how == 0 { s.click_body(id, false) }
+    s.command(cmd)
+    if how == 1 { s.click_body(id, false) }
+    if how == 2 { ses_lv_click(mut s, v3(mid.x, mid.y, 20.0), false, 1) }
+    s
+}
+
+test "live: a click in the list of bodies starts a tool that waits, as a click in the view does" {
+    for cmd in [CMD_OFFSET, CMD_MIRROR, CMD_PATTERN, CMD_CIRCULAR, CMD_SPLIT, CMD_SHELL] {
+        let want = ses_lv_body_tool(cmd, 0, false)
+        assert want.live.step != 0 && ses_lv_good(want)
+        for how in [1u64, 2] {
+            // A click in the view opens the face that was clicked.
+            if how == 2 && cmd == CMD_SHELL { continue }
+            let s = ses_lv_body_tool(cmd, how, false)
+            assert std.json.encode(s.doc.d) == std.json.encode(want.doc.d) && s.live.tool == cmd
+            assert s.sel.len() == 1 && ses_body_selected(s, s.doc.d.features[2].body)
+            s.command(CMD_ACCEPT)
+            s.command(CMD_UNDO)
+            assert s.doc.d.features.len() == 2
+        }
+        // A hidden body shows now: what a tool changes must show.
+        let s = ses_lv_body_tool(cmd, 1, true)
+        assert s.live.step != 0 && !s.doc.bodies[1].hidden && s.toast.contains("hidden")
+        s.command(CMD_CANCEL)
+        assert s.doc.d.features.len() == 2 && s.doc.bodies[1].hidden
+    }
+    // The faces of a body that was hidden can be clicked: Shell opens one.
+    let s = ses_lv_body_tool(CMD_SHELL, 1, true)
+    let mid = ses_shown_box(s.live.base[1]).center()
+    ses_lv_click(mut s, v3(mid.x, mid.y, 20.0), false, 1)
+    assert s.doc.d.features[2].faces.len() == 1 && ses_lv_good(s)
+}
+
+test "live: a click in the list of bodies says what a tool for an edge or a face needs" {
+    for cmd in [CMD_FILLET, CMD_CHAMFER, CMD_PUSHPULL, CMD_HOLE, CMD_THREAD_HOLE, CMD_MAGNET, CMD_MOVE_FACE] {
+        let s = ses_lv_two()
+        s.command(cmd)
+        assert s.live.on && s.live.step == 0
+        let said = s.toast_seq
+        s.click_body(s.doc.bodies[1].id, false)
+        assert s.live.on && s.live.step == 0 && s.live.tool == cmd && s.sel.len() == 0
+        assert s.toast_seq == said + 1 && s.toast.starts_with("Click")
+    }
+}
+
+test "live: while Move, Turn, Scale or Place waits, the face under the pointer lights up" {
+    for cmd in [CMD_MOVE, CMD_ROTATE, CMD_SCALE, CMD_PLACE] {
+        let s = ses_lv_two()
+        s.command(cmd)
+        assert s.live.on && s.live.step == 0
+        let p = s.cam.project(v3(0.0, 0.0, 20.0), s.vw, s.vh)
+        s.pointer_move(p.x, p.y)
+        assert s.hover.kind == SES_FACE && s.hover.body == s.doc.bodies[0].id
+        s.pointer_move(5.0, 5.0)
+        assert s.hover.kind == SES_NOTHING
+        // The click takes the body. Nothing stays lit where it was.
+        ses_lv_click(mut s, v3(0.0, 0.0, 20.0), false, 1)
+        assert s.live.follow && s.hover.kind == SES_NOTHING
+    }
+    // A key starts the tool while the pointer is over the selected body.
+    for cmd in [CMD_MOVE, CMD_ROTATE, CMD_SCALE, CMD_PLACE] {
+        let s = ses_lv_two()
+        ses_lv_click(mut s, v3(0.0, 0.0, 20.0), false, 2)
+        let p = s.cam.project(v3(1.0, 1.0, 20.0), s.vw, s.vh)
+        s.pointer_move(p.x, p.y)
+        assert s.hover.kind == SES_FACE
+        s.command(cmd)
+        assert s.live.follow && s.hover.kind == SES_NOTHING
+    }
+}
+
+// ---------------- Duplicate of a body that the geometry process must copy ----------------
+
+/// `n` bodies of a model are selected (0 = the only body of the model, not selected), and the geometry process must
+/// make their copies.
+priv fn ses_lv_far_copy(n: u64) -> Session {
+    let s = if n == 0 { ses_lv_box() } else { ses_lv_two() }
+    s.sel.clear()
+    for i in 0..n { s.sel.push(ses_sel_body(s.doc.bodies[i].id)) }
+    s.doc.dirty = false
+    ses_lv_forget(mut s, 0)
+    s.command(CMD_DUPLICATE)
+    s
+}
+
+test "live: Duplicate moves the copy, not the body, also when the geometry process makes the copy" {
+    for n in 0..3u64 {
+        let all: u64 = if n == 0 { 1 } else { 2 }
+        let copies: u64 = if n == 2 { 2 } else { 1 }
+        for way in 0..4u64 {
+            let s = ses_lv_far_copy(n)
+            let first = std.json.encode(s.doc.undo_stack[s.doc.undo_stack.len() - 2])
+            let depth = s.doc.undo_stack.len() - 2
+            assert s.live.on && s.doc.geo.waiting && s.live.grab == 1u8 && s.live.follow && s.live.step != 0
+            assert ses_selected_bodies(s).len() == copies && s.doc.d.features.len() == all + 2 * copies
+            for k in 0..copies {
+                let body = s.doc.d.features[all + copies + k].body
+                let at = s.doc.index_of(body) ?? 0
+                assert s.doc.d.features[at].kind == FK_COPY && s.body_selected(body)
+            }
+            // The mouse moves them already.
+            let p = s.cam.project(v3(0.0, 0.0, 10.0), s.vw, s.vh)
+            s.pointer_move(p.x, p.y)
+            s.pointer_move(p.x + 90.0, p.y)
+            let (dx, _) = ses_lv_field(s, "Move X")
+            assert dx != "0" && dx != "" && !s.live.pivot.x.is_nan()
+            assert ses_lv_set(mut s, "Move X", "0") && ses_lv_set(mut s, "Move Z", "0") && ses_lv_set(mut s, "Move Y", "50")
+            if way == 0 {
+                s.command(CMD_CANCEL)
+                assert !s.live.on && std.json.encode(s.doc.d) == first && s.doc.undo_stack.len() == depth && s.doc.bodies.len() == all && !s.doc.dirty
+                continue
+            }
+            // OK before or after the results.
+            if way == 1 { s.command(CMD_ACCEPT) }
+            ses_lv_results(mut s)
+            if way == 2 {
+                s.command(CMD_CANCEL)
+                assert !s.live.on && std.json.encode(s.doc.d) == first && s.doc.undo_stack.len() == depth && s.doc.bodies.len() == all && !s.doc.dirty
+                continue
+            }
+            if way == 3 { s.command(CMD_ACCEPT) }
+            assert !s.live.on && ses_lv_good(s) && s.doc.bodies.len() == all + copies && s.doc.undo_stack.len() == depth + 2
+            for k in 0..copies {
+                let from = ses_shown_box(s.doc.bodies[k]).center()
+                assert absf(from.y) < 0.000001
+                assert ses_shown_box(s.doc.bodies[all + k]).center().dist(from.add(v3(0.0, 50.0, 0.0))) < 0.000001
+            }
+        }
+    }
+}
+
+test "live: Duplicate says why there is no copy, and leaves the model as it was" {
+    for n in 0..3u64 {
+        for away in [false, true] {
+            let s = if n == 0 { ses_lv_box() } else { ses_lv_two() }
+            s.sel.clear()
+            for i in 0..n { s.sel.push(ses_sel_body(s.doc.bodies[i].id)) }
+            s.doc.dirty = false
+            let was = std.json.encode(s.doc.d)
+            let depth = s.doc.undo_stack.len()
+            // No room for one body more.
+            s.doc.tri_budget = 12 * s.doc.bodies.len()
+            if away { ses_lv_forget(mut s, 0) }
+            s.command(CMD_DUPLICATE)
+            if away { ses_lv_results(mut s) }
+            assert !s.live.on && std.json.encode(s.doc.d) == was && s.doc.undo_stack.len() == depth && !s.doc.dirty
+            assert s.toast.contains("triangles") && ses_selected_bodies(s).len() == n
+        }
+    }
+}
+
+test "live: a corner radius that the constraints refuse leaves the sketch and Redo as they are" {
+    let s = ses_lv_new()
+    ses_sketch_on_bed(mut s)
+    let _ = s.sk.sk.add(sk_rect(v2(0.0, 0.0), v2(40.0, 20.0)))
+    s.command(CMD_SK_PICK)
+    // Fix holds one side: a round corner on it would make it shorter.
+    ses_sk_select(mut s, skr(1, SKR_SIDE, 0), false)
+    s.command(ses_con_cmd(SKC_FIX))
+    // One step that Redo can bring back.
+    ses_sk_select(mut s, skr(1, SKR_POINT, 2), false)
+    s.command(CMD_SK_CORNER)
+    s.command(CMD_ACCEPT)
+    assert s.sk.sk.shapes[0].kind == SK_PATH
+    let round = std.json.encode(s.sk.sk)
+    s.command(CMD_UNDO)
+    let was = std.json.encode(s.sk.sk)
+    let depth = s.sk.undo.len()
+    assert s.sk.sk.shapes[0].kind == SK_RECT && s.sk.redo.len() == 1
+    ses_sk_select(mut s, skr(1, SKR_POINT, 0), false)
+    s.command(CMD_SK_CORNER)
+    s.command(CMD_ACCEPT)
+    assert s.sk.op == CMD_SK_CORNER && s.toast.contains("do not allow this radius")
+    assert std.json.encode(s.sk.sk) == was && s.sk.undo.len() == depth && s.sk.redo.len() == 1
+    s.command(CMD_CANCEL)
+    s.command(CMD_REDO)
+    assert std.json.encode(s.sk.sk) == round && s.sk.redo.len() == 0
+}
+
+// ---------------- F30, F29, F25: what a click takes ----------------
+
+test "live: a click exactly on an outer edge takes a face in sight, never one that looks away" {
+    let hits: u64 = 0
+    let away: u64 = 0
+    for view in 0..8u64 {
+        let s = ses_lv_two()
+        // The second box stands turned.
+        let turned = Frame.from_normal(v3(60.0, 5.0, 8.0), v3(0.2, 0.3, 1.0).norm())
+        assert s.doc.try_place(s.doc.bodies[1].id, turned) == ""
+        s.cam.yaw = 0.0 - 0.6 + 0.7 * view.to_f64()
+        s.cam.pitch = if view % 3 == 2 { 0.0 - 0.4 } else { 0.5 }
+        s.cam.ortho = view % 2 == 1
+        for bi in 0..s.doc.bodies.len() {
+            for c in 0..s.meshes[bi].curves.len() {
+                let (a, b) = (s.meshes[bi].curves[c].pts[0], s.meshes[bi].curves[c].pts[1])
+                for k in 1..8u64 {
+                    let q = s.cam.project(s.doc.bodies[bi].to_shown(a.lerp(b, k.to_f64() / 8.0)), s.vw, s.vh)
+                    if ses_pick_face(s.doc.bodies, s.cam, s.vw, s.vh, q.x, q.y) is .Some(h) {
+                        let (_, look) = s.cam.ray(q.x, q.y, s.vw, s.vh)
+                        hits += 1
+                        if s.doc.bodies[h.bi].solid.faces[h.face].n.dot(s.doc.bodies[h.bi].dir_to_history(look)) >= 0.0 { away += 1 }
+                    }
+                }
+            }
+        }
+    }
+    assert hits > 500 && away == 0
+    // The top of a cylinder, at the far side of its rim.
+    let r = ses_lv_new()
+    r.command(CMD_CYLINDER)
+    r.command(CMD_ACCEPT)
+    r.sel.clear()
+    let box = ses_shown_box(r.doc.bodies[0])
+    let f = r.cam.forward()
+    let rim = v3(f.x, f.y, 0.0).norm().scale(box.hi.x).add(v3(0.0, 0.0, box.hi.z))
+    let q = r.cam.project(rim, r.vw, r.vh)
+    if ses_pick_face(r.doc.bodies, r.cam, r.vw, r.vh, q.x, q.y) is .Some(h) { assert r.doc.bodies[0].solid.faces[h.face].kind == PLANE }
+    // Sketch opens on the top, not on the hidden back.
+    let s = ses_lv_box()
+    s.command(CMD_SKETCH)
+    ses_lv_click(mut s, v3(0.0, 15.0, 20.0), false, 1)
+    assert s.sketching && s.sk.frame.z.z > 0.5
+}
+
+test "live: Sketch takes the plane under the pointer, also beside an edge or an axis" {
+    let s = ses_lv_box()
+    ses_lv_click(mut s, v3(0.0, 0.0, 20.0), false, 1)
+    s.command(CMD_PLANE)
+    s.command(CMD_ACCEPT)
+    s.command(CMD_CANCEL)
+    s.sel.clear()
+    assert s.doc.frames().len() == 1
+    // The far edge of the top shows right beside the middle of the plane.
+    let q = s.cam.project(v3(0.0, 0.0, 30.0), s.vw, s.vh)
+    assert ses_pick_shown(s, q.x, q.y).kind == SES_EDGE
+    s.command(CMD_SKETCH)
+    s.pointer_move(q.x, q.y)
+    assert s.hover.kind == SES_FRAME
+    ses_lv_click(mut s, v3(0.0, 0.0, 30.0), false, 1)
+    assert s.sketching && ses_lv_near(s.sk.frame.o.z, 30.0, 0.000001)
+    // An upright axis at the far corner, seen through the plane: a click on it is a click on the plane too.
+    let t = ses_lv_box()
+    t.cam.yaw += PI
+    ses_lv_click(mut t, v3(20.0, 15.0, 10.0), false, 1)
+    assert t.sel.len() == 1 && t.sel[0].kind == SES_EDGE
+    t.command(CMD_AXIS)
+    t.command(CMD_ACCEPT)
+    t.command(CMD_CANCEL)
+    t.sel.clear()
+    t.cam.yaw -= PI
+    ses_lv_click(mut t, v3(0.0, 0.0, 20.0), false, 1)
+    t.command(CMD_PLANE)
+    t.command(CMD_ACCEPT)
+    t.command(CMD_CANCEL)
+    t.sel.clear()
+    assert t.doc.frames().len() == 2
+    let spots: u64 = 0
+    let axes: u64 = 0
+    for k in 0..10u64 {
+        let p = t.cam.project(v3(20.0, 15.0, 20.5 + k.to_f64()), t.vw, t.vh)
+        if ses_pick_face(t.doc.bodies, t.cam, t.vw, t.vh, p.x, p.y) is .Some(_) { continue }
+        if ses_pick_frame_area(t, p.x, p.y) is .None { continue }
+        spots += 1
+        // Of the outlines here the one of the axis is the nearest.
+        if ses_pick_frame_line(t, p.x, p.y, true) is .Some(id) { if ses_is_axis(t, id) { axes += 1 } }
+        let u = t.clone()
+        u.tool = CMD_SKETCH
+        ses_sketch_pick_plane(mut u, p.x, p.y)
+        assert u.sketching && ses_lv_near(u.sk.frame.o.z, 30.0, 0.000001)
+    }
+    assert spots > 3 && axes > 1
+}
+
+/// A plate of this height, 40 x 30, nothing selected.
+priv fn ses_lv_plate(high: str) -> Session {
+    let s = ses_lv_new()
+    s.command(CMD_BOX)
+    if !ses_lv_set(mut s, "Height", high) { let _ = dbg("no height") }
+    s.command(CMD_ACCEPT)
+    s.sel.clear()
+    let _ = s.render(false)
+    s
+}
+
+test "live: a click on a narrow face takes the face, and a click on its edge takes the edge" {
+    for text in ["2", "3", "5", "8", "12", "20"] {
+        let high = std.num.parse_f64(text) ?? 0.0
+        let s = ses_lv_plate(text)
+        // The two sides in sight, along the whole length.
+        for at in [v3(0.0, 0.0 - 15.0, 0.5), v3(12.0, 0.0 - 15.0, 0.5), v3(0.0 - 20.0, 0.0, 0.5), v3(0.0 - 20.0, 4.0, 0.5)] {
+            let p = v3(at.x, at.y, high * at.z)
+            let q = s.cam.project(p, s.vw, s.vh)
+            s.pointer_move(q.x, q.y)
+            assert s.hover.kind == SES_FACE
+            s.sel.clear()
+            ses_lv_click(mut s, p, false, 1)
+            assert s.sel.len() == 1 && s.sel[0].kind == SES_FACE && absf(s.sel[0].fr.n.z) < 0.001
+            // Its upper edge, and the upper edge from a little above, on the wide top.
+            for up in [v3(p.x, p.y, high), v3(p.x * 0.96, p.y * 0.96, high)] {
+                s.sel.clear()
+                ses_lv_click(mut s, up, false, 1)
+                assert s.sel.len() == 1 && s.sel[0].kind == SES_EDGE
+            }
+        }
+        // Tilt takes it too, and Push/Pull starts with it.
+        s.sel.clear()
+        s.command(CMD_TILT)
+        ses_lv_click(mut s, v3(0.0, 0.0 - 15.0, high * 0.5), false, 1)
+        assert s.live.on && s.live.step != 0
+        s.command(CMD_CANCEL)
+        s.sel.clear()
+        ses_lv_click(mut s, v3(0.0, 0.0 - 15.0, high * 0.5), false, 1)
+        s.command(CMD_PUSHPULL)
+        assert s.live.on && s.live.step != 0 && ses_lv_good(s)
+        s.command(CMD_CANCEL)
+    }
+}
+
+/// True for a face that is not flat.
+priv fn ses_lv_curved(s: Session, f: SesSel) -> bool {
+    let .Some(r) = ses_resolve_face(s.doc.bodies, f.fr) else { return false }
+    s.doc.bodies[r.0].solid.faces[r.1].kind != PLANE
+}
+
+test "live: a click takes the narrow rim of a cup, the side of a disc and a rounded edge" {
+    // A cup: the rim is a ring between two circles.
+    let s = ses_lv_new()
+    s.command(CMD_CYLINDER)
+    s.command(CMD_ACCEPT)
+    s.sel.clear()
+    let box = ses_shown_box(s.doc.bodies[0])
+    let (r, top) = (box.hi.x, box.hi.z)
+    ses_lv_click(mut s, v3(0.0, 0.0, top), false, 1)
+    s.command(CMD_SHELL)
+    assert ses_lv_set(mut s, "Wall", "2")
+    s.command(CMD_ACCEPT)
+    assert ses_lv_good(s)
+    // From nearer: the rim is 3.5 to 8 points wide.
+    s.cam.dist = 150.0
+    for turn in 0..8u64 {
+        let a = PI / 4.0 * turn.to_f64()
+        for (at, want) in [(r - 1.0, SES_FACE), (r, SES_EDGE)] {
+            let q = s.cam.project(v3(a.cos() * at, a.sin() * at, top), s.vw, s.vh)
+            let hit = ses_pick_shown(s, q.x, q.y)
+            assert hit.kind == want
+            if want == SES_FACE { assert !ses_lv_curved(s, hit) }
+        }
+    }
+    // The side of a disc: no edge at its left and right end.
+    let d = ses_lv_new()
+    d.command(CMD_CYLINDER)
+    assert ses_lv_set(mut d, "Height", "3")
+    d.command(CMD_ACCEPT)
+    d.sel.clear()
+    let f = d.cam.forward()
+    let to_eye = v3(0.0 - f.x, 0.0 - f.y, 0.0).norm()
+    let q = d.cam.project(to_eye.scale(ses_shown_box(d.doc.bodies[0]).hi.x).add(v3(0.0, 0.0, 1.5)), d.vw, d.vh)
+    let side = ses_pick_shown(d, q.x, q.y)
+    assert side.kind == SES_FACE && ses_lv_curved(d, side)
+    // A drag that starts there does not pull an edge.
+    assert ses_pull_fresh(d, q.x, q.y) is .None
+    // A rounded edge of a box, between two flat faces.
+    let b = ses_lv_box()
+    ses_lv_click(mut b, v3(0.0, 0.0 - 15.0, 20.0), false, 1)
+    b.command(CMD_FILLET)
+    assert ses_lv_set(mut b, "Radius", "3")
+    b.command(CMD_ACCEPT)
+    b.command(CMD_CANCEL)
+    b.sel.clear()
+    let mid = 3.0 - 3.0 * (0.5f64).sqrt()
+    let p = b.cam.project(v3(0.0, 0.0 - 15.0 + mid, 20.0 - mid), b.vw, b.vh)
+    let round = ses_pick_shown(b, p.x, p.y)
+    assert round.kind == SES_FACE && ses_lv_curved(b, round)
+}
+
+test "live: a click beside a body whose lines are not there yet takes the edge and does not stop the program" {
+    let s = ses_lv_two()
+    // The second box stands beside the first one: x from 20 to 60.
+    let at = Frame.from_normal(v3(0.0 - 20.0, 0.0, 0.0), V3.axis(2))
+    assert s.doc.try_place(s.doc.bodies[1].id, at) == ""
+    let first: Vec<SesMesh> = [s.meshes[0].clone()]
+    let q = s.cam.project(v3(20.5, 0.0, 20.0), s.vw, s.vh)
+    assert ses_pick_face(s.doc.bodies, s.cam, s.vw, s.vh, q.x, q.y) is .Some(on) && on.bi == 1
+    let hit = ses_pick_any(s.doc.bodies, first, s.cam, s.vw, s.vh, q.x, q.y)
+    assert hit.kind == SES_EDGE && hit.body == s.doc.bodies[0].id
 }
