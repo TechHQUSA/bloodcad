@@ -1580,3 +1580,360 @@ test "sketch: Enter with too few points says what is missing, for every drawing 
     s.command(CMD_ACCEPT)
     assert s.toast == "" && s.sk.sk.shapes.len() == 1
 }
+
+// ---------------- the arrow keys in the fields ----------------
+
+/// Presses Up `n` times in field `i` of the panel, or Down when `n` is less than 0. False when a press did nothing.
+priv fn ses_sk_nudge(mut s: Session, i: u64, n: i64) -> bool {
+    let left = if n < 0 { 0 - n } else { n }
+    while left > 0 {
+        let draft = s.panel().fields[i].value.clone()
+        if !s.nudge_field(i, draft, NudKey { up: n > 0 }) { return false }
+        left -= 1
+    }
+    true
+}
+
+test "sketch: arrow keys, the presses in one field are one change for Undo" {
+    let s = ses_sk_new([sk_rect(v2(0.0, 0.0), v2(20.0, 10.0)), sk_circle(v2(60.0, 0.0), 5.0)])
+    ses_sk_click(mut s, v2(10.0, 0.0), false)
+    assert s.panel().fields[0].label == "Width" && s.panel().fields[0].value == "20"
+    assert ses_sk_nudge(mut s, 0, 3)
+    assert s.panel().fields[0].value == "23" && s.sk.undo.len() == 1
+    // The shape grows about its middle, as with a typed size.
+    assert absf(s.sk.sk.shapes[0].b.x - 21.5) < 0.000001
+    s.command(CMD_UNDO)
+    assert s.panel().fields[0].value == "20" && s.sk.undo.len() == 0
+    s.command(CMD_REDO)
+    assert s.panel().fields[0].value == "23"
+    s.command(CMD_UNDO)
+    // After Undo a press is a new change, and it ends Redo.
+    assert ses_sk_nudge(mut s, 0, 1)
+    assert s.panel().fields[0].value == "21" && s.sk.undo.len() == 1 && s.sk.redo.len() == 0
+    // The other field, and back again.
+    assert ses_sk_nudge(mut s, 1, 2) && s.sk.undo.len() == 2
+    assert ses_sk_nudge(mut s, 0, 2) && s.sk.undo.len() == 3
+    // A typed size between two presses.
+    s.set_field(0, "30")
+    assert ses_sk_nudge(mut s, 0, 0 - 2) && s.sk.undo.len() == 5 && s.panel().fields[0].value == "28"
+    // The same field of another shape.
+    ses_sk_click(mut s, v2(65.0, 0.0), false)
+    assert s.panel().fields[0].label == "Diameter"
+    assert ses_sk_nudge(mut s, 0, 2) && s.sk.undo.len() == 6 && s.panel().fields[0].value == "12"
+    for want in ["10", "30"] {
+        s.command(CMD_UNDO)
+        ses_sk_click(mut s, if want == "10" { v2(65.0, 0.0) } else { v2(10.0, s.sk.sk.shapes[0].a.y) }, false)
+        assert s.panel().fields[0].value == want
+    }
+}
+
+test "sketch: arrow keys, a field that goes away ends its run, also when the window does not say so" {
+    for how in 0..6u64 {
+        let s = ses_sk_new([sk_rect(v2(0.0, 0.0), v2(20.0, 10.0)), sk_circle(v2(60.0, 0.0), 5.0)])
+        ses_sk_click(mut s, v2(10.0, 0.0), false)
+        assert ses_sk_nudge(mut s, 0, 2) && s.run.key != ""
+        // The field stays, and Undo in it goes on to be the one of the window.
+        s.command(CMD_UNDO)
+        assert s.panel().fields[0].value == "20" && s.run.key != ""
+        s.command(CMD_REDO)
+        assert s.panel().fields[0].value == "22" && s.run.key != ""
+        if how == 0 { ses_sk_click(mut s, v2(65.0, 0.0), false) }
+        if how == 1 { ses_sk_click(mut s, v2(30.0, 40.0), false) }
+        if how == 2 { s.command(CMD_SK_FINISH) }
+        if how == 3 { s.command(CMD_DELETE) }
+        // The shape stays selected, and the first field of the tool takes the place of Width.
+        if how == 4 { s.command(CMD_SK_ROW) }
+        if how == 5 { s.command(CMD_SK_OFFSET) }
+        assert s.run.key == ""
+    }
+}
+
+test "sketch: arrow keys, a size that the sketch does not take makes no undo point" {
+    let s = ses_sk_new([sk_rect(v2(0.0, 0.0), v2(20.0, 10.0))])
+    ses_sk_select(mut s, skr(1, SKR_SIDE, 0), false)
+    s.command(ses_con_cmd(SKC_DISTANCE))
+    s.command(CMD_ACCEPT)
+    ses_sk_click(mut s, v2(10.0, 0.0), false)
+    let undos = s.sk.undo.len()
+    assert s.panel().fields[0].label == "Width" && ses_sk_nudge(mut s, 0, 1)
+    assert s.toast == "The constraints of the sketch do not allow this size" && s.panel().fields[0].value == "20" && s.sk.undo.len() == undos
+    // Without the constraint the next press works, and Undo takes it back alone.
+    s.sk.sk.cons = .None
+    assert ses_sk_nudge(mut s, 0, 2)
+    assert s.panel().fields[0].value == "22" && s.sk.undo.len() == undos + 1
+    s.command(CMD_UNDO)
+    assert absf(sk_dims(s.sk.sk.shapes[0])[0].value - 20.0) < 0.000001
+}
+
+/// A selected curve with fixed ends, and the size between them, 60 mm, as the formula `size`. Four undo points.
+/// The named value `wide` is 60.
+priv fn ses_sk_tied(size: str) -> Session {
+    let s = ses_sk_new([sk_curve([v2(0.0, 0.0), v2(10.0, 20.0), v2(20.0, 5.0), v2(30.0, 20.0), v2(40.0, 5.0), v2(50.0, 20.0), v2(60.0, 0.0)], 2, false)])
+    let _ = s.set_param("wide", "60")
+    for k in [0u64, 6] {
+        ses_sk_select(mut s, skr(1, SKR_POINT, k), false)
+        s.command(ses_con_cmd(SKC_FIX))
+    }
+    ses_sk_select(mut s, skr(1, SKR_POINT, 0), false)
+    ses_sk_select(mut s, skr(1, SKR_POINT, 6), true)
+    s.command(ses_con_cmd(SKC_DISTANCE))
+    s.set_field(0, size)
+    s.command(CMD_ACCEPT)
+    ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+    s
+}
+
+/// The place of field `label` in the panel, `NONE` without it.
+priv fn ses_sk_field(s: Session, label: str) -> u64 {
+    let p = s.panel()
+    for i in 0..p.fields.len() { if p.fields[i].label == label { return i } }
+    NONE
+}
+
+/// The size of `ses_sk_tied` fits the curve or not: by the named value, or by the material (0.003 with PLA, 0.007 with ABS).
+/// The open sketch is not solved again, so the next change is the first one that does not fit.
+priv fn ses_sk_fits(mut s: Session, named: bool, fits: bool) {
+    if named { let _ = s.set_param("wide", if fits { "60" } else { "50" }) } else { s.set_material(if fits { "PLA" } else { "ABS" }) }
+}
+
+test "sketch: arrow keys, a degree that the constraints refuse takes no earlier undo point away" {
+    for named in [true, false] {
+        let s = ses_sk_tied(if named { "wide" } else { "shrink * 20000" })
+        let at = ses_sk_field(s, "Degree")
+        let before = s.sk.sk.clone()
+        assert s.sk.undo.len() == 4 && sk_cons(before).len() == 3 && s.sk.solve.failed.len() == 0
+        assert ses_sk_nudge(mut s, at, 1) && s.panel().fields[at].value == "3" && s.sk.undo.len() == 5
+        // The same run of presses, and three of them are refused.
+        for up in [1i64, 0 - 1, 1] {
+            let was = s.sk.sk.clone()
+            ses_sk_fits(mut s, named, false)
+            s.toast = ""
+            assert ses_sk_nudge(mut s, at, 1) && s.toast == "The constraints of the sketch do not allow this"
+            assert sks_same_sketch(s.sk.sk, was) && s.sk.undo.len() == 5
+            ses_sk_fits(mut s, named, true)
+            assert ses_sk_nudge(mut s, at, up) && s.sk.sk.shapes[0].n != was.shapes[0].n && s.sk.undo.len() == 5
+        }
+        s.command(CMD_UNDO)
+        assert sks_same_sketch(s.sk.sk, before) && s.sk.undo.len() == 4
+        // A change that is refused leaves Redo too.
+        ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+        ses_sk_fits(mut s, named, false)
+        assert ses_sk_nudge(mut s, at, 1) && sks_same_sketch(s.sk.sk, before) && s.sk.undo.len() == 4 && s.sk.redo.len() == 1
+    }
+}
+
+test "sketch: a drag that the window takes away ends where it is, and a new shape waits for its other corner" {
+    let s = ses_sk_new([sk_rect(v2(0.0, 0.0), v2(20.0, 10.0))])
+    let a = ses_sk_at(s, v2(10.0, 0.0))
+    s.pointer_down(a.x, a.y, SesMods.none(), 1)
+    s.pointer_move(a.x + 20.0, a.y)
+    s.pointer_move(a.x + 40.0, a.y)
+    let was = std.json.encode(s.sk.sk)
+    let undos = s.sk.undo.len()
+    assert s.ptr.mode == 6 && absf(s.sk.sk.shapes[0].a.x) > 1.0
+    s.pointer_leave()
+    s.pointer_move(a.x + 90.0, a.y + 30.0)
+    assert !s.ptr.down && std.json.encode(s.sk.sk) == was && s.sk.undo.len() == undos
+    s.command(CMD_DELETE)
+    assert s.sk.sk.shapes.len() == 0
+    // The first corner stays. The pointer has the other one, as after a click.
+    s.command(CMD_SK_RECT)
+    let b = ses_sk_at(s, v2(0.0, 0.0))
+    s.pointer_down(b.x, b.y, SesMods.none(), 1)
+    s.pointer_move(b.x + 40.0, b.y - 40.0)
+    s.pointer_leave()
+    assert s.sk.sk.shapes.len() == 0 && s.sk.pts.len() == 1
+    ses_sk_click(mut s, v2(30.0, 12.0), false)
+    assert s.sk.sk.shapes.len() == 1 && ses_w3_near(sk_dims(s.sk.sk.shapes[0])[0].value, 30.0, 0.0001) && ses_w3_near(sk_dims(s.sk.sk.shapes[0])[1].value, 12.0, 0.0001)
+}
+
+test "sketch: one Backspace too many deletes nothing while the button holds a shape, a label or a new corner" {
+    // A shape on its way to another place, by its corner and by its side.
+    for from in [v2(20.0, 10.0), v2(20.0, 0.0)] {
+        let s = ses_sk_new([sk_rect(v2(0.0 - 20.0, 0.0 - 10.0), v2(20.0, 10.0))])
+        let a = ses_sk_at(s, from)
+        s.pointer_move(a.x, a.y)
+        s.pointer_down(a.x, a.y, SesMods.none(), 1)
+        s.pointer_move(a.x + 30.0, a.y)
+        assert s.ptr.mode == 6 && s.sk.undo.len() == 1
+        s.command(CMD_DELETE)
+        assert s.sk.sk.shapes.len() == 1 && s.sk.undo.len() == 1
+        s.pointer_up(a.x + 30.0, a.y)
+        s.command(CMD_DELETE)
+        assert s.sk.sk.is_empty() && s.sk.undo.len() == 2
+    }
+    // A label under the button.
+    let s = ses_sk_new([sk_rect(v2(0.0 - 20.0, 0.0 - 10.0), v2(20.0, 10.0))])
+    ses_sk_select(mut s, skr(1, SKR_SIDE, 0), false)
+    s.command(CMD_SK_CON + SKC_DISTANCE.to_u64())
+    let m = ses_con_marks(s)[0].clone()
+    s.pointer_down(m.x, m.y, SesMods.none(), 1)
+    let n = sk_cons(s.sk.sk).len()
+    s.command(CMD_DELETE)
+    assert s.ptr.mode == 9 && s.sk.con == m.id && n > 0 && sk_cons(s.sk.sk).len() == n
+    s.pointer_up(m.x, m.y)
+    s.command(CMD_DELETE)
+    assert sk_cons(s.sk.sk).len() < n
+    // A rectangle that a drag draws: the digits go away, the first corner stays.
+    let d = ses_sk_new([])
+    d.command(CMD_SK_RECT)
+    let a = ses_sk_at(d, v2(0.0, 0.0))
+    let b = ses_sk_at(d, v2(20.0, 10.0))
+    d.pointer_move(a.x, a.y)
+    d.pointer_down(a.x, a.y, SesMods.none(), 1)
+    d.pointer_move(b.x, b.y)
+    d.type_char('3')
+    for _ in 0..3u64 { d.command(CMD_DELETE) }
+    assert d.ptr.mode == 5 && d.typed == "" && d.sk.pts.len() == 1
+    d.pointer_up(b.x, b.y)
+    assert d.sk.sk.shapes.len() == 1 && d.sk.sk.shapes[0].b.dist(v2(20.0, 10.0)) < 0.001
+}
+
+/// The next random number below `n`. The generator of `geo_doc.blood`.
+priv fn ses_sk_rnd(mut seed: u64, n: u64) -> u64 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    seed / 65536 % n
+}
+
+/// `sk` as Undo shows it: solved with the values of now.
+priv fn ses_sk_again(s: Session, sk: Sketch) -> Sketch {
+    let out = sk.clone()
+    let _ = sks_solve(mut out, s.doc.env, skr_none())
+    out
+}
+
+test "sketch: arrow keys, at random with typed sizes and refusals, no undo point goes and Undo gives the sketch from before" {
+    let texts = ["0", "3", "4", "7.5", "12", "64", "-5", "wide", "wide / 9", "wall", "1/0"]
+    let seed: u64 = 5
+    // Presses that were taken, that were refused, and that were refused after another one of the same run was taken. Then
+    // the typed sizes that were taken and that were refused.
+    let hits = Vec.filled<u64>(5, 0)
+    for _ in 0..12u64 {
+        let s = ses_sk_tied("wide")
+        for sh in [sk_rect(v2(0.0, 0.0 - 40.0), v2(20.0, 0.0 - 30.0)), sk_circle(v2(80.0, 0.0), 5.0), sk_polygon(v2(80.0, 40.0), 8.0, 6, 0.0)] { let _ = s.sk.sk.add(sh.clone()) }
+        let width = s.sk.sk.add_con(SKC_DISTANCE, skr(2, SKR_SIDE, 0), skr_none(), "20")
+        for _ in 0..40u64 {
+            let who = ses_sk_rnd(mut seed, 5)
+            ses_sk_select(mut s, if who < 4 { skr(who + 1, SES_SK_ALL, 0) } else { skr_none() }, false)
+            if who == 4 { s.sk.con = width }
+            let i = ses_sk_rnd(mut seed, s.panel().fields.len())
+            let typed = ses_sk_rnd(mut seed, 3) == 0
+            let was = s.sk.sk.clone()
+            let undo = s.sk.undo.clone()
+            let redo = s.sk.redo.len()
+            let count = if typed { 1u64 } else { 1 + ses_sk_rnd(mut seed, 6) }
+            for _ in 0..count {
+                if ses_sk_rnd(mut seed, 3) == 0 { ses_sk_fits(mut s, true, ses_sk_rnd(mut seed, 2) == 0) }
+                let points = s.sk.undo.len()
+                let before = s.sk.sk.clone()
+                s.toast = ""
+                if typed {
+                    s.set_field(i, texts[ses_sk_rnd(mut seed, texts.len())])
+                } else {
+                    let draft = s.panel().fields[i].value.clone()
+                    let _ = s.nudge_field(i, draft, NudKey { up: ses_sk_rnd(mut seed, 2) == 0, shift: ses_sk_rnd(mut seed, 4) == 0, opt: ses_sk_rnd(mut seed, 4) == 0 })
+                }
+                assert s.sk.undo.len() >= points && s.sk.undo.len() <= undo.len() + 1
+                if s.toast.contains("do not allow this") {
+                    hits[if typed { 4u64 } else { 1 }] += 1
+                    if points > undo.len() { hits[2] += 1 }
+                } else if !sks_same_sketch(s.sk.sk, before) {
+                    hits[if typed { 3u64 } else { 0 }] += 1
+                }
+            }
+            for k in 0..undo.len() { assert sks_same_sketch(s.sk.undo[k], undo[k]) }
+            if s.sk.undo.len() == undo.len() {
+                assert (sks_same_sketch(s.sk.sk, was) || sks_same_sketch(s.sk.sk, ses_sk_again(s, was))) && s.sk.redo.len() == redo
+                continue
+            }
+            let after = s.sk.sk.clone()
+            assert s.sk.redo.len() == 0
+            s.command(CMD_UNDO)
+            assert sks_same_sketch(s.sk.sk, ses_sk_again(s, was)) && s.sk.undo.len() == undo.len()
+            if ses_sk_rnd(mut seed, 3) == 0 { continue }
+            s.command(CMD_REDO)
+            assert sks_same_sketch(s.sk.sk, ses_sk_again(s, after)) && s.sk.undo.len() == undo.len() + 1
+        }
+    }
+    for h in hits { assert h > 10 }
+}
+
+test "sketch: arrow keys, a dimension follows, and its formula stays" {
+    let s = ses_sk_new([ses_sk_tri()])
+    ses_sk_select(mut s, skr(1, SKR_SIDE, 0), false)
+    s.command(ses_con_cmd(SKC_DISTANCE))
+    s.set_field(0, "40")
+    let undos = s.sk.undo.len()
+    assert s.panel().title == "Distance" && ses_sk_nudge(mut s, 0, 5)
+    assert s.panel().fields[0].value == "45" && s.sk.undo.len() == undos + 1
+    assert ses_w3_near(s.sk.sk.shapes[0].pts[0].dist(s.sk.sk.shapes[0].pts[1]), 45.0, 0.0001)
+    assert s.nudge_field(0, "45", NudKey { up: false, opt: true }) && s.panel().fields[0].value == "44.9"
+    s.set_field(0, "10 * 3")
+    assert !ses_sk_nudge(mut s, 0, 1) && s.panel().fields[0].value == "10 * 3"
+    // The number typed at the label, before Enter.
+    assert !s.nudge_typed(NudKey { up: true })
+    s.type_char('3')
+    s.type_char('2')
+    assert s.nudge_typed(NudKey { up: true, shift: true }) && s.typed == "42"
+    s.command(CMD_ACCEPT)
+    assert ses_w3_near(s.sk.sk.shapes[0].pts[0].dist(s.sk.sk.shapes[0].pts[1]), 42.0, 0.0001)
+}
+
+test "sketch: arrow keys, every size of every shape takes what the keys give" {
+    let shapes: Vec<SkShape> = [
+        sk_rect(v2(0.0, 0.0), v2(20.0, 10.0)), sk_rrect(v2(0.0, 0.0), v2(20.0, 11.1111), 2.0), sk_circle(v2(0.0, 0.0), 7.0)
+        sk_polygon(v2(0.0, 0.0), 10.0, 6, 0.1), sk_slot(v2(0.0, 0.0), v2(20.0, 5.0), 3.0), sk_text(v2(0.0, 0.0), 10.0, 0.0, "ab"), ses_sk_tri()
+        sk_curve([v2(0.0, 0.0), v2(10.0, 20.0), v2(30.0, 20.0), v2(40.0, 0.0), v2(50.0, 5.0), v2(60.0, 0.0)], 3, false)
+    ]
+    let tried: u64 = 0
+    for k in 0..shapes.len() {
+        let count = 1u64
+        let i = 0u64
+        while i < count {
+            for way in 0..4u64 {
+                let s = ses_sk_new([shapes[k].clone()])
+                s.sk.pick = s.sk.sk.shapes[0].id
+                count = s.panel().fields.len()
+                if s.panel().fields[i].text { break }
+                for _ in 0..14u64 {
+                    let was = s.panel().fields[i].value.clone()
+                    let seq = s.toast_seq
+                    if !s.nudge_field(i, was, NudKey { up: way < 2, shift: way % 2 == 1 }) { break }
+                    let now = s.panel().fields[i].value.clone()
+                    if s.toast_seq != seq || now == was { let _ = dbg("${s.panel().fields[i].label}: $was, ${s.toast}") }
+                    assert s.toast_seq == seq
+                    let step = std.num.parse_f64(now)? - std.num.parse_f64(was)?
+                    assert if way < 2 { step > 0.0 } else { step < 0.0 }
+                    tried += 1
+                }
+            }
+            i += 1
+        }
+    }
+    assert tried > 700
+}
+
+test "sketch: arrow keys, the settings of the tools and of the copies" {
+    let s = ses_sk_new([sk_circle(v2(0.0, 0.0), 5.0)])
+    s.command(CMD_SK_POLYGON)
+    assert s.panel().fields[0].label == "Sides" && ses_sk_nudge(mut s, 0, 1) && s.sk.sides == 7
+    assert s.nudge_field(0, "7", NudKey { up: true, shift: true }) && s.sk.sides == 17
+    s.command(CMD_SK_SLOT)
+    let wide = s.sk.slot_w
+    assert ses_sk_nudge(mut s, 0, 2) && s.sk.slot_w == wide + 2.0
+    s.command(CMD_SK_CURVE)
+    assert ses_sk_nudge(mut s, 0, 0 - 1) && s.sk.degree == 2 && !ses_sk_nudge(mut s, 0, 0 - 1)
+    // The code of an airfoil is no number, its chord is one.
+    s.command(CMD_SK_AIRFOIL)
+    let chord = s.sk.chord
+    assert !ses_sk_nudge(mut s, 0, 1) && s.sk.naca == "2412" && ses_sk_nudge(mut s, 1, 1) && s.sk.chord == chord + 1.0
+    s.command(CMD_SK_PICK)
+    ses_sk_click(mut s, v2(5.0, 0.0), false)
+    s.command(CMD_SK_ROW)
+    let undos = s.sk.undo.len()
+    let far = s.sk.op_x[1]
+    assert s.panel().fields[0].label == "Count" && ses_sk_nudge(mut s, 0, 2) && ses_sk_nudge(mut s, 1, 0 - 3)
+    assert s.sk.op_x[0] == 5.0 && s.sk.op_x[1] == far - 3.0 && s.sk.undo.len() == undos
+    s.command(CMD_ACCEPT)
+    assert s.sk.sk.shapes.len() == 5 && s.sk.undo.len() == undos + 1
+}

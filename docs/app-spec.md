@@ -30,7 +30,7 @@ Goals, in order: **approachable** (a beginner makes a printable part in a minute
 | MAKER     |                                                          | <panel title>       |
 | Gridfinity|                                                          |  fields / options   |
 | Bolt Nut  |                                                          |  [OK] [Cancel]      |
-|           |                                                          | VALUES (parameters) |
+|           |                                                          | NAMED VALUES        |
 +-----------+----------------------------------------------------------+---------------------+
 | hint: what to do next                              | readout: measurement | 12 ms  2,340 triangles |
 +--------------------------------------------------------------------------------------------+
@@ -44,17 +44,35 @@ Left 210 pt, right 290 pt, top bar 44 pt, status 26 pt. Dark theme. Minimum wind
 | Left click | pick / place, by tool |
 | Left drag (more than 4 pt) in Select, or starting on empty space in any tool | orbit |
 | Shift + left drag | pan |
-| Two-finger scroll (`precise`) | orbit. With Shift: pan. With Cmd, Opt or Ctrl: zoom |
+| Two-finger scroll (`precise`) | orbit. With Shift: pan. With Cmd, Opt or Ctrl: zoom. The model goes with the fingers, as with a drag; up is larger. See Touch pad |
 | Mouse wheel (not `precise`) | zoom at the cursor |
 | `F` fit, `1` front, `3` right, `7` top, `0` iso, `5` ortho on/off, `+` (with or without Shift) `-` zoom | views |
-| `Esc` cancel the tool (in a sketch: see Sketch mode), `Enter` accept, `Delete`/`Backspace` delete | |
+| `Esc` cancel the tool (in a sketch: see Sketch mode), `Enter` accept, `Delete`/`Backspace` delete | `Delete`/`Backspace` take typed digits away first. While the button holds a handle, a point, a shape or a label, they delete nothing |
 | `Cmd+Z`, `Shift+Cmd+Z` undo, redo. `Cmd+S` save, `Cmd+O` open, `Cmd+N` new, `Cmd+E` export STL | |
 | `Space` or `Cmd+K` | command palette (shell) |
 | `G` move, `R` turn, `S` scale; then `X` `Y` `Z` lock an axis; digits type an exact value | on the selected body |
+| Digits while the button holds the arrow of a tool, an edge or a face | the exact size: the mouse no longer changes it, until `Backspace` has emptied it. Then the size is that of the mouse again at once, also when the mouse does not move. `Enter` and `Esc` end the drag |
+| A drag of an arrow, a face or a locked axis that points at the eye | up on the screen is out |
+| `Up` and `Down` in a number field, or after digits typed in the view | one step more or less: 1 mm, 1 degree, 1 of a count, 0.1 of a factor. `Shift`: 10 times that, `Option`: a tenth of it (a count: 1). The number stops at the limits of the field. See Shell duties |
 | `K` sketch, `B` box, `C` cylinder, `E` extrude, `P` push/pull, `H` hole, `V` select | tools |
 | `Shift+P` Photo mode; `Shift+L` studio, `Shift+F` finish, `Shift+Q` quality of the photo | see Photo mode |
 
 Modifiers arrive only on `pointer_down` and `wheel`; the session latches them for the drag.
+
+When another program comes to the front in the middle of a drag, no release comes. The window calls `pointer_leave`, and the drag ends where it is (`ses_let_go`). A press that did not move is no click then.
+
+### Touch pad
+
+`ses_wheel` (`ses_input.blood`) moves the view, `ses_pad.blood` has the settings, `shell_pad.blood` the settings file.
+
+- "Touch pad: two fingers" (147) goes through Orbit, Pan and Zoom: what two fingers do without a key. Shift stays Pan, and Cmd, Opt or
+  Ctrl stays Zoom. The key of the move that needs no key now gives Orbit. The message says it.
+- "Touch pad: reverse direction" (148) turns every move of two fingers around, and the mouse wheel. A drag and a list stay as they are.
+- Both stay in `settings.json` (`two_fingers`, `scroll_reverse`). A file without them has Orbit and the normal direction. A wrong value in this file costs only its own setting: the theme and the others stay.
+- The system goes on with a swipe for a time after the fingers left the pad. This rest does what the fingers did last, whatever keys are held
+  then. A press anywhere or a command ends it: the view stays still for the click. The rest of a swipe in a panel never moves the view.
+- `Wheel` in the view has no phase. So `shell_live` reads the raw events of each turn after the view had them (`shp_seen`).
+- No pinch reaches the program: the Mac window of `ui` v0.0.23 does not take it. Set two fingers to Zoom, or hold Cmd.
 
 ## Tools = live steps
 
@@ -71,7 +89,7 @@ If the last regen took more than 60 ms, drags update a cheap ghost (lines) and r
 | Tool | Flow | Step |
 |---|---|---|
 | Box, Cylinder, Sphere, Cone, Ring | placed on the bed at the origin, or on the selected flat face (frame on the face at its centre, `faces[0]` set). After that a click on a flat face or on the bed moves it there. If a body is selected the choice starts at New; the user can switch to Add/Cut on that body (the body under the placement face, else the selected one). | `FK_BOX` ... |
-| Sketch | Click a flat face or the bed. Camera keeps its angle. Left panel switches to sketch tools. Draw with two clicks or click-drag: Rectangle, Circle, Polygon (sides field), Slot, Rounded rectangle, Line path (clicks; click the first point or Enter closes). Snap: grid (1 mm; 5 mm when zoomed out; 0.5 when zoomed in), points, centres, midpoints, axes (`sk_snap`). Live size labels beside the cursor. The Pick tool selects and drags shapes; the panel shows the selected shape's sizes (`sk_dims` / `sk_set_dim`); Delete removes it. **Finish sketch** goes straight to Extrude with this sketch. Typing digits while drawing sets the first size, `Tab`/`,` the second, Enter places the shape. | (none yet) |
+| Sketch | Click a flat face or the bed. The view turns to look straight at the plane, and the clicked place stays in it. It goes back after Finish or Cancel, unless you turned it (zoom and pan are no turn). Left panel switches to sketch tools. Draw with two clicks or click-drag: Rectangle, Circle, Polygon (sides field), Slot, Rounded rectangle, Line path (clicks; click the first point or Enter closes). Snap: grid (1 mm; 5 mm when zoomed out; 0.5 when zoomed in), points, centres, midpoints, axes (`sk_snap`). Live size labels beside the cursor. The Pick tool selects and drags shapes; the panel shows the selected shape's sizes (`sk_dims` / `sk_set_dim`); Delete removes it. **Finish sketch** goes straight to Extrude with this sketch. Typing digits while drawing sets the first size, `Tab`/`,` the second, Enter places the shape. | (none yet) |
 | Extrude | From a finished sketch: op = Add on the body under the sketch face, else New. Drag the arrow handle at the sketch centroid along the normal, or type. Panel button **Revolve instead** switches kind to `FK_REVOLVE`; **Edit sketch** reopens the sketch. Started with `E` and no sketch: says "Draw a sketch first" and starts Sketch. | `FK_EXTRUDE` |
 | 3D curve | Each click adds a control point on the selected flat face or plane, else on the bed. Drag a point to move it in the plane of the curve; Option+drag (or Cmd+drag) moves it along the normal of that plane. A plane seen from its edge takes no click; a view along the normal takes no Option+drag. Backspace removes the last point, Enter accepts, Esc cancels. Undo with one point (or one end of a bridge) takes only that back. Panel: Control points / Through points, Degree 2 to 5, Closed. | `FK_CURVE` |
 | 3D bridge | Click near an end of a 3D curve, then near another end: of another curve, of a bridge, or the other end of the same curve (that closes it). Panel: how each end joins (Position, Tangent, Curvature; Curvature is the default) and Tension. It follows the two curves. | `FK_CURVE` |
@@ -173,6 +191,19 @@ Fit (`ses_fit`) also runs after Open, Recover and Example.
 
 When the model comes later than the view (geometry process), the view is fitted once more, but only when the person did not move it since.
 
+### Moves of the view
+
+A view key or button, Fit, a zoom key, and the turn of a sketch and its way back move the picture to the new view
+(`src/app/cam_move.blood`): 0.28 s, a zoom key 0.15 s. `Session.cam` is the new view at once, so a click finds what stands
+there at the end of the move. Only the picture (`render`) is on its way.
+
+- The picture depends on the clock, not on a count of frames: `Session.tick(now_ns)` once in each turn of the window's loop.
+  More than 33.3 ms between two turns ends the move with the end picture.
+- A press, the wheel, a drag of the view, Persp/Flat, Photo mode and another view command end a move. A new move starts at the
+  picture that shows.
+- Another project, and a Fit that waited for the model, set the view at once.
+- With Reduce Motion on in macOS the views jump (read when the window opens). They jump in scripts too, until the action `glide`.
+
 ## Print check
 
 `CMD_CHECK` toggles it. `check_lines()` returns lines with a level (0 good, 1 note, 2 warning, 3 problem) from
@@ -209,7 +240,10 @@ Quality, the flag Printed look, and the buttons Save photo and Back to model. `E
 - Step row: click = `click_step`; small buttons: on/off (`toggle_step`), delete (`delete_step`); a (!) with the error text under the row when `doc.errors[i] != ""`. A thin "history marker" row can be clicked into any position (`set_marker`).
 - Body row: eye (`toggle_body_hidden`), colour chip cycling 8 colours (`set_body_color`), click = `click_body`, double-click to rename.
 - Panel: one text field per `SesField` (commit on Enter, Tab or blur with `set_field`; Esc reverts; a click selects the whole number, so typed digits replace it, and the next click places the caret; the text of a sketch text keeps the caret), a checkbox per `SesFlag`, a segmented control or select per `SesChoice`, buttons per `SesButton` (`command(cmd)`). Re-sync the field texts whenever `panel_rev` changes. Field error text in red under the field.
-- Values section: rows "name = expression -> value"; add row; uses `set_param` / `remove_param`. A click selects the whole expression, as in the panel.
+- Arrow keys (`ses_nudge.blood`, `shell_nudge.blood`): Up and Down in a number field change the number by the step of the field (`SesField.nud`: step, limits, whole numbers) and set it as Enter does. The field keeps the focus with the whole number selected. A typed number that is not set yet counts. In a formula, a name or a text the two keys move the caret. The presses in one field are one change for Undo, until another change, a command or the end of the focus. `Cmd+Z` in the field takes them back, as long as the field stays (`nud_follow`: a field that goes away with the focus in it gets no Blur). The named values work the same. The value of a new name changes only its text, and in the view the keys change the last number that is typed.
+- Named values: rows "name = expression -> value"; add row; uses `set_param` / `remove_param`. A click selects the whole expression, as in the panel.
+  Each empty field of the add row shows an example (`wall`, `2.4 or width / 2`) and has a tip until it has the focus. A line under the row says what
+  the block is for while there is no value. A refused name or value stays in its fields, and the message gives the reason of the session.
 - Command palette: all `ses_commands()` filtered by a case-insensitive substring. The exact name comes first, then the names that start with the text, then the rest. Enter runs the first match.
 - Toast when `toast_seq` changes (2.5 s).
 - `request != 0`: run the file dialog / IO in the main loop (not in `on`), then call the matching session function and clear it. New, Open, Example and a recent file with unsaved changes ask "Save changes?" at the same press (`shell_next_action`; the live loop and `sht_turn_one` of the trace keep one order). Enter is Save, Esc is Cancel, and Discard needs a click.

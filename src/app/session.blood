@@ -95,6 +95,9 @@ pub const CMD_STUDIO: u64 = 143
 pub const CMD_PRINTED: u64 = 144
 pub const CMD_FINISH: u64 = 145
 pub const CMD_QUALITY: u64 = 146
+// Touch pad (`ses_pad.blood`)
+pub const CMD_PAD_TWO: u64 = 147
+pub const CMD_PAD_REVERSE: u64 = 148
 
 // Shape and face tools
 pub const CMD_LOFT: u64 = 150
@@ -190,8 +193,9 @@ pub fn SesMods.none() -> SesMods { SesMods { shift: false, cmd: false, opt: fals
 pub struct SesTool { pub cmd: u64, pub label: str, pub icon: str, pub active: bool, pub enabled: bool, pub tip: str }
 pub struct SesGroup { pub title: str, pub tools: Vec<SesTool> }
 
-/// `slot` is the size slot of the open step that the field changes. `text`: it holds words, not a number.
-pub struct SesField { pub label: str, pub value: str, pub suffix: str, pub error: str, pub slot: u64 = 0, pub text: bool = false }
+/// `slot` is the size slot of the open step that the field changes. `text`: it holds words, not a number. `nud`: what
+/// the arrow keys do in it.
+pub struct SesField { pub label: str, pub value: str, pub suffix: str, pub error: str, pub slot: u64 = 0, pub text: bool = false, pub nud: NudRule = NudRule {} }
 pub struct SesFlag { pub label: str, pub on: bool }
 pub struct SesChoice { pub label: str, pub options: Vec<str>, pub current: u64 }
 pub struct SesButton { pub cmd: u64, pub label: str, pub primary: bool }
@@ -257,11 +261,20 @@ pub struct Session {
     pub hover: SesSel
     pub live: SesLive
     pub sk: SesSketchState
-    /// The view that the open sketch turned.
-    pub look: SesLook
+    /// The view to go back to when the open sketch closes.
+    pub back: Option<SesBack>
+    /// The view moves to `cam` now (`cam_move.blood`): the picture is on its way.
+    pub mot: Option<Mot>
+    /// The views move. The window sets it. Without it every view is there at once.
+    pub glide: bool
     pub ptr: SesPointer
     /// Digits typed for an exact size.
     pub typed: str
+    /// The change that the arrow keys made last (`ses_nudge.blood`).
+    pub run: NudRun = NudRun {}
+    /// What two fingers on the touch pad do (`ses_pad.blood`).
+    pub pad: PadSet = PadSet {}
+    pub swipe: PadSwipe = PadSwipe {}
     pub checks: Vec<SesLine>
     pub check_key: str
     pub over: Vec<SesOver>
@@ -314,7 +327,9 @@ pub fn Session.new() -> Session {
         hover: ses_sel_none(),
         live: ses_live_none(),
         sk: ses_sketch_none(),
-        look: ses_look_none(),
+        back: .None,
+        mot: .None,
+        glide: false,
         ptr: ses_pointer_none(),
         typed: "",
         checks: [],
@@ -340,6 +355,7 @@ pub fn ses_demo_doc() -> Doc { ses_build_demo() }
 // --- actions ---
 pub fn Session.command(mut s: Session, cmd: u64) {
     s.dropped = ""
+    s.run.at = .None
     ses_do(mut s, cmd)
     ses_sync(mut s)
 }
@@ -367,10 +383,24 @@ pub fn Session.render(mut s: Session, full: bool) -> bool {
     ses_meshes(mut s)
     let q = if full { s.scale } else { 1.0 }
     if !s.view_dirty && !(full && s.drawn_q < s.scale) { return false }
+    // The picture of a move. All other code works with the view at its end.
+    let cam = s.cam
+    s.cam = ses_shown(s)
     ses_draw(mut s, q)
+    s.cam = cam
     s.drawn_q = q
     s.view_dirty = false
     true
+}
+/// One turn of the window's loop at the time `now_ns` (`std.perf.now_ns`): call it before `render`. True while the view
+/// moves: then the loop must not wait for an event.
+pub fn Session.tick(mut s: Session, now_ns: u64) -> bool {
+    let .Some(m) = s.mot else { return false }
+    s.view_dirty = true
+    // The first turn starts the clock, so the work of the command itself is no slow turn.
+    let start_ns = if m.start_ns == 0 { now_ns } else { m.start_ns }
+    s.mot = if mot_done(m, now_ns) { .None } else { .Some(Mot { start_ns, last_ns: now_ns, ..m }) }
+    s.mot is .Some(_)
 }
 /// The still view: call 200 ms after the last change. Computes the floor shadow and the ambient
 /// occlusion once per camera and geometry, and draws the sharp, smoothed picture. True when
@@ -431,7 +461,12 @@ pub fn Session.pointer_up(mut s: Session, x: f64, y: f64) {
     ses_up(mut s, x, y)
     ses_sync(mut s)
 }
+/// The pointer is not in the view any more, or the window ends the press (`Cancel`).
 pub fn Session.pointer_leave(mut s: Session) {
+    if s.ptr.down {
+        ses_let_go(mut s)
+        ses_sync(mut s)
+    }
     if s.hover.kind != SES_NOTHING {
         s.hover = ses_sel_none()
         s.view_dirty = true
