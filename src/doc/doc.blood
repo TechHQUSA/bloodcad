@@ -474,6 +474,10 @@ pub struct DocParam { pub name: str, pub expr: str }
 @derive(std.Json)
 pub struct DocBodyProp { pub id: u64, pub name: str, pub color: u32, pub hidden: bool, pub group: Option<str>, pub place: Option<Frame> }
 
+/// The steps that go on to build a reference body: those that named it when it became one.
+@derive(std.Json)
+pub struct DocRefSteps { pub id: u64, pub steps: Vec<u64> }
+
 /// Everything that is saved and that undo restores.
 @derive(std.Json)
 pub struct DocData {
@@ -488,6 +492,9 @@ pub struct DocData {
     pub material: str
     /// Ids of reference bodies.
     pub refs: Option<Vec<u64>>
+    /// A body in `refs` without an entry here was a reference body from the start, or is from an older project:
+    /// then every step that changes it fails.
+    pub ref_steps: Option<Vec<DocRefSteps>> = .None
 }
 
 pub struct DocSet { pub id: u64, pub solid: Solid }
@@ -715,14 +722,8 @@ pub fn Doc.remove(mut doc: Doc, id: u64) -> bool {
     if doc.index_of(id) is .Some(i) {
         let gone = doc.d.features.remove(i) ?? feat_new(FK_BOX)
         if doc.d.cursor > i { doc.d.cursor -= 1 }
-        if gone.kind == FK_MAGNET_BODY {
-            // `add` made its body a reference body.
-            let refs: Vec<u64> = []
-            if doc.d.refs is .Some(rs) {
-                for k in 0..rs.len() { if rs[k] != id { refs.push(rs[k]) } }
-            }
-            doc.d.refs = if refs.len() == 0 { .None } else { .Some(move refs) }
-        }
+        // `add` made its body a reference body.
+        if gone.kind == FK_MAGNET_BODY { doc.set_body_reference(id, false) }
         return true
     }
     false
@@ -1286,6 +1287,12 @@ pub fn doc_check_data(mut d: DocData) fails { DocError } {
         if rs.len() > DOC_MAX_STEPS { fail DocError { msg: bad.clone() } }
         for i in 0..rs.len() {
             if rs[i] >= DOC_MAX_BODY_ID { fail DocError { msg: bad.clone() } }
+        }
+    }
+    if d.ref_steps is .Some(ks) {
+        if ks.len() > DOC_MAX_STEPS { fail DocError { msg: bad.clone() } }
+        for i in 0..ks.len() {
+            if ks[i].id >= DOC_MAX_BODY_ID || ks[i].steps.len() > DOC_MAX_STEPS { fail DocError { msg: bad.clone() } }
         }
     }
     if d.next_id <= top { d.next_id = top + 1 }
@@ -1873,6 +1880,30 @@ priv fn doc_eval_params(d: DocData, mut err: str) -> Env {
     }
 }
 
+/// By step: the reference bodies that the step goes on to build (`DocData.ref_steps`).
+priv fn doc_ref_builds(d: DocData) -> Map<u64, Vec<u64>> {
+    let out: Map<u64, Vec<u64>> = Map.new()
+    if d.ref_steps is .Some(ks) {
+        for i in 0..ks.len() {
+            for step in ks[i].steps {
+                let ids = out.remove(step) ?? []
+                ids.push(ks[i].id)
+                out.insert(step, move ids)
+            }
+        }
+    }
+    out
+}
+
+/// The bodies that step `id` must treat as reference bodies. One that it goes on to build is a normal body for it.
+priv fn doc_refs_for(all: [u64], builds: Map<u64, Vec<u64>>, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if all.len() == 0 { return out }
+    let own = builds.lookup(id) ?? []
+    for i in 0..all.len() { if !doc_has(own, all[i]) { out.push(all[i]) } }
+    out
+}
+
 /// One pass over the steps. Stops early with `missing` set when it needs a mesh the cache dropped.
 /// `need` names dropped results to make again; with `strict` every dropped result is made again.
 /// `beat` gets the id of each step before it runs. When it returns false the walk stops there.
@@ -1889,10 +1920,11 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
         doc.notes.push("")
         doc.writes.push(DocWrite { set: [], del: [] })
     }
-    let refs: Vec<u64> = []
+    let all_refs: Vec<u64> = []
     if doc.d.refs is .Some(rs) {
-        for i in 0..rs.len() { refs.push(rs[i]) }
+        for i in 0..rs.len() { all_refs.push(rs[i]) }
     }
+    let builds = doc_ref_builds(doc.d)
     let n = if doc.d.cursor < doc.d.features.len() { doc.d.cursor } else { doc.d.features.len() }
     for i in 0..n {
         if doc.d.features[i].off { continue }
@@ -1910,6 +1942,7 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
         }
         let kind = doc.d.features[i].kind
         let fid = doc.d.features[i].id
+        let refs = doc_refs_for(all_refs, builds, fid)
         let reads = doc_graph_reads(doc.d.features[i])
         let all = doc_graph_reads_all(kind)
         // The bodies the step reads, by their place in the walk.
@@ -2087,6 +2120,8 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
                 w.stop = true
                 return w
             }
+            // Sew, Patch and Fill ask the bodies themselves.
+            for r in 0..rb.len() { w.bodies[rb[r]].reference = doc_has(refs, w.bodies[rb[r]].id) }
             let st = DocStep.new()
             let from = std.perf.now_ns()
             if has_base || leads.len() > 0 {
@@ -2183,7 +2218,7 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
                         if doc.d.features[fi].kind == FK_UNFOLD { name = if nth == 2 { doc.d.features[fi].name.clone() } else { "${doc.d.features[fi].name} (${nth - 1})" } }
                     }
                 }
-                w.bodies.push(Body { id, name, color: doc_palette(w.bodies.len()), hidden: false, solid: Solid.new(), group: "", reference: doc_has(refs, id), place: Frame.world() })
+                w.bodies.push(Body { id, name, color: doc_palette(w.bodies.len()), hidden: false, solid: Solid.new(), group: "", reference: false, place: Frame.world() })
                 w.tags.push(tag)
                 w.keys.push(key)
                 w.slots.push(k)
@@ -2340,9 +2375,7 @@ pub fn doc_replay(mut doc: Doc, beat: (u64) -> bool from { beat }) -> bool {
                 if doc_frame_near(fr) { bodies[b].place = doc_square_frame(fr) }
             }
         }
-        if doc.d.refs is .Some(rs) {
-            for r in 0..rs.len() { if rs[r] == bodies[b].id { bodies[b].reference = true } }
-        }
+        bodies[b].reference = doc.is_reference(bodies[b].id)
     }
     let want = std.mem.replace(mut w.want, [])
     for b in 0..w.keys.len() { want.push(w.keys[b]) }

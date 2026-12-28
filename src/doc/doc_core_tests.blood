@@ -398,6 +398,184 @@ test "core: groups and reference bodies" {
     assert doc.body_index(rid) is .None
 }
 
+/// A box of 40 x 30 x 20 (step 1) that is moved 30 mm along X (step 2) and gets a hole of 8 mm (step 3).
+priv fn doc_ct_worked() -> Doc {
+    let doc = Doc.new()
+    let a = doc.push(feat_new(FK_BOX))
+    let _ = doc.push(doc_ct_shift(a, "30"))
+    let h = feat_new(FK_HOLE)
+    h.body = a
+    h.x[0] = "8"
+    h.frame.o = v3(30.0, 0.0, 20.0)
+    h.faces.push(doc_ct_face(doc, a, a, 5, v3(30.0, 0.0, 20.0)))
+    let _ = doc.push(move h)
+    doc
+}
+
+/// A step that moves the body along X.
+priv fn doc_ct_shift(id: u64, x: str) -> Feature {
+    let m = feat_new(FK_MOVE)
+    m.body = id
+    m.x[0] = x.clone()
+    m
+}
+
+/// Volume and left side of a body, or why it is not a good one.
+priv fn doc_ct_at(doc: Doc, id: u64) -> str {
+    let .Some(b) = doc.body_index(id) else { return "gone" }
+    let s = doc.bodies[b].solid.clone()
+    if s.problem() != "" { return s.problem() }
+    "${expr_fmt((s.volume() * 100.0 + 0.5).floor() / 100.0)} at ${expr_fmt((s.bbox().lo.x * 100.0 + 0.5).floor() / 100.0)}"
+}
+
+priv const DOC_CT_REF: str = "This is a reference body. A step cannot change it."
+
+test "core: a body that becomes a reference body keeps what its steps made" {
+    let doc = doc_ct_worked()
+    let was = doc_ct_at(doc, 1)
+    assert was == "23004.92 at 10" || was.contains(" at 10")
+    assert doc.error_count() == 0
+    doc.checkpoint()
+    doc.set_body_reference(1, true)
+    doc.regen()
+    // The steps from before the switch give what they gave, from the cache.
+    assert doc.error_count() == 0 && doc.regen_ran == 0
+    assert doc.bodies[0].reference && doc_ct_at(doc, 1) == was
+    assert doc_ct_same(doc)
+    assert doc.undo()
+    assert !doc.is_reference(1) && doc.error_count() == 0
+    assert doc.redo()
+    assert doc.bodies[0].reference && doc.error_count() == 0 && doc_ct_at(doc, 1) == was
+    // A step from after the switch gets the message, wherever it stands.
+    let late = doc.push(doc_ct_shift(1, "5"))
+    assert doc.errors[3] == DOC_CT_REF && doc_ct_at(doc, 1) == was
+    // The switch of a body that is a reference body already changes nothing.
+    doc.set_body_reference(1, true)
+    doc.regen()
+    assert doc.errors[3] == DOC_CT_REF && doc_ct_at(doc, 1) == was
+    assert doc.remove(late)
+    doc.set_cursor(1)
+    let early = doc.push(doc_ct_shift(1, "5"))
+    assert doc.errors[1] == DOC_CT_REF
+    assert doc.remove(early)
+    doc.set_cursor(3)
+    doc.regen()
+    assert doc.error_count() == 0 && doc_ct_at(doc, 1) == was
+    // An older step still takes another size, and the file keeps all of it.
+    doc_ct_set(mut doc, 3, 0, "10")
+    doc.regen()
+    let wide = doc_ct_at(doc, 1)
+    assert doc.error_count() == 0 && wide != was && wide.contains(" at 10")
+    let back = doc_load_bytes(doc_save_bytes(doc)?)?
+    assert back.error_count() == 0 && back.bodies[0].reference && doc_ct_at(back, 1) == wide
+    // Solid again: a new step works. After the next switch that step is one of the older ones.
+    doc.set_body_reference(1, false)
+    doc.regen()
+    assert !doc.bodies[0].reference && doc_ct_at(doc, 1) == wide
+    let _ = doc.push(doc_ct_shift(1, "5"))
+    assert doc.error_count() == 0 && doc_ct_at(doc, 1).contains(" at 15")
+    let before = geo_sig(doc.d)
+    doc.set_body_reference(1, true)
+    doc.regen()
+    assert doc.error_count() == 0 && doc_ct_at(doc, 1).contains(" at 15")
+    assert doc_ct_same(doc)
+    // The geometry process must see the difference between the two kinds of reference body.
+    let marked = geo_sig(doc.d)
+    doc.d.ref_steps = .None
+    assert marked != before && geo_sig(doc.d) != marked && geo_sig(doc.d) != before
+}
+
+test "core: a reference body of an older project replays as it did" {
+    let doc = doc_ct_worked()
+    // The older program kept only the id.
+    doc.d.refs = .Some([1])
+    doc.regen()
+    assert doc.errors[1] == DOC_CT_REF && doc.errors[2] == DOC_CT_REF
+    assert doc_ct_at(doc, 1) == "24000 at -20" && doc.bodies[0].reference
+    let back = doc_load_bytes(doc_save_bytes(doc)?)?
+    assert back.errors[1] == DOC_CT_REF && doc_ct_at(back, 1) == "24000 at -20"
+    // Solid brings the steps back, and Reference then keeps them.
+    doc.set_body_reference(1, false)
+    doc.regen()
+    let was = doc_ct_at(doc, 1)
+    assert doc.error_count() == 0 && was.contains(" at 10")
+    doc.set_body_reference(1, true)
+    doc.regen()
+    assert doc.error_count() == 0 && doc_ct_at(doc, 1) == was
+}
+
+test "core: an older step that goes over to a reference body gets the message" {
+    let doc = doc_ct_worked()
+    let bf = feat_new(FK_BOX)
+    bf.frame.o = v3(0.0, 100.0, 0.0)
+    let b = doc.push(move bf)
+    let _ = doc.push(doc_ct_shift(b, "-7"))
+    doc.set_body_reference(b, true)
+    doc.regen()
+    assert doc.error_count() == 0 && doc_ct_at(doc, b) == "24000 at -27"
+    let h = doc.d.features[2].clone()
+    h.body = b
+    h.frame.o = v3(0.0, 100.0, 20.0)
+    h.faces = [doc_ct_face(doc, b, b, 5, v3(0.0, 100.0, 20.0))]
+    assert doc.try_replace(3, move h) == DOC_CT_REF
+    assert doc.error_count() == 0 && doc_ct_at(doc, b) == "24000 at -27"
+}
+
+test "core: older steps that join, split and fill keep their result when a body becomes a reference body" {
+    // Split with both sides: the far side is a body beyond the step's own.
+    let doc = doc_ct_worked()
+    let sp = feat_new(FK_SPLIT)
+    sp.body = 1
+    sp.flag[1] = true
+    sp.frame = Frame { o: v3(20.0, 0.0, 0.0), x: V3.axis(1), y: V3.axis(2), z: V3.axis(0) }
+    let far = DOC_DERIVED + doc.push(move sp) * DOC_DERIVED_MAX
+    let near_was = doc_ct_at(doc, 1)
+    let far_was = doc_ct_at(doc, far)
+    assert doc.error_count() == 0 && far_was.contains(" at 20") && near_was == "6000 at 10"
+    doc.set_body_reference(far, true)
+    doc.regen()
+    assert doc.error_count() == 0 && doc_ct_at(doc, 1) == near_was && doc_ct_at(doc, far) == far_was
+    doc.set_body_reference(1, true)
+    doc.regen()
+    assert doc.error_count() == 0 && doc_ct_at(doc, 1) == near_was && doc_ct_at(doc, far) == far_was
+    assert doc.push(doc_ct_shift(far, "5")) > 0 && doc.error_count() == 1
+    // Sew and Combine take the second body into the first.
+    for kind in [FK_SEW, FK_COMBINE] {
+        let two = Doc.new()
+        let a = two.push(feat_new(FK_BOX))
+        let bf = feat_new(FK_BOX)
+        bf.frame.o = v3(40.0, 0.0, 0.0)
+        let b = two.push(move bf)
+        let j = feat_new(kind)
+        j.body = a
+        j.tool = b
+        j.op = FOP_ADD
+        let _ = two.push(move j)
+        assert two.error_count() == 0 && two.bodies.len() == 1 && doc_ct_at(two, a) == "48000 at -20"
+        two.set_body_reference(a, true)
+        two.regen()
+        assert two.error_count() == 0 && two.bodies.len() == 1 && doc_ct_at(two, a) == "48000 at -20"
+        assert two.bodies[0].reference && doc_ct_same(two)
+    }
+    // Fill: a wall of the closed space becomes a reference body. A Fill from after that does not see it.
+    let d3 = Doc.new()
+    let a = d3.push(feat_new(FK_BOX))
+    let bf = feat_new(FK_BOX)
+    bf.frame.o = v3(20.0, 0.0, 0.0)
+    let _ = d3.push(move bf)
+    let f = feat_new(FK_FILL)
+    f.frame.o = v3(10.0, 0.0, 10.0)
+    let one = d3.push(f.clone())
+    assert d3.error_count() == 0 && doc_ct_at(d3, one) == "12000 at 0"
+    d3.set_body_reference(a, true)
+    d3.set_body_reference(one, true)
+    d3.regen()
+    assert d3.error_count() == 0 && doc_ct_at(d3, one) == "12000 at 0"
+    let two = d3.push(move f)
+    assert d3.error_count() == 0 && doc_ct_at(d3, two) == "24000 at 0"
+    assert doc_ct_same(d3)
+}
+
 test "core: checked accept keeps a good step and takes a bad one back" {
     let doc = Doc.new()
     let a = doc.push(feat_new(FK_BOX))
