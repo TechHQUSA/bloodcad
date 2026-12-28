@@ -115,17 +115,19 @@ Nothing selected: the size of everything.
 ## Sketch mode: leave, undo, keep
 
 An open sketch is not in the undo list of the document, and not in the project file. It holds work (`ses_sketch_has_work`) when it is
-new and has a shape, when Undo or Redo can change it, or when a section or a profile was drawn before it. So a sketch whose shapes were
-all deleted or undone holds work, and an old sketch whose change was undone too.
+new and has a shape, when Undo or Redo can change it, when a section or a profile was drawn before it, or when its shapes went out of
+its step with an update that was stopped. So a sketch whose shapes were all deleted or undone holds work, and an old sketch whose change
+was undone too.
 
 `Esc` takes back one thing at each press, in this order:
 
-1. The half-drawn shape, the typed digits, or the first end of a bridge.
-2. An open edit (Offset, Mirror, Row), or the selected constraint.
-3. The selection.
-4. The tool, when there are shapes: "Your shapes stay. Press Finish sketch to use them, or Esc again to leave". Also when they were all
+1. The update that runs ("Working on ..."), as Cancel in its box does. The sketch stays as it is.
+2. The half-drawn shape, the typed digits, or the first end of a bridge.
+3. An open edit (Offset, Mirror, Row), or the selected constraint.
+4. The selection.
+5. The tool, when there are shapes: "Your shapes stay. Press Finish sketch to use them, or Esc again to leave". Also when they were all
    deleted or undone: "The sketch has no shapes now. Press Redo, or press Esc again to leave" (or "Undo that, ...").
-5. The sketch. With work the window first asks "Discard the sketch changes?". Only a click on Discard loses the work: Enter, Esc and a
+6. The sketch. With work the window first asks "Discard the sketch changes?". Only a click on Discard loses the work: Enter, Esc and a
    click outside keep the sketch open.
 
 | With an open sketch | What happens |
@@ -133,7 +135,7 @@ all deleted or undone holds work, and an old sketch whose change was undone too.
 | New, Open, Example, a recent file, Save, Save as, Import, Export | With a shape, a started shape or other work: "Finish or cancel the sketch first", also when an old sketch was not changed. When all shapes were deleted, also in a new sketch: "The sketch has no shapes now. Undo that, or cancel the sketch first". After Undo of all shapes: "... Press Redo, or cancel the sketch first". With nothing in the sketch, in its Undo and in its Redo the command runs. |
 | A tool, Hide, Duplicate, a click on a step, Delete of a step, a step moved in the list, the check mark that turns a step off | The same messages. A sketch with nothing in it, in its Undo and in its Redo closes, and the command goes on. (Extrude, Revolve and Sweep use what is drawn: "Draw a closed shape first".) |
 | The check mark that turns a step on | The step goes on and the sketch stays open: it can need the body of that step. Only the sketch of a step that is not kept yet gets the same messages. |
-| Cancel in the box "Working on ..." | Stops the update. The sketch stays as it is. When the model before the update does not have the step of this sketch, the update goes on and the message is "Finish or cancel the sketch first". |
+| Cancel in the box "Working on ..." | Stops the update. The sketch stays as it is. An edit of its step from before the update stays one edit: when the sketch closes, the step is open again, and Cancel takes all of it back. When the model before the update does not have the step of this sketch, the update goes on and the message is "Finish or cancel the sketch first". (`Esc` is then for the sketch.) |
 | Finish of the path of a Sweep, and the body that the Sweep joins is not there | The sketch stays open. While the model is updating: "The model is still updating. Finish the sketch when it is there". Else: "The body of this sweep is not there. Turn its step on first", or "... Its step has an error: repair it first". |
 | Undo in a sketch that came back from a recovery | Takes back what was drawn or clicked since then. After that: "The sketch came back from a recovery. Its earlier steps cannot be undone". Nothing is dropped: the points of an unfinished line stay, also when Backspace took some of them. |
 
