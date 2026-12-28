@@ -16,8 +16,11 @@ const SES_FX_SHADOW_DARK: f64 = 1.0
 const SES_FX_SHADOW_LIGHT: f64 = 0.55
 /// The largest film of the view, in pixels. A larger view gets a film scaled down to this.
 const SES_PHOTO_PIXELS: f64 = 2400000.0
-/// The picture goes to the window at most once in this time.
+/// The picture goes to the window at most once in this time. When one picture for the window costs much (an old
+/// machine, a large screen), the next one waits longer: these pictures take at most one part in
+/// `SES_PHOTO_SHOW_PART` of the time.
 const SES_PHOTO_SHOW_NS: u64 = 125000000
+const SES_PHOTO_SHOW_PART: u64 = 16
 
 /// How good a photo gets. It is done when it shows no more grain than `grain` (`rt_noise.blood`),
 /// and at the latest after `passes` passes.
@@ -71,7 +74,8 @@ pub struct SesFx {
     pub meter: RtnMeter
     /// Everything the picture depends on. A new key starts the picture again.
     pub film_key: str
-    pub shown_ns: u64
+    /// When the next picture may go to the window.
+    pub next_show_ns: u64
     /// Time one row of the film takes, ns (0 = not known yet).
     pub row_ns: f64
     /// Time spent on the film since it started, and the rows that made.
@@ -91,7 +95,7 @@ pub fn ses_fx_new() -> SesFx {
         mask: [], mask_w: 0, mask_h: 0, mask_key: "", settling: false, smoothed: false, mask_ms: 0.0,
         photo: false, studio: 0, finish: 1, quality: 1, exact: 0, printed: false,
         scene: rt_scene_new(rt_look_default()), scene_key: "", scene_bodies: [],
-        pre: rt_film(0, 0), pre_rgba: [], film: rt_film(0, 0), meter: rtn_meter(rt_film(0, 0)), film_key: "", shown_ns: 0,
+        pre: rt_film(0, 0), pre_rgba: [], film: rt_film(0, 0), meter: rtn_meter(rt_film(0, 0)), film_key: "", next_show_ns: 0,
         row_ns: 0.0, trace_ns: 0, trace_rows: 0, meter_ns: 0, show_ns: 0, shows: 0, build_ns: 0,
     }
 }
@@ -390,8 +394,8 @@ priv fn ses_photo_scene(mut s: Session) -> bool {
     true
 }
 
-/// `src` (`sw` x `sh`, RGBA) stretched over `dst` (`dw` x `dh`) with smooth blending.
-priv fn ses_photo_enlarge(src: [u8], sw: u64, sh: u64, mut dst: Vec<u8>, dw: u64, dh: u64) {
+/// `src` (`sw` x `sh`, RGBA) stretched over `dst` (`dw` x `dh`) with smooth blending, on all threads.
+priv fn ses_photo_enlarge(src: [u8], sw: u64, sh: u64, mut dst: Vec<u8>, dw: u64, dh: u64) needs { std.tasks.Tasks } {
     if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh * 4 || dst.len() < dw * dh * 4 { return }
     // Per column: the left source pixel and the weight of its right neighbour, 0..256.
     let x0: Vec<u64> = Vec.with_capacity<u64>(dw)
@@ -402,7 +406,8 @@ priv fn ses_photo_enlarge(src: [u8], sw: u64, sh: u64, mut dst: Vec<u8>, dw: u64
         x0.push(i.to_u64())
         wx.push(((f - i) * 256.0).to_u32())
     }
-    for y in 0..dh {
+    let all = dst.slice_mut(0, dw * dh * 4)
+    std.tasks.par_for_chunks_mut(mut all, dw * 4) { y, row =>
         let f = clampf((y.to_f64() + 0.5) * sh.to_f64() / dh.to_f64() - 0.5, 0.0, (sh - 1).to_f64())
         let i = f.floor()
         let ya = i.to_u64()
@@ -415,20 +420,20 @@ priv fn ses_photo_enlarge(src: [u8], sw: u64, sh: u64, mut dst: Vec<u8>, dw: u64
             let b = (ya * sw + xb) * 4
             let c = (yb * sw + xa) * 4
             let d = (yb * sw + xb) * 4
-            let o = (y * dw + x) * 4
+            let o = x * 4
             let kx = wx[x]
             for ch in 0..3u64 {
                 let top = src[a + ch].to_u32() * (256 - kx) + src[b + ch].to_u32() * kx
                 let low = src[c + ch].to_u32() * (256 - kx) + src[d + ch].to_u32() * kx
-                dst[o + ch] = ((top * (256 - wy) + low * wy + 32768) >> 16).to_u8()
+                row[o + ch] = ((top * (256 - wy) + low * wy + 32768) >> 16).to_u8()
             }
-            dst[o + 3] = 255
+            row[o + 3] = 255
         }
     }
 }
 
 /// Puts the picture as it is now into the canvas, with the HUD on it.
-priv fn ses_photo_show(mut s: Session) {
+priv fn ses_photo_show(mut s: Session) needs { std.tasks.Tasks } {
     let w = s.fx.film.w
     let h = s.fx.film.h
     if w == 0 || h == 0 { return }
@@ -436,9 +441,9 @@ priv fn ses_photo_show(mut s: Session) {
     if s.fx.film.passes == 0 {
         // The preview lies under the rows of the first pass that are done.
         ses_photo_enlarge(s.fx.pre_rgba, s.fx.pre.w, s.fx.pre.h, mut s.canvas.rgba, w, h)
-        if s.fx.film.next_row > 0 { rt_resolve_rows(s.fx.film, mut s.canvas.rgba, 0, s.fx.film.next_row) }
+        if s.fx.film.next_row > 0 { rt_show_rows(s.fx.film, mut s.canvas.rgba, 0, s.fx.film.next_row) }
     } else {
-        rt_resolve(s.fx.film, mut s.canvas.rgba)
+        rt_show_rows(s.fx.film, mut s.canvas.rgba, 0, h)
     }
     let q = maxf(w.to_f64() / maxf(s.vw, 1.0), 0.25)
     let hud = ses_hud_info(s)
@@ -526,7 +531,7 @@ pub fn ses_photo_step(mut s: Session, budget_ns: u64) -> bool needs { std.tasks.
     let worked = false
     if s.fx.pre.passes == 0 {
         rt_pass(s.fx.scene, cam, mut s.fx.pre)
-        rt_resolve(s.fx.pre, mut s.fx.pre_rgba)
+        rt_show_rows(s.fx.pre, mut s.fx.pre_rgba, 0, s.fx.pre.h)
         fresh = true
     } else {
         while ses_photo_end(s) == "" {
@@ -554,12 +559,13 @@ pub fn ses_photo_step(mut s: Session, budget_ns: u64) -> bool needs { std.tasks.
         }
     }
     let now = std.perf.now_ns()
-    let due = now >= s.fx.shown_ns + SES_PHOTO_SHOW_NS
-    if fresh || s.view_dirty || (worked && (due || ses_photo_end(s) != "")) {
+    if fresh || s.view_dirty || (worked && (now >= s.fx.next_show_ns || ses_photo_end(s) != "")) {
         ses_photo_show(mut s)
-        s.fx.show_ns += ses_since(now)
+        let took = ses_since(now)
+        let rest = if took < SES_PHOTO_SHOW_NS { took * SES_PHOTO_SHOW_PART } else { SES_PHOTO_SHOW_NS * SES_PHOTO_SHOW_PART }
+        s.fx.show_ns += took
         s.fx.shows += 1
-        s.fx.shown_ns = now
+        s.fx.next_show_ns = now + (if rest > SES_PHOTO_SHOW_NS { rest } else { SES_PHOTO_SHOW_NS })
         s.view_dirty = false
         return true
     }

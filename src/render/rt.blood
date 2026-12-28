@@ -748,6 +748,18 @@ priv fn rt_row(sc: RtScene, fr: RtFrame, y: u64, pass: u64, mut row: [f32]) {
     }
 }
 
+/// One row of a film without samples: the backdrop itself.
+priv fn rt_back_row(fr: RtFrame, y: u64, mut row: [f32]) {
+    for x in 0..row.len() / 3 {
+        let sx = x.to_f64() + 0.5
+        let sy = y.to_f64() + 0.5
+        let c = rt_cap(rt_backdrop(fr, sx, sy).scale(fr.gain * rt_vignette(fr, sx, sy)), RT_CLAMP_FILM)
+        row[x * 3] = c.x.to_f32()
+        row[x * 3 + 1] = c.y.to_f32()
+        row[x * 3 + 2] = c.z.to_f32()
+    }
+}
+
 // ---------------- the scene ----------------
 
 pub fn rt_scene_new(look: RtLook) -> RtScene {
@@ -870,18 +882,9 @@ pub fn rt_rows(sc: RtScene, cam: Camera, mut film: RtFilm, rows: u64) needs { st
     if film.next_row >= h { film.next_row = 0 }
     if film.passes == 0 && film.next_row == 0 {
         // A new film: every row shows the backdrop until its first sample comes.
-        for y in 0..h {
-            for x in 0..w {
-                let sx = x.to_f64() + 0.5
-                let sy = y.to_f64() + 0.5
-                let c = rt_cap(rt_backdrop(fr, sx, sy).scale(fr.gain * rt_vignette(fr, sx, sy)), RT_CLAMP_FILM)
-                let o = (y * w + x) * 3
-                film.sum[o] = c.x.to_f32()
-                film.sum[o + 1] = c.y.to_f32()
-                film.sum[o + 2] = c.z.to_f32()
-            }
-            film.n[y] = 0
-        }
+        let all = film.sum.slice_mut(0, w * h * 3)
+        std.tasks.par_for_chunks_mut(mut all, w * 3) { y, row => rt_back_row(fr, y, mut row) }
+        for y in 0..h { film.n[y] = 0 }
     }
     let left = rows
     while left > 0 {
@@ -951,6 +954,21 @@ pub fn rt_shown(curve: [f32], c: V3) -> f64 { rt_curve_at(curve, rt_lum(rt_tone(
 /// Linear 0..1 to an sRGB byte, with `dither` (0..1) in place of rounding.
 priv fn rt_byte(curve: [f32], v: f64, dither: f64) -> u8 { clampf((rt_curve_at(curve, v) + dither).floor(), 0.0, 255.0).to_u8() }
 
+/// One row of the picture as bytes. `light` is the row of the film, `count` its samples.
+priv fn rt_resolve_row(curve: [f32], light: [f32], count: u32, y: u64, mut row: [u8]) {
+    let k = if count == 0 { 1.0 } else { 1.0 / count.to_f64() }
+    for x in 0..row.len() / 4 {
+        let i = x * 3
+        let c = rt_tone(rt_cap(V3 { x: light[i].to_f64() * k, y: light[i + 1].to_f64() * k, z: light[i + 2].to_f64() * k }, RT_CLAMP_FILM))
+        let noise = rt_mix(y * 65536 + x)
+        let o = x * 4
+        row[o] = rt_byte(curve, c.x, (noise & 1023).to_f64() / 1024.0)
+        row[o + 1] = rt_byte(curve, c.y, ((noise >> 10) & 1023).to_f64() / 1024.0)
+        row[o + 2] = rt_byte(curve, c.z, ((noise >> 20) & 1023).to_f64() / 1024.0)
+        row[o + 3] = 255
+    }
+}
+
 /// Writes rows `y0` up to (not including) `y1` of the picture into `rgba` (4 bytes per pixel,
 /// row 0 at the top, alpha 255). `rgba` grows to the size of the film when it is shorter.
 pub fn rt_resolve_rows(film: RtFilm, mut rgba: Vec<u8>, y0: u64, y1: u64) {
@@ -959,23 +977,28 @@ pub fn rt_resolve_rows(film: RtFilm, mut rgba: Vec<u8>, y0: u64, y1: u64) {
     let need = w * film.h * 4
     if need > rgba.len() { rgba.resize_u8(need, 0u8) }
     let end = if y1 > film.h { film.h } else { y1 }
-    if y0 >= end { return }
     let curve = rt_curve()
     for y in y0..end {
-        let count = film.n[y]
-        let k = if count == 0 { 1.0 } else { 1.0 / count.to_f64() }
-        for x in 0..w {
-            let i = (y * w + x) * 3
-            let c = rt_tone(rt_cap(V3 { x: film.sum[i].to_f64() * k, y: film.sum[i + 1].to_f64() * k, z: film.sum[i + 2].to_f64() * k }, RT_CLAMP_FILM))
-            let noise = rt_mix(y * 65536 + x)
-            let o = (y * w + x) * 4
-            rgba[o] = rt_byte(curve, c.x, (noise & 1023).to_f64() / 1024.0)
-            rgba[o + 1] = rt_byte(curve, c.y, ((noise >> 10) & 1023).to_f64() / 1024.0)
-            rgba[o + 2] = rt_byte(curve, c.z, ((noise >> 20) & 1023).to_f64() / 1024.0)
-            rgba[o + 3] = 255
-        }
+        let row = rgba.slice_mut(y * w * 4, (y + 1) * w * 4)
+        rt_resolve_row(curve, film.sum.view_of()[y * w * 3..(y + 1) * w * 3], film.n[y], y, mut row)
     }
 }
 
 /// Writes the whole picture into `rgba`: 4 bytes per pixel, row 0 at the top.
 pub fn rt_resolve(film: RtFilm, mut rgba: Vec<u8>) { rt_resolve_rows(film, mut rgba, 0, film.h) }
+
+/// The same bytes as `rt_resolve_rows`, made on all threads of the task pool: for a window that waits.
+pub fn rt_show_rows(film: RtFilm, mut rgba: Vec<u8>, y0: u64, y1: u64) needs { std.tasks.Tasks } {
+    if !rt_film_ok(film) { return }
+    let w = film.w
+    let need = w * film.h * 4
+    if need > rgba.len() { rgba.resize_u8(need, 0u8) }
+    let end = if y1 > film.h { film.h } else { y1 }
+    if y0 >= end { return }
+    let curve = rt_curve()
+    let part = rgba.slice_mut(y0 * w * 4, end * w * 4)
+    std.tasks.par_for_chunks_mut(mut part, w * 4) { i, row =>
+        let y = y0 + i
+        rt_resolve_row(curve, film.sum.view_of()[y * w * 3..(y + 1) * w * 3], film.n[y], y, mut row)
+    }
+}
