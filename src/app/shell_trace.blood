@@ -40,6 +40,9 @@
 ///   `hover:CMD`        the pointer on the button, without a press (its tip is in the next `look`)
 ///   `reply:save:PATH`  `reply:open:PATH`         the answer of the next file panel (without one: Cancel)
 ///   `wait:MS`          time passes               `offered:DIR`   offer the unsaved work in the folder DIR
+///   `glide`            the view moves to a new view from now on, as in the window. Without it the view jumps
+///   `turns:N:MS`       N turns of the window's loop, MS apart, and nothing before them. `shown` in the line is the
+///                      picture after them: while the view moves, `view` is the end already
 ///   `again:DIR`        the window closes and the program starts again. The unsaved work goes to the folder DIR
 ///                      and is offered from there
 ///   `look`             draw the window; the line lists its texts and buttons (`seen`)
@@ -86,6 +89,9 @@ struct ShtDoc { data: str, marker: u64, steps: Vec<ShtStep>, bodies: Vec<ShtBody
 struct ShtSel { kind: str, body: str, at: V3, normal: V3 }
 @derive(std.Json)
 struct ShtView { name: str, flat: bool, w: f64, h: f64, target: V3, yaw: f64, pitch: f64, dist: f64 }
+/// The camera of the picture that shows. It is that of `view`, but not while the view moves.
+@derive(Copy, std.Json)
+struct ShtShown { yaw: f64, pitch: f64, dist: f64 }
 @derive(std.Json)
 struct ShtSketch {
     tool: u64
@@ -152,6 +158,7 @@ struct ShtLine {
     sel: Vec<ShtSel>
     readout: str
     view: ShtView
+    shown: ShtShown
     sketch: Option<ShtSketch>
     modes: ShtModes
     check: Vec<str>
@@ -353,6 +360,7 @@ fn sht_line(s: Shell, r: ShtRun, act: str, files: Vec<ShtAsk>) -> ShtLine {
     let check: Vec<str> = []
     if s.ses.check_on { for i in 0..s.ses.checks.len() { check.push("${s.ses.checks[i].level} ${s.ses.checks[i].text}") } }
     let sides = (SHELL_LEFT_W + SHELL_RIGHT_W).to_f64()
+    let shown = ses_shown(s.ses)
     ShtLine {
         n: r.n
         act: act.clone()
@@ -382,6 +390,7 @@ fn sht_line(s: Shell, r: ShtRun, act: str, files: Vec<ShtAsk>) -> ShtLine {
             name: ses_view_name(s.ses.cam), flat: s.ses.cam.ortho, w: s.ses.vw, h: s.ses.vh
             target: s.ses.cam.target, yaw: s.ses.cam.yaw, pitch: s.ses.cam.pitch, dist: s.ses.cam.dist
         }
+        shown: ShtShown { yaw: shown.yaw, pitch: shown.pitch, dist: shown.dist }
         sketch: sht_sketch(s.ses)
         modes: ShtModes {
             edges: s.ses.show_edges, snap: s.ses.snap_on, check: s.ses.check_on, comb: s.ses.curves.comb, photo: s.ses.photo_on()
@@ -577,6 +586,7 @@ fn sht_turn_one(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut 
         changed = true
     }
     if shell_fit_viewport(mut s, mut w, sh) { changed = true }
+    let _ = s.ses.tick(r.now)
     if s.ses.photo_on() {
         let passes = s.ses.photo_passes()
         if s.ses.photo_step(1) {
@@ -916,7 +926,7 @@ fn sht_odd(op: str, a: Vec<str>) -> str {
         ShtNumbers { ops: "tug", from: 2, to: 6, whole: false },
         ShtNumbers { ops: "pull", from: 2, to: 7, whole: false },
         ShtNumbers { ops: "f g b e do press voice hover", from: 1, to: 1, whole: true },
-        ShtNumbers { ops: "k o h", from: 1, to: 2, whole: true },
+        ShtNumbers { ops: "k o h turns", from: 1, to: 2, whole: true },
         ShtNumbers { ops: "tap", from: 2, to: 2, whole: true },
     ]
     for i in 0..all.len() {
@@ -1005,6 +1015,8 @@ fn sht_hand(mut s: Shell, mut r: ShtRun, op: str, a: Vec<str>, text: str) -> boo
             s.ses.pointer_move(at.x, at.y)
             s.ses.pointer_down(at.x, at.y, mods, 1)
         }
+    } else if op == "glide" {
+        s.ses.glide = true
     } else if op == "to" && a.len() >= 5 || op == "up" {
         if !s.ses.ptr.down {
             r.miss = "no button is held"
@@ -1102,7 +1114,16 @@ fn sht_window(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r:
         }
         return true
     }
-    let known: Vec<str> = ["do", "press", "tap", "field", "key", "type", "vclick", "vdrag", "vover", "vwheel", "voice", "hover", "wait", "look"]
+    if op == "turns" && a.len() >= 3 {
+        // No frame before them: the time that it takes would end a move.
+        for _ in 0..clampf(sht_num(a, 1), 0.0, 1000.0).to_u64() {
+            r.now += clampf(sht_num(a, 2), 0.0, 60000.0).to_u64() * 1_000_000
+            w.input_with(mut s, .Tick { now_ns: r.now }, shell_draw, shell_on)
+            sht_turn(mut s, mut w, mut sh, mut r)
+        }
+        return true
+    }
+    let known: Vec<str> = ["do", "press", "tap", "field", "key", "type", "vclick", "vdrag", "vover", "vwheel", "voice", "hover", "wait", "look", "turns"]
     let mine = false
     for i in 0..known.len() { if known[i] == op { mine = true } }
     if !mine { return false }
@@ -1604,6 +1625,27 @@ test "trace: a press, moves and a release on their own make the same document as
     }
 }
 
+test "trace: camera move, turns of the window's loop show the pictures between two views" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        // Without `glide` the view is there at once.
+        let jump = sht_t_run("10,113,125,turns:1:16", "/t.jsonl").lines
+        assert jump[3].shown.pitch == PI * 0.5 && jump[4].miss == ""
+        let l = sht_t_run("10,113,glide,125,turns:1:16,turns:4:16,turns:20:16,121,turns:1:16,turns:1:34,120,vclick:-:350:365", "/t.jsonl").lines
+        for i in 0..l.len() { assert l[i].miss == "" }
+        let from = l[3].view.pitch
+        assert l[4].view.pitch == PI * 0.5 && l[4].shown.pitch == from && l[4].shown.dist == l[3].view.dist
+        // The first turn starts the clock, the next four take 64 ms.
+        assert l[5].shown.pitch == from
+        let part = mot_ease(64.0 / 280.0)
+        assert absf(l[6].shown.pitch - (from + (PI * 0.5 - from) * part)) < 0.000001 && l[6].shown.yaw != l[4].shown.yaw
+        assert l[7].shown.pitch == PI * 0.5 && l[7].shown.yaw == l[7].view.yaw && l[7].shown.dist == l[7].view.dist
+        // One slow turn: the next picture is the end.
+        assert l[9].shown.pitch == PI * 0.5 && l[10].shown.pitch == 0.0 && l[10].view.pitch == 0.0
+        // A press ends a move.
+        assert l[11].shown.dist != l[11].view.dist && l[12].shown.dist == l[12].view.dist && l[12].sel.len() == 1
+    }
+}
+
 test "trace: the actions of a script" {
     assert sht_actions("10, 113 ,,f:0:1\\,5,t:a\\b") == ["10", "113", "f:0:1,5", "t:a\\b"]
     assert sht_rest("set:Width:a:b", 2) == "a:b" && sht_rest("type:5", 1) == "5" && sht_rest("x", 1) == ""
@@ -1880,7 +1922,7 @@ test "trace: a word where a number belongs is a miss, and the action does nothin
         let bad: Vec<str> = [
             "click:-:3O0:300", "drag:-:1:2:3:x", "wheel:-:1:2:3:up", "notch:-:1:2:nan", "at:-:0:0:2O", "twice:0:y:0", "over:0:0:inf",
             "pull:-:0:0:0:1:1:1z", "tug:-:0:0:0:1:", "arrow:five", "vclick:-:x:1", "vdrag:-:1:1:1:x", "vover:1:x", "vwheel:1:1:0:x",
-            "down:-:0:0:2O", "to:-:x:0:0", "wait:soon", "do:save", "do:1.5", "press:OK", "voice:-3", "hover:x", "tap:OK:first", "c:5:x", "s:x:5", "2:x:x", "m:1:x", "d:1:2:3:x",
+            "down:-:0:0:2O", "to:-:x:0:0", "wait:soon", "turns:x:16", "turns:5:1.5", "do:save", "do:1.5", "press:OK", "voice:-3", "hover:x", "tap:OK:first", "c:5:x", "s:x:5", "2:x:x", "m:1:x", "d:1:2:3:x",
             "f:x:5", "g:x", "k:0:x", "o:x:0", "h:0:x", "b:x", "e:x",
         ]
         let script = "10,113"
