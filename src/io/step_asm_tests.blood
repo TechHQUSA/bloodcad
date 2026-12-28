@@ -1,0 +1,261 @@
+/// STEP assemblies. Each test writes a small file whose parts are placed by the file, reads and meshes it, and
+/// compares where the bodies stand.
+namespace bw
+
+/// A product of a test file: the numbers of its definition and of its representation, and the items of the latter.
+priv struct AsmtPart { pd: u64, rep: u64, items: Vec<u64> }
+
+/// A STEP file that a test builds. `last` is the number of the newest entity.
+priv struct AsmtFile { text: str, last: u64, parts: Vec<AsmtPart> }
+
+/// How a file writes the relation of a use: which representation and which axes come first.
+priv const ASMT_CHILD_FIRST: u8 = 0u8
+priv const ASMT_PARENT_FIRST: u8 = 1u8
+/// The axes are the other way round than the representations.
+priv const ASMT_AXES_SWAPPED: u8 = 2u8
+
+/// A new file with lengths in `unit`, the text of a length unit.
+priv fn asmt_new_in(unit: str) -> AsmtFile {
+    let f = AsmtFile { text: "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('CONFIG_CONTROL_DESIGN'));\nENDSEC;\nDATA;\n", last: 0, parts: [] }
+    let _ = f.add(unit)
+    let _ = f.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))")
+    let _ = f.add("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())")
+    let _ = f.add("(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2,#3))REPRESENTATION_CONTEXT('',''))")
+    let _ = f.add("APPLICATION_CONTEXT('mechanical design')")
+    let _ = f.add("MECHANICAL_CONTEXT('',#5,'mechanical')")
+    let _ = f.add("DESIGN_CONTEXT('',#5,'design')")
+    f
+}
+
+priv fn asmt_new() -> AsmtFile { asmt_new_in("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))") }
+
+/// Adds one entity and gives its number.
+priv fn AsmtFile.add(mut f: AsmtFile, line: str) -> u64 {
+    f.last += 1
+    f.text.push("#${f.last}=$line;\n")
+    f.last
+}
+
+priv fn AsmtFile.point(mut f: AsmtFile, p: V3) -> u64 { f.add("CARTESIAN_POINT('',(${p.x},${p.y},${p.z}))") }
+priv fn AsmtFile.dir(mut f: AsmtFile, p: V3) -> u64 { f.add("DIRECTION('',(${p.x},${p.y},${p.z}))") }
+priv fn AsmtFile.axis(mut f: AsmtFile, at: Frame) -> u64 {
+    let o = f.point(at.o)
+    let z = f.dir(at.z)
+    let x = f.dir(at.x)
+    f.add("AXIS2_PLACEMENT_3D('',#$o,#$z,#$x)")
+}
+
+/// "#4,#5,#6"
+priv fn asmt_refs(ids: [u64]) -> str {
+    let s = ""
+    for i in 0..ids.len() { s.push(if i == 0 { "#${ids[i]}" } else { ",#${ids[i]}" }) }
+    s
+}
+
+/// An upright solid on the outline `base`, which is counter-clockwise seen from above.
+priv fn AsmtFile.prism(mut f: AsmtFile, base: [V2], z0: f64, z1: f64) -> u64 {
+    let n = base.len()
+    let low: Vec<u64> = []
+    let high: Vec<u64> = []
+    for p in base { low.push(f.point(v3(p.x, p.y, z0))) }
+    for p in base { high.push(f.point(v3(p.x, p.y, z1))) }
+    let faces: Vec<u64> = []
+    for k in 0..(n + 2) {
+        let loop_ids: Vec<u64> = []
+        let o = v3(base[0].x, base[0].y, z0)
+        let out = v3(0.0, 0.0, 0.0 - 1.0)
+        if k == 0 {
+            for i in 0..n { loop_ids.push(low[n - 1 - i]) }
+        } else if k == 1 {
+            for i in 0..n { loop_ids.push(high[i]) }
+            o = v3(o.x, o.y, z1)
+            out = v3(0.0, 0.0, 1.0)
+        } else {
+            let a = k - 2
+            let b = (a + 1) % n
+            loop_ids = [low[a], low[b], high[b], high[a]]
+            let d = base[b].sub(base[a])
+            o = v3(base[a].x, base[a].y, z0)
+            out = v3(d.y, 0.0 - d.x, 0.0).norm()
+        }
+        let side = if k < 2 { V3.axis(0) } else { V3.axis(2) }
+        let ax = f.axis(Frame { o, x: side, y: out.cross(side), z: out })
+        let plane = f.add("PLANE('',#$ax)")
+        let loop_id = f.add("POLY_LOOP('',(${asmt_refs(loop_ids)}))")
+        let bound = f.add("FACE_OUTER_BOUND('',#$loop_id,.T.)")
+        faces.push(f.add("ADVANCED_FACE('',(#$bound),#$plane,.T.)"))
+    }
+    let shell = f.add("CLOSED_SHELL('',(${asmt_refs(faces)}))")
+    f.add("MANIFOLD_SOLID_BREP('',#$shell)")
+}
+
+/// The number of a new product with the name `name` (a STEP text), as an index of `parts`.
+priv fn AsmtFile.part(mut f: AsmtFile, name: str) -> u64 {
+    let product = f.add("PRODUCT('$name','$name','',(#6))")
+    let version = f.add("PRODUCT_DEFINITION_FORMATION('1','',#$product)")
+    let pd = f.add("PRODUCT_DEFINITION('design','',#$version,#7)")
+    let shape = f.add("PRODUCT_DEFINITION_SHAPE('','',#$pd)")
+    // The representation is written at the end, when all its items are known.
+    f.last += 1
+    let rep = f.last
+    let _ = f.add("SHAPE_DEFINITION_REPRESENTATION(#$shape,#$rep)")
+    f.parts.push(AsmtPart { pd, rep, items: [] })
+    f.parts.len() - 1
+}
+
+/// A product that is a box.
+priv fn AsmtFile.box(mut f: AsmtFile, name: str, lo: V3, hi: V3) -> u64 {
+    let p = f.part(name)
+    let solid = f.prism([v2(lo.x, lo.y), v2(hi.x, lo.y), v2(hi.x, hi.y), v2(lo.x, hi.y)], lo.z, hi.z)
+    f.parts[p].items.push(solid)
+    p
+}
+
+/// `parent` uses `child`, without a word on the place. Gives the number of the use.
+priv fn AsmtFile.use_only(mut f: AsmtFile, parent: u64, child: u64) -> u64 {
+    f.add("NEXT_ASSEMBLY_USAGE_OCCURRENCE('${f.last}','','',#${f.parts[parent].pd},#${f.parts[child].pd},$)")
+}
+
+/// The relation that puts the use `nauo` where the transformation `op` says.
+priv fn AsmtFile.relate(mut f: AsmtFile, nauo: u64, rep1: u64, rep2: u64, op: u64) {
+    let shape = f.add("PRODUCT_DEFINITION_SHAPE('Placement','',#$nauo)")
+    let rel = f.add("(REPRESENTATION_RELATIONSHIP('','',#$rep1,#$rep2)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#$op)SHAPE_REPRESENTATION_RELATIONSHIP())")
+    let _ = f.add("CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#$rel,#$shape)")
+}
+
+/// `parent` uses `child`: the axes `from` of the child go to the axes `to` of the parent.
+priv fn AsmtFile.put_way(mut f: AsmtFile, parent: u64, child: u64, from: Frame, to: Frame, way: u8) {
+    let a = f.axis(from)
+    let b = f.axis(to)
+    f.parts[child].items.push(a)
+    f.parts[parent].items.push(b)
+    let op = if way == ASMT_CHILD_FIRST { f.add("ITEM_DEFINED_TRANSFORMATION('','',#$a,#$b)") } else { f.add("ITEM_DEFINED_TRANSFORMATION('','',#$b,#$a)") }
+    let nauo = f.use_only(parent, child)
+    let rc = f.parts[child].rep
+    let rp = f.parts[parent].rep
+    if way == ASMT_PARENT_FIRST { f.relate(nauo, rp, rc, op) } else { f.relate(nauo, rc, rp, op) }
+}
+
+priv fn AsmtFile.put(mut f: AsmtFile, parent: u64, child: u64, from: Frame, to: Frame) { f.put_way(parent, child, from, to, ASMT_CHILD_FIRST) }
+
+/// `parent` uses `child` where the operator with the text `args` puts it.
+priv fn AsmtFile.put_by(mut f: AsmtFile, parent: u64, child: u64, op: u64) {
+    let nauo = f.use_only(parent, child)
+    f.relate(nauo, f.parts[child].rep, f.parts[parent].rep, op)
+}
+
+/// `parent` shows the representation `rep` once more: the axes `from` go to the axes `to`.
+priv fn AsmtFile.map_item(mut f: AsmtFile, parent: u64, rep: u64, from: Frame, to: Frame) {
+    let a = f.axis(from)
+    let map = f.add("REPRESENTATION_MAP(#$a,#$rep)")
+    let b = f.axis(to)
+    f.parts[parent].items.push(f.add("MAPPED_ITEM('',#$map,#$b)"))
+}
+
+/// The text of the file.
+priv fn AsmtFile.done(mut f: AsmtFile) -> str {
+    for i in 0..f.parts.len() { f.text.push("#${f.parts[i].rep}=SHAPE_REPRESENTATION('',(${asmt_refs(f.parts[i].items)}),#4);\n") }
+    f.text.push("ENDSEC;\nEND-ISO-10303-21;\n")
+    f.text.clone()
+}
+
+/// The axes at `o` without a turn.
+priv fn asmt_at(x: f64, y: f64, z: f64) -> Frame { Frame { o: v3(x, y, z), ..Frame.world() } }
+/// The axes at `o` turned: `x` and `z` say where these axes look.
+priv fn asmt_turned(o: V3, x: V3, z: V3) -> Frame { Frame { o, x, y: z.cross(x), z } }
+
+priv fn asmt_num(mut s: str, x: f64) { std.text.push_f64_trimmed(mut s, if absf(x) < 0.0005 { 0.0 } else { x }, 3u8) }
+
+/// Where a solid is: "x0 y0 z0 .. x1 y1 z1".
+priv fn asmt_box_text(b: Aabb) -> str {
+    let s = ""
+    for i in 0..3u64 {
+        asmt_num(mut s, b.lo.get(i))
+        s.push(" ")
+    }
+    s.push("..")
+    for i in 0..3u64 {
+        s.push(" ")
+        asmt_num(mut s, b.hi.get(i))
+    }
+    s
+}
+
+/// Reads and meshes the file.
+priv fn asmt_read(text: str) -> BrlMeshed fails { IoError } {
+    let m = stpi_decode(std.bytes.of_str(text))?
+    brl_mesh(m, 0.02)?
+}
+
+/// Where the bodies of the file stand, one after the other, or why it is not read. A body that is not right says so.
+priv fn asmt_where(text: str) -> str {
+    let r = asmt_read(text) catch { IoError { msg } => return msg }
+    let s = ""
+    for i in 0..r.solids.len() {
+        if i > 0 { s.push(" | ") }
+        s.push(asmt_box_text(r.solids[i].bbox()))
+        if r.solids[i].problem() != "" { s.push(" (${r.solids[i].problem()})") }
+    }
+    s
+}
+
+test "assembly: two boxes stand where ITEM_DEFINED_TRANSFORMATION puts them" {
+    let f = asmt_new()
+    let top = f.part("Lamp")
+    let a = f.box("Foot", zero3(), v3(10.0, 20.0, 30.0))
+    let b = f.box("Knob", zero3(), v3(4.0, 4.0, 4.0))
+    // The axes of the foot are not at its origin and are turned: the point (x, y, z) goes to (100 + y, 60 - x, z).
+    f.put(top, a, asmt_turned(v3(10.0, 0.0, 0.0), V3.axis(1), V3.axis(2)), asmt_at(100.0, 50.0, 0.0))
+    f.put(top, b, asmt_at(0.0, 0.0, 0.0), asmt_at(0.0 - 20.0, 0.0, 5.0))
+    assert asmt_where(f.done()) == "100 50 0 .. 120 60 30 | -20 0 5 .. -16 4 9"
+}
+
+test "assembly: a part that is used three times is there three times" {
+    let f = asmt_new()
+    let top = f.part("Frame")
+    let a = f.box("Bolt", zero3(), v3(2.0, 3.0, 4.0))
+    f.put(top, a, Frame.world(), asmt_at(0.0, 0.0, 0.0))
+    f.put(top, a, Frame.world(), asmt_at(50.0, 0.0, 0.0))
+    f.put(top, a, Frame.world(), asmt_turned(v3(0.0, 0.0, 9.0), V3.axis(1), V3.axis(2)))
+    assert asmt_where(f.done()) == "0 0 0 .. 2 3 4 | 50 0 0 .. 52 3 4 | -3 0 9 .. 0 2 13"
+}
+
+test "assembly: the turns of two levels go one after the other" {
+    let f = asmt_new()
+    let top = f.part("Machine")
+    let sub = f.part("Arm")
+    let a = f.box("Rod", zero3(), v3(10.0, 20.0, 30.0))
+    // In the arm: (x, y, z) goes to (100 - y, x, z), the box 80 0 0 .. 100 10 30.
+    f.put(sub, a, Frame.world(), asmt_turned(v3(100.0, 0.0, 0.0), V3.axis(1), V3.axis(2)))
+    // In the machine: (x, y, z) goes to (z, x, 50 + y).
+    f.put(top, sub, Frame.world(), asmt_turned(v3(0.0, 0.0, 50.0), V3.axis(1), V3.axis(0)))
+    f.put(top, sub, asmt_at(0.0, 0.0, 200.0), Frame.world())
+    assert asmt_where(f.done()) == "0 80 50 .. 30 100 60 | 80 0 -200 .. 100 10 -170"
+}
+
+test "assembly: the order of the representations and of the axes does not matter" {
+    let from = asmt_turned(v3(10.0, 0.0, 0.0), V3.axis(1), V3.axis(2))
+    for way in [ASMT_CHILD_FIRST, ASMT_PARENT_FIRST, ASMT_AXES_SWAPPED] {
+        let f = asmt_new()
+        let top = f.part("Lamp")
+        let a = f.box("Foot", zero3(), v3(10.0, 20.0, 30.0))
+        f.put_way(top, a, from, asmt_at(100.0, 50.0, 0.0), way)
+        assert asmt_where(f.done()) == "100 50 0 .. 120 60 30"
+    }
+}
+
+test "assembly: MAPPED_ITEM places a part, with and without a use in the product structure" {
+    let from = asmt_turned(v3(10.0, 0.0, 0.0), V3.axis(1), V3.axis(2))
+    for uses in 0..4u64 {
+        let f = asmt_new()
+        let top = f.part("Lamp")
+        let a = f.box("Foot", zero3(), v3(10.0, 20.0, 30.0))
+        let rep = f.parts[a].rep
+        f.map_item(top, rep, from, asmt_at(100.0, 50.0, 0.0))
+        f.map_item(top, rep, Frame.world(), asmt_at(0.0, 0.0, 7.0))
+        // One use can stand for several copies; the third use has no place.
+        for _ in 0..uses { let _ = f.use_only(top, a) }
+        let two = "100 50 0 .. 120 60 30 | 0 0 7 .. 10 20 37"
+        assert asmt_where(f.done()) == if uses == 3 { "$two | 0 0 0 .. 10 20 30" } else { two }
+    }
+}
