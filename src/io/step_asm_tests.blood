@@ -110,6 +110,20 @@ priv fn AsmtFile.prism_faces(mut f: AsmtFile, base: [V2], z0: f64, z1: f64) -> V
     faces
 }
 
+/// A face on a round wall whose only outline goes around the wall. It has no end, so the mesher leaves it out.
+priv fn AsmtFile.endless(mut f: AsmtFile) -> u64 {
+    let ax = f.axis(Frame.world())
+    let wall = f.add("CYLINDRICAL_SURFACE('',#$ax,2.)")
+    let circle = f.add("CIRCLE('',#$ax,2.)")
+    let at = f.point(v3(2.0, 0.0, 0.0))
+    let v = f.add("VERTEX_POINT('',#$at)")
+    let edge = f.add("EDGE_CURVE('',#$v,#$v,#$circle,.T.)")
+    let use_id = f.add("ORIENTED_EDGE('',*,*,#$edge,.T.)")
+    let loop_id = f.add("EDGE_LOOP('',(#$use_id))")
+    let bound = f.add("FACE_BOUND('',#$loop_id,.T.)")
+    f.add("ADVANCED_FACE('',(#$bound),#$wall,.T.)")
+}
+
 priv fn AsmtFile.solid(mut f: AsmtFile, faces: [u64]) -> u64 {
     let shell = f.add("CLOSED_SHELL('',(${asmt_refs(faces)}))")
     f.add("MANIFOLD_SOLID_BREP('',#$shell)")
@@ -659,4 +673,119 @@ test "assembly: a file without parts of parts reads as before" {
     let _ = f.add("MAPPED_ITEM('',#$map,#$axes)")
     let m = stpi_decode(std.bytes.of_str(f.done()))?
     assert !m.assembly && m.bodies.len() == 1 && m.bodies[0].name == "" && m.skipped.len() == 0
+}
+
+/// An assembly for tests in other files: 0 has uses with places, 1 has mapped items and a mirror, 2 has parts that
+/// contain each other.
+pub fn asmt_sample(kind: u64) -> str {
+    let f = asmt_new()
+    let top = f.part("Lamp")
+    let sub = f.part("Head")
+    let a = f.box("Foot", zero3(), v3(10.0, 20.0, 30.0))
+    f.put(top, a, asmt_at(1.0, 0.0, 0.0), asmt_turned(v3(100.0, 0.0, 0.0), V3.axis(1), V3.axis(2)))
+    f.put(sub, a, Frame.world(), asmt_turned(v3(0.0, 0.0, 50.0), V3.axis(2), V3.axis(0)))
+    if kind == 1 {
+        f.map_item(top, f.parts[sub].rep, Frame.world(), asmt_at(0.0, 60.0, 0.0))
+        f.put_by(top, a, f.operator(asmt_mirror(v3(0.0 - 30.0, 0.0, 0.0)), 1.0, false))
+    } else {
+        f.put(top, sub, asmt_at(0.0, 0.0, 5.0), asmt_at(0.0, 60.0, 0.0))
+    }
+    if kind == 2 { f.put(sub, top, Frame.world(), asmt_at(0.0, 0.0, 90.0)) }
+    f.done()
+}
+
+/// Where the bodies of the document stand.
+priv fn asmt_doc_where(doc: Doc) -> str {
+    let s = ""
+    for i in 0..doc.bodies.len() {
+        if i > 0 { s.push(" | ") }
+        s.push(asmt_box_text(doc.bodies[i].solid.bbox()))
+    }
+    s
+}
+
+/// The names of the bodies, each with its group.
+priv fn asmt_doc_names(doc: Doc) -> str {
+    let s = ""
+    for i in 0..doc.bodies.len() { s.push(if i == 0 { "${doc.bodies[i].group}/${doc.bodies[i].name}" } else { " | ${doc.bodies[i].group}/${doc.bodies[i].name}" }) }
+    s
+}
+
+test "assembly: the parts come into the document with their names, in one group" {
+    let f = asmt_new()
+    let top = f.part("Lamp")
+    let foot = f.box("Foot", zero3(), v3(1.0, 2.0, 3.0))
+    let same = f.box("Foot", zero3(), v3(4.0, 5.0, 6.0))
+    let taken = f.box("Foot 2", zero3(), v3(1.0, 1.0, 1.0))
+    let knob = f.box("Knob", zero3(), v3(1.0, 1.0, 1.0))
+    f.put(top, foot, Frame.world(), asmt_at(0.0, 0.0, 0.0))
+    f.put(top, foot, Frame.world(), asmt_at(10.0, 0.0, 0.0))
+    f.put(top, same, Frame.world(), asmt_at(20.0, 0.0, 0.0))
+    f.put(top, taken, Frame.world(), asmt_at(30.0, 0.0, 0.0))
+    f.put(top, knob, Frame.world(), asmt_at(40.0, 0.0, 0.0))
+    let doc = Doc.new()
+    let r = doc.import_file("/in/file name.step", std.bytes.of_str(f.done()), DOC_IN_SOLID)
+    assert r.err == "" && r.notes.len() == 0 && r.ids.len() == 5
+    // "Foot 2" is the name of another part.
+    let names = "Lamp/Foot 1 | Lamp/Foot 3 | Lamp/Foot 4 | Lamp/Foot 2 | Lamp/Knob"
+    let places = "0 0 0 .. 1 2 3 | 10 0 0 .. 11 2 3 | 20 0 0 .. 24 5 6 | 30 0 0 .. 31 1 1 | 40 0 0 .. 41 1 1"
+    assert asmt_doc_names(doc) == names && asmt_doc_where(doc) == places
+    // The project keeps them.
+    let again = doc_load_bytes(doc_save_bytes(doc)?)?
+    assert asmt_doc_names(again) == names && asmt_doc_where(again) == places
+    // The file once more is a group of its own, and one undo takes it back.
+    assert doc.import_file("/in/file name.step", std.bytes.of_str(f.done()), DOC_IN_AUTO).err == ""
+    assert doc.bodies.len() == 10 && doc.bodies[4].group == "Lamp" && doc.bodies[5].group == "Lamp 2" && doc.bodies[9].group == "Lamp 2"
+    assert doc.undo() && asmt_doc_names(doc) == names
+    assert doc.undo() && doc.bodies.len() == 0 && doc.groups().len() == 0
+    assert doc.redo() && asmt_doc_names(doc) == names
+}
+
+test "assembly: one part alone has no group, and two tops have the name of the file" {
+    let f = asmt_new()
+    let top = f.part("Lamp")
+    let a = f.box("Foot", zero3(), v3(1.0, 2.0, 3.0))
+    f.put(top, a, Frame.world(), asmt_at(10.0, 0.0, 0.0))
+    let doc = Doc.new()
+    assert doc.import_file("/in/two.step", std.bytes.of_str(f.done()), DOC_IN_SOLID).err == ""
+    assert asmt_doc_names(doc) == "/Foot" && asmt_doc_where(doc) == "10 0 0 .. 11 2 3"
+    let _ = f.box("", zero3(), v3(5.0, 5.0, 5.0))
+    let both = Doc.new()
+    assert both.import_file("/in/two.step", std.bytes.of_str(f.done()), DOC_IN_SOLID).err == ""
+    assert asmt_doc_names(both) == "two/Foot | two/two"
+}
+
+test "assembly: a face that is left out counts for each copy of the part" {
+    let f = asmt_new()
+    let top = f.part("Lamp")
+    let a = f.part("Foot")
+    let faces = f.prism_faces([v2(0.0, 0.0), v2(10.0, 0.0), v2(10.0, 20.0), v2(0.0, 20.0)], 0.0, 30.0)
+    faces.push(f.endless())
+    f.parts[a].items.push(f.solid(faces))
+    f.put(top, a, Frame.world(), Frame.world())
+    f.put(top, a, Frame.world(), asmt_at(50.0, 0.0, 0.0))
+    let doc = Doc.new()
+    let r = doc.import_file("/in/lamp.step", std.bytes.of_str(f.done()), DOC_IN_AUTO)
+    assert r.err == "" && asmt_doc_where(doc) == "0 0 0 .. 10 20 30 | 50 0 0 .. 60 20 30"
+    assert doc.bodies[0].reference && doc.bodies[1].reference
+    let why = "is not a solid, because 1 face is left out: it is a reference body"
+    assert r.notes.len() == 3 && r.notes[0].starts_with("face 7 is left out: ")
+    assert r.notes[1] == "Foot 1 $why" && r.notes[2] == "Foot 2 $why"
+}
+
+test "assembly: STEP export writes the parts at their places" {
+    for kind in 0..2u64 {
+        let doc = Doc.new()
+        assert doc.import_file("/in/lamp.step", std.bytes.of_str(asmt_sample(kind)), DOC_IN_SOLID).err == ""
+        // The foot in the lamp: (x, y, z) goes to (100 - y, x - 1, z). In the head: (z, -y, 50 + x).
+        let places = if kind == 0 { "80 -1 0 .. 100 9 30 | 0 40 45 .. 30 60 55" } else { "0 40 50 .. 30 60 60 | 80 -1 0 .. 100 9 30 | -40 0 0 .. -30 20 30" }
+        assert asmt_doc_where(doc) == places
+        let parts: Vec<XPart> = []
+        for i in 0..doc.bodies.len() { parts.push(XPart { name: doc.bodies[i].name.clone(), color: doc.bodies[i].color, solid: doc.bodies[i].solid.clone() }) }
+        let back = Doc.new()
+        let r = back.import_file("/in/back.step", std.bytes.of_str(stpo_encode(parts)), DOC_IN_SOLID)
+        assert r.err == "" && r.notes.len() == 0
+        assert asmt_doc_where(back) == places
+        for i in 0..parts.len() { assert absf(back.bodies[i].solid.volume() - 6000.0) < 0.000001 }
+    }
 }
