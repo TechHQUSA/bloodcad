@@ -232,8 +232,8 @@ nowhere else, and it does not change the project file format.
 - **A loss has a name:** "Recovered unsaved work. The open sketch could not be brought back". A sketch part that is damaged, or that does not
   fit the document, costs only the sketch. The old folder then stays, and later starts offer it after all other folders, until
   Discard or a Recover that brings everything back.
-- **Too large** (over 64 MB): "The open sketch is too large for the recovery file. Finish it, then save". The document is written without
-  the sketch. When the document alone is too large, the last copy stays: "The project is too large for the recovery file. Save it".
+- **Too large** (over 64 MB): "The open sketch is too large for the recovery file. Finish it, then save". The document and the name
+  of its file are written without the sketch. When the document alone is too large, the last copy stays: "The project is too large for the recovery file. Save it".
 - When the copy cannot be written after Recover, the message gives the reason, and the old folder stays.
 - A journal without a sketch part still opens. A build from before the sketch part ignores it and then clears the journal: accepted, because
   no older build is in public use.
