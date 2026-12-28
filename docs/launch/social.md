@@ -8,7 +8,7 @@ The pictures are in `site/img/`.
 Picture: `window.jpg`
 
 <!-- short: start -->
-BloodCAD is a CAD program for 3D printing, written in Blood, a new programming language. It has its own geometry kernel, sketcher and path tracer. I direct AI agents, and they write the code. 63 known faults, all on a list. Source release: soon. [link]
+BloodCAD is a pre-alpha CAD program for 3D printing, written in Blood, a new language that is in alpha itself. Own geometry kernel, sketcher and path tracer. I direct AI agents, and they write the code. 63 known faults, all listed. Source release: soon. [link]
 <!-- short: end -->
 
 ## Thread (five posts)
@@ -18,7 +18,7 @@ BloodCAD is a CAD program for 3D printing, written in Blood, a new programming l
 Picture: `window.jpg`
 
 <!-- thread 1: start -->
-BloodCAD: a CAD program for 3D printing, written from scratch in Blood, an experimental programming language. It has its own geometry kernel and its own renderer. It runs on your Mac with no cloud and no account. Not released yet. Source release: soon.
+BloodCAD: a pre-alpha CAD program for 3D printing, written from scratch in Blood, a language in alpha. It has its own geometry kernel and its own renderer. It runs on your Mac with no cloud and no account. A hobby experiment, not released yet. Source release: soon.
 <!-- thread 1: end -->
 
 ### Post 2
@@ -61,7 +61,7 @@ Most Mastodon servers stop at 500 characters, and Bluesky stops at 300. Use the 
 A Mastodon server with a higher limit takes the long text too.
 
 <!-- long: start -->
-BloodCAD is a CAD program for makers, written from scratch in Blood, a new and experimental programming language. It has its own geometry kernel, a sketcher with constraints and a path tracer. For 3D printing it has an overhang check, Gridfinity bins, threads, bolts and nuts.
+BloodCAD is a pre-alpha CAD program for makers, written from scratch in Blood, a new programming language that is in alpha itself. It is a hobby experiment, not a product, and it is not part of the Blood project. It has its own geometry kernel, a sketcher with constraints and a path tracer. For 3D printing it has an overhang check, Gridfinity bins, threads, bolts and nuts.
 
 It runs on your Mac with no cloud and no account.
 
