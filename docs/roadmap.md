@@ -16,6 +16,7 @@ GPL 3 (decided). A clean history, Forgejo canonical and GitHub mirror, a licence
 The site, the HN post, the social post, the Discord pictures in the Blood theme. The owner posts.
 
 ## 4. After the sharing
+- **First: the GPU view on macOS** (owner, 2026-12-28: "Yes, GPU view first", with the new `ffi` block in `package.blood`). A Metal file of our own behind Blood's FFI, shown through `ui.Window.bind_external`. The software renderer stays as the fallback and as the byte-exact reference. Then Photo mode on the GPU.
 - Settings window; control styles (touch pad, pinch, two-finger slide); hotkeys the user can set.
 - Visible parametric design: dimensions with names, a mark on a driven field, where a name is used, a clear message when a change breaks a later step.
 - A view cube that looks Normal to a plane or face.
@@ -41,4 +42,4 @@ A read-only study with a test program on an Apple M4, Blood 0.0.23 and 0.0.25.
 - Expected in the program: the view 10 to 25 times faster on a large model; Photo mode 10 to 30 times.
 - The software renderer stays: the fallback, and the byte-exact reference for the picture checks.
 - Work: the view on macOS 8 to 12 worker-days; Photo mode on macOS 6 to 10; Linux and Windows need their own backends.
-- Owner decisions before any work: an `ffi` block with an Objective-C file in `package.blood` (house rule 6 forbids edits there), and the goal "No GPU requirement for the viewport" (kept by the fallback).
+- Decided by the owner on 2026-12-28: the GPU view is the first item after the first cut, and `package.blood` gets the one new `ffi` block for the Metal file (an exception to house rule 6, for this block only). The goal "No GPU requirement for the viewport" is kept by the fallback.
