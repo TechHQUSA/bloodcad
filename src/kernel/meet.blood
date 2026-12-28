@@ -1,0 +1,331 @@
+/// Where outlines meet: holes that touch or cross, and an outline that lies in another one. Sides nearer than
+/// `MEET_TOL` touch.
+namespace bw
+
+/// In mm. Ten times what a solved sketch can be off (`SKS_TOL`).
+pub const MEET_TOL: f64 = 0.00001
+/// A work budget of about two seconds: enough for 20,000 sides in the worst order. Every search takes its steps from
+/// `left`; when that is 0 afterwards, the search did not end and its answer does not count.
+pub const MEET_MAX_WORK: u64 = 250000000
+
+/// The sides of some outlines: side `i` goes from `p[i]` to `p[to[i]]` and belongs to outline `of[i]`.
+priv struct MeetSides { pub p: Vec<V2>, pub to: Vec<u64>, pub of: Vec<u64> }
+
+/// Side `i`, at part `t` of its length, meets side `j` at part `u`.
+@derive(Copy)
+priv struct MeetAt { pub i: u64, pub t: f64, pub j: u64, pub u: f64 }
+
+/// Outlines `a` and `b` of a profile meet at `p`. `cross`: they do not only touch. Two holes share an area then, or a
+/// hole leaves the outline.
+@derive(Copy)
+pub struct Meet { pub a: u64, pub b: u64, pub p: V2, pub cross: bool }
+
+/// Takes `n` steps from the budget. False when they are not there.
+priv fn meet_spend(mut left: u64, n: u64) -> bool {
+    left = if left > n { left - n } else { 0 }
+    left > 0
+}
+
+priv fn MeetSides.add(mut s: MeetSides, pts: [V2]) {
+    let from = s.p.len()
+    let of = if from == 0 { 0u64 } else { s.of[from - 1] + 1 }
+    for i in 0..pts.len() {
+        s.p.push(pts[i])
+        s.to.push(from + (i + 1) % pts.len())
+        s.of.push(of)
+    }
+}
+
+priv fn MeetSides.at(s: MeetSides, i: u64, t: f64) -> V2 { s.p[i].add(s.p[s.to[i]].sub(s.p[i]).scale(t)) }
+
+/// The part of the side from `a` along `e` where `q` lies on it, or -1.
+priv fn meet_on(q: V2, a: V2, e: V2) -> f64 {
+    let l2 = e.dot(e)
+    let t = if l2 > 0.0 { clampf(q.sub(a).dot(e) / l2, 0.0, 1.0) } else { 0.0 }
+    if q.dist(a.add(e.scale(t))) <= MEET_TOL { t } else { 0.0 - 1.0 }
+}
+
+/// Adds the places where two sides meet to `out`: the ends that lie on the other side, else the crossing.
+/// True for a crossing with all four ends clear of the other side.
+priv fn meet_two(s: MeetSides, i: u64, j: u64, mut out: Vec<MeetAt>) -> bool {
+    let a = s.p[i]
+    let b = s.p[s.to[i]]
+    let c = s.p[j]
+    let d = s.p[s.to[j]]
+    let e = b.sub(a)
+    let f = d.sub(c)
+    let had = out.len()
+    let t0 = meet_on(c, a, e)
+    if t0 >= 0.0 { out.push(MeetAt { i, t: t0, j, u: 0.0 }) }
+    let t1 = meet_on(d, a, e)
+    if t1 >= 0.0 { out.push(MeetAt { i, t: t1, j, u: 1.0 }) }
+    let u0 = meet_on(a, c, f)
+    if u0 >= 0.0 { out.push(MeetAt { i, t: 0.0, j, u: u0 }) }
+    let u1 = meet_on(b, c, f)
+    if u1 >= 0.0 { out.push(MeetAt { i, t: 1.0, j, u: u1 }) }
+    let k = e.cross(f)
+    if out.len() > had || k == 0.0 { return false }
+    let t = c.sub(a).cross(f) / k
+    let u = c.sub(a).cross(e) / k
+    if !(t > 0.0 && t < 1.0 && u > 0.0 && u < 1.0) { return false }
+    out.push(MeetAt { i, t, j, u })
+    true
+}
+
+/// Every place where a side of one outline meets a side of another one. With `own`: where two sides of the same
+/// outline meet that do not follow each other. Then it stops at the first true crossing and returns true.
+priv fn meet_find(s: MeetSides, own: bool, mut out: Vec<MeetAt>, mut left: u64) -> bool {
+    let n = s.p.len()
+    // Goes along the axis on which the sides are shorter: then few of them lie side by side.
+    let wide: f64 = 0.0
+    for i in 0..n {
+        let d = s.p[s.to[i]].sub(s.p[i])
+        wide += absf(d.x) - absf(d.y)
+    }
+    let lo: Vec<V2> = Vec.with_capacity<V2>(n)
+    let hi: Vec<V2> = Vec.with_capacity<V2>(n)
+    let order: Vec<u64> = Vec.with_capacity<u64>(n)
+    for i in 0..n {
+        let a = s.p[i]
+        let b = s.p[s.to[i]]
+        if wide > 0.0 {
+            a = v2(a.y, a.x)
+            b = v2(b.y, b.x)
+        }
+        lo.push(v2(minf(a.x, b.x) - MEET_TOL, minf(a.y, b.y) - MEET_TOL))
+        hi.push(v2(maxf(a.x, b.x), maxf(a.y, b.y)))
+        order.push(i)
+    }
+    order.sort_by { a, b => if lo[a].x < lo[b].x { .Less } else if lo[a].x > lo[b].x { .Greater } else { .Equal } }
+    for x in 0..n {
+        let i = order[x]
+        let beside: u64 = 1
+        for y in (x + 1)..n {
+            let j = order[y]
+            if lo[j].x > hi[i].x { break }
+            beside += 1
+            if lo[j].y > hi[i].y || lo[i].y > hi[j].y || (s.of[i] == s.of[j]) != own { continue }
+            if own && (s.to[i] == j || s.to[j] == i) { continue }
+            if meet_two(s, i, j, mut out) && own { return true }
+        }
+        if !meet_spend(mut left, beside) { return false }
+    }
+    false
+}
+
+/// The parts of an outline between the places `cuts`, each a side number plus a part of that side. Gives one point halfway
+/// of each part. A part without a length is left out.
+priv fn meet_parts(pts: [V2], mut cuts: Vec<f64>) -> Vec<V2> {
+    let n = pts.len()
+    let out: Vec<V2> = []
+    cuts.sort()
+    for k in 0..cuts.len() {
+        let to = if k + 1 < cuts.len() { cuts[k + 1] } else { cuts[0] + n.to_f64() }
+        let ends: Vec<V2> = []
+        let len: f64 = 0.0
+        let at = cuts[k]
+        while at < to {
+            let side = at.floor()
+            let i = side.to_u64() % n
+            let d = pts[(i + 1) % n].sub(pts[i])
+            let stop = minf(side + 1.0, to)
+            if ends.len() == 0 { ends.push(pts[i].add(d.scale(at - side))) }
+            ends.push(pts[i].add(d.scale(stop - side)))
+            len += d.len() * (stop - at)
+            at = stop
+        }
+        if len <= MEET_TOL { continue }
+        // The middle of the straight piece halfway.
+        let gone: f64 = 0.0
+        for q in 1..ends.len() {
+            gone += ends[q - 1].dist(ends[q])
+            if gone >= len * 0.5 || q + 1 == ends.len() {
+                out.push(ends[q - 1].add(ends[q]).scale(0.5))
+                break
+            }
+        }
+    }
+    out
+}
+
+/// A point halfway of each part of outline `x` between the places where it meets `y`. Parts on the border of `y` do not count.
+priv fn meet_beside(x: [V2], y: [V2], mut left: u64) -> Vec<V2> {
+    let s = MeetSides { p: [], to: [], of: [] }
+    s.add(x)
+    s.add(y)
+    let at: Vec<MeetAt> = []
+    let _ = meet_find(s, false, mut at, mut left)
+    let cuts: Vec<f64> = []
+    for m in at { cuts.push(if s.of[m.i] == 0 { m.i.to_f64() + m.t } else { m.j.to_f64() + m.u }) }
+    let out: Vec<V2> = []
+    for mid in meet_parts(x, mut cuts) {
+        if !meet_spend(mut left, y.len()) { break }
+        if shp_loop_dist(y, mid) > MEET_TOL { out.push(mid) }
+    }
+    out
+}
+
+/// True when `p` lies in outline `y` or on its border. The sides of a round border are chords: the space between a chord
+/// and its arc belongs to `y`.
+priv fn meet_holds(y: Loop2, p: V2) -> bool {
+    if poly_contains(y.pts, p) || shp_loop_dist(y.pts, p) <= MEET_TOL { return true }
+    let turn = y.area()
+    for k in 0..y.pts.len() {
+        let e = y.edges[k]
+        let a = y.pts[k]
+        let d = y.pts[(k + 1) % y.pts.len()].sub(a)
+        if e.arc && d.cross(e.c.sub(a)) * turn > 0.0 && d.cross(p.sub(a)) * turn < 0.0 && p.dist(e.c) <= e.r + MEET_TOL { return true }
+    }
+    false
+}
+
+/// True when a side of outline `y` comes near the box of outline `x`.
+priv fn meet_near(x: [V2], y: [V2]) -> bool {
+    let lo = x[0]
+    let hi = x[0]
+    for p in x {
+        lo = v2(minf(lo.x, p.x), minf(lo.y, p.y))
+        hi = v2(maxf(hi.x, p.x), maxf(hi.y, p.y))
+    }
+    let a = y[y.len() - 1]
+    for b in y {
+        if maxf(a.x, b.x) >= lo.x - MEET_TOL && minf(a.x, b.x) <= hi.x + MEET_TOL && maxf(a.y, b.y) >= lo.y - MEET_TOL && minf(a.y, b.y) <= hi.y + MEET_TOL { return true }
+        a = b
+    }
+    false
+}
+
+/// Whether outline `x` lies in outline `y`, and whether all its corners do. `x` may touch the border of `y` from inside.
+/// An outline does not lie in one that is the same.
+pub fn meet_inside(x: [V2], y: Loop2, mut left: u64) -> (bool, bool) {
+    let corners = true
+    for p in x {
+        if poly_contains(y.pts, p) { continue }
+        if !meet_holds(y, p) { return (false, false) }
+        corners = false
+    }
+    if corners {
+        if !meet_near(x, y.pts) { return (true, true) }
+    } else {
+        // What the border can be off, times its length.
+        let off: f64 = 0.0
+        for i in 0..y.pts.len() {
+            let l = y.pts[i].dist(y.pts[(i + 1) % y.pts.len()])
+            off += l * MEET_TOL + if y.edges[i].arc { l * l * l / (6.0 * y.edges[i].r) } else { 0.0 }
+        }
+        if absf(y.area()) - absf(poly_area(x)) <= off { return (false, false) }
+    }
+    // A side can leave `y` between two corners.
+    for mid in meet_beside(x, y.pts, mut left) { if !meet_holds(y, mid) { return (false, corners) } }
+    (true, corners)
+}
+
+/// Every two outlines of a profile that touch or cross, each with one place.
+pub fn meet_loops(p: Profile, mut left: u64) -> Vec<Meet> {
+    let out: Vec<Meet> = []
+    let n = p.loops.len()
+    if n < 2 { return out }
+    let s = MeetSides { p: [], to: [], of: [] }
+    for i in 0..n { s.add(p.loops[i].pts) }
+    let at: Vec<MeetAt> = []
+    let _ = meet_find(s, false, mut at, mut left)
+    let known: Map<u64, bool> = Map.new()
+    for m in at {
+        let a = if s.of[m.i] < s.of[m.j] { s.of[m.i] } else { s.of[m.j] }
+        let b = s.of[m.i] + s.of[m.j] - a
+        if known.contains(a * n + b) { continue }
+        known.insert(a * n + b, true)
+        // A hole may have no part outside the outline, and two holes no part in each other.
+        let apart = false
+        let cross = false
+        for mid in meet_beside(p.loops[b].pts, p.loops[a].pts, mut left) {
+            if poly_contains(p.loops[a].pts, mid) == (a != 0) { cross = true } else { apart = true }
+        }
+        if a != 0 {
+            for mid in meet_beside(p.loops[a].pts, p.loops[b].pts, mut left) { if poly_contains(p.loops[b].pts, mid) { cross = true } }
+            if !apart { cross = true }
+        }
+        out.push(Meet { a, b, p: s.at(m.i, m.t), cross })
+    }
+    out
+}
+
+/// A profile in parts that can be made into solids: first the outline with the holes that meet nothing, then the
+/// other holes as outlines, in groups that do not meet each other. `meets` is what `meet_loops` gives.
+pub fn meet_split(p: Profile, meets: [Meet]) -> Vec<Profile> {
+    let out: Vec<Profile> = [Profile.of(p.loops[0].clone())]
+    // The group of each hole. 0: it meets nothing.
+    let group: Vec<u64> = Vec.filled<u64>(p.loops.len(), 0)
+    for i in 1..p.loops.len() {
+        let near: Vec<bool> = Vec.filled<bool>(out.len() + 1, false)
+        let any = false
+        for m in meets {
+            if m.a != i && m.b != i { continue }
+            near[group[if m.a == i { m.b } else { m.a }]] = true
+            any = true
+        }
+        if !any {
+            out[0].add(p.loops[i].clone())
+            continue
+        }
+        let g: u64 = 1
+        while near[g] { g += 1 }
+        group[i] = g
+        if g == out.len() { out.push(Profile.new()) }
+        out[g].add(p.loops[i].reversed())
+    }
+    out
+}
+
+priv fn meet_test_in(x: Loop2, y: Loop2) -> str {
+    let left = MEET_MAX_WORK
+    let (now, corners) = meet_inside(x.pts, y, mut left)
+    "$now $corners"
+}
+
+test "meet: an outline can touch the border of another one from inside" {
+    let plate = loop_rect(v2(0.0, 0.0), v2(40.0, 30.0), 2)
+    assert meet_test_in(loop_rect(v2(5.0, 5.0), v2(10.0, 10.0), 3), plate) == "true true"
+    // A corner on the left or the lower side counted as inside before, one on the right or the upper side did not.
+    assert meet_test_in(loop_rect(v2(0.0, 5.0), v2(10.0, 10.0), 3), plate) == "true true"
+    assert meet_test_in(loop_rect(v2(30.0, 5.0), v2(40.0, 10.0), 3), plate) == "true false"
+    assert meet_test_in(loop_rect(v2(30.0, 20.0), v2(40.000005, 30.000005), 3), plate) == "true false"
+    assert meet_test_in(loop_rect(v2(30.0, 5.0), v2(40.001, 10.0), 3), plate) == "false false"
+    assert meet_test_in(plate, plate) == "false false"
+    // The corners of a bar lie in the two legs of a U, its middle does not.
+    let u: Vec<V2> = [v2(0.0, 0.0), v2(40.0, 0.0), v2(40.0, 30.0), v2(30.0, 30.0), v2(30.0, 10.0), v2(10.0, 10.0), v2(10.0, 30.0), v2(0.0, 30.0)]
+    assert meet_test_in(loop_rect(v2(5.0, 15.0), v2(35.0, 25.0), 3), loop_points(u, 2)) == "false true"
+    assert meet_test_in(loop_rect(v2(10.0, 0.0), v2(30.0, 10.0), 3), loop_points(u, 2)) == "true false"
+    // A round border is made of chords: a hole that touches the true circle sticks out of them by up to 0.02 mm.
+    let disc = loop_circle(v2(0.0, 0.0), 15.0, 2)
+    for i in 0..24u64 {
+        let a = i.to_f64() * 0.3
+        let hole = loop_circle(v2(10.0 * a.cos(), 10.0 * a.sin()), 5.0, 3)
+        let far = loop_circle(v2(10.05 * a.cos(), 10.05 * a.sin()), 5.0, 3)
+        assert meet_test_in(hole, disc).starts_with("true") && meet_test_in(far, disc) == "false false"
+    }
+}
+
+test "meet: holes touch or share an area" {
+    let left = MEET_MAX_WORK
+    let p = Profile.of(loop_rect(v2(0.0, 0.0), v2(40.0, 30.0), 2))
+    p.add(loop_rect(v2(5.0, 5.0), v2(10.0, 10.0), 3).reversed())
+    p.add(loop_rect(v2(10.0, 7.0), v2(20.0, 12.0), 4).reversed())
+    p.add(loop_rect(v2(15.0, 10.0), v2(25.0, 20.0), 5).reversed())
+    p.add(loop_rect(v2(15.0, 10.0), v2(25.0, 20.0), 6).reversed())
+    p.add(loop_rect(v2(35.0, 25.0), v2(40.0, 28.0), 7).reversed())
+    p.add(loop_rect(v2(2.0, 20.0), v2(4.0, 25.0), 8).reversed())
+    let meets = meet_loops(p, mut left)
+    let said = ""
+    for i in 0..p.loops.len() {
+        for k in 0..p.loops.len() {
+            for m in meets { if m.a == i && m.b == k { said.push("$i-$k ${if m.cross { "cross" } else { "touch" }}, ") } }
+        }
+    }
+    assert said == "0-5 touch, 1-2 touch, 2-3 cross, 2-4 cross, 3-4 cross, "
+    // The outline with the hole that meets nothing, then the others in groups that do not meet.
+    let parts = meet_split(p, meets)
+    let count = ""
+    for i in 0..parts.len() { count.push("${parts[i].loops.len()} ") }
+    assert count == "2 3 1 1 "
+}
