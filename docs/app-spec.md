@@ -76,7 +76,7 @@ If the last regen took more than 60 ms, drags update a cheap ghost (lines) and r
 | Raise degree, Rebuild | Buttons in the panel of a curve. Raise degree keeps the shape. Rebuild makes a new curve with the degree and spans of the two fields. A bridge has neither. Raise degree is refused when a constraint holds an inner point. | (same step) |
 | Show comb | Button and command: lines out of the curve that is being edited, as long as the curve bends. | |
 | Sweep | The profile is the selected flat face, the sketch of the open Extrude or Revolve, or a new sketch. Then the path is drawn in a plane through the middle of the profile. On a face of a body the shape joins that body, and the body keeps its place. When the sketch of the Extrude stands on a construction plane or a face, and the model before the Extrude is not there yet, the Extrude stays open: "The model is still updating. Press Sweep again in a moment". When that plane or body is gone: "The plane of this sketch is not there. Turn its step on first". | `FK_SWEEP` |
-| Sweep along a 3D curve | Panel row **Path**: "Draw it here" or the name of a 3D curve. The profile must be at an end of the curve. | `FK_SWEEP` with `path` |
+| Sweep along a 3D curve | Panel row **Path**: "Draw it here" or the name of a 3D curve. The profile must be at an end of the curve. On a body that was placed the choice waits while the model is updating: "The model is still updating. Finish the sketch when it is there". | `FK_SWEEP` with `path` |
 | Push/Pull | Needs one flat face (selected, or the next click). Drag along the normal, or type. | `FK_PUSHPULL` |
 | Round edge, Chamfer | Uses the selected edges; more clicks add or remove edges while the tool is open. | `FK_FILLET`, `FK_CHAMFER` |
 | Shell | Selected faces become openings; more clicks toggle faces. | `FK_SHELL` |
@@ -135,6 +135,10 @@ new and has a shape, when an old sketch was changed, or when a section or a prof
 The sketch of a step opens where its step stands. The document knows the place of a body, so this is right also before the model is
 there. A construction plane or a face comes with the model: the open sketch goes there when the model arrives, and it goes along when
 a named value moves the plane (`ses_sketch_follow`). What is drawn stays as it is in its plane.
+
+The path of a new Sweep and the sections of a new Loft stand on a body where the document has that body. While the model is updating,
+the screen can still show the body at another place (after Undo or Redo of Place). Cancel of the update can give it its old place
+back. The open sketch goes along each time, so the result always stands on the body as it was drawn.
 
 ## Viewport drawing (session, into `canvas`)
 

@@ -9,7 +9,8 @@ pub struct SesSketchState {
     pub key_rev: u64
     /// The sketch plane where it shows.
     pub frame: Frame
-    /// The same plane as the steps of the body see it: what the new step stores.
+    /// The same plane as the steps of the body see it: what the new step stores. For the path of a new Sweep and a
+    /// section of a new Loft: the place of `loft_body` that `frame`, `loft` and `up_from` were made with.
     pub home: Frame
     /// The Plane step the sketch lies on, 0 = none.
     pub plane: u64
@@ -216,9 +217,37 @@ priv fn ses_sketch_plane(s: Session, i: u64, part: u64) -> Frame {
     fr
 }
 
+/// Where the document has the body on which the path of a new Sweep or a section of a new Loft is drawn.
+fn ses_sketch_stand(s: Session) -> Frame { ses_place_of(s.doc, if s.sk.loft_step == 0 { s.sk.loft_body } else { 0u64 }) }
+
+/// True for the path of a new Sweep and a section of a Loft: `home` is then a place.
+priv fn ses_on_place(k: SesSketchState) -> bool { k.edit_step == 0 && (k.stage == SES_STAGE_PATH || k.lofting) }
+
+priv fn ses_same_place(a: Frame, b: Frame) -> bool { a.o.dist(b.o) + a.x.dist(b.x) + a.y.dist(b.y) <= 0.000000001 }
+
+/// Takes such a sketch, with what was drawn before it, to another place of its body.
+priv fn ses_sketch_carry(mut k: SesSketchState, now: Frame) {
+    let was = k.home
+    k.frame = doc_frame_in(now, ses_frame_into(was, k.frame))
+    k.up_from = doc_frame_in(now, ses_frame_into(was, k.up_from))
+    let next: Vec<FeatPart> = []
+    for i in 0..k.loft.len() { next.push(FeatPart { frame: doc_frame_in(now, ses_frame_into(was, k.loft[i].frame)), sketch: k.loft[i].sketch.clone() }) }
+    k.loft = move next
+    k.home = now
+}
+
 /// The sketch of a step can stand on a construction plane or on a face. These come with the model, or move with it,
 /// also after the sketch opened: then the sketch goes there. What is drawn stays as it is in its plane.
+/// A path or a section on a body goes along with the body too: Cancel of an update can take its place back.
 pub fn ses_sketch_follow(mut s: Session) {
+    if s.sketching && ses_on_place(s.sk) {
+        let now = ses_sketch_stand(s)
+        if !ses_same_place(now, s.sk.home) {
+            ses_sketch_carry(mut s.sk, now)
+            s.view_dirty = true
+        }
+        return
+    }
     if !s.sketching || s.sk.edit_step == 0 || s.sk.edit_part != 0 || s.doc.geo.waiting || s.sk.model == s.doc.rev { return }
     s.sk.model = s.doc.rev
     let .Some(i) = s.doc.index_of(s.sk.edit_step) else { return }
@@ -264,7 +293,7 @@ pub fn ses_sketch_leave(mut s: Session) {
 
 /// Finish sketch: on to Extrude (or Revolve).
 pub fn ses_sketch_finish(mut s: Session, revolve: bool) {
-    if !s.sketching || ses_sketch_waits(mut s) { return }
+    if !s.sketching || ses_sketch_waits(mut s, false) { return }
     if ses_is_point_tool(s.sk.tool) && s.sk.pts.len() >= 2 {
         // A path with three or more points closes itself.
         if s.sk.tool == CMD_SK_LINE && s.sk.pts.len() >= 3 && !ses_wants_open(s) { ses_close_path(mut s) } else { ses_end_path(mut s) }
@@ -1289,6 +1318,8 @@ pub fn ses_sketch_back(mut s: Session, text: str) -> bool {
     s.sk.loft_body = k.loft_body
     s.sk.up_from = k.up_from
     s.sk.up = k.up
+    // An older copy has another frame here. The place is that of the document beside the sketch.
+    if ses_on_place(s.sk) { s.sk.home = ses_sketch_stand(s) }
     // The mark of a changed sketch: see `ses_sketch_has_work`.
     if k.changed && s.doc.index_of(k.edit_step) is .Some(i) { s.sk.undo.push(ses_sketch_of(s.doc.d.features[i], k.edit_part)) }
     let _ = ses_solve(mut s, skr_none())
@@ -1303,10 +1334,15 @@ pub fn ses_sketch_back(mut s: Session, text: str) -> bool {
 
 /// True, with a message, when the path of a Sweep ends and the body that the Sweep joins is not there. After a recovery
 /// the sketch comes first: the model can need a while, or its slow step went off. A named value can make the step fail.
-/// Each way out of a sketch that looks for a body asks this.
-pub fn ses_sketch_waits(mut s: Session) -> bool {
+/// Each way out of a sketch that looks for a body asks this. `along`: the path is a 3D curve. The placement of the body
+/// becomes a Move step then, made from the place and the middle that the screen shows: these must not be old.
+pub fn ses_sketch_waits(mut s: Session, along: bool) -> bool {
     let need = if s.sk.stage == SES_STAGE_PATH { s.sk.loft_body } else { 0u64 }
-    if need == 0 || ses_find_body(s.doc.bodies, need) is .Some(_) { return false }
+    if need == 0 { return false }
+    if ses_find_body(s.doc.bodies, need) is .Some(b) {
+        let placed = s.doc.bodies[b].is_placed() || !ses_same_place(s.sk.home, Frame.world())
+        if !along || !placed || !s.doc.geo.waiting { return false }
+    }
     if s.doc.geo.waiting {
         s.say("The model is still updating. Finish the sketch when it is there")
         return true

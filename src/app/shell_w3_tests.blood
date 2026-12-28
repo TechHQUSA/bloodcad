@@ -1228,6 +1228,182 @@ test "w3 sketch: a Sweep on a face of a placed body stands on that face, and the
     }
 }
 
+/// A block, an Extrude on the bed that belongs to it, a 3D curve out of the top of the block where `at` puts it, and a
+/// block of its own whose height is the named value `h`.
+priv fn shell_w3_yard(at: Frame) -> Doc {
+    let doc = Doc.new()
+    let _ = doc.set_param("h", "20")
+    let id: u64 = 0
+    for n in 0..3u64 {
+        let f = feat_new(FK_EXTRUDE)
+        let x = if n == 0 { 0.0 - 20.0 } else if n == 1 { 10.0 } else { 300.0 }
+        let _ = f.sketch.add(sk_rect(v2(x, 0.0 - 20.0), v2(if n == 0 { 20.0 } else { x + 20.0 }, if n == 1 { 0.0 - 10.0 } else { 20.0 })))
+        f.x[0] = if n == 0 { "20" } else if n == 1 { "12" } else { "h" }
+        if n == 1 {
+            f.body = id
+            f.op = FOP_ADD
+        }
+        let made = doc.push(move f)
+        if n == 0 { id = made }
+    }
+    let c = feat_new(FK_CURVE)
+    c.pts3 = .Some([at.at(0.0, 0.0, 20.0), at.at(0.0, 0.0, 35.0), at.at(5.0, 0.0, 50.0)])
+    let _ = doc.push(move c)
+    assert doc.error_count() == 0 && doc.bodies.len() == 2
+    doc
+}
+
+/// Three places of a body: its first one, and two others that turn it.
+priv fn shell_w3_spot(n: u64) -> Frame {
+    if n == 0 { return Frame.world() }
+    if n == 1 { Frame.from_normal(v3(60.0, 10.0, 5.0), v3(1.0, 0.0, 1.0).norm()) } else { Frame.from_normal(v3(0.0 - 50.0, 40.0, 0.0), v3(0.0, 1.0, 1.0).norm()) }
+}
+
+/// That project with the block at `first`. The model updates, because `h` changed, and the block goes to spot 2
+/// meanwhile: with Place (0), with Place and Undo (1: the screen shows the place that is not there any more), or with
+/// Redo (2: the screen does not show the place yet). With 3 it stays.
+priv fn shell_w3_yard_open(mut l: GeoLink, mut w: GeoWork, doc: Doc, first: Frame, how: u64) -> Session {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    s.doc.geo.away = true
+    let d = Doc.new()
+    d.d = doc.d.clone()
+    let id = d.d.features[0].id
+    d.place(id, first)
+    s.open_doc(move d, "/p.bloodcad")
+    shell_w3_answer(mut l, mut w, mut s)
+    assert !s.doc.geo.waiting && s.set_param("h", "33") && s.doc.geo.waiting
+    if how == 3 { return s }
+    let next = shell_w3_spot(2)
+    s.doc.checkpoint()
+    assert s.doc.try_place(id, next) == ""
+    if how > 0 { s.command(CMD_UNDO) }
+    if how == 2 {
+        s.command(CMD_UNDO)
+        assert !s.doc.geo.waiting
+        s.command(CMD_REDO)
+        s.command(CMD_REDO)
+    }
+    assert s.doc.geo.waiting && shell_w3_same(ses_place_of(s.doc, id), if how == 1 { first } else { next })
+    assert shell_w3_same(s.doc.bodies[0].place, if how == 2 { first } else { next })
+    s
+}
+
+/// Sweep from the top of the block (0) or from the open Extrude of the yard (1), and a path of 30 out of it. Or Loft
+/// from the top of the block (2), and the section above it.
+priv fn shell_w3_out(mut s: Session, from: u64) {
+    if from == 1 { s.click_step(s.doc.d.features[1].id) } else { ses_w3_face(mut s, V3.axis(2)) }
+    s.command(if from == 2 { CMD_LOFT } else { CMD_SWEEP })
+    assert s.sketching && s.sk.loft.len() == 1 && s.sk.loft_body == s.doc.d.features[0].id
+    if from == 2 {
+        shell_w3_add(mut s, sk_rect(v2(0.0 - 25.0, 0.0 - 25.0), v2(0.0 - 15.0, 0.0 - 15.0)))
+        return
+    }
+    s.choose(0, 0)
+    assert s.sk.stage == SES_STAGE_PATH && s.sk.side == 0
+    s.sk.pts.push(v2(0.0, 30.0))
+}
+
+test "w3 sketch: a Sweep or a Loft on a body stands where it was drawn, also when the body gets another place meanwhile" {
+    provide { std.sys.Host } {
+        let l = geo_link_new("", [], "")
+        let w = geo_work_new()
+        let wrong = ""
+        let doc = shell_w3_yard(Frame.world())
+        provide { std.sys.MemFs } {
+            for from in 0..3u64 {
+                // The same with nothing else going on.
+                let quiet = ses_w3_open(doc.clone())
+                shell_w3_out(mut quiet, from)
+                quiet.command(CMD_SK_FINISH)
+                quiet.command(CMD_ACCEPT)
+                let want = quiet.doc.d.features[4].clone()
+                let more = if want.parts is .Some(ps) { ps[0].frame } else { Frame.world() }
+                let volume = quiet.doc.bodies[if from == 2 { 2 } else { 0 }].solid.volume()
+                assert quiet.doc.error_count() == 0 && want.op == (if from == 2 { FOP_NEW } else { FOP_ADD })
+                for first in 0..2u64 {
+                    for how in 0..4u64 {
+                        // Finish before the model is there, after it came, after Cancel in the box of the update, and
+                        // after the window closed and the work came back.
+                        for way in 0..4u64 {
+                            let name = "\n$from $first $how $way:"
+                            let s = shell_w3_yard_open(mut l, mut w, doc, shell_w3_spot(first), how)
+                            let id = s.doc.d.features[0].id
+                            shell_w3_out(mut s, from)
+                            if way == 1 { shell_w3_answer(mut l, mut w, mut s) }
+                            if way == 2 { s.stop_update() }
+                            if way == 3 {
+                                let a = shell_new(move s)
+                                a.jdir = "/j/a"
+                                shell_leave(mut a, "")
+                                let b = shell_w3_start("/j/a", "/j/b", true)
+                                s = std.mem.replace(mut b.ses, Session.new())
+                                shell_journal_clear("/j/b")
+                                shell_w3_answer(mut l, mut w, mut s)
+                            }
+                            assert s.sketching && s.doc.geo.waiting == (way == 0)
+                            // It shows on the body, where the document has it.
+                            let at = ses_place_of(s.doc, id)
+                            assert shell_w3_same(at, shell_w3_spot(if way == 2 || how == 1 || how == 3 { first } else { 2 }))
+                            if !shell_w3_same(s.sk.loft[0].frame, doc_frame_in(at, want.frame)) || !shell_w3_same(s.sk.frame, doc_frame_in(at, more)) {
+                                wrong.push("$name shows at ${s.sk.loft[0].frame.o.x} ${s.sk.loft[0].frame.o.y} ${s.sk.loft[0].frame.o.z}")
+                            }
+                            s.command(CMD_SK_FINISH)
+                            shell_w3_answer(mut l, mut w, mut s)
+                            s.command(CMD_ACCEPT)
+                            shell_w3_answer(mut l, mut w, mut s)
+                            assert !s.sketching && !s.live.on && s.doc.error_count() == 0 && s.doc.d.features.len() == 5
+                            // The Sweep is a part of the body, in its space. The Loft is a body of its own, in the world.
+                            let f = s.doc.d.features[4].clone()
+                            let base = if from == 2 { at } else { Frame.world() }
+                            let made = if f.parts is .Some(ps) { ps[0].frame } else { Frame.world() }
+                            if f.op != want.op || !shell_w3_same(f.frame, doc_frame_in(base, want.frame)) || !shell_w3_same(made, doc_frame_in(base, more)) {
+                                wrong.push("$name step at ${f.frame.o.x} ${f.frame.o.y} ${f.frame.o.z}")
+                            }
+                            let v = s.doc.bodies[if from == 2 { 2 } else { 0 }].solid.volume()
+                            if absf(v - volume) > 0.01 { wrong.push("$name volume $v, not $volume") }
+                            if !shell_w3_same(s.doc.bodies[0].place, at) { wrong.push("$name body moved") }
+                        }
+                    }
+                }
+            }
+        }
+        geo_link_close(move l)
+        assert wrong == ""
+    }
+}
+
+test "w3 open sketch: the path of a Sweep in an older copy stands on its body" {
+    for from in 0..3u64 {
+        let s = shell_w3_block(true)
+        if from == 1 {
+            ses_sketch_on_bed(mut s)
+            shell_w3_add(mut s, sk_rect(v2(4.0, 0.0), v2(14.0, 8.0)))
+            s.command(CMD_SK_FINISH)
+            s.choose(0, FOP_ADD)
+            s.command(CMD_ACCEPT)
+            s.click_step(s.doc.d.features[1].id)
+        } else {
+            ses_w3_face(mut s, V3.axis(2))
+        }
+        s.command(if from == 2 { CMD_LOFT } else { CMD_SWEEP })
+        assert s.sketching && s.sk.loft_body == s.doc.d.features[0].id
+        if from == 2 { shell_w3_add(mut s, sk_rect(v2(4.0, 0.0), v2(14.0, 8.0))) } else { s.sk.pts.push(v2(0.0, 30.0)) }
+        let kept = ses_sketch_kept(s)
+        assert kept is .Some(_)
+        let .Some(k) = kept else { return }
+        // Before, a path had its own plane here, and a section nothing.
+        k.home = if from == 2 { Frame.world() } else { k.step.frame }
+        let t = Session.new()
+        t.set_viewport(900.0, 600.0, 1.0)
+        t.open_doc(s.doc.clone(), "")
+        assert ses_sketch_back(mut t, std.json.encode(k))
+        shell_w3_finish(mut s)
+        shell_w3_finish(mut t)
+        assert !t.sketching && t.doc.error_count() == 0 && std.json.encode(t.doc.d) == std.json.encode(s.doc.d)
+    }
+}
+
 /// Takes the first 3D curve as the path of the open sweep, in the panel.
 priv fn shell_w3_path(mut s: Session) {
     let p = s.panel()
@@ -1235,6 +1411,58 @@ priv fn shell_w3_path(mut s: Session) {
     for i in 0..p.choices.len() { if p.choices[i].label == "Path" { at = i } }
     assert at != NONE && p.choices[at].options[1] == "Curve 1"
     s.choose(at, 1)
+}
+
+test "w3 sketch: a Sweep along a 3D curve on a placed body waits for the model, and stands on the body then" {
+    provide { std.sys.Host } {
+        let l = geo_link_new("", [], "")
+        let w = geo_work_new()
+        let wrong = ""
+        provide { std.sys.MemFs } {
+            for first in 0..2u64 {
+                for how in 0..4u64 {
+                    // The curve starts on the block where that is in the end.
+                    let at = shell_w3_spot(if how == 1 || how == 3 { first } else { 2 })
+                    let doc = shell_w3_yard(at)
+                    let id = doc.d.features[0].id
+                    let s = shell_w3_yard_open(mut l, mut w, doc, shell_w3_spot(first), how)
+                    // The same with nothing else going on.
+                    doc.place(id, at)
+                    let quiet = ses_w3_open(move doc)
+                    ses_w3_face(mut quiet, V3.axis(2))
+                    quiet.command(CMD_SWEEP)
+                    shell_w3_path(mut quiet)
+                    quiet.command(CMD_ACCEPT)
+                    assert !quiet.sketching && quiet.doc.error_count() == 0 && !quiet.doc.bodies[0].is_placed()
+                    ses_w3_face(mut s, V3.axis(2))
+                    s.command(CMD_SWEEP)
+                    let was = shell_w3_kept(s)
+                    let old = std.json.encode(s.doc.d)
+                    s.toast = ""
+                    shell_w3_path(mut s)
+                    let waits = s.toast == "The model is still updating. Finish the sketch when it is there"
+                    // A body that is and was at its first place does not wait: nothing becomes a Move step.
+                    if waits == (first == 0 && how == 3) { wrong.push("\n$first $how: waits $waits") }
+                    if waits {
+                        assert s.sketching && shell_w3_kept(s) == was && std.json.encode(s.doc.d) == old
+                        shell_w3_answer(mut l, mut w, mut s)
+                        shell_w3_path(mut s)
+                    }
+                    shell_w3_answer(mut l, mut w, mut s)
+                    s.command(CMD_ACCEPT)
+                    shell_w3_answer(mut l, mut w, mut s)
+                    assert !s.sketching && !s.live.on
+                    let a = ses_shown_box(quiet.doc.bodies[0])
+                    let b = ses_shown_box(s.doc.bodies[0])
+                    if s.doc.error_count() > 0 || s.doc.d.features.len() != quiet.doc.d.features.len() || a.lo.dist(b.lo) + a.hi.dist(b.hi) > 0.0001 {
+                        wrong.push("\n$first $how: ${s.doc.d.features.len()} steps, ${b.lo.x} ${b.lo.y} ${b.lo.z}, not ${quiet.doc.d.features.len()}, ${a.lo.x} ${a.lo.y} ${a.lo.z}")
+                    }
+                }
+            }
+        }
+        geo_link_close(move l)
+        assert wrong == ""
+    }
 }
 
 test "w3 open sketch: after Recover, a 3D curve as the path of a Sweep waits for the body too" {
