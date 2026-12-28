@@ -12,6 +12,9 @@
 /// and keeps it in FOLDER; its passes start at `PHB_FAR`, so it shares no sample with the picture that is held
 /// against it. A run finds the file by its name. To compare two versions of the tracer whose sums differ, make the
 /// references with one of them and use them for both.
+///
+/// `--bare N --save NAME` keeps the film, and `--bare N --against NAME` says how far a film is from a kept one: after
+/// the same passes, two versions that take the same samples differ by their rounding only.
 namespace bw
 
 /// One slice of the live loop (`shell_live`).
@@ -32,6 +35,9 @@ pub struct PhbArgs {
     pub passes: u64
     /// Above 0: only time this many whole passes.
     pub bare: u64
+    /// Names of films to keep and to compare with. "" = none.
+    pub save: str
+    pub against: str
     pub quality: str
     pub studio: str
     pub finish: str
@@ -41,7 +47,7 @@ pub struct PhbArgs {
 
 /// The view of a new window: 1280 x 800 points without the panels, on a Retina screen.
 pub fn phb_args_default() -> PhbArgs {
-    PhbArgs { dir: "", scene: "", vw: 780.0, vh: 730.0, scale: 2.0, refs: 0, passes: 0, bare: 0, quality: "Normal", studio: "Blood", finish: "Satin", printed: false, err: "" }
+    PhbArgs { dir: "", scene: "", vw: 780.0, vh: 730.0, scale: 2.0, refs: 0, passes: 0, bare: 0, save: "", against: "", quality: "Normal", studio: "Blood", finish: "Satin", printed: false, err: "" }
 }
 
 pub fn phb_scenes() -> Vec<str> { ["demo", "bin", "rod", "ball"] }
@@ -75,6 +81,10 @@ pub fn phb_args(args: [str]) -> PhbArgs {
                 o.scale = std.num.parse_f64(part[2]) ?? 0.0
             }
             if !ok || !(o.vw >= 16.0 && o.vw <= 8192.0 && o.vh >= 16.0 && o.vh <= 8192.0 && o.scale >= 1.0 && o.scale <= 4.0) { o.err = "--size needs points and pixels per point, as in 780x730x2" }
+        } else if a == "--save" {
+            o.save = move next
+        } else if a == "--against" {
+            o.against = move next
         } else if a == "--quality" {
             o.quality = move next
         } else if a == "--studio" {
@@ -149,8 +159,19 @@ priv fn phb_mean(film: RtFilm) -> Vec<f32> {
     out
 }
 
-priv fn phb_ref_path(a: PhbArgs, scene: str, w: u64, h: u64) -> str {
-    "${a.dir}/ref-$scene-${a.studio}-${a.finish}${if a.printed { "-printed" } else { "" }}-${w}x$h.f32"
+/// Where the film `name` of the scene is kept. "ref" is the true picture.
+priv fn phb_path(a: PhbArgs, name: str, scene: str, w: u64, h: u64) -> str {
+    "${a.dir}/$name-$scene-${a.studio}-${a.finish}${if a.printed { "-printed" } else { "" }}-${w}x$h.f32"
+}
+
+/// Keeps the mean light of each pixel.
+priv fn phb_keep(path: str, mean: [f32], w: u64, h: u64, passes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(mean.len() * 4 + 12)
+    b.push_u32_le(w.to_u32())
+    b.push_u32_le(h.to_u32())
+    b.push_u32_le(passes.to_u32())
+    for v in mean { b.push_u32_le(v.to_bits()) }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
 }
 
 /// The true picture of the scene: `a.refs` passes that no other picture uses.
@@ -164,21 +185,18 @@ priv fn phb_make_ref(a: PhbArgs, scene: str) needs { std.sys.Fs, std.sys.Stdio, 
     let t0 = std.perf.now_ns()
     for i in 0..a.refs { rt_pass(s.fx.scene, cam, mut film) }
     let k = 1.0 / a.refs.to_f64()
-    let b = std.bytes.Bytes.with_capacity(film.sum.len() * 4 + 12)
-    b.push_u32_le(film.w.to_u32())
-    b.push_u32_le(film.h.to_u32())
-    b.push_u32_le(a.refs.to_u32())
-    for v in film.sum { b.push_u32_le((v.to_f64() * k).to_f32().to_bits()) }
-    let path = phb_ref_path(a, scene, film.w, film.h)
-    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+    let mean: Vec<f32> = Vec.with_capacity<f32>(film.sum.len())
+    for v in film.sum { mean.push((v.to_f64() * k).to_f32()) }
+    let path = phb_path(a, "ref", scene, film.w, film.h)
+    phb_keep(path, mean, film.w, film.h, a.refs)?
     std.sys.Stdio.eprintln("$scene: wrote $path, ${a.refs} passes in ${ses_num((std.perf.now_ns() - t0).to_f64() / 1.0e9)} s")
 }
 
 priv fn phb_u32(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24) }
 
-/// The reference of the scene, or an empty list when there is none of this size.
-priv fn phb_load_ref(a: PhbArgs, scene: str, w: u64, h: u64) -> Vec<f32> needs { std.sys.Fs } {
-    let b = std.sys.Fs.read(phb_ref_path(a, scene, w, h)) catch { std.sys.IoError { .. } => [] }
+/// The kept film of the scene, or an empty list when there is none of this size.
+priv fn phb_load(a: PhbArgs, name: str, scene: str, w: u64, h: u64) -> Vec<f32> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read(phb_path(a, name, scene, w, h)) catch { std.sys.IoError { .. } => [] }
     let out: Vec<f32> = []
     if b.len() != w * h * 12 + 12 || phb_u32(b, 0).to_u64() != w || phb_u32(b, 4).to_u64() != h { return out }
     out = Vec.with_capacity<f32>(w * h * 3)
@@ -258,6 +276,13 @@ pub fn phb_error(a: [f32], b: [f32], w: u64, h: u64) -> PhbError {
     out
 }
 
+/// Says how far `mean` is from the kept film `kept`, when there is one.
+priv fn phb_say(scene: str, name: str, mean: [f32], kept: [f32], w: u64, h: u64) needs { std.sys.Stdio } {
+    if kept.len() == 0 || kept.len() != mean.len() { return }
+    let e = phb_error(mean, kept, w, h)
+    std.sys.Stdio.eprintln("$scene: against $name: error ${phb_num4(e.rms)} % of white, in the worst place ${phb_num4(e.spot)} %, over areas ${phb_num4(e.wide)} %, mean shift ${phb_num4(e.shift)} %")
+}
+
 priv fn phb_ms(from: u64, to: u64) -> f64 { if to > from { (to - from).to_f64() / 1000000.0 } else { 0.0 } }
 
 /// One picture from the press of the button to its end, with its times and its error to stderr.
@@ -292,11 +317,7 @@ priv fn phb_run(a: PhbArgs, scene: str) needs { std.sys.Fs, std.sys.Stdio, std.t
     std.sys.Stdio.eprintln("$scene: scene ${ses_num(build)} ms, passes ${ses_num(trace)} ms (${ses_num(ses_photo_pass_ms(s))} each), meter ${ses_num(meter)} ms, ${s.fx.shows} pictures for the screen ${ses_num(show)} ms (${ses_num(show / maxf(s.fx.shows.to_f64(), 1.0))} each), the rest ${ses_num(total - build - trace - meter - show)} ms")
     std.sys.Stdio.eprintln("$scene: $steps steps, the longest ${ses_num(longest.to_f64() / 1000000.0)} ms; sum of the film ${phb_sum(s.fx.film)}")
     let mean = phb_mean(s.fx.film)
-    let truth = phb_load_ref(a, scene, w, h)
-    if truth.len() == mean.len() {
-        let e = phb_error(mean, truth, w, h)
-        std.sys.Stdio.eprintln("$scene: against the reference: error ${phb_num4(e.rms)} % of white, in the worst place ${phb_num4(e.spot)} %, over areas ${phb_num4(e.wide)} %, mean shift ${phb_num4(e.shift)} %")
-    }
+    phb_say(scene, "the reference", mean, phb_load(a, "ref", scene, w, h), w, h)
     std.sys.Fs.write("${a.dir}/$scene.png", s.photo_png())?
 }
 
@@ -307,7 +328,7 @@ priv fn phb_median(v: Vec<f64>) -> f64 {
 }
 
 /// The parts of the tracer without the session: the build of the ray tree, and whole passes.
-priv fn phb_bare(a: PhbArgs, scene: str) needs { std.sys.Stdio, std.tasks.Tasks } {
+priv fn phb_bare(a: PhbArgs, scene: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let s = phb_session(a, scene)
     let _ = s.photo_step(1)
     let builds: Vec<f64> = []
@@ -332,6 +353,10 @@ priv fn phb_bare(a: PhbArgs, scene: str) needs { std.sys.Stdio, std.tasks.Tasks 
     let least = took[0]
     for t in took { least = minf(least, t) }
     std.sys.Stdio.eprintln("$scene: ${s.fx.scene.tbody.len()} triangles, tree ${ses_num(phb_median(builds))} ms; ${a.bare} passes of ${film.w} x ${film.h}: ${ses_num(all)} ms, each ${ses_num(phb_median(took))} ms (least ${ses_num(least)}); sum of the film ${phb_sum(film)}")
+    if a.save == "" && a.against == "" { return }
+    let mean = phb_mean(film)
+    if a.save != "" { phb_keep(phb_path(a, a.save, scene, film.w, film.h), mean, film.w, film.h, a.bare)? }
+    if a.against != "" { phb_say(scene, a.against, mean, phb_load(a, a.against, scene, film.w, film.h), film.w, film.h) }
 }
 
 /// Four decimals.
@@ -345,14 +370,14 @@ priv fn phb_num4(x: f64) -> str {
 pub fn phb_main(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let a = phb_args(args)
     if a.err != "" {
-        std.sys.Stdio.eprintln("${a.err}\nbloodcad --photo-bench FOLDER [--scene NAME] [--ref PASSES] [--bare PASSES] [--passes N] [--size 780x730x2] [--quality NAME] [--studio NAME] [--finish NAME] [--printed]")
+        std.sys.Stdio.eprintln("${a.err}\nbloodcad --photo-bench FOLDER [--scene NAME] [--ref PASSES] [--bare PASSES [--save NAME] [--against NAME]] [--passes N] [--size 780x730x2] [--quality NAME] [--studio NAME] [--finish NAME] [--printed]")
         return 2u8
     }
     try {
         std.sys.Fs.make_dir_all(a.dir)?
         for scene in phb_scenes() {
             if a.scene != "" && scene != a.scene { continue }
-            if a.refs > 0 { phb_make_ref(a, scene)? } else if a.bare > 0 { phb_bare(a, scene) } else { phb_run(a, scene)? }
+            if a.refs > 0 { phb_make_ref(a, scene)? } else if a.bare > 0 { phb_bare(a, scene)? } else { phb_run(a, scene)? }
         }
         0u8
     } catch {
@@ -372,7 +397,7 @@ test "photo bench: the arguments" {
     assert a.err == "" && a.dir == "out/x" && a.scene == "bin" && a.vw == 390.0 && a.vh == 365.0 && a.scale == 1.0 && a.refs == 64 && a.printed && a.finish == "Metal"
     assert phb_args([]).err != "" && phb_args(["d", "--scene", "none"]).err != "" && phb_args(["d", "--size", "10"]).err != ""
     assert phb_args(["d", "--ref"]).err != "" && phb_args(["d", "e"]).err != "" && phb_args(["d", "--what"]).err != ""
-    assert phb_args(["d", "--bare", "8"]).bare == 8 && phb_args(["d", "--bare", "x"]).err != ""
+    assert phb_args(["d", "--bare", "8", "--save", "k"]).save == "k" && phb_args(["d", "--bare", "8"]).bare == 8 && phb_args(["d", "--bare", "x"]).err != ""
 }
 
 test "photo bench: the scenes with many triangles are whole bodies" {
