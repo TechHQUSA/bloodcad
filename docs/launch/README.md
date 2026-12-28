@@ -165,6 +165,6 @@ Short names: **layout** is `docs/superpowers/specs/2026-12-27-quiet-layout-desig
 When the Quiet layout is done (stage 2 accepted by the owner), make these two things and tell the owner:
 
 1. **A screenshot of the program in the Blood theme** with the Quiet layout, as a PNG in `out/discord/` (not in git). Use the demo project or a nicer part, 1440x900 points, real program, no retouching. Make also one Photo mode render of the same part.
-2. **A short post draft** in `docs/launch/discord.md`: what it is, that it is pre-alpha software on a pre-alpha language, a hobby project with no connection to the Blood project, what works, what the language was like to build in (the owner fills that in), and the question whether the name is acceptable to them.
+2. **A short post draft** in `docs/launch/discord.md`: what it is, that it is pre-alpha software on a pre-alpha language, a hobby project with no connection to the Blood project, what works, and the question whether the name is acceptable to them. No personal story and no place for the owner's own words: the owner said on 2026-12-27 that it was vibecoded ("no sweat off my brow"), so the post says plainly that AI agents wrote the code.
 
 The owner posts it. Claude does not post in any Discord. This is the one public place where the Blood theme is right: the readers are the Blood community. Everything else public stays in the neutral theme Slate.
