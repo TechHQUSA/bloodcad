@@ -222,6 +222,7 @@ f("loft-front", "Major", "Sketch, Loft, Sweep, Loft guide: the plane is seen fro
   [2, 150, 173, 181], "shapes(L[-1]) == 0 and said(3, -1) == ''",
   _seen,
   more=[("Sweep", "121,128,173,60,pull:-:-10:0:5:10:0:15,look" + _edge, "shapes(L[-1]) == 0 and said(3, -1) == ''"),
+        ("Sketch, flat", "121,128,2,at:-:45:0:10,60,pull:-:-10:0:5:10:0:15,look" + _edge, "L[4].sketch is None and L[4].tool == 2 and said(3, 4) == ''"),
         ("Sketch, perspective", "121,2,at:-:45:0:10,60,pull:-:-10:0:5:10:0:15,look" + _edge, "shapes(L[6]) == 0 and L[6].sketch.clicked == 1 and not straight(L[6]) and said(3, 6) == ''"),
         ("Loft, Right", "124,128,150,60,pull:-:0:-10:5:0:10:15,look" + _edge, "shapes(L[-1]) == 0 and said(3, -1) == ''"),
         ("Sweep path, Top flat", "125,128,173,61,pull:-:0:0:0:5:0:0,67,at:-:0:0:0,at:-:30:0:0,at:-:30:20:0", "all(l.sketch.clicked == 1 and l.toast == '' for l in L[7:])", "straight(L[6]) or 'view' in said(6, -1)"),
