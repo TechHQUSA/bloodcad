@@ -1812,6 +1812,7 @@ test "live: Esc after the step's own sketch gives back the old states of a full 
         s.click_step(id)
         if way == 2 {
             s.doc.geo.away = true
+            s.doc.regen()
             assert ses_lv_set(mut s, "Angle", "180") && s.doc.geo.waiting
         }
         s.command(CMD_EDIT_SKETCH)
@@ -1824,9 +1825,10 @@ test "live: Esc after the step's own sketch gives back the old states of a full 
         }
         if way == 1 { s.command(CMD_EDIT_SKETCH) }
         if way > 0 { s.command(CMD_CANCEL) }
-        assert !s.sketching && s.live.on && std.json.encode(s.doc.d) != was
+        // The angle goes with the update that Esc stops. Its sketch closes after that.
+        assert s.sketching == (way == 2) && s.live.on == (way < 2) && (std.json.encode(s.doc.d) == was) == (way == 2)
         s.command(CMD_CANCEL)
-        assert !s.live.on && !s.doc.geo.waiting && std.json.encode(s.doc.d) == was && !s.doc.dirty
+        assert !s.sketching && !s.live.on && !s.doc.geo.waiting && std.json.encode(s.doc.d) == was && !s.doc.dirty
         assert ses_lv_states(s) == list
     }
 }
@@ -2234,6 +2236,154 @@ test "live: another material while a sketch is open: the sketch stays, on the ne
         s.command(CMD_SK_FINISH)
         assert !s.sketching && s.doc.d.features.len() == 3 && s.doc.error_count() == 0
     }
+}
+
+/// All that Esc can take back in a sketch, as text.
+priv fn ses_lv_drawn(s: Session) -> str {
+    let out = "${s.sketching} tool ${s.sk.tool} points ${s.sk.pts.len()} typed ${s.typed} edit ${s.sk.op} label ${s.sk.con} selected"
+    for r in s.sk.sel { out.push(" ${r.shape}/${r.kind}/${r.index}") }
+    out.push(" asks ${s.request} ${std.json.encode(s.sk.sk)}")
+    out
+}
+
+/// What Esc finds in a sketch, the last thing first.
+priv const SES_LV_ESC: [str; 7] = ["nothing", "a tool", "shapes", "a selection", "an open edit", "a typed number", "half a shape"]
+
+test "live: Esc in a sketch stops the update first and does nothing else" {
+    let good = true
+    for i in 0..SES_LV_ESC.len() {
+        let s = ses_lv_shrinks(true, true)
+        s.command(CMD_ACCEPT)
+        s.sel.clear()
+        s.doc.dirty = false
+        s.command(CMD_SKETCH)
+        ses_lv_click(mut s, v3(0.0, 15.0, 20.0), false, 1)
+        if i > 0 { let _ = s.sk.sk.add(sk_rect(v2(0.0 - 3.0, 0.0 - 3.0), v2(3.0, 3.0))) }
+        if i > 1 && i < 5 { s.command(CMD_SK_PICK) }
+        if i == 3 || i == 4 { ses_sk_select(mut s, SkRef { shape: s.sk.sk.shapes[0].id, ..skr_none() }, false) }
+        if i == 4 { s.command(CMD_SK_OFFSET) }
+        if i > 4 { ses_lv_click(mut s, v3(5.0, 0.0, 20.0), false, 1) }
+        if i == 5 { s.type_char('7') }
+        let was = ses_lv_drawn(s)
+        s.set_material("ABS")
+        let waits = s.sketching && s.doc.geo.waiting && ses_lv_drawn(s) == was
+        s.command(CMD_CANCEL)
+        let one = !s.doc.geo.waiting && s.doc.d.material == "PLA" && !s.doc.dirty && ses_lv_drawn(s) == was && s.toast == "Stopped. The model is as it was before"
+        s.command(CMD_CANCEL)
+        let two = ses_lv_drawn(s) != was
+        if !waits || !one || !two {
+            let _ = dbg("${SES_LV_ESC[i]}: waits $waits, the update goes $one, then the sketch $two: ${s.toast}")
+            good = false
+        }
+    }
+    assert good
+}
+
+/// A box and a turned cut. The sketch of the cut (step 1) goes across the axis, where Revolve cannot work, so it opens
+/// again as a part of the same edit. `done`: the result is there.
+priv fn ses_lv_across(mut s: Session, done: bool) {
+    s.click_step(s.doc.d.features[1].id)
+    s.command(CMD_EDIT_SKETCH)
+    s.sk.sk.shapes[0].a = v2(0.0 - 50.0, 0.0 - 20.0)
+    s.command(CMD_SK_FINISH)
+    if done { ses_lv_results(mut s) }
+    s.command(CMD_EDIT_SKETCH)
+}
+
+test "live: Esc of the update in the sketch of a step: only what the update brought goes" {
+    let doc = Doc.new()
+    let b = feat_new(FK_BOX)
+    b.x[0] = "shrink * 10000"
+    let one = doc.push(move b)
+    let turn = feat_new(FK_REVOLVE)
+    turn.body = one
+    turn.op = FOP_CUT
+    let _ = turn.sketch.add(sk_rect(v2(5.0, 0.0 - 20.0), v2(15.0, 20.0)))
+    let _ = doc.push(move turn)
+    // `loads`: the project just opened, so there is no older state.
+    for loads in [false, true] {
+        let s = ses_lv_new()
+        s.doc.geo.away = true
+        let d = doc.clone()
+        d.cache = Map.new()
+        d.cache_tris = 0
+        s.open_doc(move d, "/work/lid.bloodcad")
+        if !loads { ses_lv_results(mut s) }
+        let was = ses_lv_history(s)
+        ses_lv_across(mut s, !loads)
+        assert s.sketching && s.sk.held.on && s.doc.geo.waiting == loads
+        let points = s.doc.undo_stack.len()
+        let edit = ses_lv_history(s)
+        let drawn = ses_lv_drawn(s)
+        // Another material, or a slow step.
+        if loads { s.geo.step = s.doc.d.features[0].id } else { s.set_material("ABS") }
+        assert s.doc.geo.waiting
+        s.command(CMD_CANCEL)
+        assert ses_lv_drawn(s) == drawn && s.sk.held.on && s.doc.undo_stack.len() == points
+        assert if loads { s.doc.d.features[0].off } else { !s.doc.geo.waiting && ses_lv_history(s) == edit }
+        if loads { ses_lv_results(mut s) }
+        // The sketch has no change of its own: it closes, and the step is open again. Then the whole edit goes.
+        s.command(CMD_CANCEL)
+        assert !s.sketching && s.live.on
+        s.command(CMD_CANCEL)
+        assert !s.live.on && ses_lv_history(s) == was
+    }
+}
+
+test "live: Esc of the update that the sketch of a step started: the step goes back, and the sketch keeps the shapes" {
+    for done in [false, true] {
+        let s = ses_lv_box()
+        s.command(CMD_SKETCH)
+        ses_lv_click(mut s, v3(0.0, 100.0, 0.0), false, 1)
+        let _ = s.sk.sk.add(sk_rect(v2(0.0, 100.0), v2(20.0, 110.0)))
+        s.command(CMD_SK_FINISH)
+        s.command(CMD_ACCEPT)
+        s.doc.geo.away = true
+        s.doc.regen()
+        s.doc.dirty = false
+        let was = ses_lv_history(s)
+        let old = std.json.encode(s.doc.d.features[1].sketch)
+        s.click_step(s.doc.d.features[1].id)
+        s.command(CMD_EDIT_SKETCH)
+        s.sk.sk.shapes[0].b = v2(30.0, 110.0)
+        s.command(CMD_SK_FINISH)
+        // `done`: the step was closed before its sketch opened again.
+        if done { s.command(CMD_ACCEPT) }
+        s.click_step(s.doc.d.features[1].id)
+        s.command(CMD_EDIT_SKETCH)
+        let new = std.json.encode(s.sk.sk)
+        assert s.sketching && s.doc.geo.waiting && new != old
+        s.command(CMD_CANCEL)
+        assert s.sketching && !s.doc.geo.waiting && !s.sk.held.on && std.json.encode(s.sk.sk) == new
+        assert ses_lv_history(s) == was && !s.doc.dirty
+        // No step has these shapes now, so the window asks before they go.
+        assert s.unsaved()
+        s.command(CMD_CANCEL)
+        assert s.sketching && s.request == CMD_CANCEL
+        s.request = 0
+        s.command(CMD_SK_FINISH)
+        ses_lv_results(mut s)
+        assert !s.sketching && s.live.on && s.doc.error_count() == 0 && std.json.encode(s.doc.d.features[1].sketch) == new
+        s.command(CMD_CANCEL)
+        assert ses_lv_history(s) == was && !s.doc.dirty
+    }
+}
+
+test "live: Esc in the sketch of a step that only the update has is for the sketch" {
+    let s = ses_lv_box()
+    s.doc.geo.away = true
+    s.doc.regen()
+    let was = ses_lv_history(s)
+    s.command(CMD_SKETCH)
+    ses_lv_click(mut s, v3(0.0, 100.0, 0.0), false, 1)
+    let _ = s.sk.sk.add(sk_rect(v2(0.0, 100.0), v2(20.0, 110.0)))
+    s.command(CMD_SK_FINISH)
+    s.command(CMD_EDIT_SKETCH)
+    assert s.sketching && s.doc.geo.waiting && s.doc.d.features.len() == 2
+    s.command(CMD_CANCEL)
+    assert !s.sketching && s.live.on && s.doc.geo.waiting && s.doc.d.features.len() == 2
+    s.command(CMD_CANCEL)
+    assert !s.live.on && !s.doc.geo.waiting && ses_lv_history(s) == was
 }
 
 test "live: Esc of the replay that another material starts takes the material back" {
@@ -3446,12 +3596,12 @@ test "live: Save while the sketch of a changed step is open and empty, then Esc:
         assert s.sketching && s.sk.held.on
         ses_lv_save(mut s)
         assert s.sketching && !s.doc.dirty && std.json.encode(s.doc.d) != was
-        // The sketch closes, then the step goes back.
-        for _ in 0..4u64 { if s.sketching { s.command(CMD_CANCEL) } }
-        assert !s.sketching && s.live.on && s.doc.geo.waiting == away
+        // The update stops and the step goes back with it, or the sketch closes and then the step goes back.
         s.command(CMD_CANCEL)
-        assert std.json.encode(s.doc.d) == was && s.doc.dirty
+        assert s.sketching == away && s.live.on == !away && (std.json.encode(s.doc.d) == was) == away
         assert !away || s.toast == "Stopped. The saved file still has the change: save again"
+        s.command(CMD_CANCEL)
+        assert !s.sketching && !s.live.on && std.json.encode(s.doc.d) == was && s.doc.dirty
     }
 }
 
