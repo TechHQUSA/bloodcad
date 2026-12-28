@@ -1,0 +1,946 @@
+/// The paths of Photo mode, four side by side.
+///
+/// `rl_row` adds one sample to each pixel of a row. It takes the row in strips of `RL_STRIP` pixels. All paths of a
+/// strip take one step (`rl_step`: the nearest surface, the light that comes straight from the two lamps, the next
+/// direction), then the paths that go on close up, and the next step begins. A step does its arithmetic for four
+/// paths at once in single precision. Only the walk through the ray tree takes the paths one by one, and it tests
+/// the triangles in double precision.
+///
+/// What a path brings depends on its pixel and its pass alone, never on the thread or on the paths beside it.
+/// Places are measured from `RtBvh.mid`, the middle of the model, where single precision is at its best.
+namespace bw
+
+/// Paths in work at once: a multiple of 4.
+const RL_STRIP: u64 = 64
+/// Numbers per finish in `RlFrame.mats`.
+const RL_MAT: u64 = 12
+
+// ---------------- four numbers, points or colours at once ----------------
+
+@derive(Copy)
+priv struct RlV { x: simd<f32, 4>, y: simd<f32, 4>, z: simd<f32, 4> }
+
+@inline(always)
+priv fn rl_f(x: f64) -> simd<f32, 4> { std.simd.f32x4.splat(x.to_f32()) }
+@inline(always)
+priv fn rl_four(a: f32, b: f32, c: f32, d: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([a, b, c, d]) }
+@inline(always)
+priv fn rl_lo(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.min(a, b) }
+@inline(always)
+priv fn rl_hi(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.max(a, b) }
+@inline(always)
+priv fn rl_root(a: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.sqrt(a) }
+@inline(always)
+priv fn rl_if(m: simd<bool, 4>, a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(m, a, b) }
+@inline(always)
+priv fn rl_unit(a: simd<f32, 4>) -> simd<f32, 4> { rl_lo(rl_hi(a, rl_f(0.0)), rl_f(1.0)) }
+@inline(always)
+priv fn rl_any(m: simd<bool, 4>) -> bool { std.simd.boolx4.bitmask(m) != 0 }
+
+@inline(always)
+priv fn rl_v(v: V3) -> RlV { RlV { x: rl_f(v.x), y: rl_f(v.y), z: rl_f(v.z) } }
+@inline(always)
+priv fn rl_same(a: simd<f32, 4>) -> RlV { RlV { x: a, y: a, z: a } }
+@inline(always)
+priv fn rl_add(a: RlV, b: RlV) -> RlV { RlV { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline(always)
+priv fn rl_sub(a: RlV, b: RlV) -> RlV { RlV { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline(always)
+priv fn rl_mul(a: RlV, b: RlV) -> RlV { RlV { x: a.x * b.x, y: a.y * b.y, z: a.z * b.z } }
+@inline(always)
+priv fn rl_scale(a: RlV, s: simd<f32, 4>) -> RlV { RlV { x: a.x * s, y: a.y * s, z: a.z * s } }
+/// `a + b * s`.
+@inline(always)
+priv fn rl_madd(a: RlV, b: RlV, s: simd<f32, 4>) -> RlV { RlV { x: a.x + b.x * s, y: a.y + b.y * s, z: a.z + b.z * s } }
+@inline(always)
+priv fn rl_lerp(a: RlV, b: RlV, t: simd<f32, 4>) -> RlV { rl_madd(a, rl_sub(b, a), t) }
+@inline(always)
+priv fn rl_dot(a: RlV, b: RlV) -> simd<f32, 4> { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline(always)
+priv fn rl_cross(a: RlV, b: RlV) -> RlV { RlV { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+@inline(always)
+priv fn rl_neg(a: RlV) -> RlV { rl_scale(a, rl_f(-1.0)) }
+@inline(always)
+priv fn rl_pick(m: simd<bool, 4>, a: RlV, b: RlV) -> RlV { RlV { x: rl_if(m, a.x, b.x), y: rl_if(m, a.y, b.y), z: rl_if(m, a.z, b.z) } }
+@inline(always)
+priv fn rl_max3(a: RlV) -> simd<f32, 4> { rl_hi(a.x, rl_hi(a.y, a.z)) }
+/// Unit length; a vector without length becomes zero.
+@inline(always)
+priv fn rl_norm(a: RlV) -> RlV {
+    let l2 = rl_dot(a, a)
+    rl_scale(a, rl_if(l2 > rl_f(1.0e-24), rl_f(1.0) / rl_root(l2), rl_f(0.0)))
+}
+
+/// 0 at `t` = 0, 1 at `t` = 1, smooth between.
+@inline(always)
+priv fn rl_ease(t: simd<f32, 4>) -> simd<f32, 4> {
+    let u = rl_unit(t)
+    u * u * (rl_f(3.0) - rl_f(2.0) * u)
+}
+
+/// `c` with its brightest part cut to `limit`. Anything that is not a number becomes black (`rt_cap`).
+@inline(always)
+priv fn rl_cap(c: RlV, limit: simd<f32, 4>) -> RlV {
+    let zero = rl_f(0.0)
+    let m = rl_max3(c)
+    let good = (c.x >= zero) & (c.y >= zero) & (c.z >= zero) & (m >= zero) & (m < rl_f(1.0e30))
+    rl_scale(rl_pick(good, c, rl_same(zero)), rl_if(good & (m > limit), limit / m, rl_f(1.0)))
+}
+
+/// Sine and cosine of `u` turns, for `u` from 0 to 1.
+@inline(always)
+priv fn rl_turn(u: simd<f32, 4>) -> (simd<f32, 4>, simd<f32, 4>) {
+    // Measured from half a turn, and then from a quarter: the series see at most a quarter turn each way.
+    let a = u - rl_f(0.5)
+    let zero = rl_f(0.0)
+    let x = (rl_f(0.25) - std.simd.f32x4.abs(a)) * rl_f(TAU)
+    let z = x * x
+    let s = x * (rl_f(1.0) + z * (rl_f(-1.0 / 6.0) + z * (rl_f(1.0 / 120.0) + z * (rl_f(-1.0 / 5040.0) + z * (rl_f(1.0 / 362880.0) - z * rl_f(1.0 / 39916800.0))))))
+    let c = rl_f(1.0) + z * (rl_f(-0.5) + z * (rl_f(1.0 / 24.0) + z * (rl_f(-1.0 / 720.0) + z * (rl_f(1.0 / 40320.0) + z * (rl_f(-1.0 / 3628800.0) + z * rl_f(1.0 / 479001600.0))))))
+    (rl_if(a < zero, c, zero - c), zero - s)
+}
+
+/// `e` to the power `x`, for `x` up to 0.
+@inline(always)
+priv fn rl_exp(x: simd<f32, 4>) -> simd<f32, 4> {
+    let t = rl_hi(x, rl_f(-64.0)) * rl_f(1.0 / 64.0)
+    let y = rl_f(1.0) + t * (rl_f(1.0) + t * (rl_f(0.5) + t * (rl_f(1.0 / 6.0) + t * (rl_f(1.0 / 24.0) + t * (rl_f(1.0 / 120.0) + t * rl_f(1.0 / 720.0))))))
+    for i in 0..6u64 { y = y * y }
+    y
+}
+
+/// `x` to the power `n`, for `n` from 1 up.
+@inline(always)
+priv fn rl_power(x: simd<f32, 4>, n: u64) -> simd<f32, 4> {
+    let y = x
+    for i in 1..n { y = y * x }
+    y
+}
+
+/// The largest whole number not above `x`, for `x` within a thousand million of 0.
+@inline(always)
+priv fn rl_floor(x: simd<f32, 4>) -> simd<f32, 4> {
+    let t = std.simd.i32x4.to_f32(std.simd.f32x4.to_i32(x))
+    rl_if(t > x, t - rl_f(1.0), t)
+}
+
+/// `x` from 0 to 1 in single precision, never 1 itself.
+@inline(always)
+priv fn rl_part(x: f64) -> f32 {
+    let y = x.to_f32()
+    if y < 1.0f32 { y } else { 0.99999994f32 }
+}
+
+/// Maps 0..1 to -1..1 with most of the weight near 0: a tent filter one pixel wide each way.
+@inline(always)
+priv fn rl_tent(u: simd<f32, 4>) -> simd<f32, 4> {
+    let t = u * rl_f(2.0)
+    let one = rl_f(1.0)
+    rl_if(t < one, rl_root(t) - one, one - rl_root(rl_hi(rl_f(2.0) - t, rl_f(0.0))))
+}
+
+// ---------------- the frame ----------------
+
+@derive(Copy)
+priv struct RlLamp { c: RlV, ex: RlV, ey: RlV, n: RlV, kx: simd<f32, 4>, ky: simd<f32, 4>, area: simd<f32, 4>, rad: RlV }
+
+/// What `RtFrame` says, made ready for four paths at once, and the finishes.
+pub struct RlFrame {
+    mid: V3
+    eye: RlV
+    r: RlV
+    u: RlV
+    f: RlV
+    persp: bool
+    scale: simd<f32, 4>
+    per_scale: simd<f32, 4>
+    cx: simd<f32, 4>
+    cy: simd<f32, 4>
+    lens: bool
+    aperture: simd<f32, 4>
+    focus: simd<f32, 4>
+    key: RlLamp
+    rim: RlLamp
+    sky_top: RlV
+    sky_mid: RlV
+    sky_low: RlV
+    glow: RlV
+    glow_dir: RlV
+    glow_pow: u64
+    fill: RlV
+    fill_dir: RlV
+    fill_pow: u64
+    back_top: RlV
+    back_mid: RlV
+    back_low: RlV
+    halo: RlV
+    split: simd<f32, 4>
+    per_split: simd<f32, 4>
+    per_rest: simd<f32, 4>
+    aspect: simd<f32, 4>
+    per_w: simd<f32, 4>
+    per_h: simd<f32, 4>
+    vignette: simd<f32, 4>
+    gain: simd<f32, 4>
+    floor_z: simd<f32, 4>
+    centre_x: simd<f32, 4>
+    centre_y: simd<f32, 4>
+    fade0: simd<f32, 4>
+    per_fade: simd<f32, 4>
+    per_radius: simd<f32, 4>
+    eps: simd<f32, 4>
+    /// The box of the model, a little larger: a ray that misses it cannot meet the model.
+    lo: RlV
+    hi: RlV
+    /// Layer height of the printed look, 0 = off.
+    layer: f64
+    /// How large a layer shows at a distance of 1, in view units.
+    layer_seen: simd<f32, 4>
+    /// `RL_MAT` numbers per body, then those of the floor: colour (3), reflection seen from the front (3), GGX
+    /// widths of the base and of the coat, metal, coat, and the share of the lamps in its highlight.
+    mats: Vec<f32>
+}
+
+priv fn rl_lamp(l: RtLight, mid: V3) -> RlLamp {
+    RlLamp { c: rl_v(l.c.sub(mid)), ex: rl_v(l.ex), ey: rl_v(l.ey), n: rl_v(l.n), kx: rl_f(l.kx), ky: rl_f(l.ky), area: rl_f(l.area), rad: rl_v(l.rad) }
+}
+
+priv fn rl_mat(mut mats: Vec<f32>, base: V3, rough: f64, metal: f64, coat: f64, f0: f64, glare: f64) {
+    let r = clampf(rough, 0.0, 1.0)
+    let m = clampf(metal, 0.0, 1.0)
+    let cr = clampf(r * 0.5, 0.06, 0.3)
+    let front = v3(f0, f0, f0).lerp(base, m)
+    for x in [base.x, base.y, base.z, front.x, front.y, front.z, maxf(r * r, RT_ALPHA_MIN), maxf(cr * cr, RT_ALPHA_MIN), m, clampf(coat, 0.0, 1.0), glare, 0.0] {
+        mats.push(x.to_f32())
+    }
+}
+
+pub fn rl_frame(sc: RtScene, fr: RtFrame) -> RlFrame {
+    let mid = sc.bvh.mid
+    let far = maxf(fr.eye.sub(mid).len(), fr.centre.sub(mid).len() + fr.radius * (fr.st.fade1 + 1.0))
+    let slack = far * 0.000004
+    let wide = V3 { x: slack, y: slack, z: slack }
+    let mats: Vec<f32> = []
+    for i in 0..sc.mats.len() {
+        let m = sc.mats[i]
+        rl_mat(mut mats, sc.albedo[i], m.rough, m.metal, m.coat, 0.04, 1.0)
+    }
+    rl_mat(mut mats, fr.st.floor, fr.st.floor_rough, 0.0, 0.0, fr.st.floor_f0, fr.st.glare)
+    RlFrame {
+        mid, eye: rl_v(fr.eye.sub(mid)), r: rl_v(fr.r), u: rl_v(fr.u), f: rl_v(fr.f),
+        persp: fr.persp, scale: rl_f(fr.scale), per_scale: rl_f(1.0 / fr.scale), cx: rl_f(fr.cx), cy: rl_f(fr.cy),
+        lens: fr.aperture > 0.0, aperture: rl_f(fr.aperture), focus: rl_f(fr.focus),
+        key: rl_lamp(fr.key, mid), rim: rl_lamp(fr.rim, mid),
+        sky_top: rl_v(fr.st.sky_top), sky_mid: rl_v(fr.st.sky_mid), sky_low: rl_v(fr.st.sky_low),
+        glow: rl_v(fr.st.glow), glow_dir: rl_v(fr.glow_dir), glow_pow: fr.st.glow_pow,
+        fill: rl_v(fr.st.fill), fill_dir: rl_v(fr.fill_dir), fill_pow: fr.st.fill_pow,
+        back_top: rl_v(fr.st.back_top), back_mid: rl_v(fr.st.back_mid), back_low: rl_v(fr.st.back_low), halo: rl_v(fr.st.halo),
+        split: rl_f(fr.st.back_split), per_split: rl_f(1.0 / fr.st.back_split), per_rest: rl_f(1.0 / (1.0 - fr.st.back_split)),
+        aspect: rl_f(fr.w.to_f64() / maxf(fr.h.to_f64(), 1.0)), per_w: rl_f(1.0 / maxf(fr.w.to_f64(), 1.0)), per_h: rl_f(1.0 / maxf(fr.h.to_f64(), 1.0)),
+        vignette: rl_f(fr.st.vignette), gain: rl_f(fr.gain),
+        floor_z: rl_f(fr.floor_z - mid.z), centre_x: rl_f(fr.centre.x - mid.x), centre_y: rl_f(fr.centre.y - mid.y),
+        fade0: rl_f(fr.st.fade0), per_fade: rl_f(1.0 / (fr.st.fade1 - fr.st.fade0)), per_radius: rl_f(1.0 / fr.radius),
+        eps: rl_f(fr.eps), lo: rl_v(sc.bvh.lo.sub(mid).sub(wide)), hi: rl_v(sc.bvh.hi.sub(mid).add(wide)), layer: fr.layer, layer_seen: rl_f(fr.layer * maxf(fr.up_seen, 0.05)), mats: move mats,
+    }
+}
+
+/// What rays that leave the scene in direction `d` see (`rt_sky`). `lamp` scales the soft box of the sky as it
+/// scales the lamps.
+@inline(always)
+priv fn rl_sky(lf: RlFrame, d: RlV, lamp: simd<f32, 4>) -> RlV {
+    let zero = rl_f(0.0)
+    let up = d.z >= zero
+    let t = rl_if(up, rl_root(rl_hi(d.z, zero)), rl_lo(rl_f(1.0), d.z * rl_f(-4.0)))
+    let c = rl_lerp(lf.sky_mid, rl_pick(up, lf.sky_top, lf.sky_low), t)
+    let g = rl_power(rl_hi(rl_dot(d, lf.glow_dir), zero), lf.glow_pow)
+    let k = rl_power(rl_hi(rl_dot(d, lf.fill_dir), zero), lf.fill_pow)
+    rl_madd(rl_madd(c, lf.glow, g), lf.fill, lamp * k)
+}
+
+/// The backdrop behind a place in the picture, in pixels (`rt_backdrop`).
+@inline(always)
+priv fn rl_backdrop(lf: RlFrame, sx: simd<f32, 4>, sy: simd<f32, 4>) -> RlV {
+    let v = rl_unit(sy * lf.per_h)
+    let above = v < lf.split
+    let t = rl_ease(rl_if(above, v * lf.per_split, (v - lf.split) * lf.per_rest))
+    let c = rl_lerp(rl_pick(above, lf.back_top, lf.back_mid), rl_pick(above, lf.back_mid, lf.back_low), t)
+    let dx = (sx * lf.per_w - rl_f(0.5)) * lf.aspect
+    let dy = v - lf.split
+    rl_madd(c, lf.halo, rl_exp(rl_f(0.0) - (dx * dx * rl_f(3.0) + dy * dy * rl_f(9.0))))
+}
+
+/// Distance along the ray to the lit side of a lamp, or `RT_FAR`.
+@inline(always)
+priv fn rl_lamp_t(l: RlLamp, o: RlV, d: RlV) -> simd<f32, 4> {
+    let dn = rl_dot(d, l.n)
+    let t = rl_dot(rl_sub(l.c, o), l.n) / dn
+    let q = rl_sub(rl_madd(o, d, t), l.c)
+    let one = rl_f(1.0)
+    let meets = (dn < rl_f(-0.000001)) & (t > rl_f(0.000001)) & (std.simd.f32x4.abs(rl_dot(q, l.ex)) * l.kx <= one) & (std.simd.f32x4.abs(rl_dot(q, l.ey)) * l.ky <= one)
+    rl_if(meets, t, rl_f(RT_FAR))
+}
+
+/// `1 / x`, large and finite when `x` is zero, so that a slab test never multiplies zero by infinity.
+@inline(always)
+priv fn rl_inv(x: simd<f32, 4>) -> simd<f32, 4> { rl_if(std.simd.f32x4.abs(x) > rl_f(1.0e-20), rl_f(1.0) / x, rl_f(1.0e20)) }
+
+/// True for the rays that come into the box of the model before `reach`. Most rays of a picture do not, and this
+/// test costs them much less than a walk through the ray tree that finds nothing.
+@inline(always)
+priv fn rl_near_model(lf: RlFrame, o: RlV, d: RlV, reach: simd<f32, 4>) -> simd<bool, 4> {
+    let ix = rl_inv(d.x)
+    let iy = rl_inv(d.y)
+    let iz = rl_inv(d.z)
+    let x0 = (lf.lo.x - o.x) * ix
+    let x1 = (lf.hi.x - o.x) * ix
+    let y0 = (lf.lo.y - o.y) * iy
+    let y1 = (lf.hi.y - o.y) * iy
+    let z0 = (lf.lo.z - o.z) * iz
+    let z1 = (lf.hi.z - o.z) * iz
+    let enter = rl_hi(rl_hi(rl_lo(x0, x1), rl_lo(y0, y1)), rl_hi(rl_lo(z0, z1), rl_f(0.0)))
+    let leave = rl_lo(rl_lo(rl_hi(x0, x1), rl_hi(y0, y1)), rl_lo(rl_hi(z0, z1), reach))
+    enter <= leave
+}
+
+// ---------------- surfaces ----------------
+
+/// What four rays met, ready to shade. `a` and `ac` are GGX widths of the base and the clear coat, `va` and `vc`
+/// how much of the surface the viewer sees at those widths. `pd`, `ps`, `pc` are the chances to follow the
+/// diffuse, highlight and coat part.
+@derive(Copy)
+priv struct RlSurf {
+    base: RlV
+    f0: RlV
+    a: simd<f32, 4>
+    ac: simd<f32, 4>
+    metal: simd<f32, 4>
+    coat: simd<f32, 4>
+    glare: simd<f32, 4>
+    nv: simd<f32, 4>
+    va: simd<f32, 4>
+    vc: simd<f32, 4>
+    pd: simd<f32, 4>
+    ps: simd<f32, 4>
+    pc: simd<f32, 4>
+    coated: bool
+}
+
+/// Light from a direction towards the viewer, `hl` its part from the highlights, and the chance per solid angle
+/// that a bounce takes that direction.
+@derive(Copy)
+priv struct RlEval { f: RlV, hl: RlV, pdf: simd<f32, 4> }
+
+@inline(always)
+priv fn rl_lum(c: RlV) -> simd<f32, 4> { c.x * rl_f(0.2126) + c.y * rl_f(0.7152) + c.z * rl_f(0.0722) }
+
+@inline(always)
+priv fn rl_fresnel(c: simd<f32, 4>) -> simd<f32, 4> {
+    let m = rl_unit(rl_f(1.0) - c)
+    let m2 = m * m
+    m2 * m2 * m
+}
+
+/// Numbers `at` of the finishes of four paths. `k` is where each of them starts.
+@inline(always)
+priv fn rl_mat_get(mats: [f32], k: [u64; 4], at: u64) -> simd<f32, 4> { rl_four(mats[k[0] + at], mats[k[1] + at], mats[k[2] + at], mats[k[3] + at]) }
+
+@inline(always)
+priv fn rl_surf(mats: [f32], k: [u64; 4]) -> RlSurf {
+    let zero = rl_f(0.0)
+    let coat = rl_mat_get(mats, k, 9)
+    RlSurf {
+        base: RlV { x: rl_mat_get(mats, k, 0), y: rl_mat_get(mats, k, 1), z: rl_mat_get(mats, k, 2) },
+        f0: RlV { x: rl_mat_get(mats, k, 3), y: rl_mat_get(mats, k, 4), z: rl_mat_get(mats, k, 5) },
+        a: rl_mat_get(mats, k, 6), ac: rl_mat_get(mats, k, 7), metal: rl_mat_get(mats, k, 8), coat, glare: rl_mat_get(mats, k, 10),
+        nv: zero, va: zero, vc: zero, pd: zero, ps: zero, pc: zero, coated: rl_any(coat > zero),
+    }
+}
+
+/// The root in the GGX shadowing term for a direction at cosine `c` to the normal.
+@inline(always)
+priv fn rl_seen(c: simd<f32, 4>, a: simd<f32, 4>) -> simd<f32, 4> {
+    let a2 = a * a
+    rl_root(a2 + (rl_f(1.0) - a2) * c * c)
+}
+
+/// Sets the chances of the three parts for a view at cosine `nv` to the normal.
+@inline(always)
+priv fn rl_surf_view(mut s: RlSurf, nv: simd<f32, 4>) {
+    let zero = rl_f(0.0)
+    let one = rl_f(1.0)
+    let fr = rl_fresnel(nv)
+    let fc = s.coat * (rl_f(0.04) + rl_f(0.96) * fr)
+    let f0 = rl_lum(s.f0)
+    let wd = rl_lum(s.base) * (one - s.metal) * (one - fc)
+    let ws = (f0 + (one - f0) * fr) * (one - fc)
+    // A coat is followed often enough to show clean reflections after few passes.
+    let wc = rl_if(s.coat > zero, rl_hi(fc, rl_f(0.25) * s.coat * (wd + ws)), zero)
+    let sum = wd + ws + wc
+    let some = sum > rl_f(1.0e-9)
+    s.nv = nv
+    s.va = rl_seen(nv, s.a)
+    s.vc = rl_seen(nv, s.ac)
+    s.pd = rl_if(some, wd / sum, one)
+    s.ps = rl_if(some, ws / sum, zero)
+    s.pc = rl_if(some, wc / sum, zero)
+}
+
+/// Light from `wi` towards `wo` at a surface with normal `n`, times the cosine of `wi`, and the chance that
+/// `rl_bounce` takes `wi`. Both directions point away from the surface.
+@inline(always)
+priv fn rl_shade(s: RlSurf, n: RlV, wo: RlV, wi: RlV) -> RlEval {
+    let zero = rl_f(0.0)
+    let one = rl_f(1.0)
+    let half = rl_f(0.5)
+    let nl = rl_dot(n, wi)
+    let ok = (nl > rl_f(1.0e-6)) & (s.nv > rl_f(1.0e-6))
+    let h = rl_norm(rl_add(wo, wi))
+    let nh = rl_dot(n, h)
+    // The square of the sine from the cross product: `1 - nh * nh` has no digits left near a sharp highlight.
+    let side = rl_cross(n, h)
+    let c2 = nh * nh
+    let s2 = rl_dot(side, side)
+    let fr = rl_fresnel(rl_dot(wo, h))
+    let a2 = s.a * s.a
+    let k = a2 * c2 + s2
+    let d = a2 / (rl_f(PI) * k * k)
+    let vis = half / (nl * s.va + s.nv * rl_seen(nl, s.a))
+    let spec = rl_scale(rl_lerp(s.f0, rl_same(one), fr), d * vis)
+    let diff = rl_scale(s.base, (one - s.metal) * (rl_f(0.96 / PI) - rl_f(0.96 / PI) * fr))
+    let f = rl_add(diff, spec)
+    let hl = spec
+    let pdf = s.pd * nl * rl_f(1.0 / PI) + s.ps * d * half / (s.nv + s.va)
+    if s.coated {
+        let fc = s.coat * (rl_f(0.04) + rl_f(0.96) * fr)
+        let b2 = s.ac * s.ac
+        let kc = b2 * c2 + s2
+        let dc = b2 / (rl_f(PI) * kc * kc)
+        let c = rl_same(fc * dc * half / (nl * s.vc + s.nv * rl_seen(nl, s.ac)))
+        f = rl_madd(c, f, one - fc)
+        hl = rl_madd(c, hl, one - fc)
+        pdf = pdf + s.pc * dc * half / (s.nv + s.vc)
+    }
+    let shown = rl_if(ok, nl, zero)
+    RlEval { f: rl_scale(f, shown), hl: rl_scale(hl, shown), pdf: rl_if(ok, pdf, zero) }
+}
+
+/// The next direction of each path: diffuse, highlight or coat by `u`, then a direction of that part by `u1`,
+/// `u2`. The result can point into the surface; the caller drops such paths.
+@inline(always)
+priv fn rl_bounce(s: RlSurf, n: RlV, wo: RlV, u: simd<f32, 4>, u1: simd<f32, 4>, u2: simd<f32, 4>) -> RlV {
+    let zero = rl_f(0.0)
+    let one = rl_f(1.0)
+    // Two unit vectors that form a right-handed frame with `n`.
+    let sign = rl_if(n.z >= zero, one, rl_f(-1.0))
+    let fa = rl_f(-1.0) / (sign + n.z)
+    let fb = n.x * n.y * fa
+    let t = RlV { x: one + sign * n.x * n.x * fa, y: sign * fb, z: zero - sign * n.x }
+    let b = RlV { x: fb, y: sign + n.y * n.y * fa, z: zero - n.y }
+    let r = rl_root(u1)
+    let (sn, cs) = rl_turn(u2)
+    let p1 = r * cs
+    let p2 = r * sn
+    let soft = u < s.pd
+    let wide = rl_madd(rl_madd(rl_scale(n, rl_root(rl_hi(one - u1, zero))), t, p1), b, p2)
+    if !rl_any(!soft) { return wide }
+    // A mirror direction about a microfacet picked from the normals the viewer can see (GGX of width `a`).
+    let a = rl_if(u < s.pd + s.ps, s.a, s.ac)
+    let vx = a * rl_dot(wo, t)
+    let vy = a * rl_dot(wo, b)
+    let vz = rl_dot(wo, n)
+    let v = rl_norm(RlV { x: vx, y: vy, z: vz })
+    let flat = v.x * v.x + v.y * v.y
+    let tilted = flat > rl_f(1.0e-14)
+    let k = one / rl_root(flat)
+    let t1x = rl_if(tilted, zero - v.y * k, one)
+    let t1y = rl_if(tilted, v.x * k, zero)
+    // t2 = v x t1
+    let t2x = zero - v.z * t1y
+    let t2y = v.z * t1x
+    let t2z = v.x * t1y - v.y * t1x
+    let e = rl_f(0.5) * (one + v.z)
+    let q2 = (one - e) * rl_root(rl_hi(zero, one - p1 * p1)) + e * p2
+    let q3 = rl_root(rl_hi(zero, one - p1 * p1 - q2 * q2))
+    let hx = a * (p1 * t1x + q2 * t2x + q3 * v.x)
+    let hy = a * (p1 * t1y + q2 * t2y + q3 * v.y)
+    let hz = rl_hi(zero, q2 * t2z + q3 * v.z)
+    let h = rl_norm(rl_madd(rl_madd(rl_scale(t, hx), b, hy), n, hz))
+    let mirror = rl_sub(rl_scale(h, rl_f(2.0) * rl_dot(wo, h)), wo)
+    rl_pick(soft, wide, mirror)
+}
+
+/// A number in -1..1 per path for its layer number (`rt_layer_noise`).
+priv fn rl_layer_noise(layer: simd<f32, 4>, salt: u64) -> simd<f32, 4> {
+    let k = std.simd.f32x4.to_array(layer)
+    rl_four(rt_layer_noise(k[0].to_f64(), salt).to_f32(), rt_layer_noise(k[1].to_f64(), salt).to_f32(), rt_layer_noise(k[2].to_f64(), salt).to_f32(), rt_layer_noise(k[3].to_f64(), salt).to_f32())
+}
+
+/// Bends the shading normal `ns` so the surface shows the layers of a print: each layer is a bead that bulges out,
+/// with a groove where two layers meet. Flat tops and bottoms stay smooth. `z` is the height above the floor and
+/// `px_mm` the size of one pixel at the point; the lines fade out when a layer is smaller than a pixel, and the
+/// surface gets a little rougher in their place.
+priv fn rl_layers(lf: RlFrame, mut s: RlSurf, ns: RlV, z: simd<f32, 4>, px_mm: simd<f32, 4>) -> RlV {
+    let zero = rl_f(0.0)
+    let one = rl_f(1.0)
+    let two = rl_f(2.0)
+    let wall = one - rl_ease((std.simd.f32x4.abs(ns.z) - rl_f(0.92)) * rl_f(1.0 / 0.075))
+    let up = rl_norm(RlV { x: zero - ns.x * ns.z, y: zero - ns.y * ns.z, z: one - ns.z * ns.z })
+    let hgt = rl_lo(rl_hi(z * rl_f(1.0 / lf.layer), rl_f(-1.0e9)), rl_f(1.0e9))
+    let li = rl_floor(hgt)
+    let sharp = rl_ease((lf.layer_seen / rl_hi(px_mm, rl_f(1.0e-9)) - rl_f(1.1)) * rl_f(1.0 / 1.5))
+    let own = rl_layer_noise(li, 7)
+    // Layers are never all alike: slow bands stay when single lines are too small to see.
+    let slow = li * rl_f(1.0 / 9.0)
+    let bi = rl_floor(slow)
+    let b0 = rl_layer_noise(bi, 11)
+    let band = b0 + (rl_layer_noise(bi + one, 11) - b0) * rl_ease(slow - bi)
+    // The bead: the normal tips down at the bottom of a layer and up at its top.
+    let groove = two * (hgt - li) - one
+    let tilt = groove * (rl_f(0.5) + rl_f(0.08) * own) * sharp + rl_f(0.05) * band + rl_f(0.02) * own * sharp
+    let g2 = groove * groove
+    s.base = rl_scale(s.base, one - rl_f(0.22) * g2 * g2 * g2 * sharp * wall)
+    s.a = rl_lo(one, s.a + rl_f(0.1) * wall * (one - sharp) + rl_f(0.03) * wall)
+    rl_pick(wall > zero, rl_norm(rl_madd(ns, up, tilt * wall)), ns)
+}
+
+// ---------------- the paths of one strip ----------------
+
+/// The paths of a strip that are on their way, close together at the front, and the pixels of the strip.
+priv struct RlPaths {
+    /// The ray: its start and its direction.
+    ox: [f32; 64]
+    oy: [f32; 64]
+    oz: [f32; 64]
+    dx: [f32; 64]
+    dy: [f32; 64]
+    dz: [f32; 64]
+    /// How much of the light that the ray finds gets to the eye.
+    tr: [f32; 64]
+    tg: [f32; 64]
+    tb: [f32; 64]
+    /// The chance of the bounce that made this ray (0 for the camera ray).
+    pdf: [f32; 64]
+    /// How much of a lamp the ray may bring back (below 1 after a highlight on the floor).
+    lamp: [f32; 64]
+    /// The least GGX width of the surfaces from here on.
+    wide: [f32; 64]
+    /// The way from the eye to the start of the ray.
+    way: [f32; 64]
+    rng: [u64; 64]
+    /// The pixel of the path: its place in the strip.
+    at: [u32; 64]
+    /// Per pixel: its hash, its place in the picture with the shift of this pass, and its light.
+    key: [u64; 64]
+    sx: [f32; 64]
+    sy: [f32; 64]
+    lr: [f32; 64]
+    lg: [f32; 64]
+    lb: [f32; 64]
+}
+
+priv fn rl_paths() -> RlPaths {
+    let f = [0.0f32; 64]
+    let k = [0u64; 64]
+    RlPaths { ox: f, oy: f, oz: f, dx: f, dy: f, dz: f, tr: f, tg: f, tb: f, pdf: f, lamp: f, wide: f, way: f, rng: k, at: [0u32; 64], key: k, sx: f, sy: f, lr: f, lg: f, lb: f }
+}
+
+@inline(always)
+priv fn rl_get(x: [f32], y: [f32], z: [f32], i: u64) -> RlV { RlV { x: std.simd.f32x4.load_slice(x, i), y: std.simd.f32x4.load_slice(y, i), z: std.simd.f32x4.load_slice(z, i) } }
+
+@inline(always)
+priv fn rl_put(v: RlV, mut x: [f32], mut y: [f32], mut z: [f32], i: u64) {
+    std.simd.f32x4.store_slice(v.x, mut x, i)
+    std.simd.f32x4.store_slice(v.y, mut y, i)
+    std.simd.f32x4.store_slice(v.z, mut z, i)
+}
+
+/// The camera rays of `n` pixels of row `y` from column `x0` on.
+priv fn rl_camera(lf: RlFrame, x0: u64, y: u64, n: u64, pass: u64, mut p: RlPaths) {
+    let i: u64 = 0
+    let half = rl_f(0.5)
+    let col: [f32; 4] = [0.0f32; 4]
+    let e0: [f32; 4] = [0.0f32; 4]
+    let e1: [f32; 4] = [0.0f32; 4]
+    let e2: [f32; 4] = [0.0f32; 4]
+    let e3: [f32; 4] = [0.0f32; 4]
+    while i < n {
+        for l in 0..4u64 {
+            let k = rt_pixel_key(x0 + i + l, y)
+            p.key[i + l] = k
+            p.rng[i + l] = rt_seed(k, pass)
+            p.at[i + l] = (i + l).to_u32()
+            col[l] = (x0 + i + l).to_f32()
+            e0[l] = rl_part(rt_even(k, 0, pass))
+            e1[l] = rl_part(rt_even(k, 1, pass))
+            e2[l] = rl_part(rt_even(k, 2, pass))
+            e3[l] = rl_part(rt_even(k, 3, pass))
+        }
+        let sx = std.simd.f32x4.load_slice(col, 0) + half + rl_tent(std.simd.f32x4.load_slice(e0, 0))
+        let sy = rl_f(y.to_f64()) + half + rl_tent(std.simd.f32x4.load_slice(e1, 0))
+        let ca = sx - lf.cx
+        let cb = lf.cy - sy
+        let o = lf.eye
+        let d = lf.f
+        if lf.persp {
+            d = rl_norm(rl_madd(rl_madd(rl_scale(lf.f, lf.scale), lf.r, ca), lf.u, cb))
+        } else {
+            o = rl_madd(rl_madd(o, lf.r, ca * lf.per_scale), lf.u, cb * lf.per_scale)
+        }
+        if lf.lens {
+            // From a point of the lens through the point that this pixel keeps sharp.
+            let sharp = rl_scale(d, lf.focus / rl_hi(rl_dot(d, lf.f), rl_f(0.000001)))
+            let r = rl_root(std.simd.f32x4.load_slice(e2, 0)) * lf.aperture
+            let (sn, cs) = rl_turn(std.simd.f32x4.load_slice(e3, 0))
+            let shift = rl_madd(rl_scale(lf.r, r * cs), lf.u, r * sn)
+            o = rl_add(o, shift)
+            d = rl_norm(rl_sub(sharp, shift))
+        }
+        let one = rl_f(1.0)
+        let zero = rl_f(0.0)
+        rl_put(o, mut p.ox, mut p.oy, mut p.oz, i)
+        rl_put(d, mut p.dx, mut p.dy, mut p.dz, i)
+        rl_put(rl_same(one), mut p.tr, mut p.tg, mut p.tb, i)
+        rl_put(rl_same(zero), mut p.lr, mut p.lg, mut p.lb, i)
+        std.simd.f32x4.store_slice(zero, mut p.pdf, i)
+        std.simd.f32x4.store_slice(one, mut p.lamp, i)
+        std.simd.f32x4.store_slice(zero, mut p.wide, i)
+        std.simd.f32x4.store_slice(zero, mut p.way, i)
+        std.simd.f32x4.store_slice(sx, mut p.sx, i)
+        std.simd.f32x4.store_slice(sy, mut p.sy, i)
+        i += 4
+    }
+}
+
+/// Light from one point of a lamp at the points `start`, weighted against the chance that a bounce finds the lamp
+/// by itself. Black for the paths that are not in `live`.
+@inline(always)
+priv fn rl_direct(sc: RtScene, lf: RlFrame, l: RlLamp, start: RlV, ng: RlV, ns: RlV, wo: RlV, s: RlSurf, u1: simd<f32, 4>, u2: simd<f32, 4>, live: simd<bool, 4>, mut st: RtStack) -> RlV {
+    let zero = rl_f(0.0)
+    let one = rl_f(1.0)
+    let two = rl_f(2.0)
+    let to = rl_sub(rl_madd(rl_madd(l.c, l.ex, two * u1 - one), l.ey, two * u2 - one), start)
+    let d2 = rl_dot(to, to)
+    let dist = rl_root(d2)
+    let wi = rl_scale(to, one / dist)
+    let cl = zero - rl_dot(wi, l.n)
+    // The lamp's back is dark, and a shading normal never lights a point from behind.
+    let front = live & (d2 > rl_f(1.0e-18)) & (cl > rl_f(0.000001)) & (rl_dot(wi, ng) > zero)
+    if !rl_any(front) { return rl_same(zero) }
+    let e = rl_shade(s, ns, wo, wi)
+    let some = front & (e.pdf > zero) & (rl_max3(e.f) > zero)
+    if !rl_any(some) { return rl_same(zero) }
+    let pl = d2 / (l.area * cl)
+    let wgt = pl / (pl * pl + e.pdf * e.pdf)
+    let c = rl_scale(rl_mul(rl_madd(e.f, e.hl, s.glare - one), l.rad), wgt)
+    let near = rl_near_model(lf, start, wi, dist)
+    let bits = std.simd.boolx4.bitmask(some & near)
+    if bits == 0 { return rl_pick(some, c, rl_same(zero)) }
+    let ox = std.simd.f32x4.to_array(start.x)
+    let oy = std.simd.f32x4.to_array(start.y)
+    let oz = std.simd.f32x4.to_array(start.z)
+    let dx = std.simd.f32x4.to_array(wi.x)
+    let dy = std.simd.f32x4.to_array(wi.y)
+    let dz = std.simd.f32x4.to_array(wi.z)
+    let far = std.simd.f32x4.to_array(dist)
+    let dark: [bool; 4] = [false; 4]
+    for k in 0..4u64 {
+        if (bits >> k.to_u32()) & 1 == 0 { continue }
+        let o = V3 { x: ox[k].to_f64() + lf.mid.x, y: oy[k].to_f64() + lf.mid.y, z: oz[k].to_f64() + lf.mid.z }
+        dark[k] = sc.bvh.occluded_with(o, V3 { x: dx[k].to_f64(), y: dy[k].to_f64(), z: dz[k].to_f64() }, 0.0, far[k].to_f64(), mut st)
+    }
+    rl_pick(some & !std.simd.boolx4.from_array(dark), c, rl_same(zero))
+}
+
+/// One step of the first `n` paths: `bounce` 0 is the camera ray. Returns how many go on; they are at the front.
+priv fn rl_step(sc: RtScene, lf: RlFrame, mut p: RlPaths, n: u64, bounce: u64, pass: u64, mut st: RtStack) -> u64 {
+    let zero = rl_f(0.0)
+    let one = rl_f(1.0)
+    let far = rl_f(RT_FAR)
+    let black = rl_same(zero)
+    let limit = rl_f(if bounce <= 1 { RT_CLAMP_DIRECT } else { RT_CLAMP_DEEP })
+    let lamp_limit = rl_f(if bounce == 0 { RT_CLAMP_DIRECT } else { RT_CLAMP_DEEP })
+    let floor_mat = sc.mats.len() * RL_MAT
+    let kept: u64 = 0
+    let q: u64 = 0
+    while q < n {
+        let count = if n - q < 4 { n - q } else { 4u64 }
+        let live = std.simd.boolx4.from_array([true, count > 1, count > 2, count > 3])
+        let o = rl_get(p.ox, p.oy, p.oz, q)
+        let d = rl_get(p.dx, p.dy, p.dz, q)
+        let thr = rl_get(p.tr, p.tg, p.tb, q)
+        let lamp = std.simd.f32x4.load_slice(p.lamp, q)
+        let out = black
+
+        // The nearest of floor, model and lamps. The camera does not see the lamps.
+        let to_floor = rl_if((d.z < rl_f(-0.000000001)) & (o.z > lf.floor_z), (lf.floor_z - o.z) / d.z, far)
+        let reach = std.simd.f32x4.to_array(to_floor)
+        let hu: [f32; 4] = [0.0f32; 4]
+        let hv: [f32; 4] = [0.0f32; 4]
+        let tri: [u64; 4] = [0u64; 4]
+        let met: [bool; 4] = [false; 4]
+        let bits = std.simd.boolx4.bitmask(live & rl_near_model(lf, o, d, to_floor))
+        for l in 0..count {
+            if (bits >> l.to_u32()) & 1 == 0 { continue }
+            let from = V3 { x: p.ox[q + l].to_f64() + lf.mid.x, y: p.oy[q + l].to_f64() + lf.mid.y, z: p.oz[q + l].to_f64() + lf.mid.z }
+            let h = sc.bvh.hit_with(from, V3 { x: p.dx[q + l].to_f64(), y: p.dy[q + l].to_f64(), z: p.dz[q + l].to_f64() }, 0.0, reach[l].to_f64(), mut st)
+            if h.tri != NONE {
+                reach[l] = h.t.to_f32()
+                hu[l] = h.u.to_f32()
+                hv[l] = h.v.to_f32()
+                tri[l] = h.tri
+                met[l] = true
+            }
+        }
+        let near = std.simd.f32x4.load_slice(reach, 0)
+        let model = std.simd.boolx4.from_array(met)
+        if bounce > 0 {
+            let tk = rl_lamp_t(lf.key, o, d)
+            let tr = rl_lamp_t(lf.rim, o, d)
+            let tl = rl_lo(tk, tr)
+            let lit = live & (tl < near)
+            if rl_any(lit) {
+                let key = tk <= tr
+                let cl = zero - rl_dot(d, rl_pick(key, lf.key.n, lf.rim.n))
+                let pl = rl_if(cl > rl_f(0.000001), tl * tl / (rl_if(key, lf.key.area, lf.rim.area) * cl), zero)
+                let pb = std.simd.f32x4.load_slice(p.pdf, q)
+                let wgt = rl_if(pb > zero, pb * pb / (pb * pb + pl * pl), one)
+                let c = rl_cap(rl_scale(rl_mul(thr, rl_pick(key, lf.key.rad, lf.rim.rad)), wgt * lamp), limit)
+                out = rl_pick(lit, c, out)
+                live = live & !lit
+            }
+        }
+
+        // A ray that leaves the scene ends in the backdrop or the sky. The floor fades to them away from the model.
+        let on_floor = live & !model & (near < far)
+        let pt = rl_madd(o, d, near)
+        let share = rl_if(live & !model & !(near < far), one, zero)
+        if rl_any(on_floor) {
+            let fx = pt.x - lf.centre_x
+            let fy = pt.y - lf.centre_y
+            let fade = rl_ease((rl_root(fx * fx + fy * fy) * lf.per_radius - lf.fade0) * lf.per_fade)
+            share = rl_if(on_floor, fade, share)
+            pt.z = rl_if(on_floor, lf.floor_z, pt.z)
+        }
+        let fades = share > zero
+        if rl_any(fades) {
+            let c = if bounce == 0 { rl_backdrop(lf, std.simd.f32x4.load_slice(p.sx, q), std.simd.f32x4.load_slice(p.sy, q)) } else { rl_sky(lf, d, lamp) }
+            out = rl_pick(fades, rl_add(out, rl_cap(rl_scale(rl_mul(thr, c), share), limit)), out)
+            thr = rl_scale(thr, one - share)
+            live = live & (share <= rl_f(0.998))
+        }
+
+        let go = live
+        if rl_any(live) {
+            // The surface: its normals (`ng` of the triangle, `ns` smoothed) and its finish.
+            let ng = RlV { x: zero, y: zero, z: one }
+            let ns = ng
+            let k: [u64; 4] = [floor_mat; 4]
+            if rl_any(live & model) {
+                for l in 0..4u64 {
+                    if !met[l] { continue }
+                    let body = sc.tbody[tri[l]].to_u64()
+                    if body < sc.mats.len() { k[l] = body * RL_MAT }
+                }
+                let c0 = sc.bvh.pos.view_of()[tri[0] * 9..tri[0] * 9 + 9]
+                let c1 = sc.bvh.pos.view_of()[tri[1] * 9..tri[1] * 9 + 9]
+                let c2 = sc.bvh.pos.view_of()[tri[2] * 9..tri[2] * 9 + 9]
+                let c3 = sc.bvh.pos.view_of()[tri[3] * 9..tri[3] * 9 + 9]
+                let a = RlV { x: rl_four(c0[0], c1[0], c2[0], c3[0]), y: rl_four(c0[1], c1[1], c2[1], c3[1]), z: rl_four(c0[2], c1[2], c2[2], c3[2]) }
+                let e1 = rl_sub(RlV { x: rl_four(c0[3], c1[3], c2[3], c3[3]), y: rl_four(c0[4], c1[4], c2[4], c3[4]), z: rl_four(c0[5], c1[5], c2[5], c3[5]) }, a)
+                let e2 = rl_sub(RlV { x: rl_four(c0[6], c1[6], c2[6], c3[6]), y: rl_four(c0[7], c1[7], c2[7], c3[7]), z: rl_four(c0[8], c1[8], c2[8], c3[8]) }, a)
+                let n0 = sc.nrm.view_of()[tri[0] * 9..tri[0] * 9 + 9]
+                let n1 = sc.nrm.view_of()[tri[1] * 9..tri[1] * 9 + 9]
+                let n2 = sc.nrm.view_of()[tri[2] * 9..tri[2] * 9 + 9]
+                let n3 = sc.nrm.view_of()[tri[3] * 9..tri[3] * 9 + 9]
+                let na = RlV { x: rl_four(n0[0], n1[0], n2[0], n3[0]), y: rl_four(n0[1], n1[1], n2[1], n3[1]), z: rl_four(n0[2], n1[2], n2[2], n3[2]) }
+                let nb = RlV { x: rl_four(n0[3], n1[3], n2[3], n3[3]), y: rl_four(n0[4], n1[4], n2[4], n3[4]), z: rl_four(n0[5], n1[5], n2[5], n3[5]) }
+                let nc = RlV { x: rl_four(n0[6], n1[6], n2[6], n3[6]), y: rl_four(n0[7], n1[7], n2[7], n3[7]), z: rl_four(n0[8], n1[8], n2[8], n3[8]) }
+                let u = std.simd.f32x4.load_slice(hu, 0)
+                let v = std.simd.f32x4.load_slice(hv, 0)
+                pt = rl_pick(model, rl_madd(rl_madd(rl_sub(a, rl_v(lf.mid)), e1, u), e2, v), pt)
+                let flat = rl_norm(rl_cross(e1, e2))
+                flat = rl_pick(rl_dot(flat, d) > zero, rl_neg(flat), flat)
+                let bent = rl_norm(rl_madd(rl_madd(rl_scale(na, one - u - v), nb, u), nc, v))
+                bent = rl_pick(rl_dot(bent, bent) < rl_f(0.5), flat, bent)
+                bent = rl_pick(rl_dot(bent, flat) < zero, rl_neg(bent), bent)
+                ng = rl_pick(model, flat, ng)
+                ns = rl_pick(model, bent, ns)
+            }
+            let surf = rl_surf(lf.mats, k)
+            let way = std.simd.f32x4.load_slice(p.way, q) + near
+            if lf.layer > 0.0 && rl_any(live & model) {
+                let px_mm = if lf.persp { way * lf.per_scale } else { lf.per_scale }
+                let plain = surf
+                let bent = rl_layers(lf, mut surf, ns, pt.z - lf.floor_z, px_mm)
+                bent = rl_pick(rl_dot(bent, ng) < zero, ng, bent)
+                ns = rl_pick(model, bent, ns)
+                surf.base = rl_pick(model, surf.base, plain.base)
+                surf.a = rl_if(model, surf.a, plain.a)
+            }
+            // A shading normal that leans away from the viewer is bent back until it faces them.
+            let wo = rl_neg(d)
+            let facing = rl_dot(ns, wo)
+            let least = rl_f(0.02)
+            let away = facing < least
+            if rl_any(away) { ns = rl_pick(away, rl_norm(rl_madd(ns, wo, least - facing)), ns) }
+            let wide = std.simd.f32x4.load_slice(p.wide, q)
+            surf.a = rl_hi(surf.a, wide)
+            surf.ac = rl_hi(surf.ac, wide)
+            rl_surf_view(mut surf, rl_dot(ns, wo))
+            let start = rl_madd(pt, ng, lf.eps)
+
+            // The random numbers of this step, for each path from its own row of them.
+            let r: [[f32; 4]; 8] = [[0.0f32; 4]; 8]
+            for l in 0..count {
+                let i = q + l
+                let rng = p.rng[i]
+                if bounce == 0 {
+                    r[0][l] = rl_part(rt_even(p.key[i], 4, pass))
+                    r[1][l] = rl_part(rt_even(p.key[i], 5, pass))
+                    r[4][l] = rl_part(rt_even(p.key[i], 6, pass))
+                    r[5][l] = rl_part(rt_even(p.key[i], 7, pass))
+                    r[2][l] = rl_part(rt_rand(mut rng))
+                    r[3][l] = rl_part(rt_rand(mut rng))
+                    r[6][l] = rl_part(rt_rand(mut rng))
+                } else {
+                    for j in 0..7u64 { r[j][l] = rl_part(rt_rand(mut rng)) }
+                    if bounce + 1 >= RT_ROULETTE { r[7][l] = rl_part(rt_rand(mut rng)) }
+                }
+                p.rng[i] = rng
+            }
+
+            // Light straight from the two lamps.
+            let c = rl_direct(sc, lf, lf.key, start, ng, ns, wo, surf, std.simd.f32x4.load_slice(r[0], 0), std.simd.f32x4.load_slice(r[1], 0), live, mut st)
+            c = rl_add(c, rl_direct(sc, lf, lf.rim, start, ng, ns, wo, surf, std.simd.f32x4.load_slice(r[2], 0), std.simd.f32x4.load_slice(r[3], 0), live, mut st))
+            out = rl_pick(live, rl_add(out, rl_cap(rl_mul(thr, c), lamp_limit)), out)
+
+            if bounce < RT_BOUNCES {
+                // The next direction.
+                let part = std.simd.f32x4.load_slice(r[4], 0)
+                let wi = rl_bounce(surf, ns, wo, part, std.simd.f32x4.load_slice(r[5], 0), std.simd.f32x4.load_slice(r[6], 0))
+                let e = rl_shade(surf, ns, wo, wi)
+                go = go & (rl_dot(wi, ng) > zero) & (e.pdf > rl_f(1.0e-12))
+                thr = rl_scale(rl_mul(thr, e.f), one / e.pdf)
+                let strongest = rl_max3(thr)
+                go = go & (strongest > zero) & (strongest < rl_f(1.0e12))
+                // After a wide bounce, later highlights are widened too: this keeps bright specks away.
+                let width = rl_if(part < surf.pd, rl_f(0.35), rl_if(part < surf.pd + surf.ps, surf.a, surf.ac))
+                wide = rl_hi(wide, rl_lo(width, rl_f(0.35)))
+                if bounce + 1 >= RT_ROULETTE {
+                    let keep = rl_lo(rl_hi(strongest, rl_f(0.05)), rl_f(0.95))
+                    go = go & (std.simd.f32x4.load_slice(r[7], 0) < keep)
+                    thr = rl_scale(thr, one / keep)
+                }
+                let whole = rl_max3(e.f)
+                let share = rl_unit(one - (one - surf.glare) * rl_max3(e.hl) / whole)
+                lamp = rl_if((surf.glare < one) & (whole > zero), share, one)
+
+                // The paths that go on close up. A place at the front was read before it is written.
+                let bits = std.simd.boolx4.bitmask(go)
+                if bits != 0 {
+                    let ax = std.simd.f32x4.to_array(start.x)
+                    let ay = std.simd.f32x4.to_array(start.y)
+                    let az = std.simd.f32x4.to_array(start.z)
+                    let bx = std.simd.f32x4.to_array(wi.x)
+                    let by = std.simd.f32x4.to_array(wi.y)
+                    let bz = std.simd.f32x4.to_array(wi.z)
+                    let tx = std.simd.f32x4.to_array(thr.x)
+                    let ty = std.simd.f32x4.to_array(thr.y)
+                    let tz = std.simd.f32x4.to_array(thr.z)
+                    let pd = std.simd.f32x4.to_array(e.pdf)
+                    let la = std.simd.f32x4.to_array(lamp)
+                    let wd = std.simd.f32x4.to_array(wide)
+                    let wy = std.simd.f32x4.to_array(way)
+                    rl_light(mut p, q, count, out, bounce)
+                    for l in 0..count {
+                        if (bits >> l.to_u32()) & 1 == 0 { continue }
+                        p.ox[kept] = ax[l]
+                        p.oy[kept] = ay[l]
+                        p.oz[kept] = az[l]
+                        p.dx[kept] = bx[l]
+                        p.dy[kept] = by[l]
+                        p.dz[kept] = bz[l]
+                        p.tr[kept] = tx[l]
+                        p.tg[kept] = ty[l]
+                        p.tb[kept] = tz[l]
+                        p.pdf[kept] = pd[l]
+                        p.lamp[kept] = la[l]
+                        p.wide[kept] = wd[l]
+                        p.way[kept] = wy[l]
+                        p.rng[kept] = p.rng[q + l]
+                        p.at[kept] = p.at[q + l]
+                        kept += 1
+                    }
+                    q += 4
+                    continue
+                }
+            }
+        }
+        rl_light(mut p, q, count, out, bounce)
+        q += 4
+    }
+    kept
+}
+
+/// Adds the light `out` of paths `q` on to their pixels.
+@inline(always)
+priv fn rl_light(mut p: RlPaths, q: u64, count: u64, out: RlV, bounce: u64) {
+    if bounce == 0 {
+        // The first light of each pixel, and the paths are still in the order of the pixels.
+        rl_put(out, mut p.lr, mut p.lg, mut p.lb, q)
+        return
+    }
+    let r = std.simd.f32x4.to_array(out.x)
+    let g = std.simd.f32x4.to_array(out.y)
+    let b = std.simd.f32x4.to_array(out.z)
+    for l in 0..count {
+        let i = p.at[q + l].to_u64()
+        p.lr[i] += r[l]
+        p.lg[i] += g[l]
+        p.lb[i] += b[l]
+    }
+}
+
+/// One sample of pass `pass` for each pixel of row `y`. The first pass replaces the backdrop that the row holds;
+/// later passes add.
+pub fn rl_row(sc: RtScene, lf: RlFrame, y: u64, pass: u64, mut row: [f32]) {
+    let st = rt_stack()
+    let p = rl_paths()
+    let w = row.len() / 3
+    let x0: u64 = 0
+    while x0 < w {
+        let n = if w - x0 < RL_STRIP { w - x0 } else { RL_STRIP }
+        rl_camera(lf, x0, y, n, pass, mut p)
+        let left = n
+        let bounce: u64 = 0
+        while left > 0 && bounce <= RT_BOUNCES {
+            left = rl_step(sc, lf, mut p, left, bounce, pass, mut st)
+            bounce += 1
+        }
+        let i: u64 = 0
+        while i < n {
+            // The darkening towards the corners of the picture.
+            let u = std.simd.f32x4.load_slice(p.sx, i) * lf.per_w - rl_f(0.5)
+            let v = std.simd.f32x4.load_slice(p.sy, i) * lf.per_h - rl_f(0.5)
+            let r2 = (u * u + v * v) * rl_f(2.0)
+            let c = rl_cap(rl_scale(rl_get(p.lr, p.lg, p.lb, i), lf.gain * (rl_f(1.0) - lf.vignette * r2 * r2)), rl_f(RT_CLAMP_FILM))
+            rl_put(c, mut p.lr, mut p.lg, mut p.lb, i)
+            i += 4
+        }
+        let at = x0 * 3
+        if pass == 0 {
+            for x in 0..n {
+                row[at + x * 3] = p.lr[x]
+                row[at + x * 3 + 1] = p.lg[x]
+                row[at + x * 3 + 2] = p.lb[x]
+            }
+        } else {
+            for x in 0..n {
+                row[at + x * 3] += p.lr[x]
+                row[at + x * 3 + 1] += p.lg[x]
+                row[at + x * 3 + 2] += p.lb[x]
+            }
+        }
+        x0 += n
+    }
+}

@@ -102,6 +102,56 @@ test "the BVH hit equals a search of every triangle on 500 rays" {
     assert met > 100
 }
 
+test "a ray that misses has no hit, whatever its limit" {
+    let b = RtBvh.new()
+    for x in [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32] { b.pos.push(x) }
+    let _ = b.build()
+    // It passes the box of the triangle, but not the triangle. A limit in single precision lies above `RT_FAR`.
+    let o = v3(0.9, 0.9, 5.0)
+    let d = v3(0.0, 0.0, -1.0)
+    let limits: [f64; 4] = [10.0, RT_FAR, RT_FAR.to_f32().to_f64(), RT_FAR * 100.0]
+    for far in limits {
+        let h = b.hit(o, d, 0.0, far)
+        assert h.tri == NONE && h.t <= RT_FAR && h.t >= 10.0
+        assert b.hit_slow(o, d, 0.0, far).tri == NONE
+        assert !b.occluded(o, d, 0.0, far)
+        assert b.hit(v3(0.2, 0.2, 5.0), d, 0.0, far).t == 5.0
+    }
+}
+
+test "the hit is right far from the origin, from a far eye, along the axes and from inside" {
+    let bolt = RenderMesh.build(th_bolt(8.0, 1.25, 20.0, 13.0, 5.3))
+    let seed: u64 = 777
+    for at in [v3(0.0, 0.0, 0.0), v3(100000.0, -250000.0, 30000.0), v3(-3.0e7, 0.0, 5.0e6)] {
+        let b = RtBvh.new()
+        for i in 0..bolt.pos.len() / 3 {
+            b.pos.push((bolt.pos[i * 3].to_f64() + at.x).to_f32())
+            b.pos.push((bolt.pos[i * 3 + 1].to_f64() + at.y).to_f32())
+            b.pos.push((bolt.pos[i * 3 + 2].to_f64() + at.z).to_f32())
+        }
+        let _ = b.build()
+        let met: u64 = 0
+        for i in 0..400u64 {
+            let aim = at.add(v3(rt_rand(mut seed) * 12.0 - 6.0, rt_rand(mut seed) * 12.0 - 6.0, rt_rand(mut seed) * 24.0))
+            // From near, from 20 m away, and from inside the box of the model.
+            let far = if i % 4 == 0 { 20000.0 } else if i % 4 == 1 { 1.0 } else { 60.0 }
+            let d = if i % 3 == 0 {
+                // Along an axis, both ways: two of the three parts of the direction are zero.
+                V3.axis(i % 9 / 3).scale(if i % 2 == 0 { 1.0 } else { -1.0 })
+            } else { v3(rt_rand(mut seed) - 0.5, rt_rand(mut seed) - 0.5, rt_rand(mut seed) - 0.5).norm() }
+            let o = aim.madd(d, 0.0 - far)
+            let limit = if i % 5 == 0 { far * 1.0001 } else { RT_FAR }
+            let fast = b.hit(o, d, 0.0, limit)
+            let slow = b.hit_slow(o, d, 0.0, limit)
+            assert fast.t == slow.t
+            assert (fast.tri == NONE) == (slow.tri == NONE)
+            assert b.occluded(o, d, 0.0, limit) == (slow.tri != NONE)
+            if slow.tri != NONE { met += 1 }
+        }
+        assert met > 60
+    }
+}
+
 test "an empty tree and a tree of equal triangles are harmless" {
     let b = RtBvh.new()
     let _ = b.build()
@@ -232,6 +282,32 @@ test "a row without samples shows the backdrop and a film of 0 x 0 does nothing"
     assert px[o] > 120 && px[o + 1] > 120 && px[o + 2] > 120
     rt_resolve_rows(film, mut px, 5, 900)
     rt_resolve_rows(film, mut px, 9, 2)
+}
+
+test "the picture made on all threads has the same bytes" {
+    let film = rt_film(61, 37)
+    let seed: u64 = 5
+    for i in 0..film.sum.len() { film.sum[i] = (rt_rand(mut seed) * rt_rand(mut seed) * 9.0).to_f32() }
+    // Rows of different sample counts, one without samples.
+    for y in 0..film.h { film.n[y] = (y % 5).to_u32() }
+    let want: Vec<u8> = []
+    rt_resolve(film, mut want)
+    provide { std.tasks.PoolTasks } {
+        let got: Vec<u8> = []
+        rt_show_rows(film, mut got, 0, film.h)
+        assert got == want
+        // Part of the rows: the others stay as they are.
+        let part = Vec.filled<u8>(want.len(), 7u8)
+        rt_show_rows(film, mut part, 3, 9)
+        for i in 0..part.len() { assert part[i] == (if i >= 3 * 61 * 4 && i < 9 * 61 * 4 { want[i] } else { 7u8 }) }
+        // Rows that are not there, and a film without pixels, do nothing.
+        rt_show_rows(film, mut part, 9, 3)
+        rt_show_rows(film, mut part, 36, 900)
+        assert part.len() == want.len() && part[36 * 61 * 4] == want[36 * 61 * 4]
+        let none: Vec<u8> = []
+        rt_show_rows(rt_film(0, 0), mut none, 0, 5)
+        assert none.len() == 0
+    }
 }
 
 test "a mesh with zero-area triangles, zero normals and bad numbers renders without a trap" {
