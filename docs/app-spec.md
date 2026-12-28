@@ -175,6 +175,19 @@ Fit (`ses_fit`) also runs after Open, Recover and Example.
 
 When the model comes later than the view (geometry process), the view is fitted once more, but only when the person did not move it since.
 
+### Moves of the view
+
+A view key or button, Fit, a zoom key, and the turn of a sketch and its way back move the picture to the new view
+(`src/app/cam_move.blood`): 0.28 s, a zoom key 0.15 s. `Session.cam` is the new view at once, so a click finds what stands
+there at the end of the move. Only the picture (`render`) is on its way.
+
+- The picture depends on the clock, not on a count of frames: `Session.tick(now_ns)` once in each turn of the window's loop.
+  More than 33.3 ms between two turns ends the move with the end picture.
+- A press, the wheel, a drag of the view, Persp/Flat, Photo mode and another view command end a move. A new move starts at the
+  picture that shows.
+- Another project, and a Fit that waited for the model, set the view at once.
+- With Reduce Motion on in macOS the views jump (read when the window opens). They jump in scripts too, until the action `glide`.
+
 ## Print check
 
 `CMD_CHECK` toggles it. `check_lines()` returns lines with a level (0 good, 1 note, 2 warning, 3 problem) from
