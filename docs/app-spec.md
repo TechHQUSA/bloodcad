@@ -66,7 +66,7 @@ Modifiers arrive only on `pointer_down` and `wheel`; the session latches them fo
 - "Touch pad: two fingers" (147) goes through Orbit, Pan and Zoom: what two fingers do without a key. Shift stays Pan, and Cmd, Opt or
   Ctrl stays Zoom. The key of the move that needs no key now gives Orbit. The message says it.
 - "Touch pad: reverse direction" (148) turns every move of two fingers around, and the mouse wheel. A drag and a list stay as they are.
-- Both stay in `settings.json` (`two_fingers`, `scroll_reverse`). A file without them has Orbit and the normal direction.
+- Both stay in `settings.json` (`two_fingers`, `scroll_reverse`). A file without them has Orbit and the normal direction. A wrong value in this file costs only its own setting: the theme and the others stay.
 - The system goes on with a swipe for a time after the fingers left the pad. This rest does what the fingers did last, whatever keys are held
   then. A press anywhere or a command ends it: the view stays still for the click. The rest of a swipe in a panel never moves the view.
 - `Wheel` in the view has no phase. So `shell_live` reads the raw events of each turn after the view had them (`shp_seen`).
