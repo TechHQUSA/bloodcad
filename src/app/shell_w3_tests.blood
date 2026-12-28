@@ -988,6 +988,130 @@ test "w3 sketch: Sweep on an Extrude whose plane or face went away says so, and 
     }
 }
 
+/// A project whose last step has sketches: an Extrude or a Revolve (0 to 5, `shell_w3_stood`), a Sweep that was placed
+/// (6), a Sweep on a face of a placed body (7), a placed Loft with a guide (8), and a Gridfinity bin that was placed (9).
+priv fn shell_w3_steps(n: u64) -> Session {
+    if n < 6 { return shell_w3_stood(n) }
+    let far = Frame.from_normal(v3(60.0, 10.0, 5.0), v3(1.0, 0.0, 1.0).norm())
+    if n < 8 {
+        let s = shell_w3_case(if n == 6 { 11u64 } else { 6u64 })
+        s.command(CMD_SK_FINISH)
+        s.command(CMD_ACCEPT)
+        return s
+    }
+    let s = shell_w3_loft()
+    if n == 8 {
+        shell_w3_again(mut s, CMD_LOFT_GUIDE)
+        s.command(CMD_SK_SPLINE)
+        s.sk.pts = [v2(10.0, 0.0), v2(16.0, 15.0), v2(10.0, 30.0)]
+        s.command(CMD_SK_FINISH)
+        s.command(CMD_ACCEPT)
+    } else {
+        s = Session.new()
+        s.set_viewport(900.0, 600.0, 1.0)
+        let _ = s.doc.push(feat_new(FK_GF_BIN))
+    }
+    assert s.doc.try_place(s.doc.d.features[0].id, far) == ""
+    s
+}
+
+/// True when two sketch planes are the same one.
+priv fn shell_w3_same(a: Frame, b: Frame) -> bool { a.o.dist(b.o) + a.x.dist(b.x) + a.y.dist(b.y) + a.z.dist(b.z) < 0.000001 }
+
+test "w3 sketch: a sketch of a step opens where its step stands, also before the model is there" {
+    provide { std.sys.Host } {
+        let l = geo_link_new("", [], "")
+        let w = geo_work_new()
+        let wrong = ""
+        let later: Vec<u64> = []
+        provide { std.sys.MemFs } {
+            for n in 0..10u64 {
+                for cmd in [CMD_EDIT_SKETCH, CMD_EDIT_PATH, CMD_LOFT_GUIDE, CMD_GF_POCKETS] {
+                    // The Loft has its guide, the bin its pockets, and only a Sweep has a path.
+                    let has = if cmd == CMD_EDIT_SKETCH { n < 8 } else if cmd == CMD_EDIT_PATH { n == 6 || n == 7 } else if cmd == CMD_LOFT_GUIDE { n == 8 } else { n == 9 }
+                    if !has { continue }
+                    let data = shell_w3_steps(n).doc.d.clone()
+                    let want = Frame.world()
+                    for away in [false, true] {
+                        let s = Session.new()
+                        s.set_viewport(900.0, 600.0, 1.0)
+                        s.doc.geo.away = away
+                        let d = Doc.new()
+                        d.d = data.clone()
+                        s.open_doc(move d, "/p.bloodcad")
+                        s.click_step(s.doc.d.features[s.doc.d.features.len() - 1].id)
+                        s.command(cmd)
+                        assert s.sketching && s.doc.geo.waiting == away
+                        if !away {
+                            want = s.sk.frame
+                            assert n == 0 || n == 1 || n == 3 || want.o.dist(zero3()) > 10.0
+                            continue
+                        }
+                        if !shell_w3_same(s.sk.frame, want) { later.push(n) }
+                        let shapes = std.json.encode(s.sk.sk)
+                        shell_w3_answer(mut l, mut w, mut s)
+                        assert s.sketching && !s.doc.geo.waiting && s.doc.error_count() == 0 && std.json.encode(s.sk.sk) == shapes
+                        if !shell_w3_same(s.sk.frame, want) { wrong.push("\n$n $cmd: ${s.sk.frame.o.x} ${s.sk.frame.o.y} ${s.sk.frame.o.z}, not ${want.o.x} ${want.o.y} ${want.o.z}") }
+                    }
+                }
+            }
+        }
+        geo_link_close(move l)
+        assert wrong == ""
+        // Only a construction plane comes with the model: the sketch goes there then.
+        assert later == [2]
+    }
+}
+
+test "w3 sketch: the open sketch of a step goes along with its construction plane, also after Recover" {
+    provide { std.sys.Host } {
+        let l = geo_link_new("", [], "")
+        let w = geo_work_new()
+        provide { std.sys.MemFs } {
+            // The plane stands `h` beside the block: x is 20 + h.
+            let made = shell_w3_stood(2)
+            assert made.set_param("h", "10")
+            made.doc.d.features[1].x[0] = "h"
+            made.doc.regen()
+            for away in [false, true] {
+                let s = Session.new()
+                s.set_viewport(900.0, 600.0, 1.0)
+                s.doc.geo.away = away
+                let d = Doc.new()
+                d.d = made.doc.d.clone()
+                s.open_doc(move d, "/p.bloodcad")
+                s.click_step(s.doc.d.features[2].id)
+                s.command(CMD_EDIT_SKETCH)
+                shell_w3_add(mut s, sk_circle(v2(30.0, 4.0), 3.0))
+                // A crash now, before the plane was there, keeps the drawing. It goes to the plane as well.
+                let kept = shell_w3_kept(s)
+                let back = Session.new()
+                back.set_viewport(900.0, 600.0, 1.0)
+                back.doc.geo.away = away
+                let again = Doc.new()
+                again.d = made.doc.d.clone()
+                back.open_doc(move again, "/p.bloodcad")
+                assert ses_sketch_back(mut back, kept)
+                for way in 0..2u64 {
+                    let x = if way == 0 { std.mem.replace(mut s, Session.new()) } else { std.mem.replace(mut back, Session.new()) }
+                    shell_w3_answer(mut l, mut w, mut x)
+                    assert x.sketching && x.sk.sk.shapes.len() == 2 && absf(x.sk.frame.o.x - 30.0) < 0.000001 && absf(x.sk.frame.z.x - 1.0) < 0.000001
+                    // The plane moves beside the open sketch.
+                    assert x.set_param("h", "25") && x.sketching && x.doc.geo.waiting == away
+                    shell_w3_answer(mut l, mut w, mut x)
+                    assert absf(x.sk.frame.o.x - 45.0) < 0.000001 && x.sk.sk.shapes.len() == 2
+                    x.command(CMD_SK_FINISH)
+                    shell_w3_answer(mut l, mut w, mut x)
+                    assert !x.sketching && x.doc.error_count() == 0
+                    let b = ses_find_body(x.doc.bodies, x.doc.d.features[2].id) ?? 0
+                    assert absf(x.doc.bodies[b].bbox().lo.x - 45.0) < 0.000001 && absf(x.doc.bodies[b].bbox().hi.x - 55.0) < 0.000001
+                }
+            }
+        }
+        geo_link_close(move l)
+    }
+}
+
 test "w3 sketch: a Sweep on a face of a placed body stands on that face, and the body keeps its place" {
     let far = Frame.from_normal(v3(60.0, 10.0, 5.0), v3(1.0, 0.0, 1.0).norm())
     for way in ["face", "open Extrude", "drawn"] {
