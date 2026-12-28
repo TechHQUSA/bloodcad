@@ -61,7 +61,7 @@ Most Mastodon servers stop at 500 characters, and Bluesky stops at 300. Use the 
 A Mastodon server with a higher limit takes the long text too.
 
 <!-- long: start -->
-BloodCAD is a pre-alpha CAD program for makers, written from scratch in Blood, a new programming language that is pre-alpha too. It is a hobby experiment, not a product, and it is not part of the Blood project. It has its own geometry kernel, a sketcher with constraints and a path tracer. For 3D printing it has an overhang check, Gridfinity bins, threads, bolts and nuts.
+BloodCAD is a pre-alpha CAD program for makers, written from scratch in Blood, a new programming language that is pre-alpha too. It is a hobby experiment, not a product, and it has no connection with the Blood project. It has its own geometry kernel, a sketcher with constraints and a path tracer. For 3D printing it has an overhang check, Gridfinity bins, threads, bolts and nuts.
 
 It runs on your Mac with no cloud and no account.
 

@@ -42,7 +42,7 @@ grep -nE '<!-- LINK|\[(\.\.\.|owner|link)\]|elease: soon|(released|public) yet' 
 
 1. **The licence.** `LICENSE` is the GPLv3 text, and `README.md` says GPL-3.0-or-later. The page and the posts say nothing about it.
 2. **The history.** It shows 271 commits in about 29 hours, one author name, and Claude models in the commit messages. Readers will see this, so say it first. Commit `448bddf` holds a compiled Python file with the path of a home folder. The file is gone, but the history keeps it. You can publish the history as it is, or start the public repository with one new commit.
-3. **The name.** It contains the name of the language, so it can look like an official Blood project. The owner decided on 2026-12-27: the page and the posts say "pre-alpha software on a pre-alpha language", "hobby project, not a product" and "not part of the Blood project"; the name can change if the Blood project objects. Hosting: free GitHub Pages, no domain.
+3. **The name.** It contains the name of the language, so it can look like an official Blood project. The owner decided on 2026-12-27: the page and the posts say "pre-alpha software on a pre-alpha language", "hobby project, not a product" and "no connection of any kind with the Blood project" (owner, 2026-12-27: "We also are not associated with blood in any shape"); the name can change if the Blood project objects. Hosting: free GitHub Pages, no domain.
 4. **FreeCAD.** `hn.md` names it one time, as the program that read the exported files in a test. It is not a comparison. Delete the sentence if you do not want it there.
 5. **The address of the page.** A preview picture for links (`og:image`) needs a full address, so the page has none yet.
 

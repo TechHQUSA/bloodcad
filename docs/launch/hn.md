@@ -19,7 +19,7 @@ Show HN: BloodCAD – a CAD program with its own kernel, written in Blood
 <!-- first comment: start -->
 I started this because [...].
 
-BloodCAD is a pre-alpha CAD program for 3D printing. It has its own geometry kernel, without OpenCascade. It is written in Blood, a new language that is pre-alpha too and still changes between releases. It is a hobby experiment, not a product: expect faults and file formats that change. I direct AI coding agents (Claude), and they write the code. It is about 79,000 lines now, tests included.
+BloodCAD is a pre-alpha CAD program for 3D printing. It has its own geometry kernel, without OpenCascade. It is written in Blood, a new language that is pre-alpha too and still changes between releases. It is a hobby experiment, not a product: expect faults and file formats that change. I have no connection with the Blood project; I only use the language. I direct AI coding agents (Claude), and they write the code. It is about 79,000 lines now, tests included.
 
 You can sketch with constraints, extrude, revolve, loft and sweep. You drag an edge in to round it and out to chamfer it. There are Gridfinity bins, threads, a print check and a path tracer. It runs locally, without an account.
 
