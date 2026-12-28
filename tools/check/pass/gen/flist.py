@@ -1,13 +1,23 @@
 """The faults of the program: one entry for each row of the table in docs/click-through.md, worst first.
 mkfaults.py makes tools/check/pass/faults.txt from it and mkdoc.py makes the document: change a fault here, not there.
 The number of a fault is its place in this list. A fault that is fixed keeps its entry until all of them are fixed."""
+import re
 
 # What a finding of a normal run can be, when it is no fault: kind, commands, reason, part (see the head of pass.py).
 RIGHT = [
     "AGAIN | 20,21 | a second press of Extrude or Revolve keeps the tool |",
-    "SAME PLACE | 115 | the copy starts on the body and Move is open | ^(?!.*/ (cancel|then Esc):)",
+    r"SAME PLACE | 115 | the copy starts on the body and Move is open | (?:/ by name: after key:enter|: after (?:do:|press:)?115|: after key:d:c): Box (\d+) and Copy \1 are",
+    "SAME PLACE | 166 | Align puts two equal boxes in one place | / another tool:",
     "OFF SCREEN | 42 | a bolt of 1 m does not fit the view | 1 m long",
     r"CUT | 100,101,102,103,105,187 | the long file name of the test | '1\d\d_",
+    "SILENT | 1 | Select is on already in a new document, and the hint says where to start | / empty: nothing changes and nothing is said",
+    "SILENT | 113 | Enter has nothing to keep: a second Enter after a step must not bring a message, and no OK button shows | / empty: nothing changes and nothing is said",
+    "SILENT | 114 | Esc has nothing to close: a person presses it more than once to be sure | / empty: nothing changes and nothing is said",
+    "SILENT | 127 | a new document is in the Iso view already, and its button is lit | / empty: nothing changes and nothing is said",
+    "SILENT | 183 | only the box of a slow model has the button, so a person cannot press it here | / empty: nothing changes and nothing is said",
+    "SILENT | 193 | only a row of the recent projects starts it, so a person cannot press it here | / empty: nothing changes and nothing is said",
+    "SILENT | 194 | only the question about unsaved work has the button, so a person cannot press it here | / empty: nothing changes and nothing is said",
+    "SILENT | 195 | only the question about unsaved work has the button, so a person cannot press it here | / empty: nothing changes and nothing is said",
     "WANT | 46 | a question for the owner: must the selected face go to the bed? | with a face",
 ]
 
@@ -111,7 +121,7 @@ f("origin", "Major", "Box, Cylinder, Sphere, Cone, Ring: a second shape",
   "len(L[-1].doc.bodies) == 2 and L[-1].doc.bodies[1].lo.x > L[-1].doc.bodies[0].hi.x - 0.01",
   src="live, trace",
   more=[(n, f"10,113,{c},113", "near(L[-1].doc.bodies[1].lo.x + L[-1].doc.bodies[1].hi.x, 0, 0.1) and len(L[-1].doc.bodies) == 2") for n, c in (("Cylinder", 11), ("Sphere", 12), ("Cone", 13), ("Ring", 14))],
-  explains=["SAME PLACE | 10,101,116,141,166,168,177 |", "WANT | 10 | a second box", "WANT | 11 | a second one"])
+  explains=["SAME PLACE | 10,101,116,141,168,177 |", "WANT | 10 | a second box", "WANT | 11 | a second one"])
 
 f("cut-primitive", "Major", "Box, Cylinder, Sphere, Cone, Ring on a face: Result = Cut",
   FACE + ",10,set:Width:10,set:Depth:10,set:Height:5,way:Result:Cut,113",
@@ -220,6 +230,7 @@ f("loft-front", "Major", "Sketch, Loft, Sweep, Loft guide: the plane is seen fro
   [2, 150, 173, 181], "shapes(L[-1]) == 0 and said(3, -1) == ''",
   _seen,
   more=[("Sweep", "121,128,173,60,pull:-:-10:0:5:10:0:15,look" + _edge, "shapes(L[-1]) == 0 and said(3, -1) == ''"),
+        ("Sketch, flat", "121,128,2,at:-:45:0:10,60,pull:-:-10:0:5:10:0:15,look" + _edge, "L[4].sketch is None and L[4].tool == 2 and said(3, 4) == ''"),
         ("Sketch, perspective", "121,2,at:-:45:0:10,60,pull:-:-10:0:5:10:0:15,look" + _edge, "shapes(L[6]) == 0 and L[6].sketch.clicked == 1 and not straight(L[6]) and said(3, 6) == ''"),
         ("Loft, Right", "124,128,150,60,pull:-:0:-10:5:0:10:15,look" + _edge, "shapes(L[-1]) == 0 and said(3, -1) == ''"),
         ("Sweep path, Top flat", "125,128,173,61,pull:-:0:0:0:5:0:0,67,at:-:0:0:0,at:-:30:0:0,at:-:30:20:0", "all(l.sketch.clicked == 1 and l.toast == '' for l in L[7:])", "straight(L[6]) or 'view' in said(6, -1)"),
@@ -244,7 +255,7 @@ f("duplicate-esc", "Major", "Duplicate, then Esc",
   "Let Cancel of this Move undo the copy too",
   [115], "len(L[-1].doc.bodies) == 2 and L[-1].doc.bodies[0].lo.x == L[-1].doc.bodies[1].lo.x and L[-1].undo == 2 and L[-1].tool == 1",
   "len(L[-1].doc.bodies) == 1 and L[-1].undo == L[2].undo or len(L[-1].doc.bodies) == 2 and L[-1].doc.bodies[1].lo.x > L[-1].doc.bodies[0].hi.x - 0.01",
-  explains=["CANCEL | 115 |", "SAME PLACE | 115 | / (cancel|then Esc):"])
+  explains=["CANCEL | 115 |"])
 
 f("fill", "Major", "Fill space: a body without a closed space",
   "10,113,114,165,at:-:0:0:20,113",
@@ -341,7 +352,7 @@ f("thin-face", "Minor", "Select and Tilt face: a click on a narrow face",
   "len(L[-1].sel) == 1 and L[-1].sel[0].kind == 'face' and near(L[-1].sel[0].normal.y, -1)",
   more=[("then Push/Pull", "10,set:Height:5,113,114,at:-:0:-15:2.5,22,look", "L[-1].tool == 22 and L[-1].live == 0 and L[-1].toast == ''", "L[-1].tool == 22 and L[-1].live != 0"),
         ("Tilt face", "10,set:Height:5,113,114,158,at:-:0:-15:2.5,look", "L[-1].tool == 158 and L[-1].live == 0 and L[-1].toast == ''", "L[-1].tool == 158 and L[-1].live != 0"),
-        ("8 mm", "10,set:Height:8,113,114,at:-:0:-15:4,look", "L[-1].sel[0].kind == 'edge'")],
+        ("8 mm", "10,set:Height:8,113,114,at:-:0:-15:4,look", "L[-1].sel[0].kind == 'edge'", "L[-1].sel[0].kind == 'face' and near(L[-1].sel[0].normal.y, -1)")],
   explains=["WANT | 1 | thin plate"])
 
 f("tips", "Minor", "Top bar in the macOS window: no tips",
@@ -430,16 +441,15 @@ f("letters", "Minor", "Text in a sketch: letters outside of ASCII",
 
 f("no-change", "Minor", "OK for a step that changes nothing",
   FACE + ",160,look,113",
-  "The step is kept without a message: Remove feature on a plain face, Split outside of the body, Mirror of a body in the middle, a counterbore smaller than its hole, Move face on a round wall, Row pattern with Count 1. Lay flat says \"Turned for printing\" for a body that lies flat already, and for a reference body, where its step has an error. Ungroup without a group makes an undo point. Merge faces with one face closes.",
+  "The step is kept without a message: Remove feature on a plain face, Split outside of the body, Mirror of a body in the middle, a counterbore smaller than its hole, Row pattern with Count 1. Lay flat says \"Turned for printing\" for a body that lies flat already, and for a reference body, where its step has an error. Ungroup without a group makes an undo point. Merge faces with one face closes.",
   "A message says that nothing changed.",
   "`src/app/ses_accept.blood:86-102` (`ses_ok`) does not compare the bodies before and after",
   "At OK compare the bodies with those before the step and say \"This step changes nothing\"",
-  [37, 34, 26, 155, 160, 35, 46, 178, 159], "len(L[-1].doc.steps) == 2 and near(L[-1].doc.bodies[0].volume, 24000) and said(4, -1) == ''",
+  [37, 34, 26, 160, 35, 46, 178, 159], "len(L[-1].doc.steps) == 2 and near(L[-1].doc.bodies[0].volume, 24000) and said(4, -1) == ''",
   "said(4, -1) != ''",
   more=[("Split", "10,113,37,set:Offset:100,113", "len(L[-1].doc.steps) == 2 and near(L[-1].doc.bodies[0].volume, 24000) and said(3, -1) == ''", "said(3, -1) != ''"),
         ("Mirror", "10,113,34,113", "len(L[-1].doc.steps) == 2 and near(L[-1].doc.bodies[0].volume, 24000) and len(L[-1].doc.bodies) == 1 and said(3, -1) == ''", "said(3, -1) != ''"),
         ("Hole", FACE + ",26,set:Diameter:8,look,set:Counterbore width:5,set:Counterbore depth:4,look,113", "near(L[-1].doc.bodies[0].volume, L[6].doc.bodies[0].volume, 0.001) and said(7, -1) == ''", "said(7, -1) != ''"),
-        ("Move face", BOSS + ",at:-:-4.52:-6.6:25,155,look,113", "near(L[-1].doc.bodies[0].volume, L[-5].doc.bodies[0].volume, 0.001) and len(L[-1].doc.steps) == 3 and said(-3, -1) == ''", "said(-3, -1) != ''"),
         ("Row pattern", "10,113,35,set:Count:1,113", "len(L[-1].doc.steps) == 2 and near(L[-1].doc.bodies[0].volume, 24000) and said(3, -1) == ''", "said(3, -1) != ''"),
         ("Lay flat", "10,113,46", "L[-1].toast == 'Turned for printing' and len(L[-1].doc.steps) == 2 and L[-1].doc.bodies[0].lo.x == L[-2].doc.bodies[0].lo.x and L[-1].doc.bodies[0].hi.z == L[-2].doc.bodies[0].hi.z", "said(-1) not in ('', 'Turned for printing')"),
         ("Lay flat, a reference body", "10,113,180,46", "said(-1) == 'Turned for printing' and L[-1].doc.steps[-1].error != ''", "said(-1) not in ('', 'Turned for printing')"),
@@ -497,7 +507,7 @@ f("silent", "Minor", "Commands that do nothing and say nothing",
   "Add a message at each of these returns",
   [117, 132, 70, 71, 72, 209, 212, 200], "L[1].toast == ''",
   "said(1, -1) != ''",
-  more=[(n, s, "L[-1].toast == ''", "said(-1) != ''") for n, s in (("Show edges", "10,113,132"), ("Lock X", "10,113,70"), ("Lock Y", "10,113,71"), ("Lock Z", "10,113,72"), ("Delete a constraint", LINES + ",209"), ("Round corner", SK + ",212"))]
+  more=[(n, s, "L[-1].toast == ''", "said(-1) != ''") for n, s in (("Show edges", "10,113,132"), ("Lock X", "10,113,70"), ("Lock Y", "10,113,71"), ("Lock Z", "10,113,72"), ("Delete a constraint", LINES + ",209"), ("Round corner", SK + ",212"), ("Lock X, a step from the list", "10,113,31,set:Move X:5,113,114,e:1,70"), ("Lock X, Move waits for a body", TWO + ",31,70"))]
   + [("Open line", SK + ",200,at:-:-10:-10:0,113", "L[-1].toast == '' and L[-2].sketch.clicked == 1 and L[-1].sketch.clicked == 1 and L[-1].sketch.shapes == 0", "said(-1) != ''")])
 
 f("move-first", "Minor", "Move, Turn, Scale, Place with nothing selected and two bodies",
@@ -513,11 +523,11 @@ f("move-first", "Minor", "Move, Turn, Scale, Place with nothing selected and two
 f("texts", "Minor", "Messages that do not say what to do",
   "10,113,180,27,look",
   "\"This is a reference body. A step cannot change it.\", \"Needs a step that was deleted\", \"This tool cannot use what was selected.\", \"That size does not work\", \"The size is too large for this edge\", \"Could not open: Could not read ...\". An import error has the whole path (up to 154 characters) and does not say \"Use Open\" for a project. Export says \"there is no visible body\" while a reference body shows, and \"the outline of all bodies, from above has no lines\" for an empty bed. Bake of one step says \"1 steps became one\".",
-  "Each message names the next action, for example \"Set Use as to Solid first\". An import error has the file name once.",
+  "Each message names the next action, for example \"Press Cancel, double-click it and press Reference\". An import error has the file name once.",
   "`src/doc/doc.blood:1875, 2051`, `src/app/ses_steps.blood:128`, `src/app/ses_make.blood:371`, `src/app/ses_sketch.blood:969`, `src/app/shell.blood:2457`, `src/app/ses_export.blood:77, 86`, `src/app/ses_place.blood:353`",
   "Write these texts again with the next action",
-  [31, 32, 33, 101, 102, 103, 104, 23, 112, 157, 202, 179, 105, 106, 107, 187, 188, 189, 190, 191, 192], "'reference body' in L[4].doc.steps[1].error and 'Use as' not in said(4)",
-  "'Use as' in said(4)",
+  [31, 32, 33, 101, 102, 103, 104, 23, 112, 157, 202, 179, 105, 106, 107, 187, 188, 189, 190, 191, 192], "'reference body' in L[4].doc.steps[1].error and not tells(said(4))",
+  "'double-click' in said(4) and 'press Reference' in said(4)",
   more=[("deleted step", FACE + ",26,113,e:0,112", "any('Needs a step that was deleted' in s.error and not tells(s.error) for s in L[-1].doc.steps)", "any(tells(s.error) for s in L[-1].doc.steps)"),
         ("not for this tool", "10,113,114,at:-:0:-15:20,155", "'cannot use what was selected' in said(-1) and not tells(said(-1))", "tells(said(-1))"),
         ("size", SK + ",202,at:-:0:0:0,set:Height:0", "'size does not work' in said(-1) and not tells(said(-1))", "tells(said(-1))"),
@@ -525,6 +535,8 @@ f("texts", "Minor", "Messages that do not say what to do",
         ("open", "reply:open:{in}/nothing.bloodcad,do:101", "L[-1].toast.startswith('Could not open: Could not read')", "tells(said(-1)) and said(-1).count('Could not') < 2"),
         ("save", "10,113,reply:save:{out}/no/such/folder/a.bloodcad,do:102", "L[-1].toast.startswith('Could not save: Could not write')", "tells(said(-1)) and said(-1).count('Could not') < 2"),
         ("import of a project", "reply:open:{in}/part.bloodcad,do:104", "'is not a .stl' in L[-1].toast and 'Open' not in L[-1].toast", "'Open' in said(-1) and said(-1).count('part.bloodcad') == 1 and '/' not in said(-1)"),
+        ("import of a text file", "reply:open:{in}/notes.txt,do:104", "'/' in said(-1)", "tells(said(-1)) and '/' not in said(-1)"),
+        ("export of a hidden body", "10,113,116,do:105", "'there is no visible body' in said(-1)", "tells(said(-1))"),
         ("export of a reference", "10,113,180,do:105", "L[-1].doc.bodies[0].shown and 'there is no visible body' in L[-1].toast and not tells(said(-1))", "tells(said(-1))"),
         ("flat export of an empty bed", "do:191", "'has no lines' in L[-1].toast and not tells(said(-1))", "tells(said(-1))"),
         ("bake of one step", "10,113,179", "'1 steps became one' in L[-1].toast", "said(-1) != '' and '1 steps' not in said(-1)")],
@@ -671,7 +683,7 @@ f("photo-modes", "Minor", "Next photo studio, Next photo finish, Printed look wi
   "Give the message of Save photo",
   [143, 145, 144], "not L[-1].modes.photo and L[3].toast != '' and 'Photo mode' not in L[3].toast",
   "L[3].modes.photo or 'Photo mode' in said(3)",
-  more=[("finish", "10,113,145,look", "not L[-1].modes.photo and L[3].toast != '' and 'Photo mode' not in L[3].toast"), ("printed", "10,113,144,look", "not L[-1].modes.photo and L[3].toast != '' and 'Photo mode' not in L[3].toast")])
+  more=[("finish", "10,113,145,look", "not L[-1].modes.photo and L[3].toast != '' and 'Photo mode' not in L[3].toast"), ("quality", "10,113,146,look", "not L[-1].modes.photo and L[3].toast != '' and 'Photo mode' not in L[3].toast"), ("printed", "10,113,144,look", "not L[-1].modes.photo and L[3].toast != '' and 'Photo mode' not in L[3].toast")])
 
 f("plus-key", "Minor", "The key + without Shift (number block, some keyboards)",
   "10,113,key:+",
@@ -774,6 +786,25 @@ f("ref-steps", "Major", "Reference on a body that a step changed",
 
 NUM = {x["key"]: i + 1 for i, x in enumerate(F)}
 assert len(NUM) == len(F)
+
+STATES = ("CANCEL", "UNDO", "REDO", "NOT THE SAME")
+
+
+def other_state(findings, kinds, num=NUM):
+    """The faults of this list that explain why Cancel, Undo or Redo gave another state in a run. `findings` is the text
+    of findings.txt and `kinds` the counts of the same run. It stops when no fault explains one of them, or only a fault
+    that the scripts of that run did not find any more."""
+    there = {int(n) for n in re.findall(r"^FAULT +faults (\d+) ", findings, re.M)}
+    found = re.findall(rf"^({'|'.join(STATES)}) +(.+)\n.*\n(?: +<- (.+)\n)?", findings, re.M)
+    assert len(found) == sum(kinds.get(k, 0) for k in STATES), "findings.txt and totals.json are not from the same run"
+    out = set()
+    for kind, what, why in found:
+        ours = {n for key, n in num.items() if f"F{n} {key}" in why.split(", ") and (not there or n in there)}
+        assert ours or why.startswith("right: "), f"{kind} {what}\nCancel, Undo or Redo gave another state, and no open fault of the list explains it"
+        out |= ours
+    return sorted(out)
+
+
 # {key} in a text is the number of that fault.
 for x in F:
     for k in ("happens", "should", "cause", "fix"):

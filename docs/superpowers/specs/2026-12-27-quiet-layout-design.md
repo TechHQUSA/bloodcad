@@ -1,7 +1,7 @@
 # The Quiet layout: one rail, one view, one line
 
 *   **Author:** BloodCAD owner, with Claude
-*   **Status:** Proposed (second version, after three reviews)
+*   **Status:** Signed off by the owner on 2026-12-27, with the recommended answer to each open question (the five groups of the program; seven tools on the rail; build the two remedies if the speed gate fails, then compare on an old Mac; site colours after stage 2 with the mono face for numbers and keys only; the view returns after a sketch). The build starts after the fault fixes land.
 *   **Date:** 2026-12-27
 
 --------------------------------------------------------------------------------
@@ -37,7 +37,7 @@ sketch turns the view, camera moves) have their own document,
 
 Fault numbers (F23) are those of `docs/click-through.md`. Line numbers are of
 commit `6223026`. The trace and the command pass changed after it; what this
-document says about them is true for `000a017`.
+document says about them is true for `cfff97f`.
 
 ### What can go wrong (read this first)
 
@@ -124,7 +124,7 @@ All numbers come from the code and from pictures and traces made with
 
 | Fault | What | Who fixes it |
 |---|---|---|
-| F23 | A press by an assistive tool does nothing | Stage 1 on one button, stage 2 on every row of Quiet |
+| F23 | A press by an assistive tool does nothing | Stage 1 on one button, stage 2 on every row of Quiet. Only a live window can prove it |
 | F26 | No tooltip on the macOS top bar | Stage 1 |
 | F27 | The hint is cut | Stage 2, in Quiet: the hint has one place with room for the longest one |
 | F31 | The command list starts another command than the one with the exact name | Stage 2, in both layouts: they use the same search |
@@ -526,8 +526,18 @@ curve) stay on their panel and are not counted.
 The reason for the last row: an open tool takes only digits and `. - ,`
 (`ses_input.blood:278`). With group keys on, `20mm` would open Maker and start
 Magnet, because `M` is also a row there.
-"A tool is open" means: a step is open, a sketch edit is open, a shape is half
-drawn, or a size is half typed.
+"A tool is open" means at least one of these:
+
+*   a step is open (`s.live.on`)
+*   a size is half typed (`s.typed`), or the next digit goes to a size
+    (`ses_entering`)
+*   in a sketch: an edit is open (`s.sk.op`: Offset, Mirror, Row of copies,
+    Circle of copies, Round corners), a shape has its first point (`s.sk.pts`),
+    or a bridge has its first end (`s.sk.join.shape`)
+
+Esc looks at the same three fields of a sketch (`ses_sketch_cancel`). A drawing
+tool without a first point does not count. So `D`, `I` and `U` open their groups
+in an open sketch while nothing is half done.
 
 The group keys do not collide with a hotkey of today. A script checked the 14
 plain letters in use (`B C E F G H K P R S V X Y Z`).
@@ -670,10 +680,21 @@ slow cores. It is over 16.7 ms already, so that limit cannot tell what the new
 layout costs. The 1.10 is a choice. It means "about as fast as today".
 
 **How to run it.** The gate needs no Quiet code. Today's layout gives the same
-view sizes in a larger window. `tools/check/pass/gate.sh` (stage 1) runs
-`out/bloodcad_next --shot out/gate.png --demo --mac --bench --size WxH` with
-these four sizes, three times each, on normal and on slow cores. It prints the
-medians, the ratios and PASS or FAIL.
+view sizes in a larger window. `tools/check/pass/gate.sh` (stage 1) runs this
+command with the four sizes below, three times each, on normal and on slow
+cores. It prints the medians, the ratios and PASS or FAIL.
+
+```sh
+out/bloodcad_next --shot out/gate.png --demo --mac --bench --size WxH --headless-daemon
+```
+
+`--headless-daemon` is an argument of the `ui` package. With it no window opens,
+as for the pictures of the pass (`pass.py:994`). Without it `--shot` opens a
+real one. The traces of the table above open no window either. Expected: the
+gate gives about the numbers of the table. That is not measured yet, because
+other builds ran on the machine: then the picture alone took 28 ms at 1280x800
+on normal cores, and the table has 10.6 ms for the whole turn. So nothing else
+may work on the machine while the gate runs.
 
 | `--size` | View | Stands for |
 |---|---|---|
@@ -935,26 +956,32 @@ and `gate.sh` stand in `tools/check/pass/`. "In Quiet" means with
 1.  After the first commit (#2), two runs of `run.sh --shots` with the same
     program give 134 equal pictures.
 2.  `blood test` passes.
-3.  `run.sh --strict` ends with 0. It has no new finding, and only the 9 about a
-    tip are gone (F26).
-4.  `run.sh faults --expect-gone 23,26` ends with 0.
-5.  The 134 pictures are as before, byte for byte.
+3.  `run.sh --strict` ends with 0. Expected: the 9 findings about a tip are gone
+    (F26), and there is no new one.
+4.  `run.sh faults --expect-gone 26` ends with 0. The list also needs the faults
+    that were gone before (see below).
+5.  The 134 pictures are compared with those from before. Expected: all are
+    equal, byte for byte.
 6.  In a live window 3 of 3 accessibility presses on Front turn the view, or the
-    log says where they get lost.
+    log says where they get lost. **Only the first result closes F23**, and only
+    for this button. No script can close it.
 
 **The checks of stage 2**
 
 1.  `blood test` passes in both layouts (goals 1, 2, 5, 6).
-2.  The old layout: `run.sh --strict` ends with 0 and has no new finding. The
-    134 pictures are as before. `run.sh faults --expect-gone 23,26,31,46` ends
-    with 0.
+2.  The old layout: `run.sh --strict` ends with 0 and has no new finding.
+    `run.sh faults --expect-gone 26,31,46` ends with 0. The list also needs the
+    faults that were gone before. Expected: the 134 pictures are as before.
 3.  `run.sh --layouts` has 0 differences.
 4.  In Quiet at `SIZE=1000x640`, `run.sh` has no finding CUT except user names
     (goal 4), and no finding DISABLED or SILENT that the old layout does not
-    have. It skips only the button 210 (goal 5).
-5.  In Quiet, `run.sh faults:27,31,46,59` says "gone and fixed" four times.
-6.  `SCRIPTS=tools/check/quiet run.sh` in Quiet: 24 and 22 clicks (goal 3), and
-    the chip (goal 8).
+    have. Expected: it skips only the button 210 (goal 5).
+5.  In Quiet, `run.sh faults:27,31,59` says "gone and fixed" three times. (The
+    pass runs fault scripts in Quiet only after #17.) F46 is not in this list:
+    its script leaves the list of steps closed, so it could not fail there.
+6.  `SCRIPTS=tools/check/quiet run.sh` in Quiet has no finding WANT: 24 and 22
+    clicks (goal 3), the chip (goal 8), and the whole error in the open list of
+    steps (F46).
 7.  `gate.sh quiet`: a turn takes at most 1.05 times the turn of the old layout
     at the same view size (goal 7).
 8.  The find test: 4 of 5.
@@ -966,8 +993,16 @@ the two folders `shots`, without the six pictures of the photo commands: their
 tracing follows the clock. The other 134 are 133 of today and a new one (#4).
 The first commit of stage 1 makes them repeatable (#2).
 
-`--expect-gone` must name every fault that is gone. If the fault pass has fixed
-more by then, their numbers are added.
+**"Expected"** marks a number that was predicted and not measured. If the run
+gives another one, record the number and say why. A difference without a reason
+fails the check.
+
+**The list after `--expect-gone`** is every fault that is gone so far, plus
+those of the stage. It is not a fixed list: the numbers above are only those of
+this work. `run.sh faults` on the commit where the stage starts gives the rest.
+These can be faults of the small wins (F11, F12, F14) and of the fault pass that
+runs now (F1 to F4, F7 to F10, F13, F16 to F20, F38, F40, F42, F50, F52, F53,
+F60). F23 is never in the list.
 
 ### Stage 1: one accessible button
 
@@ -1016,12 +1051,14 @@ layouts have (panels, lists, the command list) change in stage 2 (#13).
     is `v.button_box("hit", b.name, .Fill, .Fill, st, msg)` (`pkg.sig:17963`; it
     takes no body, so the picture needs its own row), followed by
     `v.describe(flags, b.why)` with `ui.CHECKED` for `on` and `ui.EXPANDED` for
-    `open`. In front is a row "look" with `v.decorative()` and `body`.
+    `open`. `button_box` takes a `ui.StyleId` and no `ui.Style`, so `st` is
+    `v.style(..)` of `face` with the changes below. In front is a row "look"
+    with `v.decorative()` and `body`.
 
     A scratch package with this code showed five things (2026-12-27):
     *   **`button_box` paints its label.** Without more, the name stands behind
-        the picture a second time. So `st` is `face` with a clear colour, a font
-        of 1 point and no padding.
+        the picture a second time. So `st` has a clear text colour, a font of 1
+        point and no padding.
     *   **The name still takes room.** The package measures no font below 6
         points. A button with `.Hug` is at least as wide as its name at that
         size: 94 points for 29 characters, in place of 45. So its width comes
@@ -1037,9 +1074,10 @@ layouts have (panels, lists, the command list) change in stage 2 (#13).
         hovered.
 *   **Tests**: a small scene with one button of each kind. The accessibility
     list (`w.a11y.pack_full`) has one node with the name, and it is a button.
-    `ui.Input.Activate` and a click in the middle send the message one time
-    each. `w.hovered()` is `btn_id`, also on a row that drags. A press of the
-    pointer there sends the message of `grab` and not `msg`.
+    `ui.Input.Activate { id }` (`pkg.sig:16881`) and a click in the middle send
+    the message one time each. `w.hovered()` is `btn_id`, also on a row that
+    drags. A press of the pointer there sends the message of `grab` and not
+    `msg`.
 
     Two tests need a window with a surface, drawn with `w.step_host_with`
     (`ui.SurfaceMode.Headless { scale: .Retina2x }`): a name of 40 characters
@@ -1067,14 +1105,15 @@ layouts have (panels, lists, the command list) change in stage 2 (#13).
     *   `shell_shot` with `--bench` also prints `turn N ms`, the result of
         `sht_bench` (#3).
     *   `shell_live`: with the environment variable `BLOODCAD_LOG_A11Y=1` it
-        prints each accessibility event of a turn, with its id and the name of
-        the node that has this id. The events stay in the buffer of the loop
-        (`ev`) after `sh.poll_inputs_with`, but their number is not returned. So
-        the loop sets the kinds in the buffer to 0 before the call.
+        prints each accessibility event of a turn (kind
+        `ui.engine.EV_A11Y_ACTION`), with its id and the name of the node that
+        has this id. The events stay in the buffer of the loop (`ev`) after
+        `sh.poll_inputs_with`, but their number is not returned. So the loop
+        sets the kinds in the buffer to 0 before the call.
 *   **Tests**: in `shell_tests.blood`: with `chrome_left` 66 and with 0, the
     pointer on Fit gives the tooltip "Fit view (F)".
 
-#### 3. `src/app/shell_trace.blood` (Modify)
+#### 3. `src/app/shell_trace.blood`, `src/app/shell_tests.blood` (Modify)
 *   **Type / Scope**: A press that finds its button as an assistive tool does,
     and the time of a turn.
 *   **Proposed Changes**: a new action `say:NAME[:N]`. It reads the
@@ -1094,24 +1133,25 @@ layouts have (panels, lists, the command list) change in stage 2 (#13).
     view, 3 points each. Every move goes through `sht_send`, so it is one event
     and one whole turn. The files and the file panels are the stand-ins of
     `sht_script`.
-*   **Tests**: `say:Front view` turns the view. `say:Right` misses with "2 nodes
-    have this name": the button and its text, as every old row.
+*   **Tests**: in `shell_tests.blood`: the script `10,113,say:Front view`, run
+    with `sht_run` and no trace file, ends in the view Front (yaw and pitch 0).
+    In `shell_trace.blood`: `say:Right` misses with "2 nodes have this name":
+    the button and its text, as every old row. Both begin where the program
+    already has the event, so they do not close F23.
 
-#### 4. `tools/check/pass/gate.sh` (Create), `tools/check/pass/gen/flist.py`, `tools/check/pass/edit.txt` (Modify)
-*   **Type / Scope**: The gate, a script for F23, and one more picture.
+#### 4. `tools/check/pass/gate.sh` (Create), `tools/check/pass/edit.txt` (Modify)
+*   **Type / Scope**: The gate, and one more picture.
 *   **Proposed Changes**: `gate.sh` as in "The speed gate"; its exit code is 0
     for PASS and 1 for FAIL.
-
-    `gen/flist.py` is the source of the faults: `gen/mkfaults.py` writes
-    `faults.txt` from it, and `gen/mkdoc.py` writes `docs/click-through.md`. F23
-    has no script there today, only a question for a person: does a live press
-    turn the view? It gets the script `10,113,say:Front view`. The fault is
-    there while the last line has a `miss` or another view than Front. The
-    question stays, because no trace can answer it.
 
     In `edit.txt`, Select gets the picture of the command list, because none of
     today's 139 shows it: `shot = the command list | {box},key:k:c`. It goes in
     with the first commit of #2.
+
+    `gen/flist.py` does not change in this stage. F23 has no script there, only
+    a question for a person: does a live press turn the view? With the script
+    `10,113,say:Front view` the pass would call F23 gone as soon as one node has
+    the name, also when a live press still does nothing.
 *   **Tests**: these are tests.
 
 #### 5. `AGENTS.md`, `docs/ui-cookbook.md` (Modify)
@@ -1207,15 +1247,18 @@ default, and nobody sees Quiet without the setting.
     pub fn rail_row_id(cmd: u64) -> ui.Id
     ```
 
-    `rail_keys_on` is `!s.live.on && !ses_entering(s) && s.typed == ""` and not
-    in the middle of a sketch edit. Each entry and row is a `btn_at`; a dim row
-    has `why`. A fly-out starts at the height of its entry and moves up until it
-    fits.
+    `rail_keys_on` is `!s.live.on && !ses_entering(s) && s.typed == ""`. In a
+    sketch (`s.sketching`) also `s.sk.op == 0`, `s.sk.pts.len() == 0` and
+    `s.sk.join.shape == 0` must hold. Each entry and row is a `btn_at`; a dim
+    row has `why`. A fly-out starts at the height of its entry and moves up
+    until it fits.
 *   **Tests**: every id of the command table has one row, or is Undo, Redo, OK
     or Cancel; only Sweep has two. 96 commands are in sight and 51 under "More".
     No key two times in a group. No group key is a hotkey of the table. Every
     command with a button in the old layout is in sight or fixed. No fly-out is
-    wider than 650 or higher than 544 points.
+    wider than 650 or higher than 544 points. `rail_keys_on` is true in a new
+    sketch with the tool Line. It is false after the first point, with Offset
+    open, and after the first end of a bridge.
 
 #### 8. `src/app/cmd_find.blood` (Create)
 *   **Type / Scope**: The search, for both layouts. Prefix `cmdf_`.
@@ -1238,20 +1281,23 @@ default, and nobody sees Quiet without the setting.
         `CMD_LAYOUT` (300, "Quiet layout on/off", group View) changes it.
     *   `ses_why_not(s: Session, id: u64) -> str`: "" when the command would do
         something now, else the message that it would give. It is a new table of
-        conditions; the handlers do not change. Its size is known: in the six
-        states of the test below, 68, 29, 27, 27, 39 and 93 commands only give a
+        conditions; the handlers do not change. Expected size: in the six states
+        of the test below 68, 29, 27, 27, 39 and 93 commands only give a
         message, with 23 different texts. (The text of the 13 constraints counts
-        as one.)
+        as one.) If the test finds other numbers, record them and say why.
     *   `ses_is_on(s: Session, id: u64) -> bool`: the open tool, the current
         view, and the switches (Flat, Photo, Print check, edges, snap, comb,
         printed look, axis locks).
     *   `Session.free: SesFree { x, y, w, h: f64 }`, the free part of the view,
-        set by the window in each turn; all 0 = the whole view.
-        `ses_fit_cam(s: Session) -> Camera` is the first half of today's
-        `ses_fit`. Its step back for a tall view (`vh / vw`) becomes
-        `vh / min(free.w, free.h)`, and `Camera.pan` moves the model to the
-        middle of the free part. (The small-wins document needs the same
-        function. Who comes first makes it.)
+        set by the window in each turn. All 0 means that nobody has set it. Then
+        the whole view counts: `vw` and `vh` stand in for `free.w` and `free.h`.
+    *   `ses_fit_cam(s: Session) -> Camera` is the first half of today's
+        `ses_fit`: it only computes. Its step back for a tall view (`vh / vw`)
+        becomes `vh / min(free.w, free.h)`. For the whole view this is 1 when it
+        is wide and `vh / vw` when it is tall, as today. `Camera.pan` moves the
+        model to the middle of the free part; for the whole view it moves
+        nothing. The small wins (stage C) and the fixes of F24 and F57 change
+        the same function. Who comes first splits it.
     *   At the end of `ses_sync`: `Session.failed: Vec<u64>` has the failed
         steps that were said already. A new one that is not the open step gives
         the message. If several are new, the message gives their number and the
@@ -1382,8 +1428,9 @@ default, and nobody sees Quiet without the setting.
         as it does for the theme.
 *   **Tests**: Esc closes a fly-out before anything else. With the fly-out Add
     open `p` opens Plane and not Push/Pull. `m` opens Maker with no tool open;
-    with an open Box panel it does nothing. A panel dragged by 100 points stays
-    there until the next tool.
+    with an open Box panel it does nothing. In an open sketch `d` opens Draw;
+    with Offset open it does nothing. A panel dragged by 100 points stays there
+    until the next tool.
 
 #### 14. `src/app/shell_files.blood`, `src/app/geo_ui.blood` (Modify)
 *   **Type / Scope**: Places from `lay_of`.
@@ -1422,7 +1469,7 @@ default, and nobody sees Quiet without the setting.
     button node has a name, and no name comes two times in one part.
 *   **Tests**: these are tests.
 
-#### 17. `tools/check/pass/pass.py`, `tools/check/pass/run.sh`, `tools/check/pass/gate.sh`, `tools/check/pass/gen/flist.py` (Modify), `tools/check/quiet/*.txt` (Create)
+#### 17. `tools/check/pass/pass.py`, `tools/check/pass/test_pass.py`, `tools/check/pass/run.sh`, `tools/check/pass/gate.sh`, `tools/check/pass/gen/flist.py` (Modify), `tools/check/quiet/*.txt` (Create)
 *   **Type / Scope**: The command pass in both layouts.
 *   **Proposed Changes**:
     *   `pass.py --layouts` runs every script in both layouts and compares each
@@ -1432,6 +1479,9 @@ default, and nobody sees Quiet without the setting.
         layouts differ there: `off`, `hint_room`, `seen`, `dialog`, `presses`,
         `miss`, and `w, h, target, dist` of `view`. A script that presses a
         button that the old layout does not have runs only in Quiet.
+    *   `run()` (`pass.py:483`) gives `LAYOUT` to fault blocks too. Today they
+        always run with `--mac`, so check 5 of stage 2 would look at the old
+        layout. Their size stays 1280x800. Without `LAYOUT` nothing changes.
     *   `TOP_VIEWS` gets Back 122, Left 123 and Bottom 126. In Quiet the row
         Flat is lit in a flat view.
     *   Four scripts of today click at places of the old window (those with
@@ -1440,14 +1490,47 @@ default, and nobody sees Quiet without the setting.
     *   `run.sh`: only its comment changes. `LAYOUT="--mac --layout quiet"`
         works without new code, because `LAYOUT` is split into arguments.
     *   `tools/check/quiet/twenty.txt`: the 20 commands in both orders, with
-        `presses`. `fail.txt`: a failed step, and the text of the chip. The
-        variable `SCRIPTS` names their folder.
-    *   `gen/flist.py`: F27, F46 and F59 get a script or a `fixed` for Quiet.
-        There `hint_room` is empty, and the list of steps starts closed.
+        `presses`. `fail.txt`: a failed step. The variable `SCRIPTS` names their
+        folder. Pieces such as `{box}` come from the files of one folder, so
+        they are defined there again. The blocks have `kind = own`, because the
+        pass adds scenarios of its own to the kinds `step`, `draw`, `now` and
+        `mode`. This is `fail.txt`:
+
+        ```text
+        @box = 10,113
+        == 23 Round edge
+        kind = own
+        -- the chip | {box},114,at:-:0:-15:20,23,set:Radius:5,113,e:0,set:Height:4,113,look | any(t.text == "Steps 2, 1 failed" for t in seen.texts)
+        == 152 Threaded rod
+        kind = own
+        -- the open list | 152,set:Pitch (0 = auto):20,say:Steps 1\, 1 failed,look | steps[0].error != "" and " ".join(t.text for t in seen.texts if t.cut in ("", "lines")).count(steps[0].error) == 2
+        ```
+
+        In the second one the error stands in the tool panel and in the list.
+    *   `gen/flist.py` is the source of the faults: `gen/mkfaults.py` writes
+        `faults.txt` from it, and `gen/mkdoc.py` writes `docs/click-through.md`.
+        In Quiet `hint_room` is empty and the list of steps starts closed. So
+        three expressions change, and hold in both layouts then:
+
+        ```text
+        F27, its 6 scripts  L[-1].hint_len > L[-1].hint_room[0] if L[-1].hint_room else shows(L[-1], L[-1].hint) == 0
+        F27, fixed          L[-1].hint_len <= min(L[-1].hint_room) if L[-1].hint_room else shows(L[-1], L[-1].hint) >= 1
+        F46, fixed          L[-1].doc.steps[0].error != '' and shows(L[-1], L[-1].doc.steps[0].error) == (2 if L[-1].hint_room else 1)
+        ```
+
+        In Quiet the two lines of F27 need the hint to stand only in the bottom
+        line: `quiet_hint` takes it out of the panel. F31 and F59 stay as they
+        are.
+
+        All these lines were tried with the real checks of `pass.py`. Today's
+        program gives WANT and "still there". Lines changed to what Quiet will
+        write give no finding and "gone and fixed", and "still there" when the
+        hint is cut.
     *   `gate.sh quiet`: Quiet at 1280x800 and 1000x640 against the old layout
         at 1724x836 and 1444x676. PASS is at most 1.05.
 *   **Tests**: a trace of the old layout against itself gives 0 differences, and
-    against a trace of another script more than 0.
+    against a trace of another script more than 0. In `test_pass.py`: a fault
+    block starts the program with the arguments of `LAYOUT`.
 
 #### 18. `docs/app-spec.md`, `AGENTS.md` (Modify)
 *   **Type / Scope**: What the window does, and the map.

@@ -126,7 +126,7 @@ pub fn ses_pick_face(bodies: [Body], cam: Camera, w: f64, h: f64, x: f64, y: f64
             if t < bt {
                 bt = t
                 let p = ro.madd(rd, t)
-                let face = bodies[i].solid.tface[tri]
+                let face = bodies[i].solid.tface[ses_tri_in_sight(bodies[i].solid, tri, p, rd)]
                 // On a flat face the plane hit is exact.
                 let f = bodies[i].solid.faces[face]
                 if f.kind == PLANE && absf(rd.dot(f.n)) > 0.000001 { p = ro.madd(rd, f.o.sub(ro).dot(f.n) / rd.dot(f.n)) }
@@ -135,6 +135,39 @@ pub fn ses_pick_face(bodies: [Body], cam: Camera, w: f64, h: f64, x: f64, y: f64
         }
     }
     best
+}
+
+/// The triangle that shows at the hit `p` on triangle `t`. A ray exactly through an outer edge meets the hidden face
+/// behind the edge at the same place as the one in front. Only a surface that is open, or seen from inside, shows a
+/// triangle that looks away.
+priv fn ses_tri_in_sight(s: Solid, t: u64, p: V3, rd: V3) -> u64 {
+    if s.tri_normal(t).dot(rd) < 0.0 { return t }
+    let best = t
+    let most: f64 = 0.0
+    for k in 0..s.ntri() {
+        let (a, b, c) = (s.pos[s.tri[k * 3]], s.pos[s.tri[k * 3 + 1]], s.pos[s.tri[k * 3 + 2]])
+        if ses_beside(p.x, a.x, b.x, c.x) || ses_beside(p.y, a.y, b.y, c.y) || ses_beside(p.z, a.z, b.z, c.z) { continue }
+        let n = s.tri_normal(k)
+        let look = n.dot(rd)
+        if look >= most || absf(n.dot(p.sub(a))) > SES_ON_EDGE { continue }
+        if ses_past_side(p, a, b, n) || ses_past_side(p, b, c, n) || ses_past_side(p, c, a, n) { continue }
+        most = look
+        best = k
+    }
+    best
+}
+
+/// A point this near to a triangle (mm) is on it.
+priv const SES_ON_EDGE: f64 = 0.001
+
+/// True when `x` is clearly less than all three numbers, or more than all of them.
+priv fn ses_beside(x: f64, a: f64, b: f64, c: f64) -> bool {
+    x < minf(a, minf(b, c)) - SES_ON_EDGE || x > maxf(a, maxf(b, c)) + SES_ON_EDGE
+}
+
+/// True when `p` lies clearly outside of the side from `a` to `b` of a triangle with the normal `n`.
+priv fn ses_past_side(p: V3, a: V3, b: V3, n: V3) -> bool {
+    b.sub(a).cross(p.sub(a)).dot(n) < (0.0 - SES_ON_EDGE) * b.dist(a)
 }
 
 @derive(Copy)
@@ -196,15 +229,69 @@ pub fn ses_pick_edge(bodies: [Body], meshes: [SesMesh], cam: Camera, w: f64, h: 
     .None
 }
 
-/// What a click at (x, y) means among these bodies: an edge within 9 points, else a face.
+/// What a click at (x, y) means among these bodies: an edge within reach (`ses_edge_reach`), else a face.
 pub fn ses_pick_any(bodies: [Body], meshes: [SesMesh], cam: Camera, w: f64, h: f64, x: f64, y: f64) -> SesSel {
-    if ses_pick_edge(bodies, meshes, cam, w, h, x, y, 9.0) is .Some(e) {
-        let f = meshes[e.bi].curves[e.curve].f
-        let g = meshes[e.bi].curves[e.curve].g
-        return ses_sel_edge(bodies[e.bi], f, g, e.p)
+    let on = ses_pick_face(bodies, cam, w, h, x, y)
+    if ses_pick_edge(bodies, meshes, cam, w, h, x, y, SES_EDGE_REACH) is .Some(e) {
+        let reach = SES_EDGE_REACH
+        // A new body can be there before its lines are.
+        if on is .Some(hit) && hit.bi < meshes.len() { reach = ses_edge_reach(bodies[hit.bi], meshes[hit.bi], hit.face, cam, w, h, v2(x, y)) }
+        if e.d <= reach {
+            let f = meshes[e.bi].curves[e.curve].f
+            let g = meshes[e.bi].curves[e.curve].g
+            return ses_sel_edge(bodies[e.bi], f, g, e.p)
+        }
     }
-    if ses_pick_face(bodies, cam, w, h, x, y) is .Some(hit) { return ses_sel_face(bodies[hit.bi], hit.face, hit.p) }
+    if on is .Some(hit) { return ses_sel_face(bodies[hit.bi], hit.face, hit.p) }
     ses_sel_none()
+}
+
+/// A click this near to an edge (points) takes the edge.
+priv const SES_EDGE_REACH: f64 = 9.0
+
+/// The same on face `face` under the point `at`: on a narrow face only a quarter of its width on the screen. So the
+/// middle half of each face takes the face.
+priv fn ses_edge_reach(b: Body, m: SesMesh, face: u64, cam: Camera, w: f64, h: f64, at: V2) -> f64 {
+    // The outline of the face on the screen, and its point nearest to the pointer.
+    let from: Vec<V2> = []
+    let to: Vec<V2> = []
+    let near = at
+    let gap: f64 = 1000000.0
+    for c in 0..m.curves.len() {
+        if m.curves[c].f != face && m.curves[c].g != face { continue }
+        let n = m.curves[c].pts.len()
+        if n < 2 { continue }
+        for k in 0..(if m.curves[c].closed { n } else { n - 1 }) {
+            let a = cam.project(b.to_shown(m.curves[c].pts[k]), w, h)
+            let z = cam.project(b.to_shown(m.curves[c].pts[(k + 1) % n]), w, h)
+            if a.z <= 0.1 || z.z <= 0.1 { continue }
+            let (p, q) = (v2(a.x, a.y), v2(z.x, z.y))
+            let l2 = p.dist(q) * p.dist(q)
+            let t: f64 = 0.0
+            if l2 > 0.000001 { t = clampf(at.sub(p).dot(q.sub(p)) / l2, 0.0, 1.0) }
+            let spot = p.add(q.sub(p).scale(t))
+            if at.dist(spot) < gap {
+                gap = at.dist(spot)
+                near = spot
+            }
+            from.push(p)
+            to.push(q)
+        }
+    }
+    if from.len() == 0 || gap < 0.001 { return SES_EDGE_REACH }
+    // From there through the pointer to the other side.
+    let u = at.sub(near).norm()
+    let across: f64 = 1000000.0
+    for k in 0..from.len() {
+        let side = to[k].sub(from[k])
+        let den = u.cross(side)
+        if absf(den) < 0.000001 { continue }
+        let off = from[k].sub(at)
+        let t = off.cross(side) / den
+        let s = off.cross(u) / den
+        if t > 0.0 && s >= 0.0 && s <= 1.0 && t < across { across = t }
+    }
+    clampf((gap + across) * 0.25, 1.0, SES_EDGE_REACH)
 }
 
 /// True when two selections mean the same thing on screen.
@@ -257,6 +344,14 @@ pub fn ses_click_body(mut s: Session, id: u64, add: bool) {
     }
     if s.live.on && ses_is_make(ses_kind_of_tool(s.live.tool)) {
         ses_make_body(mut s, id)
+        return
+    }
+    if ses_waits_name(s) != "" || ses_waits_body(s) {
+        if !geo_not_yet(mut s) { ses_go_on_with(mut s, id) }
+        return
+    }
+    if ses_waits_part(s) {
+        ses_say_missed(mut s)
         return
     }
     if !add {
@@ -409,19 +504,51 @@ pub fn ses_readout(s: Session) -> str {
 
 pub fn ses_hint_idle() -> str { "Click to select. Drag an edge in to round it, out to chamfer it" }
 
+/// The hint of an empty document.
+pub fn ses_hint_start() -> str { "Start with Box or Sketch on the left" }
+
+/// True for a reference body with holes in its surface: it cannot be Solid, Patch makes a solid from it.
+pub fn ses_open_reference(s: Session, id: u64) -> bool {
+    if !s.doc.is_reference(id) { return false }
+    if ses_find_body(s.doc.bodies, id) is .Some(b) { !s.doc.bodies[b].solid.is_closed() } else { false }
+}
+
+/// The hint while reference body `id` is the last one selected. It names only what has a button now, or
+/// the double click that brings the button.
+priv fn ses_reference_hint(s: Session, id: u64) -> str {
+    // The choice "Use as" is in the panel of closed bodies from a file or from Bake.
+    let picked = ses_import_picked(s).len() > 0
+    let ids = ses_selected_bodies(s)
+    let offer = ses_offer(s)
+    if ids.len() > 1 {
+        if picked { return "Set Use as: Solid to change these reference bodies" }
+        let all = offer.more.contains(CMD_REFERENCE)
+        // With a normal body among them, Reference makes that one a reference body too.
+        for one in ids { if !s.doc.is_reference(one) || ses_open_reference(s, one) { all = false } }
+        return if all { "Press Reference to make these reference bodies Solid again" } else { "Some of these are reference bodies. Double-click one to change it" }
+    }
+    let whole = offer.first.contains(CMD_REFERENCE)
+    if ses_open_reference(s, id) {
+        return if whole { "Place moves this reference body. Patch closes its holes and makes a solid" } else { "Reference body: double-click it, then Place moves it and Patch makes a solid" }
+    }
+    if picked { return if whole { "Place moves this reference body. Set Use as: Solid to change it" } else { "Reference body: set Use as: Solid to change it, or double-click it for Place" } }
+    if whole { "Place moves this reference body. Press Reference to make it Solid again" } else { "Reference body: double-click it, then Place moves it and Reference makes it Solid" }
+}
+
 pub fn ses_hint(s: Session) -> str {
     if s.fx.photo { return "Photo mode: drag turns the view, the picture gets sharper while it rests. Esc goes back." }
     if s.sketching { return ses_sketch_hint(s) }
     if s.live.on { return ses_live_hint(s) }
     if s.tool == CMD_SKETCH { return "Click a flat face or the bed to draw on it" }
     if s.sel.len() == 0 {
-        if s.doc.d.features.len() == 0 { return "Start with Box or Sketch on the left" }
+        if s.doc.d.features.len() == 0 { return ses_hint_start() }
         return ses_hint_idle()
     }
     let last = s.sel[s.sel.len() - 1]
     if last.kind == SES_FRAME {
         return if ses_is_axis(s, last.body) { "Shift+click a body, then Turn: it turns about the axis" } else { "Sketch draws on the plane. Shift+click a body, then Split or Mirror" }
     }
+    if s.doc.is_reference(last.body) { return ses_reference_hint(s, last.body) }
     if last.kind == SES_FACE && ses_resolve_face(s.doc.bodies, last.fr) is .Some(r) {
         let k = s.doc.bodies[r.0].solid.faces[r.1].kind
         if k == PLANE { return "Drag the face to push or pull it. Shift+click adds faces, double-click takes the body" }
@@ -508,6 +635,9 @@ priv fn ses_signature(p: SesPanel, groups: [SesGroup]) -> str {
 
 /// Call after anything changed: meshes, selection, readout, hint, print check, panel revision.
 pub fn ses_sync(mut s: Session) {
+    // The action is over, unless the window still answers its command.
+    if s.request == 0 { s.dropped = "" }
+    ses_sketch_look(mut s)
     ses_meshes(mut s)
     ses_prune(mut s)
     s.readout = ses_readout(s)

@@ -56,6 +56,7 @@ def table():
 T = json.loads(P.read(os.path.join(OUT, "totals.json")))
 assert T["commands"] > 150 and T["pictures"], "make a full run with --shots first"
 assert "TRAP" not in T["kinds"], "the program stopped in the last full run, and this document says that it does not"
+OTHER = flist.other_state(P.read(os.path.join(OUT, "findings.txt")), T["kinds"])
 
 pieces, blocks, lines = {}, {}, []
 for name in sorted(os.listdir(os.path.join(HERE, ".."))):
@@ -119,6 +120,7 @@ def cell(s):
 ftable = "\n".join(f"| F{i} | {x['weight']} | {cell(x['where'])} | `{cell(x['steps'])}` | {cell(x['happens'])} | {cell(x['should'])} | {cell(x['cause'])} | {cell(x['fix'])} | {cell(x['src'])} |" for i, x in enumerate(F, 1))
 asks = [f"F{i}" for i, x in enumerate(F, 1) if x["fixed"].startswith("?")]
 proofs = sum(1 + len(x["more"]) for x in F if x["check"])
+reasons = "\n".join("- " + x.split("|", 3)[2].strip() for x in flist.RIGHT)
 
 
 def k(*keys):
@@ -152,7 +154,7 @@ say nothing.
 What works in all {T['scenarios']} runs:
 
 - There is no trap, and every body that a step makes is closed.
-- Cancel, Undo and Redo bring back the exact state. The one exception is Cancel after Duplicate ({k('duplicate-esc')}).
+- Cancel, Undo and Redo bring back the exact state{", except in the runs of " + ", ".join(f"F{i}" for i in OTHER) if OTHER else ""}.
 - Save and Open give the same document. STL, 3MF, STEP, IGES and BREP files come back with the same volume (within 0.05 %).
 - All drawing tools work, also on a face in Front, Right, Top and Iso. Each of the 13 constraints works; two of them on one
   side can go wrong ({k('con-collapse')}).
@@ -191,9 +193,10 @@ A script changes files only in the folder of its trace and below, whatever way i
 To change a row of the table, change `tools/check/pass/gen/flist.py`. Then run `mkfaults.py` and `mkdoc.py` of that folder.
 
 Today {T['clean']} of {T['scenarios']} runs have no finding, and {T['skipped']} were skipped: they press the button of a command that has none on the screen.
-The other {T['scenarios'] - T['clean'] - T['skipped']} have {T['findings']} findings. {T['findings'] - T['right']} of them come from a fault of the table. {T['right']} are no fault: a copy that starts on its body
-while Move is open, a second press of Extrude or Revolve that keeps the tool, a bolt of 1 m that does not fit the view,
-the long file names of the test, one question for the owner (below).
+The other {T['scenarios'] - T['clean'] - T['skipped']} have {T['findings']} findings. {T['findings'] - T['right']} of them come from a fault of the table. {T['right']} are no fault
+(the lines `right` of `faults.txt`):
+
+{reasons}
 
 ## Faults found
 
@@ -226,7 +229,7 @@ These are choices, not faults:
 | | Live pass | Trace pass |
 |---|---|---|
 | Commands | {len(LIVE)} of {len(states)} | {len(states) - len(NOT)} of {len(states)} |
-| How | real clicks and keys. Each click was a drag of 1 pt, because the window ignores presses of assistive tools ({k('axpress')}) | {T['scenarios']} scripts, {T['pictures']} pictures, all looked at |
+| How | real clicks and keys. Each click was a drag of 1 pt, because the window ignores presses of assistive tools ({k('axpress')}) | {T['scenarios']} scripts, {T['pictures']} pictures. Each full run makes the pictures again; only those of the first pass were looked at |
 | Window | one window in its first size | 1280 x 800, 1000 x 640, and the layout without the macOS buttons |
 | Files | through the real file panels | the answer of the file panel is in the script; the files are real |
 

@@ -94,6 +94,7 @@ pub const CMD_PHOTO_SAVE: u64 = 142
 pub const CMD_STUDIO: u64 = 143
 pub const CMD_PRINTED: u64 = 144
 pub const CMD_FINISH: u64 = 145
+pub const CMD_QUALITY: u64 = 146
 
 // Shape and face tools
 pub const CMD_LOFT: u64 = 150
@@ -230,6 +231,9 @@ pub struct Session {
     pub readout: str
     /// A short message for the user; shown when `toast_seq` changes.
     pub toast: str
+    /// Which step this action dropped, and why. The next message of the same action takes it along, also when
+    /// the window gives that message as the answer to `request`.
+    pub dropped: str
     /// What the last import left out or changed, or "".
     pub import_note: str
     pub toast_seq: u64
@@ -253,6 +257,8 @@ pub struct Session {
     pub hover: SesSel
     pub live: SesLive
     pub sk: SesSketchState
+    /// The view that the open sketch turned.
+    pub look: SesLook
     pub ptr: SesPointer
     /// Digits typed for an exact size.
     pub typed: str
@@ -270,6 +276,8 @@ pub struct Session {
     pub fx: SesFx
     /// Work that waits for the geometry process.
     pub geo: SesGeo
+    /// Undo points that go back into the full list when an open edit is taken back.
+    pub gave: SesGave
     /// The window runs the steps of this project itself, because the geometry process stopped too often.
     pub geo_down: bool
     /// The comb of a curve, and the points of the 3D curves.
@@ -288,9 +296,10 @@ pub fn Session.new() -> Session {
         scale: 1.0,
         tool: CMD_SELECT,
         sketching: false,
-        hint: ses_hint_idle(),
+        hint: ses_hint_start(),
         readout: "Empty bed",
         toast: "",
+        dropped: "",
         import_note: "",
         toast_seq: 0,
         panel_rev: 0,
@@ -305,6 +314,7 @@ pub fn Session.new() -> Session {
         hover: ses_sel_none(),
         live: ses_live_none(),
         sk: ses_sketch_none(),
+        look: ses_look_none(),
         ptr: ses_pointer_none(),
         typed: "",
         checks: [],
@@ -317,6 +327,7 @@ pub fn Session.new() -> Session {
         theme: thm_named(THM_DEFAULT),
         fx: ses_fx_new(),
         geo: ses_geo_none(),
+        gave: ses_gave_none(),
         geo_down: false,
         curves: sesc_view_none(),
     }
@@ -329,6 +340,8 @@ pub fn ses_demo_doc() -> Doc { ses_build_demo() }
 
 // --- actions ---
 pub fn Session.command(mut s: Session, cmd: u64) {
+    s.dropped = ""
+    ses_points_done(mut s)
     ses_do(mut s, cmd)
     ses_sync(mut s)
 }
@@ -369,9 +382,14 @@ pub fn Session.settle(mut s: Session) -> bool { ses_settle(mut s) }
 // --- Photo mode ---
 pub fn Session.photo_on(s: Session) -> bool { s.fx.photo }
 /// True while Photo mode has work left: call `photo_step` again without waiting.
-pub fn Session.photo_busy(s: Session) -> bool { s.fx.photo && (s.view_dirty || !s.fx.done) }
+pub fn Session.photo_busy(s: Session) -> bool { s.fx.photo && (s.view_dirty || ses_photo_end(s) == "") }
 /// Whole passes the picture holds now.
 pub fn Session.photo_passes(s: Session) -> u64 { s.fx.film.passes }
+/// Why the picture is done: "clean", "limit" (it has all the passes of its quality), or "" while it is not.
+pub fn Session.photo_end(s: Session) -> str { ses_photo_end(s) }
+/// The picture starts again and gets exactly `n` passes, whatever the quality and the grain are: for a picture
+/// that must come out the same each time. 0 = by the quality again.
+pub fn Session.photo_exact(mut s: Session, n: u64) { ses_photo_exact(mut s, n) }
 /// Traces for about `budget_ns`, then returns. True when `canvas` changed. A change of camera,
 /// geometry, colour, studio, finish or printed look starts the picture again.
 pub fn Session.photo_step(mut s: Session, budget_ns: u64) -> bool needs { std.tasks.Tasks } { ses_photo_step(mut s, budget_ns) }
@@ -388,6 +406,13 @@ pub fn Session.set_finish(mut s: Session, name: str) {
     ses_fx_set_finish(mut s, name)
     ses_sync(mut s)
 }
+/// The name of the photo quality: Draft, Normal or Fine.
+pub fn Session.quality(s: Session) -> str { ses_photo_quality(s).name }
+/// An unknown name changes nothing. The picture in work goes on, or it is done: it never starts again.
+pub fn Session.set_quality(mut s: Session, name: str) {
+    ses_fx_set_quality(mut s, name)
+    ses_sync(mut s)
+}
 pub fn Session.set_printed(mut s: Session, on: bool) {
     if s.fx.printed != on {
         s.fx.printed = on
@@ -397,6 +422,7 @@ pub fn Session.set_printed(mut s: Session, on: bool) {
 }
 
 pub fn Session.pointer_down(mut s: Session, x: f64, y: f64, mods: SesMods, clicks: u64) {
+    s.dropped = ""
     ses_down(mut s, x, y, mods, clicks)
     ses_sync(mut s)
 }
@@ -467,6 +493,7 @@ pub fn Session.set_body_color(mut s: Session, id: u64, color: u32) {
 }
 pub fn Session.step_selected(s: Session, id: u64) -> bool { s.live.on && s.live.step == id && id != 0 }
 pub fn Session.click_step(mut s: Session, id: u64) {
+    ses_points_done(mut s)
     ses_open_step(mut s, id)
     ses_sync(mut s)
 }
@@ -499,6 +526,7 @@ pub fn Session.remove_param(mut s: Session, name: str) {
 
 /// Moves a step before step number `slot` (the number of steps = the end). False when it cannot go there.
 pub fn Session.move_step(mut s: Session, id: u64, slot: u64) -> bool {
+    ses_points_done(mut s)
     let ok = ses_move_step(mut s, id, slot)
     ses_sync(mut s)
     ok
@@ -530,7 +558,12 @@ pub fn Session.open_doc(mut s: Session, move doc: Doc, path: str) {
 pub fn Session.saved(mut s: Session, path: str) {
     s.path = path.clone()
     s.doc.dirty = false
+    // The file has the steps whose result is not known yet. To take one of them back is a change.
+    for i in 0..s.geo.checks.len() { s.geo.checks[i].was_dirty = true }
+    s.geo.moved_dirty = true
+    let dropped = s.dropped.clone()
     ses_sync(mut s)
+    s.dropped = move dropped
 }
 pub fn Session.import_mesh(mut s: Session, name: str, move solid: Solid) {
     let one: Vec<Solid> = []
@@ -547,6 +580,12 @@ pub fn Session.import_meshes(mut s: Session, name: str, move solids: Vec<Solid>)
 /// The visible bodies for export, with names and colours.
 pub fn Session.export_parts(s: Session) -> Vec<TmfPart> { ses_parts(s) }
 pub fn Session.say(mut s: Session, text: str) {
-    s.toast = text.clone()
+    s.toast = if s.dropped == "" {
+        text.clone()
+    } else {
+        let stop = if text.ends_with(".") { "" } else { "." }
+        "$text$stop ${s.dropped}"
+    }
+    s.dropped = ""
     s.toast_seq += 1
 }

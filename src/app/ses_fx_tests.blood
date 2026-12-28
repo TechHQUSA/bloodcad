@@ -20,12 +20,12 @@ priv fn ses_fx_t_darkest(mask: [u8]) -> u8 {
 
 test "look: the commands are in the table and the theme goes round" {
     let all = ses_commands()
-    for id in [CMD_THEME, CMD_PHOTO, CMD_PHOTO_SAVE, CMD_STUDIO, CMD_PRINTED, CMD_FINISH] {
+    for id in [CMD_THEME, CMD_PHOTO, CMD_PHOTO_SAVE, CMD_STUDIO, CMD_PRINTED, CMD_FINISH, CMD_QUALITY] {
         let found = false
         for i in 0..all.len() { if all[i].id == id { found = true } }
         assert found
     }
-    assert CMD_THEME == 140 && CMD_PHOTO == 141 && CMD_PHOTO_SAVE == 142 && CMD_STUDIO == 143 && CMD_PRINTED == 144 && CMD_FINISH == 145
+    assert CMD_THEME == 140 && CMD_PHOTO == 141 && CMD_PHOTO_SAVE == 142 && CMD_STUDIO == 143 && CMD_PRINTED == 144 && CMD_FINISH == 145 && CMD_QUALITY == 146
     let s = Session.new()
     let names: Vec<str> = []
     for i in 0..thm_list().len() {
@@ -145,10 +145,10 @@ test "photo: the work stops at the last pass, the picture saves, tools leave the
         assert s.request == CMD_PHOTO_SAVE
         s.request = 0
         // Pretend the film is full: no more work, and the loop may sleep.
-        s.fx.film.passes = SES_PHOTO_PASSES
+        s.fx.film.passes = 256
         s.fx.film.next_row = 0
         let _ = s.photo_step(1000000)
-        assert s.photo_passes() == SES_PHOTO_PASSES
+        assert s.photo_passes() == 256 && s.photo_end() == "limit"
         assert !s.photo_busy()
         assert !s.photo_step(1000000)
         // View commands stay in Photo mode; a click selects nothing; a tool leaves.
@@ -168,16 +168,204 @@ test "photo: the work stops at the last pass, the picture saves, tools leave the
     }
 }
 
-test "photo: the panel sets studio, finish and printed look" {
+/// The box in Photo mode, in a view so small that many passes take little time.
+priv fn ses_fx_t_photo() -> Session {
+    let s = Session.new()
+    s.set_viewport(96.0, 64.0, 1.0)
+    s.command(CMD_BOX)
+    s.command(CMD_ACCEPT)
+    s.command(CMD_FIT)
+    s.set_studio("Daylight")
+    s.set_finish("Matte")
+    s.command(CMD_PHOTO)
+    s
+}
+
+/// Steps until the picture is done. The steps have different lengths, as in the window.
+priv fn ses_fx_t_done(mut s: Session) needs { std.tasks.Tasks } {
+    let guard: u64 = 0
+    while s.photo_busy() && guard < 100000 {
+        let _ = s.photo_step(if guard % 3 == 0 { 1u64 } else { 9000000 })
+        guard += 1
+    }
+    assert !s.photo_busy()
+}
+
+test "photo: the qualities, by the command and by name" {
+    let all = ses_qualities()
+    assert all.len() == 3
+    assert all[0].name == "Draft" && all[0].passes == 32
+    assert all[1].name == "Normal" && all[1].passes == 256
+    assert all[2].name == "Fine" && all[2].passes == 1024
+    // A better quality shows less grain. A Draft with more than 4 percent looks unfinished.
+    assert all[0].grain <= 4.0 && all[1].grain < all[0].grain && all[2].grain < all[1].grain && all[2].grain > 0.0
+    let s = Session.new()
+    assert s.quality() == "Normal"
+    s.command(CMD_QUALITY)
+    assert s.quality() == "Fine" && s.toast == "Photo quality: Fine, at most 1024 passes. Open Photo mode (Shift+P) to see it"
+    s.command(CMD_QUALITY)
+    assert s.quality() == "Draft"
+    s.command(CMD_QUALITY)
+    assert s.quality() == "Normal" && !s.photo_on()
+    s.set_quality("fine")
+    assert s.quality() == "Fine"
+    s.set_quality("no such quality")
+    s.set_quality("")
+    assert s.quality() == "Fine"
+}
+
+test "photo: the picture is done when its grain is low, and a better quality goes on from there" {
+    provide { std.tasks.PoolTasks } {
+        let s = ses_fx_t_photo()
+        ses_fx_t_done(mut s)
+        let n = s.photo_passes()
+        assert s.photo_end() == "clean" && n >= RTN_FIRST && n < 256
+        assert s.fx.meter.seen == n && s.fx.meter.grain <= 1.3
+        assert ses_hud_info(s).note == "Photo done at pass $n (clean)"
+        assert !s.photo_step(1000000) && s.photo_passes() == n
+        // The film stays: only the text changes, then the next pass comes.
+        let key = s.fx.film_key.clone()
+        s.set_quality("Fine")
+        assert s.photo_busy() && ses_hud_info(s).note == "Photo pass $n of 1024"
+        while s.photo_passes() < n + 2 && s.photo_busy() { let _ = s.photo_step(1) }
+        assert s.photo_passes() == n + 2 && s.fx.meter.seen == n + 2 && s.fx.film_key == key
+        // Back again: the picture is done where it is.
+        s.set_quality("Normal")
+        assert s.photo_step(1000000) && s.photo_passes() == n + 2 && s.photo_end() == "clean"
+    }
+}
+
+test "photo: a quality with fewer passes ends the picture at once, one with more goes on" {
+    provide { std.tasks.PoolTasks } {
+        let s = ses_fx_t_photo()
+        while s.photo_passes() < 3 && s.photo_busy() { let _ = s.photo_step(1) }
+        // Pretend that 40 passes are done. The meter does not know their grain.
+        s.fx.film.passes = 40
+        s.fx.film.next_row = 0
+        assert s.photo_end() == "" && ses_photo_note(s) == "Photo pass 40 of 256"
+        let key = s.fx.film_key.clone()
+        s.choose(2, 0)
+        assert s.quality() == "Draft" && s.photo_end() == "limit"
+        // One step shows the new text. After it there is no work left.
+        assert s.photo_step(1000000) && !s.photo_busy() && !s.photo_step(1000000)
+        assert s.photo_passes() == 40 && s.fx.film.next_row == 0
+        assert ses_photo_note(s) == "Photo done at pass 40 (limit)"
+        s.command(CMD_QUALITY)
+        assert s.quality() == "Normal" && s.photo_busy()
+        let _ = s.photo_step(1)
+        assert s.fx.film_key == key && s.photo_passes() == 40 && s.fx.film.next_row > 0
+        // In the middle of a pass the picture is not done: its rows would hold 41 and 40 samples.
+        s.set_quality("Draft")
+        assert s.photo_end() == "" && s.photo_busy()
+        let guard: u64 = 0
+        while s.fx.film.next_row != 0 && guard < 100000 {
+            let _ = s.photo_step(1)
+            guard += 1
+        }
+        assert s.photo_passes() == 41 && s.fx.film.next_row == 0 && s.photo_end() == "limit"
+    }
+}
+
+test "photo: a clean picture is clean at its last pass too, and Retina allows a little more grain" {
+    let s = ses_fx_t_photo()
+    s.fx.film = rt_film(96, 64)
+    s.fx.film.passes = 256
+    s.fx.meter.seen = 256
+    s.fx.meter.grain = 1.29
+    assert s.photo_end() == "clean"
+    s.fx.meter.grain = 1.31
+    assert s.photo_end() == "limit"
+    s.fx.film.passes = 100
+    s.fx.meter.seen = 100
+    assert s.photo_end() == ""
+    s.fx.film = rt_film(192, 128)
+    s.fx.film.passes = 100
+    assert s.photo_end() == "clean"
+    s.fx.meter.grain = 1.57
+    assert s.photo_end() == ""
+}
+
+test "photo: a fixed number of passes does not look at the grain or the quality" {
+    provide { std.tasks.PoolTasks } {
+        let s = ses_fx_t_photo()
+        ses_fx_t_done(mut s)
+        let n = s.photo_passes() + 4
+        assert s.photo_end() == "clean"
+        s.photo_exact(n)
+        assert s.photo_passes() == 0 && s.photo_busy()
+        ses_fx_t_done(mut s)
+        // The grain is low since four passes, and the picture went on to the pass that was asked for.
+        assert s.photo_passes() == n && s.fx.film.next_row == 0
+        assert rtn_clean(s.fx.meter, s.fx.film, 1.3)
+        assert ses_hud_info(s).note == "Photo $n passes" && ses_hud_info(s).ms >= 0.0 && s.panel().choices.len() == 2
+        // Its film is the one of n whole passes, whatever the length of the steps was.
+        let film = rt_film(96, 64)
+        let cam = s.cam
+        for i in 0..n { rt_pass(s.fx.scene, cam, mut film) }
+        assert film.sum.len() == s.fx.film.sum.len()
+        for i in 0..film.sum.len() { assert film.sum[i] == s.fx.film.sum[i] }
+        // More than the best quality has.
+        s.photo_exact(3000)
+        s.fx.film.passes = 1500
+        assert s.photo_end() == ""
+        // By the quality again. The end of the mode does the same.
+        s.photo_exact(0)
+        assert s.photo_passes() == 0 && s.panel().choices.len() == 3
+        s.photo_exact(5)
+        s.command(CMD_PHOTO)
+        assert s.fx.exact == 0 && s.fx.meter.w == 0 && !s.photo_busy()
+    }
+}
+
+test "photo: a new view starts both halves of the meter again" {
+    provide { std.tasks.PoolTasks } {
+        let s = ses_fx_t_photo()
+        while s.photo_passes() < 6 && s.photo_busy() { let _ = s.photo_step(1) }
+        let old = s.fx.meter.grain
+        s.cam.orbit(40.0, 10.0)
+        assert s.photo_step(1) && s.photo_passes() == 0
+        while s.photo_passes() < 2 && s.photo_busy() { let _ = s.photo_step(1) }
+        // One half is empty: no grain is known.
+        assert s.fx.meter.seen == 2 && s.fx.meter.grain < 0.0
+        while s.photo_passes() < 6 && s.photo_busy() { let _ = s.photo_step(1) }
+        // The same as a picture that never had another view.
+        let t = ses_fx_t_photo()
+        t.cam = s.cam
+        while t.photo_passes() < 6 { let _ = t.photo_step(1) }
+        assert s.fx.meter.grain == t.fx.meter.grain && s.fx.meter.grain > 0.0 && s.fx.meter.grain != old
+    }
+}
+
+test "photo: the chip fits the smallest window" {
+    // The view of a window of 1000 x 640 is 500 points wide. The chip has a margin of 18 on both sides.
+    for q in [1.0f64, 2.0] {
+        for note in ["Photo preview", "Photo pass 1023 of 1024", "Photo done at pass 1022 (clean)", "Photo done at pass 1024 (limit)"] {
+            let hud = SesHud { view: "Bottom", ortho: true, tris: 1234567, ms: 0.0 - 1.0, hint: "", note: note.clone() }
+            assert ses_chip_width(ses_hud_parts(hud), q, ses_text_scale(q).to_f64()) <= 464.0 * q
+        }
+    }
+    let s = ses_fx_t_box()
+    assert ses_hud_info(s).ms >= 0.0 && ses_hud_parts(ses_hud_info(s))[2].ends_with(" MS")
+    s.command(CMD_PHOTO)
+    let parts = ses_hud_parts(ses_hud_info(s))
+    assert parts.len() == 3 && parts[1].ends_with(" TRI") && parts[2] == "!PHOTO PREVIEW"
+}
+
+test "photo: the panel sets studio, finish, quality and printed look" {
     let s = ses_fx_t_box()
     s.command(CMD_PHOTO)
     let p = s.panel()
-    assert p.title == "Photo" && p.choices.len() == 2 && p.flags.len() == 1 && p.buttons.len() == 2
+    assert p.title == "Photo" && p.choices.len() == 3 && p.flags.len() == 1 && p.buttons.len() == 2
     assert p.choices[0].options.len() == rt_studio_names().len()
+    assert p.choices[2].label == "Quality" && p.choices[2].options.len() == 3 && p.choices[2].current == 1
     s.choose(0, 2)
     assert ses_fx_studio_name(s) == "Neon"
     s.choose(1, 3)
     assert ses_fx_finish_name(s) == "Metal"
+    s.choose(2, 2)
+    assert s.quality() == "Fine" && s.panel().choices[2].current == 2
+    s.choose(2, 3)
+    assert s.quality() == "Fine" && ses_fx_studio_name(s) == "Neon" && ses_fx_finish_name(s) == "Metal"
     s.choose(1, 99)
     s.choose(7, 0)
     assert ses_fx_finish_name(s) == "Metal"
@@ -237,4 +425,38 @@ test "photo: the saved file goes beside the project with the first free number" 
         assert sh.ses.toast == "Saved photo: /work/lid-photo-2.png"
         assert std.sys.Fs.read("/work/lid-photo-2.png")?.len() > 100
     }
+}
+
+/// By hand, to look at the limits of `ses_qualities`: pictures of the demo model, and where each one stops.
+/// `PHOTO_DIR=out PHOTO=Blood:Matte:Normal,Neon:Gloss:Fine PHOTO_SCALE=2 blood test src/app/ses_fx_tests.blood
+/// -k "photo shoot" --release --show-output --timeout 900`.
+test "by hand, proves nothing: photo shoot" {
+    provide { std.sys.Host } {
+        let dir = std.sys.Env.var("PHOTO_DIR") ?? ""
+        if dir != "" {
+            let scale = std.num.parse_f64(std.sys.Env.var("PHOTO_SCALE") ?? "2") ?? 2.0
+            let list = (std.sys.Env.var("PHOTO") ?? "Blood:Matte:Draft,Blood:Matte:Normal,Blood:Matte:Fine").split(",")
+            for k in 0..list.len() {
+                let a = list[k].split(":")
+                if a.len() != 3 { continue }
+                let s = Session.new()
+                // The view of the smallest window.
+                s.set_viewport(500.0, 570.0, scale)
+                s.open_doc(ses_demo_doc(), "")
+                s.set_studio(a[0])
+                s.set_finish(a[1])
+                s.set_quality(a[2])
+                s.command(CMD_PHOTO)
+                let t0 = std.perf.now_ns()
+                provide { std.tasks.PoolTasks } {
+                    while s.photo_on() && s.photo_end() == "" { let _ = s.photo_step(250000000) }
+                }
+                let sec = (std.perf.now_ns() - t0).to_f64() / 1000000000.0
+                std.sys.Fs.write("$dir/${a[0]}-${a[1]}-${a[2]}-${ses_num(scale)}.png", s.photo_png())?
+                let part = ses_photo_meter_ms(s) / maxf(ses_photo_pass_ms(s), 0.001) * 100.0
+                std.sys.Stdio.eprintln("${list[k]}: ${ses_photo_note(s)}, grain ${ses_num(s.fx.meter.grain)} of ${ses_num(ses_photo_grain(s))}, ${ses_num(sec)} s, one pass ${ses_num(ses_photo_pass_ms(s))} ms, the meter ${ses_num(part)} % of it")
+            }
+        }
+    }
+    assert true
 }

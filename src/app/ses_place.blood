@@ -53,8 +53,33 @@ pub fn ses_live_frame(s: Session, f: Feature) -> Frame {
     doc_frame(f, if s.live.on { s.live.base } else { s.doc.bodies })
 }
 
-/// A new body made on the face of a placed body stands on that face where it shows.
+/// Runs after the Result of the open step changed. A shape on a face turns into the body for Cut and
+/// Intersect. A shape that the program put beside the model goes back to where it started when it works
+/// on a body, and stands beside the model again as a new body.
+priv fn ses_result_place(mut s: Session) {
+    let .Some(i) = ses_step_index(s) else { return }
+    let op = s.doc.d.features[i].op
+    if op == s.live.op_was { return }
+    let was = s.live.op_was
+    s.live.op_was = op
+    if ses_face_way(mut s.doc.d.features[i]) { s.doc.regen() }
+    if s.live.home is .Some(home) {
+        if op == FOP_NEW {
+            s.doc.d.features[i].frame = home
+            s.doc.regen()
+            ses_put_beside(mut s, s.live.step)
+        } else if was == FOP_NEW {
+            s.doc.d.features[i].frame = ses_frame_into(ses_step_place(s, i), home)
+            if s.geo.right == s.live.step { s.geo.right = 0 }
+            s.doc.regen()
+        }
+    }
+}
+
+/// Puts the shape of the open step where it belongs, after it was added, moved or got another Result. A
+/// new body made on the face of a placed body stands on that face where it shows.
 pub fn ses_new_place(mut s: Session) {
+    ses_result_place(mut s)
     if s.doc.geo.waiting {
         s.geo.place = true
         return
@@ -152,29 +177,108 @@ pub fn ses_frame_into(base: Frame, f: Frame) -> Frame {
     Frame { o: base.local(f.o), x: turn.local(f.x), y: turn.local(f.y), z: turn.local(f.z) }
 }
 
-/// Value `k` of the open Move step or of Place.
+/// Value `k` of the open Move step or of Place. The scale (6) is the one that Scale changes now: with a
+/// locked axis that of the axis.
 pub fn ses_grab_value(s: Session, k: u64) -> f64 {
     if ses_placing(s) { return if k < s.live.place_vals.len() { s.live.place_vals[k] } else { 0.0 } }
-    if ses_step_index(s) is .Some(i) { return ses_slot_value(s, i, k) }
+    if ses_step_index(s) is .Some(i) { return ses_slot_value(s, i, if k == 6 && s.live.grab == 3 { ses_scale_slot(s) } else { k }) }
     0.0
 }
 
 // ---------------- Place ----------------
 
-/// True while Place is open: a body moves without a step.
-pub fn ses_placing(s: Session) -> bool { s.live.on && s.live.tool == CMD_PLACE }
+/// True while Place has its bodies: they move without a step.
+pub fn ses_placing(s: Session) -> bool { s.live.on && s.live.tool == CMD_PLACE && s.live.places.len() > 0 }
 
-/// Place: the selected body follows the mouse. No step is added and nothing is replayed.
+/// The name of Move, Turn, Scale or Place while it is open and waits for its body, else "".
+pub fn ses_waits_name(s: Session) -> str {
+    if !s.live.on || s.live.step != 0 || s.live.places.len() > 0 { return "" }
+    let t = s.live.tool
+    if t == CMD_MOVE { "Move" } else if t == CMD_ROTATE { "Turn" } else if t == CMD_SCALE { "Scale" } else if t == CMD_PLACE { "Place" } else { "" }
+}
+
+/// True while a tool for one whole body waits for it. A click in the view and one in the list both start it.
+pub fn ses_waits_body(s: Session) -> bool {
+    if !s.live.on || s.live.step != 0 { return false }
+    let kind = ses_kind_of_tool(s.live.tool)
+    kind == FK_SHELL || kind == FK_OFFSET || kind == FK_MIRROR || kind == FK_PATTERN || kind == FK_CIRCULAR || kind == FK_SPLIT
+}
+
+/// True while a tool waits for an edge or a face: a whole body is not enough for it.
+pub fn ses_waits_part(s: Session) -> bool {
+    if !s.live.on || s.live.step != 0 { return false }
+    let kind = ses_kind_of_tool(s.live.tool)
+    kind == FK_FILLET || kind == FK_CHAMFER || kind == FK_PUSHPULL || kind == FK_HOLE || kind == FK_THREAD_HOLE || kind == FK_MAGNET
+}
+
+/// The selected planes and axes, without the bodies.
+pub fn ses_sel_frames(s: Session) -> Vec<SesSel> {
+    let out: Vec<SesSel> = []
+    for i in 0..s.sel.len() { if s.sel[i].kind == SES_FRAME { out.push(s.sel[i]) } }
+    out
+}
+
+/// The click that gives Move, Turn, Scale or Place its body.
+pub fn ses_take_body(mut s: Session, x: f64, y: f64) {
+    let .Some(hit) = ses_pick_face(s.live.base, s.cam, s.vw, s.vh, x, y) else {
+        ses_say_missed(mut s)
+        return
+    }
+    ses_go_on_with(mut s, s.live.base[hit.bi].id)
+}
+
+/// A tool waited for a body and goes on with `id`, as if the body was selected first. A selected axis or plane
+/// stays: the body turns about it, or it is the mirror plane.
+pub fn ses_go_on_with(mut s: Session, id: u64) {
+    let cmd = s.live.tool
+    let sel = ses_sel_frames(s)
+    sel.push(ses_sel_body(id))
+    s.sel = move sel
+    if cmd == CMD_PLACE { ses_place_start(mut s) } else { ses_start_tool(mut s, cmd) }
+    // Place, and a Move step that opened again, add no step.
+    ses_show_edited(mut s, [id])
+}
+
+/// The list has the hidden bodies too. What the open tool changes must show. It is a part of this edit, so Cancel
+/// and Undo hide the bodies again.
+pub fn ses_show_edited(mut s: Session, ids: [u64]) {
+    if !s.live.on { return }
+    let names: Vec<str> = []
+    for id in ids {
+        let .Some(b) = ses_find_body(s.doc.bodies, id) else { continue }
+        if !s.doc.bodies[b].hidden { continue }
+        ses_touch(mut s)
+        s.doc.set_body_hidden(id, false)
+        // The tool can take its faces and edges now.
+        if ses_find_body(s.live.base, id) is .Some(k) { s.live.base[k].hidden = false }
+        names.push(s.doc.bodies[b].name.clone())
+    }
+    if names.len() == 0 { return }
+    s.check_key = ""
+    s.view_dirty = true
+    if names.len() == 1 {
+        s.say("${names[0]} was hidden and shows now. Cancel hides it again")
+    } else {
+        s.say("${std.text.join(names, ", ")} were hidden and show now. Cancel hides them again")
+    }
+}
+
+/// Place: the selected bodies follow the mouse. No step is added and nothing is replayed.
 pub fn ses_place_start(mut s: Session) {
     ses_accept(mut s)
-    let id = ses_target(s)
-    if ses_find_body(s.doc.bodies, id) is .Some(bi) {
+    if s.doc.bodies.len() == 0 {
+        s.say("Add a shape first")
+        return
+    }
+    let ids = ses_targets(s)
+    if ids.len() > 0 {
         ses_begin(mut s, CMD_PLACE)
-        s.live.place_id = id
-        s.live.place_from = s.doc.bodies[bi].place
         s.live.place_vals = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
         s.sel.clear()
-        s.sel.push(ses_sel_body(id))
+        for id in ids {
+            if ses_find_body(s.doc.bodies, id) is .Some(bi) { s.live.places.push(SesPlaced { id, from: s.doc.bodies[bi].place }) }
+            s.sel.push(ses_sel_body(id))
+        }
         s.live.grab = 1
         s.live.axis = 3
         s.live.follow = true
@@ -185,7 +289,8 @@ pub fn ses_place_start(mut s: Session) {
         }
         return
     }
-    s.say("Click a body to place")
+    // The next click gives the body.
+    ses_begin(mut s, CMD_PLACE)
 }
 
 /// Move or turn while Place is open.
@@ -201,21 +306,35 @@ pub fn ses_place_mode(mut s: Session, turn: bool) {
     s.view_dirty = true
 }
 
-/// Shows the body at the six values: turned about its middle, then moved, from where it was.
+/// How the six values move the bodies: turned about their common middle, then moved.
+priv fn ses_place_way(s: Session, vals: [f64]) -> M4 {
+    let c = ses_grab_box(s, s.live.base).center()
+    let m = M4.rotate_about(c, V3.axis(0), deg(vals[3]))
+    m = M4.rotate_about(c, V3.axis(1), deg(vals[4])).mul(m)
+    m = M4.rotate_about(c, V3.axis(2), deg(vals[5])).mul(m)
+    M4.translate(v3(vals[0], vals[1], vals[2])).mul(m)
+}
+
+/// Puts body `k` of Place where `m` takes it from its start. Returns "", or why it cannot be there.
+priv fn ses_place_one(mut s: Session, k: u64, m: M4) -> str {
+    let f = s.live.places[k].from
+    s.doc.try_place(s.live.places[k].id, Frame { o: m.point(f.o), x: m.dir(f.x), y: m.dir(f.y), z: m.dir(f.z) })
+}
+
+/// Shows the bodies at the six values.
 pub fn ses_place_write(mut s: Session, vals: Vec<f64>) {
     if vals.len() < 6 { return }
     let same = true
     for k in 0..6u64 { if absf(vals[k] - s.live.place_vals[k]) > 0.0000000001 { same = false } }
     if same { return }
     ses_touch(mut s)
-    let c = ses_body_box(s.live.base, s.live.place_id).center()
-    let m = M4.rotate_about(c, V3.axis(0), deg(vals[3]))
-    m = M4.rotate_about(c, V3.axis(1), deg(vals[4])).mul(m)
-    m = M4.rotate_about(c, V3.axis(2), deg(vals[5])).mul(m)
-    m = M4.translate(v3(vals[0], vals[1], vals[2])).mul(m)
-    let f = s.live.place_from
-    let why = s.doc.try_place(s.live.place_id, Frame { o: m.point(f.o), x: m.dir(f.x), y: m.dir(f.y), z: m.dir(f.z) })
-    if why != "" {
+    let m = ses_place_way(s, vals)
+    for k in 0..s.live.places.len() {
+        let why = ses_place_one(mut s, k, m)
+        if why == "" { continue }
+        // The bodies before this one go back: all of them stay together.
+        let back = ses_place_way(s, s.live.place_vals)
+        for j in 0..k { let _ = ses_place_one(mut s, j, back) }
         s.say(why)
         return
     }
@@ -245,6 +364,7 @@ pub fn ses_place_set(mut s: Session, k: u64, text: str) {
         s.live.bad.push("")
         s.live.errs.push("")
     }
+    s.live.refused = ""
     let err = ""
     let x = expr_eval(text, s.doc.env) catch {
         ExprError { msg } => {
@@ -263,8 +383,9 @@ pub fn ses_place_set(mut s: Session, k: u64, text: str) {
 }
 
 pub fn ses_place_panel(s: Session, mut p: SesPanel) {
-    p.title = "Place"
+    p.title = if s.live.places.len() > 1 { "Place ${s.live.places.len()} bodies" } else { "Place" }
     p.hint = "Move the mouse, click to keep. X, Y, Z lock an axis, R turns. Place adds no step: it only sets where the body stands."
+    if s.live.refused != "" { p.error = "Not kept: ${s.live.refused}. Change it, or press Cancel." }
     p.buttons.push(ses_button(CMD_ACCEPT, "OK", true))
     p.buttons.push(ses_button(CMD_CANCEL, "Cancel", false))
     if s.live.grab == 2 { p.buttons.push(ses_button(CMD_MOVE, "Move", false)) } else { p.buttons.push(ses_button(CMD_ROTATE, "Turn", false)) }
@@ -315,8 +436,7 @@ priv fn ses_group_name(doc: Doc) -> str {
 pub fn ses_body_command(mut s: Session, cmd: u64) {
     ses_accept(mut s)
     if geo_not_yet(mut s) { return }
-    let ids = ses_selected_bodies(s)
-    if ids.len() == 0 && s.doc.bodies.len() == 1 { ids.push(s.doc.bodies[0].id) }
+    let ids = ses_targets(s)
     if ids.len() == 0 {
         s.say("Select a body first")
         return
@@ -329,6 +449,12 @@ pub fn ses_body_command(mut s: Session, cmd: u64) {
         for i in 0..ids.len() { s.doc.set_body_group(ids[i], name) }
         s.say("$name has ${ids.len()} ${if ids.len() == 1 { "body" } else { "bodies" }}")
     } else if cmd == CMD_UNGROUP {
+        let any = false
+        for i in 0..ids.len() { if ses_find_body(s.doc.bodies, ids[i]) is .Some(b) { if s.doc.bodies[b].group != "" { any = true } } }
+        if !any {
+            s.say(if ids.len() == 1 { "This body is in no group" } else { "These bodies are in no group" })
+            return
+        }
         s.doc.checkpoint()
         for i in 0..ids.len() { s.doc.set_body_group(ids[i], "") }
     } else if cmd == CMD_REFERENCE {
@@ -340,20 +466,62 @@ pub fn ses_body_command(mut s: Session, cmd: u64) {
         s.doc.regen()
         s.say(if on { "Reference body: shown, but not printed, checked or exported" } else { "Normal body again" })
     } else if cmd == CMD_BAKE {
-        // Bake compares the model before and after, so its steps run here.
-        let was = geo_here_begin(mut s)
-        let r = s.doc.bake(ids[0])
-        geo_here_end(mut s, was)
-        if r.err != "" {
-            s.say(r.err)
-            return
-        }
-        s.sel.clear()
-        s.sel.push(ses_sel_body(r.id))
-        s.say(if r.by_steps { "Baked into a new body. Its old steps stay, other bodies need them" } else { "Baked: ${r.removed} steps became one. Undo brings them back" })
+        if !ses_bake(mut s, ids) { return }
     }
     s.check_key = ""
     s.view_dirty = true
+}
+
+/// Makes one step of each body, in one undo point. False, with a message, when one of them cannot be
+/// baked: then nothing is changed.
+priv fn ses_bake(mut s: Session, ids: [u64]) -> bool {
+    // Each bake makes an undo point of its own. The list waits here, so that a full one loses no old state
+    // for them.
+    let undo = std.mem.replace(mut s.doc.undo_stack, [])
+    let moves = s.doc.geo.moves
+    let before = s.doc.d.clone()
+    let redo = s.doc.redo_stack.clone()
+    let dirty = s.doc.dirty
+    let out: Vec<SesSel> = []
+    let removed: u64 = 0
+    let by_steps = false
+    let bad = ""
+    // Bake compares the model before and after, so its steps run here.
+    let was = geo_here_begin(mut s)
+    for id in ids {
+        let name = ses_body_name(s, id)
+        let r = s.doc.bake(id)
+        if r.err != "" {
+            bad = if ids.len() > 1 { "$name: ${r.err}" } else { r.err.clone() }
+            break
+        }
+        out.push(ses_sel_body(r.id))
+        removed += r.removed
+        if r.by_steps { by_steps = true }
+    }
+    let after = std.mem.replace(mut s.doc.d, move before)
+    s.doc.undo_stack = move undo
+    s.doc.geo.moves = moves
+    if bad == "" {
+        s.doc.checkpoint()
+        s.doc.d = move after
+    } else {
+        s.doc.redo_stack = move redo
+        s.doc.dirty = dirty
+        s.doc.regen()
+    }
+    geo_here_end(mut s, was)
+    if bad != "" {
+        s.say(bad)
+        return false
+    }
+    s.sel = move out
+    if ids.len() > 1 {
+        s.say(if by_steps { "Baked ${ids.len()} bodies. Some old steps stay, other bodies need them" } else { "Baked ${ids.len()} bodies. Undo brings their steps back" })
+    } else {
+        s.say(if by_steps { "Baked into a new body. Its old steps stay, other bodies need them" } else if removed == 1 { "Baked: its step is frozen now. Undo brings it back" } else { "Baked: $removed steps became one. Undo brings them back" })
+    }
+    true
 }
 
 /// Renames a group (all its bodies).
@@ -366,8 +534,17 @@ pub fn ses_rename_group(mut s: Session, old: str, name: str) {
     }
 }
 
-/// A click on a group in the list selects its bodies.
+/// A click on a group in the list selects its bodies. A tool that waits for a click says what it can use.
 pub fn ses_click_group(mut s: Session, name: str, add: bool) {
+    let waits = ses_waits_name(s)
+    if waits != "" {
+        s.say("Click one body. To ${waits.lower()} the group, press Esc and click the group first")
+        return
+    }
+    if s.live.on && s.live.step == 0 && !ses_placing(s) {
+        ses_say_missed(mut s)
+        return
+    }
     if s.live.on || s.sketching { return }
     if !add { s.sel.clear() }
     for i in 0..s.doc.bodies.len() {

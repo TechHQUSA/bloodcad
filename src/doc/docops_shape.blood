@@ -31,21 +31,144 @@ priv fn dsh_same_frame(a: Frame, b: Frame) -> bool {
     a.o.dist(b.o) < 0.000000001 && a.x.dist(b.x) < 0.000000001 && a.z.dist(b.z) < 0.000000001
 }
 
-/// One section of a loft: the first closed shape of the sketch. `n` counts the sketches from 1.
-priv fn dsh_section(sk: Sketch, fr: Frame, n: u64) -> ShpSection fails { DocError } {
-    let profs = sk_profiles(sk)
+/// One section of a loft: the outline of the sketch, then its holes. `n` counts the sketches from 1.
+struct DshSection { pub n: u64, pub rings: Vec<ShpSection> }
+
+/// True for a Loft that was saved before it had "Keep the holes". It takes the first closed shape of a sketch
+/// without its holes and leaves out the other shapes: a sketch of a Loft cannot be changed after the step is made.
+priv fn dsh_old_loft(f: Feature) -> bool { f.flag.len() == 0 }
+
+priv fn dsh_section(f: Feature, sk: Sketch, fr: Frame, n: u64) -> DshSection fails { DocError } {
+    let profs = doc_profiles(sk)
     if profs.len() == 0 || profs[0].loops.len() == 0 { fail DocError { msg: "Sketch $n of the loft has no closed shape" } }
-    ShpSection { ring: profs[0].loops[0].clone(), frame: fr }
+    if profs.len() > 1 && !dsh_old_loft(f) { fail DocError { msg: "Sketch $n has ${profs.len()} shapes. Keep one closed shape" } }
+    let rings: Vec<ShpSection> = []
+    let count = if f.flag_on(0) { profs[0].loops.len() } else { 1u64 }
+    for l in 0..count { rings.push(ShpSection { ring: profs[0].loops[l].clone(), frame: fr }) }
+    DshSection { n, rings: move rings }
 }
+
+/// True when "Keep the holes" changes this Loft: a section has a hole. For an old step also no section may have a
+/// second shape: a new step does not take one. The panel asks this after every message, so it stops early.
+pub fn dsh_loft_holes(f: Feature) -> bool {
+    let sks: Vec<Sketch> = [f.sketch.clone()]
+    if f.parts is .Some(ps) { for i in 0..ps.len() { sks.push(ps[i].sketch.clone()) } }
+    let holes = false
+    for i in 0..sks.len() {
+        let profs = doc_profiles(sks[i])
+        if profs.len() > 1 { return false }
+        if profs.len() == 1 && profs[0].loops.len() > 1 { holes = true }
+        if holes && !dsh_old_loft(f) { return true }
+    }
+    holes
+}
+
+/// The loft through ring `k` of each section.
+priv fn dsh_loft_ring(secs: [DshSection], k: u64) -> Solid fails { DocError } {
+    let one: Vec<ShpSection> = []
+    for i in 0..secs.len() { one.push(secs[i].rings[k].clone()) }
+    let s = shp_loft(one) catch { ShpError { msg } => fail DocError { msg } }
+    s
+}
+
+/// The middle of a ring, weighted by edge length as the loft itself does it, and the length of the ring. Both stay
+/// the same when the sketch has another frame.
+@derive(Copy)
+struct DshRing { pub mid: V3, pub len: f64 }
+
+priv fn dsh_ring(r: ShpSection) -> DshRing {
+    let mid = zero3()
+    let len: f64 = 0.0
+    let n = r.ring.pts.len()
+    for i in 0..n {
+        let a = r.frame.at2(r.ring.pts[i])
+        let b = r.frame.at2(r.ring.pts[(i + 1) % n])
+        mid = mid.madd(a.add(b), a.dist(b) * 0.5)
+        len += a.dist(b)
+    }
+    DshRing { mid: mid.scale(1.0 / maxf(len, 0.000001)), len }
+}
+
+/// Where each hole of a section is: from the middle of the outline, as a part of the length of the outline.
+priv fn dsh_hole_places(sec: DshSection) -> Vec<V3> {
+    let outline = dsh_ring(sec.rings[0])
+    let out: Vec<V3> = []
+    for k in 1..sec.rings.len() { out.push(dsh_ring(sec.rings[k]).mid.sub(outline.mid).scale(1.0 / maxf(outline.len, 0.000001))) }
+    out
+}
+
+/// The normal of each section, on the side to which the loft goes on. When the loft goes along the plane of a section,
+/// only rounding would pick the side. Then the first part of the normal that is not about 0 is positive, from whichever
+/// side the sketch is seen. (The loft of the outlines refuses such a section before its holes are paired.)
+priv fn dsh_ways(secs: [DshSection]) -> Vec<V3> {
+    let mids: Vec<V3> = []
+    for i in 0..secs.len() { mids.push(dsh_ring(secs[i].rings[0]).mid) }
+    let out: Vec<V3> = []
+    for i in 0..secs.len() {
+        let from = mids[if i == 0 { 0u64 } else { i - 1 }]
+        let to = mids[if i + 1 < secs.len() { i + 1 } else { i }]
+        let z = secs[i].rings[0].frame.z
+        let way = to.sub(from)
+        let side = z.dot(way)
+        if absf(side) <= 0.001 * way.len() { side = if absf(z.x) > 0.1 { z.x } else if absf(z.y) > 0.1 { z.y } else { z.z } }
+        out.push(if side < 0.0 { z.neg() } else { z })
+    }
+    out
+}
+
+/// `v`, which lies across the unit vector `a`, after the smallest turn that takes `a` to the unit vector `b`.
+/// It stays as it is when the two are opposite.
+priv fn dsh_turned(v: V3, a: V3, b: V3) -> V3 {
+    let c = 1.0 + a.dot(b)
+    if c < 0.000001 { v } else { v.madd(a.add(b), 0.0 - v.dot(b) / c) }
+}
+
+/// Puts the holes of each section in the order of the section before it: the two holes with the nearest places
+/// belong together. The order in which they were drawn does not count. The places of the section before go round
+/// the bend with the loft first. The axes of the two sketches say nothing: each can be turned or seen from behind.
+priv fn dsh_pair_holes(mut secs: Vec<DshSection>) {
+    let ways = dsh_ways(secs)
+    for i in 1..secs.len() {
+        let a = dsh_hole_places(secs[i - 1])
+        for j in 0..a.len() { a[j] = dsh_turned(a[j], ways[i - 1], ways[i]) }
+        let b = dsh_hole_places(secs[i])
+        let pair: Vec<u64> = Vec.filled<u64>(a.len(), NONE)
+        let used: Vec<bool> = Vec.filled<bool>(b.len(), false)
+        for _ in 0..a.len() {
+            let best: f64 = 1.0e300
+            let x: u64 = 0
+            let y: u64 = 0
+            for j in 0..a.len() {
+                if pair[j] != NONE { continue }
+                for k in 0..b.len() {
+                    let d = a[j].dist(b[k])
+                    if used[k] || d >= best { continue }
+                    best = d
+                    x = j
+                    y = k
+                }
+            }
+            pair[x] = y
+            used[y] = true
+        }
+        let rings: Vec<ShpSection> = [secs[i].rings[0].clone()]
+        for j in 0..pair.len() { rings.push(secs[i].rings[pair[j] + 1].clone()) }
+        secs[i].rings = move rings
+    }
+}
+
+/// How far a boolean may move a corner, in mm: a hole can miss its volume by this much on all of its surface.
+priv const DSH_HOLE_SLACK: f64 = 0.00002
 
 /// Through the sections in their order: the step's own sketch, then each sketch of `parts` with a
 /// closed shape. A sketch of `parts` that has only an open path is the guide the side follows.
+/// With "Keep the holes" each hole of the sections is a loft too, which is cut out of the loft of the outlines.
 /// The frames of `parts` are in world coordinates.
 priv fn dsh_loft(f: Feature, bodies: [Body]) -> Solid fails { DocError } {
-    let secs: Vec<ShpSection> = []
+    let secs: Vec<DshSection> = []
     let guide: Vec<V3> = []
     let guides: u64 = 0
-    secs.push(dsh_section(f.sketch, doc_frame(f, bodies), 1)?)
+    secs.push(dsh_section(f, f.sketch, doc_frame(f, bodies), 1)?)
     if f.parts is .Some(ps) {
         for i in 0..ps.len() {
             let fr = doc_square_frame(ps[i].frame)
@@ -57,16 +180,37 @@ priv fn dsh_loft(f: Feature, bodies: [Body]) -> Solid fails { DocError } {
                 }
                 continue
             }
-            secs.push(dsh_section(ps[i].sketch, fr, i + 2)?)
+            secs.push(dsh_section(f, ps[i].sketch, fr, i + 2)?)
         }
     }
     if secs.len() < 2 { fail DocError { msg: "A loft needs two sketches or more" } }
     if guides > 1 { fail DocError { msg: "A loft follows one guide path, and this one has $guides. Remove the others." } }
+    let rings = secs[0].rings.len()
+    for i in 1..secs.len() {
+        if secs[i].rings.len() != rings { fail DocError { msg: "Sketch ${secs[0].n} and ${secs[i].n} need the same number of holes" } }
+    }
     if guides == 1 {
-        let g = shp_loft_guided(secs, guide) catch { ShpError { msg } => fail DocError { msg } }
+        // The guide moves and scales each ring about its own middle: a hole would not stay in its place.
+        if rings > 1 { fail DocError { msg: "A loft with holes takes no guide. Remove it" } }
+        let outline: Vec<ShpSection> = []
+        for i in 0..secs.len() { outline.push(secs[i].rings[0].clone()) }
+        let g = shp_loft_guided(outline, guide) catch { ShpError { msg } => fail DocError { msg } }
         return g
     }
-    let s = shp_loft(secs) catch { ShpError { msg } => fail DocError { msg } }
+    let s = dsh_loft_ring(secs, 0)?
+    if rings == 1 { return s }
+    dsh_pair_holes(mut secs)
+    let want = s.volume()
+    let slack: f64 = 0.0
+    let left = CSG_WORK_STEP
+    for k in 1..rings {
+        let hole = dsh_loft_ring(secs, k)?
+        want -= hole.volume()
+        slack += hole.area() * DSH_HOLE_SLACK
+        s = doc_csg_in(s, hole, CSG_SUBTRACT, mut left)?
+    }
+    // A hole that comes out of a side between the sections, or that meets another hole, takes less than its volume.
+    if absf(s.volume() - want) > slack { fail DocError { msg: "A hole meets a side or a hole. Make it smaller" } }
     s
 }
 
@@ -680,4 +824,23 @@ test "dsh sweep: the triangles of all shapes together are counted before the wor
 
 test "dsh loft: the largest loft is not over the triangle limit of a step" {
     assert SHP_MAX_SKIN * 2 <= DOC_MAX_TRIS
+}
+
+test "dsh loft: the side of a section that lies along the loft does not depend on the side its sketch is seen from" {
+    let plate = loop_rect(v2(0.0 - 20.0, 0.0 - 10.0), v2(20.0, 10.0), 1)
+    let up = V3.axis(2)
+    // An upright section with its middle right above the middle of the one on the bed, turned by 15 degrees each time.
+    for k in 0..12u64 {
+        let a = deg(15.0 * k.to_f64())
+        let along = v3(a.cos(), a.sin(), 0.0)
+        let want = zero3()
+        for x in [along, along.neg()] {
+            let low = ShpSection { ring: plate.clone(), frame: Frame { o: v3(5.0, 3.0, 0.0), ..Frame.world() } }
+            let high = ShpSection { ring: plate.clone(), frame: Frame { o: v3(5.0, 3.0, 40.0), x, y: up, z: x.cross(up) } }
+            let secs: Vec<DshSection> = [DshSection { n: 1, rings: [move low] }, DshSection { n: 2, rings: [move high] }]
+            let ways = dsh_ways(secs)
+            assert ways[0].dist(up) < 0.000001 && absf(ways[1].dot(x.cross(up))) > 0.999999
+            if x.dist(along) < 0.5 { want = ways[1] } else { assert ways[1].dist(want) < 0.000001 }
+        }
+    }
 }

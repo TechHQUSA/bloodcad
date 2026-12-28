@@ -20,7 +20,7 @@ Find a `std` or package signature with grep, never by reading the whole file:
 ## Commands
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"
+export PATH="$HOME/.blood/toolchains/v0.0.23:$PATH"   # the machine default is 0.0.25 since 2026-12-27; the project pins 0.0.23
 blood test            # the inner loop: checks and runs tests
 blood test -k words   # only tests whose name contains "words"
 blood check           # at the end

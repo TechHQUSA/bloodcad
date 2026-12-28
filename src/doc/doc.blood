@@ -219,7 +219,7 @@ pub fn feat_slots(kind: u64) -> Vec<DocSlotDef> {
     if kind == FK_CONE { return [doc_len0("Base diameter", "20"), doc_len0("Top diameter", "0"), doc_len("Height", "20")] }
     if kind == FK_TORUS { return [doc_len("Ring diameter", "30"), doc_len("Tube diameter", "8")] }
     if kind == FK_EXTRUDE { return [doc_len("Distance", "10"), doc_angle("Draft angle", "0", 0.0 - 45.0, 45.0)] }
-    if kind == FK_REVOLVE { return [doc_slot("Angle", "360", DOC_SLOT_DEG, 1.0, 360.0)] }
+    if kind == FK_REVOLVE { return [doc_angle("Angle", "360", 0.0 - 360.0, 360.0)] }
     if kind == FK_FILLET { return [doc_len("Radius", "2")] }
     if kind == FK_CHAMFER { return [doc_len("Size", "1")] }
     if kind == FK_SHELL { return [doc_len("Wall", "2")] }
@@ -238,6 +238,10 @@ pub fn feat_slots(kind: u64) -> Vec<DocSlotDef> {
             doc_slot("Turn Z", "0", DOC_SLOT_DEG, 0.0 - 3600.0, 3600.0),
             doc_slot("Scale", "1", DOC_SLOT_NUM, 0.001, 1000.0),
             doc_angle("Turn about axis", "0", 0.0 - 3600.0, 3600.0),
+            // Along one axis, on top of Scale. A step from an older project does not have them: then they are 1.
+            doc_slot("Scale X", "1", DOC_SLOT_NUM, 0.001, 1000.0),
+            doc_slot("Scale Y", "1", DOC_SLOT_NUM, 0.001, 1000.0),
+            doc_slot("Scale Z", "1", DOC_SLOT_NUM, 0.001, 1000.0),
         ]
     }
     if kind == FK_PATTERN { return [doc_count("Count", "3", 200.0), doc_any("Step X", "20"), doc_any("Step Y", "0"), doc_any("Step Z", "0")] }
@@ -309,7 +313,8 @@ pub fn feat_flags(kind: u64) -> Vec<DocFlagDef> {
     if kind == FK_EXTRUDE { return [doc_flag("Both ways", false), doc_flag("Flip direction", false), doc_flag("Through everything", false)] }
     if kind == FK_SWEEP { return [doc_flag("Closed path", false)] }
     if kind == FK_CURVE { return [doc_flag("Closed", false)] }
-    if kind == FK_REVOLVE { return [doc_flag("Around the red axis", false)] }
+    if kind == FK_REVOLVE { return [doc_flag("Around the red axis", false), doc_flag("Flip direction", false)] }
+    if kind == FK_LOFT { return [doc_flag("Keep the holes", true)] }
     if kind == FK_HOLE { return [doc_flag("Teardrop shape (prints sideways)", false)] }
     if kind == FK_COMBINE { return [doc_flag("Keep the second body", false)] }
     if kind == FK_MIRROR { return [doc_flag("Keep the original", true)] }
@@ -419,6 +424,33 @@ pub fn feat_new(kind: u64) -> Feature {
 }
 
 pub fn Feature.flag_on(f: Feature, i: u64) -> bool { i < f.flag.len() && f.flag[i] }
+
+/// True for a Revolve that was saved before it had "Flip direction". A part of a turn then always went down
+/// about the green axis and up about the red one, and it always started on the right of (above) the axis.
+priv fn doc_old_turn(f: Feature) -> bool { f.kind == FK_REVOLVE && f.flag.len() < 2 }
+
+/// True for the angle of a full turn: it has no start and no direction.
+pub fn doc_full_turn(angle: f64) -> bool { deg(absf(angle)) >= TAU - 0.000001 }
+
+/// Gives an old Revolve that is a full turn now the options of today. Its body stays the same, and another angle
+/// then turns it as a new step does. Call it before the angle changes. `env` gives the named values of now.
+pub fn Feature.free_turn(mut f: Feature, env: Env) {
+    if !doc_old_turn(f) { return }
+    let text = if f.x.len() > 0 { f.x[0].clone() } else { "360" }
+    let angle = expr_eval(text, env) catch { ExprError { .. } => return }
+    if !doc_full_turn(angle) { return }
+    while f.flag.len() < 2 { f.flag.push(false) }
+}
+
+/// The yes/no option `i` as the panel shows it. An older step does not have the newer options:
+/// "Flip direction" is then the value that turns the body as the step does.
+pub fn Feature.flag_shown(f: Feature, i: u64) -> bool {
+    if i == 1 && doc_old_turn(f) { return doc_cuts(f) == f.flag_on(0) }
+    f.flag_on(i)
+}
+
+/// Cut and Common work in the material, which is behind the sketch plane. New and Add go out of the plane.
+priv fn doc_cuts(f: Feature) -> bool { f.op == FOP_CUT || f.op == FOP_COMMON }
 
 /// A body of the last replay. `solid` is where the history made it; `place` is where it is shown,
 /// printed and exported (`placed()` gives the moved copy).
@@ -734,6 +766,7 @@ pub fn Doc.set_body_hidden(mut doc: Doc, id: u64, hidden: bool) {
 /// Sets or adds a named value. Returns false for a bad name.
 pub fn Doc.set_param(mut doc: Doc, name: str, expr: str) -> bool {
     if !expr_valid_name(name) { return false }
+    for i in 0..doc.d.features.len() { doc.d.features[i].free_turn(doc.env) }
     for i in 0..doc.d.params.len() {
         if doc.d.params[i].name == name {
             doc.d.params[i].expr = expr.clone()
@@ -894,6 +927,13 @@ pub fn doc_frame(f: Feature, bodies: [Body]) -> Frame {
     doc_place(Feature { frame: doc_square_frame(f.frame), ..f.clone() }, bodies)
 }
 
+/// True when a simple shape (Box to Ring) on a face goes into the material: Cut and Intersect with the
+/// stored frame turned against the face. A project from before this stores it along the face and stays.
+priv fn doc_goes_in(f: Feature) -> bool {
+    if f.kind > FK_TORUS || f.faces.len() == 0 || (f.op != FOP_CUT && f.op != FOP_COMMON) { return false }
+    f.frame.z.dot(f.faces[0].n) < 0.0
+}
+
 priv fn doc_place(f: Feature, bodies: [Body]) -> Frame {
     if f.faces.len() == 0 { return f.frame }
     let r = f.faces[0]
@@ -902,7 +942,7 @@ priv fn doc_place(f: Feature, bodies: [Body]) -> Frame {
         if doc_find_face(bodies[i].solid, r) is .Some(fi) {
             let face = bodies[i].solid.faces[fi]
             if face.kind != PLANE { return f.frame }
-            let n = face.n
+            let n = if doc_goes_in(f) { face.n.neg() } else { face.n }
             let o = f.frame.o.madd(n, 0.0 - f.frame.o.sub(face.o).dot(n))
             let x = f.frame.x.madd(n, 0.0 - f.frame.x.dot(n))
             let xx = if x.len() < 0.001 { n.any_perp() } else { x.norm() }
@@ -936,7 +976,7 @@ priv fn doc_extrude(f: Feature, v: [f64], bodies: [Body], max: u64) -> Solid fai
     let fr = doc_frame(f, bodies)
     let d = v[0]
     let draft = if v.len() > 1 { v[1] } else { 0.0 }
-    let cut = f.op == FOP_CUT || f.op == FOP_COMMON
+    let cut = doc_cuts(f)
     let z0 = 0.0
     let z1 = d
     if f.flag_on(2) && f.op != FOP_NEW {
@@ -994,10 +1034,19 @@ priv fn doc_extrude(f: Feature, v: [f64], bodies: [Body], max: u64) -> Solid fai
 priv fn doc_revolve(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocError } {
     let profs = doc_profiles(f.sketch)
     if profs.len() == 0 { fail DocError { msg: "The sketch has no closed shape to revolve" } }
+    if absf(v[0]) < 0.005 { fail DocError { msg: "The angle is 0. Type another angle" } }
     let fr = doc_frame(f, bodies)
     let about_x = f.flag_on(0)
-    // The profile must be in (radius, height) about the turning axis.
-    let rf = if about_x { Frame { o: fr.o, x: fr.y, y: fr.z, z: fr.x } } else { Frame { o: fr.o, x: fr.x, y: fr.z.neg(), z: fr.y } }
+    let ang = deg(absf(v[0]))
+    // A full turn has no start and no direction. It keeps the mesh that it always had, and an old step keeps its body.
+    let full = doc_full_turn(v[0])
+    let old = doc_old_turn(f)
+    // Out of the sketch plane or behind it: the way the turn starts, wherever the shape is.
+    let up = if full || old { about_x } else { doc_cuts(f) == f.flag_on(1) }
+    if v[0] < 0.0 && !full { up = !up }
+    // The profile must be in (radius, height) about the turning axis: `out_x` across the axis, `along` on it.
+    let out_x = if about_x { fr.y } else { fr.x }
+    let along = if about_x { fr.x } else { fr.y }
     let out = Solid.new()
     let boxes: Vec<Aabb> = []
     let budget: u64 = 0
@@ -1019,27 +1068,38 @@ priv fn doc_revolve(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocEr
             }
             p.add(move dst)
         }
-        // A shape on the far side of the axis is turned to the near side.
-        let flip = side < 0.0
+        // The radius of a shape on the far side of the axis is negative there. The turn starts at the shape.
+        let far_side = side < 0.0
+        let back = far_side && !full && !old
+        // The axis points so that the turn runs from the shape towards `up`.
+        let down_axis = (up != back) != about_x
+        let rf = Frame {
+            o: fr.o,
+            x: if back { out_x.neg() } else { out_x },
+            y: if up { fr.z } else { fr.z.neg() },
+            z: if down_axis { along.neg() } else { along },
+        }
+        // Each mirrored direction turns the outline round: an odd number of them needs it backwards.
+        let turned = (far_side != down_axis) != about_x
         let q2 = Profile.new()
         for l in 0..p.loops.len() {
             let lp = Loop2.new()
             let n = p.loops[l].pts.len()
             for k in 0..n {
-                let kk = if flip == about_x { k } else { n - 1 - k }
-                let pt = p.loops[l].pts[kk]
-                let rad = if flip { 0.0 - pt.x } else { pt.x }
+                let pt = p.loops[l].pts[if turned { n - 1 - k } else { k }]
+                let rad = if far_side { 0.0 - pt.x } else { pt.x }
                 if rad < 0.0 - 0.000001 { fail DocError { msg: "The shape crosses the turning axis. Draw it on one side of the axis." } }
-                let ek = if flip == about_x { k } else { (n + n - 2 - k) % n }
-                lp.push(V2 { x: maxf(rad, 0.0), y: pt.y }, pedge_line(p.loops[l].edges[ek].id))
+                let ek = if turned { (n + n - 2 - k) % n } else { k }
+                lp.push(V2 { x: maxf(rad, 0.0), y: if down_axis { 0.0 - pt.y } else { pt.y } }, pedge_line(p.loops[l].edges[ek].id))
             }
             q2.add(move lp)
         }
-        let segs = circle_segments(maxf(far, 0.5), CHORD_TOL)
+        // Below 1 degree three segments are enough, and more would make triangles without a width.
+        let segs = if absf(v[0]) < 1.0 { 3u64 } else { circle_segments(maxf(far, 0.5), CHORD_TOL) }
         // The size is known before the work: refuse it here, not after the memory is used.
         for l in 0..q2.loops.len() { budget = budget + q2.loops[l].pts.len() * (segs + 2) * 2 }
         if budget > DOC_MAX_TRIS { fail DocError { msg: "This step makes more than 5,000,000 triangles" } }
-        let part = prim_revolve(q2, rf, deg(v[0]), segs)
+        let part = prim_revolve(q2, rf, ang, segs)
         if part.is_empty() { continue }
         // Parts whose boxes are apart cannot touch: they join without a boolean.
         let box = part.bbox().grow(0.001)
@@ -1356,6 +1416,23 @@ priv fn doc_exec(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], env: 
     doc_exec_kind(f, v, bodies, assets, mut step)?
 }
 
+/// After a scale that differs from axis to axis. `old` are the faces from before `m`. A round wall stays
+/// round only when it grew the same in both directions across its axis, else it becomes a free face.
+priv fn doc_round_faces(mut s: Solid, old: [Face], m: M4) {
+    for i in 0..s.faces.len() {
+        if old[i].kind != CYL { continue }
+        let n = s.faces[i].n
+        let u = old[i].n.any_perp()
+        let a = m.dir(u)
+        let b = m.dir(old[i].n.cross(u))
+        a = a.madd(n, 0.0 - a.dot(n))
+        b = b.madd(n, 0.0 - b.dot(n))
+        let k = a.len()
+        let round = absf(k - b.len()) <= 0.000000001 * k && absf(a.dot(b)) <= 0.000000001 * k * k
+        s.faces[i] = if round { Face { r: old[i].r * k, ..s.faces[i] } } else { Face { kind: FREE, ..s.faces[i] } }
+    }
+}
+
 /// Runs a step whose sketches are solved and whose numbers are in reach.
 priv fn doc_exec_kind(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], mut step: DocStep) fails { DocError } {
     let k = f.kind
@@ -1371,7 +1448,9 @@ priv fn doc_exec_kind(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], 
     }
     if k == FK_SPHERE {
         let fr = doc_frame(f, bodies)
-        doc_apply_shape(f, bodies, prim_sphere(fr.at(0.0, 0.0, v[0] * 0.5), v[0] * 0.5), mut step)?
+        // Into a face goes half a ball: a whole one would only touch the face from below.
+        let up = if doc_goes_in(f) { 0.0 } else { v[0] * 0.5 }
+        doc_apply_shape(f, bodies, prim_sphere(fr.at(0.0, 0.0, up), v[0] * 0.5), mut step)?
         return
     }
     if k == FK_CONE {
@@ -1382,7 +1461,8 @@ priv fn doc_exec_kind(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], 
     if k == FK_TORUS {
         if v[1] >= v[0] { fail DocError { msg: "The tube must be thinner than the ring" } }
         let fr = doc_frame(f, bodies)
-        let up = Frame { o: fr.at(0.0, 0.0, v[1] * 0.5), ..fr }
+        // Into a face goes half the tube: a round groove.
+        let up = Frame { o: fr.at(0.0, 0.0, if doc_goes_in(f) { 0.0 } else { v[1] * 0.5 }), ..fr }
         doc_apply_shape(f, bodies, prim_torus(up, v[0] * 0.5, v[1] * 0.5), mut step)?
         return
     }
@@ -1487,7 +1567,7 @@ priv fn doc_exec_kind(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], 
         let ix = doc_body_at(bodies, f.body)?
         let s = bodies[ix].solid.clone()
         let pivot = s.bbox().center()
-        let m = M4.scale_about(pivot, v3(v[6], v[6], v[6]))
+        let m = M4.scale_about(pivot, v3(v[6] * v[8], v[6] * v[9], v[6] * v[10]))
         m = M4.rotate_about(pivot, V3.axis(0), deg(v[3])).mul(m)
         m = M4.rotate_about(pivot, V3.axis(1), deg(v[4])).mul(m)
         m = M4.rotate_about(pivot, V3.axis(2), deg(v[5])).mul(m)
@@ -1497,7 +1577,9 @@ priv fn doc_exec_kind(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], 
             if f.plane.is_none() { fail DocError { msg: "Choose an axis to turn about" } }
             m = M4.rotate_about(f.frame.o, f.frame.z, deg(v[7])).mul(m)
         }
+        let old = s.faces.clone()
         s.transform(m)
+        if v[8] != 1.0 || v[9] != 1.0 || v[10] != 1.0 { doc_round_faces(mut s, old, m) }
         step.set.push(DocSet { id: f.body, solid: move s })
         return
     }
@@ -2415,9 +2497,16 @@ pub fn doc_load(path: str) -> Doc needs { std.sys.Fs } fails { DocError } {
     doc_load_bytes(bytes)?
 }
 
+/// The last part of a path, for a message: the folder is noise there. The document layer cannot call the window.
+priv fn doc_leaf_name(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { return path.clone() }
+    parts[parts.len() - 1].clone()
+}
+
 /// The document of a project file without a replay.
 pub fn doc_open(path: str) -> Doc needs { std.sys.Fs } fails { DocError } {
-    let bytes = std.sys.Fs.read(path) catch { _ => fail DocError { msg: "Could not read $path" } }
+    let bytes = std.sys.Fs.read(path) catch { _ => fail DocError { msg: "${doc_leaf_name(path)} cannot be read" } }
     doc_read_bytes(bytes)?
 }
 

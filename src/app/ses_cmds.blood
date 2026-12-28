@@ -158,6 +158,7 @@ pub fn ses_command_table() -> Vec<SesCmd> {
     t.push(ses_cmd(CMD_PHOTO_SAVE, "Save photo", "Look", "Shift+Cmd+P", 'p', true, true, "camera"))
     t.push(ses_cmd(CMD_STUDIO, "Next photo studio", "Look", "Shift+L", 'l', true, false, "lightbulb"))
     t.push(ses_cmd(CMD_FINISH, "Next photo finish", "Look", "Shift+F", 'f', true, false, "sparkles"))
+    t.push(ses_cmd(CMD_QUALITY, "Next photo quality", "Look", "Shift+Q", 'q', true, false, "slider.horizontal.3"))
     t.push(ses_plain(CMD_PRINTED, "Printed look (layer lines)", "Look", "", "square.stack.3d.up"))
     t
 }
@@ -293,12 +294,27 @@ priv fn ses_undo_redo(mut s: Session, redo: bool) {
         return
     }
     if !redo && sesc_undo(mut s) { return }
+    if redo && s.doc.redo_stack.len() == 0 {
+        s.say("Nothing to redo")
+        return
+    }
+    if !redo && ses_tool_waits(s) {
+        // The tool made nothing yet. It is what the person takes back, not the last finished step.
+        ses_close(mut s)
+        s.view_dirty = true
+        return
+    }
     // The open step stays redoable (only Cancel throws it away). Undo takes it back, so it need not work.
     if redo { ses_accept(mut s) } else { ses_close(mut s) }
     let did = if redo { s.doc.redo() } else { s.doc.undo() }
     if did && redo { ses_check_redone(mut s) }
-    if !did { s.say(if redo { "Nothing to redo" } else { "Nothing to undo" }) }
+    if !did && !redo { s.say("Nothing to undo") }
     s.view_dirty = true
+}
+
+/// True when a tool is open that made nothing yet: it waits for a click.
+priv fn ses_tool_waits(s: Session) -> bool {
+    if s.live.on { s.live.step == 0 && !s.live.checkpointed } else { s.tool != CMD_SELECT }
 }
 
 /// Says what must happen to the open sketch before another command. Finish does not take a sketch whose shapes were
@@ -352,7 +368,10 @@ priv fn ses_hide_selected(mut s: Session) {
 priv fn ses_show_all(mut s: Session) {
     let ids: Vec<u64> = []
     for i in 0..s.doc.bodies.len() { if s.doc.bodies[i].hidden { ids.push(s.doc.bodies[i].id) } }
-    if ids.len() == 0 { return }
+    if ids.len() == 0 {
+        s.say("No body is hidden")
+        return
+    }
     s.doc.checkpoint()
     for id in ids { s.doc.set_body_hidden(id, false) }
     s.check_key = ""
@@ -420,6 +439,9 @@ priv fn ses_drop_last(t: str) -> str {
     out.to_owned()
 }
 
+/// What a photo setting says after its name while Photo mode is off: nothing in the view changes then.
+priv fn ses_photo_where(s: Session) -> str { if s.fx.photo { "" } else { ". Open Photo mode (Shift+P) to see it" } }
+
 /// Theme, Photo mode and its settings.
 priv fn ses_do_look(mut s: Session, cmd: u64) {
     if cmd == CMD_THEME {
@@ -440,15 +462,20 @@ priv fn ses_do_look(mut s: Session, cmd: u64) {
         if s.fx.photo { s.request = CMD_PHOTO_SAVE } else { s.say("Open Photo mode first (Shift+P)") }
     } else if cmd == CMD_STUDIO {
         s.fx.studio = (s.fx.studio + 1) % maxf(1.0, rt_studio_names().len().to_f64()).to_u64()
-        s.say("Studio: ${ses_fx_studio_name(s)}")
+        s.say("Studio: ${ses_fx_studio_name(s)}${ses_photo_where(s)}")
         s.view_dirty = true
     } else if cmd == CMD_FINISH {
         s.fx.finish = (s.fx.finish + 1) % maxf(1.0, rt_finish_names().len().to_f64()).to_u64()
-        s.say("Finish: ${ses_fx_finish_name(s)}")
+        s.say("Finish: ${ses_fx_finish_name(s)}${ses_photo_where(s)}")
+        s.view_dirty = true
+    } else if cmd == CMD_QUALITY {
+        s.fx.quality = (s.fx.quality + 1) % ses_qualities().len()
+        let q = ses_photo_quality(s)
+        s.say("Photo quality: ${q.name}, at most ${q.passes} passes${ses_photo_where(s)}")
         s.view_dirty = true
     } else if cmd == CMD_PRINTED {
         s.fx.printed = !s.fx.printed
-        s.say(if s.fx.printed { "Printed look: layer lines on" } else { "Printed look off" })
+        s.say("${if s.fx.printed { "Printed look: layer lines on" } else { "Printed look off" }}${ses_photo_where(s)}")
         s.view_dirty = true
     }
 }
@@ -466,7 +493,7 @@ pub fn ses_do(mut s: Session, cmd: u64) {
         ses_photo_set(mut s, false)
         if cmd == CMD_CANCEL { return }
     }
-    if cmd >= CMD_THEME && cmd <= CMD_FINISH {
+    if cmd >= CMD_THEME && cmd <= CMD_QUALITY {
         ses_do_look(mut s, cmd)
         return
     }
@@ -556,7 +583,10 @@ pub fn ses_do(mut s: Session, cmd: u64) {
         if !sesc_not_yet(mut s) { ses_ok(mut s) }
         s.view_dirty = true
     } else if cmd == CMD_CANCEL {
-        if geo_cancel(mut s) { return }
+        if geo_cancel(mut s) {
+            ses_points_back(mut s)
+            return
+        }
         if s.live.on || s.tool != CMD_SELECT {
             ses_cancel(mut s)
         } else {
@@ -587,6 +617,7 @@ pub fn ses_do(mut s: Session, cmd: u64) {
         s.view_dirty = true
     } else if cmd == CMD_EDGES {
         s.show_edges = !s.show_edges
+        s.say(if s.show_edges { "Edges on" } else { "Edges off" })
         s.view_dirty = true
     } else if cmd == CMD_SNAP {
         s.snap_on = !s.snap_on
@@ -784,6 +815,7 @@ pub fn ses_load(mut s: Session, move doc: Doc, path: str) {
     s.doc.geo.away = away
     s.doc.geo.ask = ask
     s.geo = ses_geo_none()
+    s.gave = ses_gave_none()
     s.doc.regen()
     s.doc.dirty = false
     s.path = move p
