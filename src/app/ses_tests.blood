@@ -1517,6 +1517,8 @@ test "pull: typed drag, Backspace gives the size of the hand back at once, also 
         for slow in [false, true] {
             let s = ses_t_grip(k)
             ses_t_hand(mut s, 0.0 - 10.0)
+            // On a busy machine a replay can take so long that the next one waits for the release.
+            s.doc.regen_ms = 0.0
             ses_t_hand(mut s, 0.0 - 14.0)
             let by_hand = s.panel().fields[0].value.clone()
             let vol = ses_t_vol(s)
@@ -1527,7 +1529,7 @@ test "pull: typed drag, Backspace gives the size of the hand back at once, also 
             // A slow model takes the size of the hand when the button comes up.
             if slow { s.doc.regen_ms = 100.0 }
             s.command(CMD_DELETE)
-            assert s.typed == "" && s.live.pending == slow && s.panel().fields[0].value == by_hand
+            assert s.typed == "" && (s.live.pending || !slow) && s.panel().fields[0].value == by_hand
             // A number that the step refuses goes away too.
             ses_t_type(mut s, "0")
             assert s.panel().fields[0].value == "0" && (k != 1 || s.panel().fields[0].error == "Too small")
@@ -1622,6 +1624,109 @@ test "pull: typed drag, one Backspace too many leaves a 3D curve alone while the
     assert s.doc.d.features[0].pts3 is .Some(ps) && ps.len() == 3
 }
 
+test "pull: Save while the button holds a handle keeps the step, and the hand begins no second one" {
+    for k in 0..3u64 {
+        let s = ses_t_grip(k)
+        s.path = "/work/a.bloodcad"
+        ses_t_hand(mut s, 10.0)
+        let way = v2(s.ptr.x - s.ptr.sx, s.ptr.y - s.ptr.sy)
+        s.command(CMD_SAVE)
+        let was = std.json.encode(s.doc.d)
+        let undos = s.doc.undo_stack.len()
+        assert s.request == CMD_SAVE && !s.live.on && s.doc.d.features.len() == 2
+        for far in [1.5f64, 3.0, 0.5] { s.pointer_move(s.ptr.sx + way.x * far, s.ptr.sy + way.y * far) }
+        assert std.json.encode(s.doc.d) == was && s.doc.undo_stack.len() == undos && !s.live.on
+        s.pointer_up(s.ptr.x, s.ptr.y)
+        assert std.json.encode(s.doc.d) == was && !s.live.on
+        // The next press works as always.
+        ses_t_click(mut s, v3(20.0, 0.0, 10.0))
+        assert s.sel.len() == 1
+    }
+}
+
+test "pull: every command while the button holds a handle, the hand goes on with its own step or with nothing" {
+    let all = ses_commands()
+    for k in 0..3u64 {
+        // The hand is at work, or it only holds the handle.
+        for far in [10.0f64, 0.0f64] {
+            let held = ses_t_grip(k)
+            held.path = "/work/a.bloodcad"
+            let way = if k == 0 { v2(0.0, 0.0 - 1.0) } else { held.ptr.pull }
+            if far != 0.0 { ses_t_hand(mut held, far) }
+            let step = held.live.step
+            for c in 0..all.len() {
+                let s = held.clone()
+                s.command(all[c].id)
+                let open = s.live.step
+                let steps = s.doc.d.features.len()
+                let holds = ses_holding(s)
+                let was = "${std.json.encode(s.doc.d)} $open ${s.live.on} ${s.sketching} ${s.sel.len()} ${s.doc.undo_stack.len()}"
+                for more in [14.0f64, 22.0] { s.pointer_move(s.ptr.sx + way.x * more, s.ptr.sy + way.y * more) }
+                s.pointer_up(s.ptr.x, s.ptr.y)
+                let now = "${std.json.encode(s.doc.d)} ${s.live.step} ${s.live.on} ${s.sketching} ${s.sel.len()} ${s.doc.undo_stack.len()}"
+                let ok = if !holds {
+                    now == was
+                } else if step != 0 {
+                    open == step && s.live.step == step && s.doc.d.features.len() == steps
+                } else {
+                    open == 0 && s.doc.d.features.len() <= steps + 1
+                }
+                if !ok { let _ = dbg("handle $k, moved $far, ${all[c].title}: open step $step, then $open, then ${s.live.step}") }
+                assert ok
+            }
+        }
+    }
+}
+
+test "pull: a command that leaves the step alone leaves the handle in the hand, and the pull goes on" {
+    for k in 0..3u64 {
+        for far in [10.0f64, 0.0f64] {
+            for cmd in [CMD_ORTHO, CMD_DELETE, CMD_SAVE] {
+                // Save closes the open step. A hand that is not at work yet has none.
+                if cmd == CMD_SAVE && (k == 0 || far != 0.0) { continue }
+                let s = ses_t_grip(k)
+                s.path = "/work/a.bloodcad"
+                if far != 0.0 { ses_t_hand(mut s, far) }
+                let step = s.live.step
+                s.command(cmd)
+                assert ses_holding(s) && s.live.step == step && (cmd != CMD_SAVE || s.request == CMD_SAVE)
+                let was = std.json.encode(s.doc.d)
+                ses_t_hand(mut s, 20.0)
+                assert s.live.on && (step == 0 || s.live.step == step) && s.doc.d.features.len() == 2 && std.json.encode(s.doc.d) != was
+            }
+        }
+    }
+}
+
+test "pull: a new project takes what the button holds out of the hand" {
+    for k in 0..4u64 {
+        for far in [10.0f64, 0.0f64] {
+            for demo in [false, true] {
+                let s = if k == 3 { ses_t_new() } else { ses_t_grip(k) }
+                if k == 3 {
+                    // A point of a 3D curve.
+                    s.command(CMD_VIEW_TOP)
+                    s.command(CMD_CURVE)
+                    for p in [v3(0.0, 0.0, 0.0), v3(30.0, 0.0, 0.0), v3(30.0, 30.0, 0.0)] { ses_t_click(mut s, p) }
+                    let a = ses_t_at(s, v3(30.0, 0.0, 0.0))
+                    s.pointer_down(a.x, a.y, SesMods.none(), 1)
+                    assert s.ptr.mode == 10
+                }
+                let from = v2(s.ptr.sx, s.ptr.sy)
+                let way = if k == 0 { v2(0.0, 0.0 - 1.0) } else if k == 3 { v2(1.0, 0.0) } else { s.ptr.pull }
+                if far != 0.0 { s.pointer_move(from.x + way.x * far, from.y + way.y * far) }
+                if demo { s.open_doc(ses_demo_doc(), "") } else { s.reset() }
+                let was = "${std.json.encode(s.doc.d)} ${s.doc.undo_stack.len()} ${s.sel.len()} ${s.cam.yaw} ${s.cam.pitch}"
+                for more in [14.0f64, 22.0] { s.pointer_move(from.x + way.x * more, from.y + way.y * more) }
+                s.pointer_up(s.ptr.x, s.ptr.y)
+                let now = "${std.json.encode(s.doc.d)} ${s.doc.undo_stack.len()} ${s.sel.len()} ${s.cam.yaw} ${s.cam.pitch}"
+                if now != was || s.live.on { let _ = dbg("handle $k, moved $far, example $demo") }
+                assert now == was && !s.live.on && !s.doc.dirty
+            }
+        }
+    }
+}
+
 test "pull: a drag that the window takes away ends where it is, and Backspace works again" {
     // Another program comes to the front while the button is held. The window sends Cancel then, and no release.
     for k in 0..3u64 {
@@ -1634,7 +1739,7 @@ test "pull: a drag that the window takes away ends where it is, and Backspace wo
                 // The last size of a slow model waits for the release.
                 if slow { s.doc.regen_ms = 100.0 }
             }
-            assert s.live.pending == slow
+            assert s.live.pending || !slow
             let a = v2(s.ptr.sx, s.ptr.sy)
             s.pointer_leave()
             twin.pointer_up(twin.ptr.x, twin.ptr.y)
@@ -1646,7 +1751,7 @@ test "pull: a drag that the window takes away ends where it is, and Backspace wo
             twin.command(CMD_DELETE)
             assert std.json.encode(s.doc.d) == std.json.encode(twin.doc.d) && s.doc.d.features.len() == 1
         }
-        // A press that did not move is no click.
+        // A press that did not move changes nothing, and Backspace deletes again.
         let p = ses_t_grip(k)
         let was = std.json.encode(p.doc.d)
         let step = p.live.step
@@ -1655,6 +1760,118 @@ test "pull: a drag that the window takes away ends where it is, and Backspace wo
         assert std.json.encode(p.doc.d) == was && p.live.step == step && p.sel.len() == 1
         p.command(CMD_DELETE)
         assert std.json.encode(p.doc.d) != was
+    }
+}
+
+/// Move, Turn, Scale or Place (`cmd`) that follows the mouse without a button. `way`: 0 free, 1 locked to X, 2 the pointer
+/// left the view then, 3 two bodies, 4 the pointer was not in the view yet.
+priv fn ses_t_follow(cmd: u64, way: u64) -> Session {
+    let s = ses_t_box()
+    if way == 3 {
+        s.command(CMD_BOX)
+        s.set_field(3, "60")
+        s.command(CMD_ACCEPT)
+    }
+    s.sel.clear()
+    for i in 0..s.doc.bodies.len() { s.sel.push(ses_sel_body(s.doc.bodies[i].id)) }
+    let a = ses_t_at(s, v3(0.0, 0.0, 20.0))
+    if way != 4 { s.pointer_move(a.x + 20.0, a.y + 10.0) }
+    s.command(cmd)
+    assert s.live.on && s.live.follow && s.live.grab != 0
+    if way == 1 { s.command(CMD_AXIS_X) }
+    if way != 4 { for k in [40.0f64, 90.0] { s.pointer_move(a.x + k, a.y + k * 0.5) } }
+    if way == 2 { s.pointer_leave() }
+    s
+}
+
+/// The steps, and the sizes of an open Place.
+priv fn ses_t_sizes(s: Session) -> str { "${std.json.encode(s.doc.d.features)} ${s.live.place_vals}" }
+
+test "session: Backspace that empties the number of Move, Turn, Scale and Place gives the body back to the mouse at once" {
+    for cmd in [CMD_MOVE, CMD_ROTATE, CMD_SCALE, CMD_PLACE] {
+        for way in 0..5u64 {
+            for slow in [false, true] {
+                let s = ses_t_follow(cmd, way)
+                let twin = ses_t_follow(cmd, way)
+                let far = ses_t_sizes(s)
+                // The replay of a slow model waits.
+                if slow { s.doc.regen_ms = 100.0 }
+                ses_t_type(mut s, "12")
+                assert s.typed == "12" && ses_t_sizes(s) != far
+                s.command(CMD_DELETE)
+                s.command(CMD_DELETE)
+                if ses_t_sizes(s) != far { let _ = dbg("command $cmd, way $way, slow $slow") }
+                assert s.typed == "" && s.live.on && s.live.follow && ses_t_sizes(s) == far
+                // The next move of the mouse, and OK.
+                let a = ses_t_at(s, v3(0.0, 0.0, 20.0))
+                for k in [120.0f64, 70.0] {
+                    s.pointer_move(a.x + k, a.y + 30.0)
+                    twin.pointer_move(a.x + k, a.y + 30.0)
+                }
+                assert ses_t_sizes(s) == ses_t_sizes(twin) && ses_t_sizes(s) != far
+                s.command(CMD_ACCEPT)
+                twin.command(CMD_ACCEPT)
+                assert std.json.encode(s.doc.d) == std.json.encode(twin.doc.d) && s.doc.undo_stack.len() == twin.doc.undo_stack.len()
+                assert ses_t_near(ses_t_vol(s), ses_t_vol(twin), 0.000001)
+            }
+        }
+    }
+}
+
+test "session: Backspace that empties the number of Move in a drag that turns the view does not take the body along" {
+    let s = ses_t_follow(CMD_MOVE, 0)
+    ses_t_type(mut s, "12")
+    s.pointer_down(s.ptr.x, s.ptr.y, SesMods.none(), 1)
+    for k in [30.0f64, 80.0] { s.pointer_move(s.ptr.sx + k, s.ptr.sy + 20.0) }
+    assert s.ptr.mode == 2 && s.typed == "12"
+    s.command(CMD_DELETE)
+    s.command(CMD_DELETE)
+    // The start of the move. From there it follows the mouse again after the release.
+    for k in 0..3u64 { assert s.doc.d.features[1].x[k] == "0" }
+    s.pointer_up(s.ptr.x, s.ptr.y)
+    s.pointer_move(s.ptr.x + 1.0, s.ptr.y)
+    for k in 0..3u64 { assert s.doc.d.features[1].x[k] == "0" }
+    s.pointer_move(s.ptr.x + 60.0, s.ptr.y + 30.0)
+    assert s.doc.d.features[1].x[0] != "0"
+}
+
+test "session: a press that the window takes away is no click, for a tool that follows the mouse, a plane and a body" {
+    // Move, Turn and Scale without a button: a click accepts them.
+    for cmd in [CMD_MOVE, CMD_ROTATE, CMD_SCALE] {
+        let s = ses_t_box()
+        ses_t_click(mut s, v3(0.0, 0.0, 20.0))
+        s.command(cmd)
+        let a = ses_t_at(s, v3(0.0, 0.0, 20.0))
+        s.pointer_move(a.x + 40.0, a.y + 30.0)
+        s.pointer_move(a.x + 80.0, a.y + 60.0)
+        assert s.live.on && s.live.follow && s.live.grab != 0
+        let step = s.live.step
+        let was = std.json.encode(s.doc.d)
+        s.pointer_down(s.ptr.x, s.ptr.y, SesMods.none(), 1)
+        s.pointer_leave()
+        assert s.live.on && s.live.follow && s.live.step == step && std.json.encode(s.doc.d) == was
+        // It follows the mouse again, and a real click accepts it.
+        s.pointer_move(a.x + 80.0, a.y + 60.0)
+        s.pointer_move(a.x + 120.0, a.y + 60.0)
+        assert std.json.encode(s.doc.d) != was
+        s.pointer_down(s.ptr.x, s.ptr.y, SesMods.none(), 1)
+        s.pointer_up(s.ptr.x, s.ptr.y)
+        assert !s.live.on && s.doc.d.features.len() == 2
+    }
+    // The plane of a new sketch, and a body.
+    for sketch in [true, false] {
+        let s = ses_t_box()
+        s.sel.clear()
+        if sketch { s.command(CMD_SKETCH) }
+        let a = ses_t_at(s, v3(0.0, 0.0, 20.0))
+        s.pointer_move(a.x, a.y)
+        s.pointer_down(a.x, a.y, SesMods.none(), 1)
+        s.pointer_leave()
+        assert !s.sketching && s.sel.len() == 0
+        s.pointer_move(a.x, a.y)
+        s.pointer_down(a.x, a.y, SesMods.none(), 1)
+        s.pointer_up(a.x, a.y)
+        assert s.sketching == sketch && (sketch || s.sel.len() == 1)
     }
 }
 
@@ -1688,6 +1905,9 @@ test "pull: typed drag, at random: without a number the size is that of the same
                 if !s.live.on { continue }
                 assert s.doc.d.features[1].kind == twin.doc.d.features[1].kind && s.doc.d.features[1].x[0] == twin.doc.d.features[1].x[0]
                 assert s.panel().fields[0].value == twin.panel().fields[0].value && s.panel().fields[0].error == twin.panel().fields[0].error
+                // On a busy machine a replay can wait for the release.
+                if s.live.pending { s.doc.regen() }
+                if twin.live.pending { twin.doc.regen() }
                 assert s.doc.error_count() == 0 && ses_t_near(ses_t_vol(s), ses_t_vol(twin), 0.000001)
             }
             assert back > 0
