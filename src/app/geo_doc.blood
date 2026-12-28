@@ -307,69 +307,148 @@ test "geo doc: going back also restores the undo and redo lists" {
     assert doc.d.features[1].x[0] == "6"
 }
 
-/// The undo list, the document and the redo list, as numbers made from the states.
-priv fn geo_test_lists(doc: Doc) -> str {
-    let out = "${doc.undo_stack.len()}:"
-    for d in doc.undo_stack { out.push(" ${doc_hash(0, std.json.encode(d))}") }
-    out.push(" now ${doc_hash(0, std.json.encode(doc.d))} redo")
-    for d in doc.redo_stack { out.push(" ${doc_hash(0, std.json.encode(d))}") }
-    out
+/// What Esc must give back: how the document was when no replay waited the last time.
+struct GeoSeen { undo: Vec<DocData>, d: DocData, redo: Vec<DocData>, dirty: bool, moves: i64 }
+
+priv fn geo_test_see(doc: Doc, mut seen: GeoSeen) {
+    if doc.geo.waiting { return }
+    seen = GeoSeen { undo: doc.undo_stack.clone(), d: doc.d.clone(), redo: doc.redo_stack.clone(), dirty: doc.dirty, moves: doc.geo.moves }
 }
 
-test "geo doc: going back gives the lists as they were, whatever undo, redo, new points and saves came since" {
-    let rnd: u64 = 7
-    let waits: u64 = 0
-    let changed: u64 = 0
-    for round in 0..60u64 {
+/// Without a session a full undo list loses its oldest states at once, so these can be missing.
+priv fn geo_test_same(doc: Doc, seen: GeoSeen) -> bool {
+    let undo = seen.undo.clone()
+    while !doc.geo.session && undo.len() > doc.undo_stack.len() { let _ = undo.remove(0) ?? geo_no_data() }
+    std.json.encode(doc.undo_stack) == std.json.encode(undo) && std.json.encode(doc.redo_stack) == std.json.encode(seen.redo) &&
+        std.json.encode(doc.d) == std.json.encode(seen.d) && doc.dirty == seen.dirty && doc.geo.moves == seen.moves
+}
+
+priv fn geo_test_rnd(mut seed: u64, n: u64) -> u64 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    seed / 65536 % n
+}
+
+/// `n` steps, each with an undo point. No two states are the same.
+priv fn geo_test_steps(mut doc: Doc, mut seen: GeoSeen, n: u64) {
+    for _ in 0..n {
+        geo_test_see(doc, mut seen)
+        doc.checkpoint()
+        doc.d.next_id += 1 + doc.geo.ask
+        doc.regen()
+    }
+}
+
+/// The next replay waits.
+priv fn geo_test_lose(mut doc: Doc) {
+    doc.cache = Map.new()
+    doc.cache_tris = 0
+}
+
+/// The results come. `lost`: they leave the cache again.
+priv fn geo_test_results(mut doc: Doc, mut seen: GeoSeen, lost: bool) {
+    doc.geo.away = false
+    doc.regen()
+    doc.geo.away = true
+    doc.regen()
+    geo_test_see(doc, mut seen)
+    if lost { geo_test_lose(mut doc) }
+}
+
+test "geo doc: going back gives the lists, the document and the saved mark as they were, whatever came since" {
+    let seed: u64 = 7
+    let hits = Vec.filled<u64>(12, 0)
+    for round in 0..240u64 {
         let doc = geo_test_box_cut()
-        // Every state has the cut, which waits without its result.
         doc.undo_stack.clear()
-        doc.geo.session = true
+        doc.geo.session = round % 4 != 0
         doc.geo.away = true
         doc.regen()
-        let was = ""
-        let model = ""
-        let dirty = false
-        // First changes that need no replay. Then the results leave the cache, so the next change waits.
-        let first = round % 7 * 6
-        for k in 0..first + 5 + round * 3 {
-            if k == first {
-                doc.cache = Map.new()
-                doc.cache_tris = 0
-            }
-            if !doc.geo.waiting {
-                was = geo_test_lists(doc)
-                model = std.json.encode(doc.d)
-                dirty = doc.dirty
-            }
-            rnd = (rnd * 1103515245 + 12345) % 2147483648
-            let way = rnd / 65536 % 10
-            if way < 3 {
-                let _ = doc.undo()
-            } else if way < 5 {
+        let seen = GeoSeen { undo: [], d: geo_no_data(), redo: [], dirty: false, moves: 0 }
+        if !doc.geo.session { geo_test_steps(mut doc, mut seen, 99) }
+        for turn in 0..24u64 {
+            geo_test_see(doc, mut seen)
+            if geo_test_rnd(mut seed, 4) == 0 { geo_test_lose(mut doc) }
+            let way = geo_test_rnd(mut seed, 12)
+            let some = geo_test_rnd(mut seed, 3)
+            let lost = geo_test_rnd(mut seed, 3) > 0
+            // For a change that leaves no trace.
+            let redo = doc.redo_stack.clone()
+            let dirty = doc.dirty
+            let at = doc.geo.moves
+            if way == 0 {
+                for _ in 0..some + 1 {
+                    geo_test_see(doc, mut seen)
+                    let _ = doc.undo()
+                }
+            } else if way == 1 {
                 let _ = doc.redo()
-            } else if way == 5 && k < first {
-                // No undo point and no replay, as for the material.
-                doc.d.material = "m$k"
-            } else if way == 6 && k > first && doc.geo.waiting {
-                // Esc more than once.
-                assert geo_go_back(mut doc) && geo_test_lists(doc) == was && doc.dirty == dirty
-            } else if way == 9 {
-                // Save: from now on the file has this state.
+            } else if way == 2 {
+                geo_test_steps(mut doc, mut seen, some + 1)
+            } else if way == 3 {
+                // Hide: no replay.
+                doc.checkpoint()
+                doc.d.next_id += 1
+            } else if way == 4 {
+                // A change without an undo point, such as the printer. When it starts no replay, Redo comes next.
+                geo_begin(mut doc)
+                doc.d.printer = "p$round $turn"
+                doc.dirty = true
+                if some == 0 {
+                    geo_test_see(doc, mut seen)
+                    geo_test_lose(mut doc)
+                    let _ = doc.redo()
+                } else {
+                    doc.regen()
+                }
+            } else if way == 5 {
                 doc.dirty = false
                 geo_saved(mut doc)
-                if doc.geo.waiting { dirty = std.json.encode(doc.d) != model }
-            } else {
-                doc.checkpoint()
-                let _ = doc.set_param("n", "$k")
-                if way != 7 { doc.regen() }
+                if doc.geo.waiting { seen.dirty = std.json.encode(doc.d) != std.json.encode(seen.d) }
+            } else if way == 6 {
+                geo_test_results(mut doc, mut seen, lost)
+            } else if way == 7 {
+                // Cancel of a tool.
+                geo_test_steps(mut doc, mut seen, 1)
+                if some > 0 { geo_test_results(mut doc, mut seen, lost) }
+                let _ = doc.undo()
+                doc.forget_undone(move redo, dirty)
+            } else if way == 8 {
+                // Cancel of Duplicate, with steps that its tool kept. One of them was undone.
+                geo_test_steps(mut doc, mut seen, some + 1)
+                if some == 2 { let _ = doc.undo() }
+                if turn % 2 == 0 { geo_test_results(mut doc, mut seen, lost) }
+                while doc.geo.moves > at + 1 { doc.drop_checkpoint() }
+                doc_body_restore(mut doc, move redo, dirty)
+            } else if way == 9 {
+                // A step that does not work goes away. Later steps were undone. Then a new body goes to its place.
+                geo_test_steps(mut doc, mut seen, some + 1)
+                for _ in 0..some { let _ = doc.undo() }
+                geo_test_results(mut doc, mut seen, lost)
+                let _ = doc.undo()
+                doc.forget_undone(move redo, dirty)
+                geo_test_see(doc, mut seen)
+                geo_test_lose(mut doc)
+                doc.d.next_id += 1
+                doc.dirty = true
+                doc.regen()
+            } else if way == 10 {
+                // The same from the middle: later steps stay.
+                geo_test_steps(mut doc, mut seen, some + 2)
+                geo_test_results(mut doc, mut seen, lost)
+                let n = doc.undo_stack.len()
+                geo_begin(mut doc)
+                geo_keep_undo(mut doc, n - some - 1)
+                for k in n - some - 1..n { doc.undo_stack[k] = DocData { material: "without it", ..doc.undo_stack[k].clone() } }
+                let _ = doc.undo_stack.remove(n - some - 1) ?? geo_no_data()
+                doc.geo.moves -= 1
+                doc.d.material = "without it"
+                doc.dirty = true
+                doc.regen()
             }
-        }
-        if doc.geo.waiting {
-            waits += 1
-            if dirty { changed += 1 }
-            assert geo_go_back(mut doc) && geo_test_lists(doc) == was && doc.dirty == dirty
+            if doc.geo.waiting || way == 6 { hits[way] += 1 }
+            // Esc, also when the state that it gives back is not in the cache any more: then the replay waits again.
+            if doc.geo.waiting && (way == 11 || turn == 23) { assert geo_go_back(mut doc) && geo_test_same(doc, seen) }
         }
     }
-    assert waits > 50 && changed > 10 && waits - changed > 10
+    for h in hits { assert h > 20 }
 }
