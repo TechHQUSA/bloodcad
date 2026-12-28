@@ -61,6 +61,7 @@ Modifiers arrive only on `pointer_down` and `wheel`; the session latches them fo
 Starting a tool that makes a step: `doc.checkpoint()`, `doc.add(step)`, `doc.regen()`. The step is real at once, so
 the preview is the real result. The panel shows the step's fields (`feat_slots`), options (`feat_flags`), and for
 shape steps the choice **New body / Add / Cut / Intersect** (`op`). Each change: write the slot, `doc.regen()`.
+Another Result does not move a shape that stands free, also when its body or the body it joins was placed.
 `CMD_ACCEPT` keeps it. `CMD_CANCEL` does `doc.undo()` and drops the redo entry. Starting another tool accepts the current one.
 Clicking a step in the list opens the same panel on that step (one checkpoint for the whole edit; Cancel restores).
 If the last regen took more than 60 ms, drags update a cheap ghost (lines) and regen on release.
