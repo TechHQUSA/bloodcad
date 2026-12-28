@@ -522,6 +522,79 @@ test "core: a reference body of an older project replays as it did" {
     assert doc.error_count() == 0 && doc_ct_at(doc, 1) == "23001.14 at 10"
 }
 
+/// A box without the side that looks along `n`: an open surface, so it comes in as a reference body.
+priv fn doc_ct_open(mut doc: Doc, lo: V3, hi: V3, n: V3) -> u64 {
+    let whole = prim_box(lo, hi)
+    let open = Solid.new()
+    for i in 0..whole.pos.len() { let _ = open.vert(whole.pos[i]) }
+    for i in 0..whole.faces.len() { let _ = open.face(whole.faces[i]) }
+    for t in 0..whole.ntri() {
+        if whole.tri_normal(t).dot(n) > 0.5 { continue }
+        open.add_tri(whole.tri[t * 3], whole.tri[t * 3 + 1], whole.tri[t * 3 + 2], whole.tface[t])
+    }
+    let im = feat_new(FK_IMPORT)
+    im.text = doc.add_asset("open ${expr_fmt(lo.x)}", move open)
+    if doc.try_push_as(move im, true) != "" { return 0 }
+    doc.last_id
+}
+
+test "core: a step takes a placed reference body where it stands, and that one stays a reference body" {
+    // Two halves of a box of 40 x 30 x 20. The right one is 10 mm away, and Place puts it back.
+    let doc = Doc.new()
+    let a = doc_ct_open(mut doc, v3(0.0 - 20.0, 0.0 - 15.0, 0.0), v3(0.0, 15.0, 20.0), V3.axis(0))
+    let b = doc_ct_open(mut doc, v3(10.0, 0.0 - 15.0, 0.0), v3(30.0, 15.0, 20.0), V3.axis(0).neg())
+    assert doc.is_reference(a) && doc.is_reference(b)
+    doc.checkpoint()
+    doc.place(b, Frame { o: v3(0.0 - 10.0, 0.0, 0.0), ..Frame.world() })
+    let sew = feat_new(FK_SEW)
+    sew.body = a
+    sew.tool = b
+    let id = doc.push(move sew)
+    assert doc.push_error == ""
+    assert id != 0 && doc.error_count() == 0 && doc_ct_at(doc, id) == "24000 at -20"
+    // The placement is a step now, and the two surfaces are reference bodies as before.
+    let k = doc_ct_body(doc, b)
+    assert doc.d.features.len() == 4 && doc.d.features[2].kind == FK_MOVE && !doc.bodies[k].is_placed()
+    assert absf(doc.bodies[k].solid.bbox().lo.x) < 0.000001 && doc.bodies[k].reference && doc.bodies[doc_ct_body(doc, a)].reference
+    assert !doc.bodies[doc_ct_body(doc, id)].reference && doc_ct_same(doc)
+    let back = doc_load_bytes(doc_save_bytes(doc)?)?
+    assert back.error_count() == 0 && doc_ct_at(back, id) == "24000 at -20" && back.is_reference(b)
+    // A later step still cannot change it.
+    let late = doc.push(doc_ct_shift(b, "5"))
+    assert doc.error_count() == 1 && doc.errors[4] == DOC_CT_REF && doc.remove(late)
+    // Place, one more step that reads it, and Undo.
+    doc.checkpoint()
+    doc.place(b, Frame { o: v3(0.0, 0.0, 20.0), ..Frame.world() })
+    let bx = doc.push(feat_new(FK_BOX))
+    let al = feat_new(FK_ALIGN)
+    al.body = bx
+    al.tool = b
+    al.x = ["0", "0", "0", "4"]
+    let _ = doc.push(move al)
+    assert doc.push_error == "" && doc.error_count() == 0 && doc.d.features.len() == 7
+    assert absf(doc.bodies[doc_ct_body(doc, bx)].solid.bbox().lo.z - 40.0) < 0.000001
+    assert doc.undo()
+    assert doc.bodies[doc_ct_body(doc, b)].is_placed() && doc.d.features.len() == 5
+    // Back over the box, the second place, the refused step and Sew.
+    assert doc.undo() && doc.undo() && doc.undo() && doc.undo()
+    assert doc.bodies[doc_ct_body(doc, b)].is_placed() && doc.d.features.len() == 2 && doc.d.ref_steps is .None
+}
+
+test "core: a placed reference body of an older project gets its Move step, and its older steps stay as they are" {
+    let doc = doc_mt_open(doc_ct_old_file())?
+    doc.place(1, Frame { o: v3(0.0, 0.0, 50.0), ..Frame.world() })
+    let bx = doc.push(feat_new(FK_BOX))
+    let al = feat_new(FK_ALIGN)
+    al.body = bx
+    al.tool = 1
+    al.x = ["0", "0", "0", "4"]
+    let _ = doc.push(move al)
+    assert doc.push_error == ""
+    assert doc.errors[0] == "" && doc.errors[1] == DOC_CT_REF && doc.errors[2] == DOC_CT_REF && doc.error_count() == 2
+    assert doc_ct_at(doc, 1) == "24000 at -20" && absf(doc.bodies[0].solid.bbox().lo.z - 50.0) < 0.000001
+    assert absf(doc.bodies[doc_ct_body(doc, bx)].solid.bbox().lo.z - 70.0) < 0.000001
+}
+
 test "core: an older step that goes over to a reference body gets the message" {
     let doc = doc_ct_worked()
     let bf = feat_new(FK_BOX)
@@ -1236,6 +1309,41 @@ test "core: a revolve by a part of a turn starts at the drawn shape and goes up 
         for i in 0..doc.bodies[1].solid.pos.len() { assert doc.bodies[b].solid.pos[i].dist(doc.bodies[1].solid.pos[i]) == 0.0 }
         for i in 0..doc.bodies[1].solid.tri.len() { assert doc.bodies[b].solid.tri[i] == doc.bodies[1].solid.tri[i] }
     }
+}
+
+/// A cube of 10 mm at X 20 to 30 with a circle pattern about the Z axis: its box, or why there is none.
+priv fn doc_ct_ring(count: str, angle: str) -> str {
+    let doc = Doc.new()
+    let cube = feat_new(FK_BOX)
+    cube.x = ["10", "10", "10"]
+    cube.frame.o = v3(25.0, 0.0, 0.0)
+    let ring = feat_new(FK_CIRCULAR)
+    ring.body = doc.push(move cube)
+    ring.x = [count.clone(), angle.clone()]
+    let _ = doc.push(move ring)
+    if doc.errors[1] != "" { return doc.errors[1].clone() }
+    let s = doc.bodies[0].solid
+    if s.problem() != "" { return s.problem() }
+    let (lo, hi) = (s.bbox().lo, s.bbox().hi)
+    let out = ""
+    for x in [lo.x, lo.y, hi.x, hi.y, s.volume()] {
+        std.text.push_f64_trimmed(mut out, x, 2)
+        out.push(" ")
+    }
+    out
+}
+
+test "core: a circle pattern goes the other way round with a negative angle" {
+    // X and Y of the box, and the volume. The second copy of two stands at the angle.
+    assert doc_ct_ring("2", "90") == "-5 -5 30 30 2000 "
+    assert doc_ct_ring("2", "-90") == "-5 -30 30 5 2000 "
+    assert doc_ct_ring("3", "-180") == "-30 -30 30 5 3000 "
+    // A full turn has no direction.
+    assert doc_ct_ring("4", "360") == "-30 -30 30 30 4000 " && doc_ct_ring("4", "-360") == "-30 -30 30 30 4000 "
+    // Less than 1 degree: 30 * sin 0.5 = 0.26 mm more to that side.
+    assert doc_ct_ring("2", "0.5").contains("19.96 -5 30.04 5.26 ") && doc_ct_ring("2", "-0.5").contains("19.96 -5.26 30.04 5 ")
+    assert doc_ct_ring("2", "0") == "The angle is 0. Type another angle"
+    assert doc_ct_ring("2", "-361") == "Angle is too small" && doc_ct_ring("2", "361") == "Angle is too large"
 }
 
 test "core: a revolve on a face goes out of it, a cut goes into it, and Flip turns both round" {
