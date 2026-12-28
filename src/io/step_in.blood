@@ -896,9 +896,20 @@ priv fn stpi_shell(data: [u8], f: StpiFile, mut cx: StpiCtx, id: u64) -> Vec<u64
     out
 }
 
-/// Millimetres (or radians) in one unit `id`.
+/// The part of the measure `v` that has its number and its unit, or a part with the code 0.
+priv fn stpi_measure(f: StpiFile, v: StpiVal) -> StpiPart {
+    if v.k == STPI_REF && f.index.lookup(v.a) is .Some(i) {
+        for k in 0..f.ents[i].nparts {
+            let p = f.parts[f.ents[i].part + k]
+            if p.code == STPI_MEASURE && p.n >= 2 { return p }
+        }
+    }
+    stpi_no_part()
+}
+
+/// Millimetres (or radians) in one unit `id`. 0: the file does not say it, or not in a way that is read.
 priv fn stpi_unit(data: [u8], f: StpiFile, id: u64, depth: u64) -> f64 fails { IoError } {
-    if depth > 4 { return 1.0 }
+    if depth > 4 { return 0.0 }
     let si = stpi_part(f, id, STPI_SI_UNIT)
     if si.code == STPI_SI_UNIT && si.n >= 2 {
         let name = stpi_arg(f, si, si.n - 1)
@@ -914,14 +925,27 @@ priv fn stpi_unit(data: [u8], f: StpiFile, id: u64, depth: u64) -> f64 fails { I
         fail stpi_bad("the length unit has a prefix that is not known")
     }
     let cv = stpi_part(f, id, STPI_CONVERSION_UNIT)
-    if cv.code == STPI_CONVERSION_UNIT && cv.n >= 1 {
-        let mp = stpi_part(f, stpi_ref(stpi_arg(f, cv, cv.n - 1))?, 0)
-        if mp.code != STPI_MEASURE { return 1.0 }
-        let val = stpi_num(f, stpi_arg(f, mp, 0))?
-        let base = stpi_unit(data, f, stpi_ref(stpi_arg(f, mp, 1))?, depth + 1)?
-        return val * base
+    if cv.code != STPI_CONVERSION_UNIT || cv.n == 0 { return 0.0 }
+    let mp = stpi_measure(f, stpi_arg(f, cv, cv.n - 1))
+    let base = stpi_arg(f, mp, 1)
+    if base.k != STPI_REF { return 0.0 }
+    let val = stpi_num(f, stpi_arg(f, mp, 0)) catch { IoError { .. } => 0.0 }
+    val * stpi_unit(data, f, base.a, depth + 1)?
+}
+
+/// What the contexts of a file say about its lengths or its angles: millimetres or radians in one unit. `known`: a unit is
+/// read, `odd`: one cannot be read.
+@derive(Copy)
+priv struct StpiUnit { x: f64, known: bool, odd: bool }
+
+/// Takes the unit `x` of a context. One that cannot be read, or that has more than `most`, changes no number.
+priv fn StpiUnit.take(mut u: StpiUnit, x: f64, most: f64) {
+    if x > 0.000000001 && x < most {
+        u.x = x
+        u.known = true
+    } else {
+        u.odd = true
     }
-    1.0
 }
 
 // ---- The parts of an assembly.
@@ -1652,7 +1676,8 @@ pub fn stpi_decode_left(text: [u8], mut left: BrlBudget) -> BrlModel fails { IoE
         fmap: Map.new(), pemap: Map.new(), ang: 1.0, left: left.clone(),
     }
     // Units: the first context that names them.
-    let scale: f64 = 1.0
+    let long = StpiUnit { x: 1.0, known: false, odd: false }
+    let turn = long
     let assembly = false
     for i in 0..f.ents.len() {
         if !stpi_last(f, i) { continue }
@@ -1662,17 +1687,17 @@ pub fn stpi_decode_left(text: [u8], mut left: BrlBudget) -> BrlModel fails { IoE
             if c == STPI_USE || c == STPI_MAPPED || c == STPI_RELATION_MOVED { assembly = true }
         }
         let up = stpi_part(f, id, STPI_UNIT_CONTEXT)
-        if up.code != STPI_UNIT_CONTEXT || scale != 1.0 || cx.ang != 1.0 { continue }
+        if up.code != STPI_UNIT_CONTEXT || long.x != 1.0 || turn.x != 1.0 { continue }
         let ul = stpi_arg(f, up, 0)
         for k in 0..stpi_count(ul) {
             let uv = stpi_item(f, ul, k)
             if uv.k != STPI_REF { continue }
-            if stpi_part(f, uv.a, STPI_LENGTH_UNIT).code == STPI_LENGTH_UNIT { scale = stpi_unit(text, f, uv.a, 0)? }
-            if stpi_part(f, uv.a, STPI_ANGLE_UNIT).code == STPI_ANGLE_UNIT { cx.ang = stpi_unit(text, f, uv.a, 0)? }
+            if stpi_part(f, uv.a, STPI_LENGTH_UNIT).code == STPI_LENGTH_UNIT { long.take(stpi_unit(text, f, uv.a, 0)?, 1000000000.0) }
+            if stpi_part(f, uv.a, STPI_ANGLE_UNIT).code == STPI_ANGLE_UNIT { turn.take(stpi_unit(text, f, uv.a, 0)?, 1000.0) }
         }
     }
-    if !(scale > 0.000000001 && scale < 1000000000.0) { scale = 1.0 }
-    if !(cx.ang > 0.000000001 && cx.ang < 1000.0) { cx.ang = 1.0 }
+    let scale = long.x
+    cx.ang = turn.x
     // Solids first.
     let made: Map<u64, StpiMade> = Map.new()
     for i in 0..f.ents.len() {
@@ -1722,6 +1747,11 @@ pub fn stpi_decode_left(text: [u8], mut left: BrlBudget) -> BrlModel fails { IoE
     }
     if cx.m.bodies.len() == 0 { fail stpi_bad("the file has no solid and no shell that can be read") }
     if assembly { stpi_assemble(text, f, mut cx, made, scale) }
+    // A wrong unit changes every size, so it is said before what the assembly lost.
+    let units: Vec<str> = []
+    if long.odd && !long.known { units.push("the length unit of the file cannot be read: its numbers count as millimetres") }
+    if turn.odd && !turn.known { units.push("the angle unit of the file cannot be read: its angles count as radians") }
+    brl_say_first(mut cx.m, units)
     left = cx.left.clone()
     let m = std.mem.replace(mut cx.m, brl_model_new())
     if scale != 1.0 { brl_model_scale(mut m, scale) }
