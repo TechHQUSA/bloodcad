@@ -1,7 +1,7 @@
 # Ideas from the Bendwright chats
 
 Found on 2026-12-28 by a search of the owner's old chats. The owner's words are quoted. "State" is the state in BloodCAD today.
-Sources: the Bendwright chat of 2026-10-22 to 2026-11-12; the EasyCad chat of 2026-09-21; the pasted specification "Photo to Gridfinity bins" (a copy is at `~/Documents/Coding projects/flex-cad/docs/inputs/2026-10-25-photo-to-gridfinity-spec-from-spoolfarm.md`).
+Sources: the Bendwright chat of 2026-10-22 to 2026-11-12; the EasyCad chat of 2026-09-21; the pasted specification "Photo to Gridfinity bins".
 
 ## Maker and print tools
 
