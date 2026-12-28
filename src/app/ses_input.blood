@@ -16,6 +16,8 @@ pub struct SesPointer {
     pub mode: u8
     pub arrow: SesArrow
     pub flip: bool
+    /// The size of the step when its arrow was grabbed, as it stood in the field.
+    pub size: str
     /// The screen direction that pulls a grabbed edge out of the body.
     pub pull: V2
     /// A grabbed edge is being pulled (the drag went across it, not along it).
@@ -26,19 +28,19 @@ pub struct SesPointer {
     pub knot: u64
     pub knot_at: V3
     pub along: bool
-    /// This drag said already why it changes nothing.
-    pub told: bool
 }
 
 pub fn ses_pointer_none() -> SesPointer {
     SesPointer {
         inside: false, x: 0.0, y: 0.0, down: false, moved: false, sx: 0.0, sy: 0.0, shift: false, clicks: 0, mode: 0,
-        arrow: SesArrow { o: zero3(), dir: zero3(), value: 0.0 }, flip: false, pull: v2(0.0, 0.0), pulling: false, fresh: ses_sel_none(),
-        knot: 0, knot_at: zero3(), along: false, told: false,
+        arrow: SesArrow { o: zero3(), dir: zero3(), value: 0.0 }, flip: false, size: "", pull: v2(0.0, 0.0), pulling: false, fresh: ses_sel_none(),
+        knot: 0, knot_at: zero3(), along: false,
     }
 }
 
 pub fn ses_down(mut s: Session, x: f64, y: f64, mods: SesMods, clicks: u64) {
+    pad_end(mut s)
+    ses_land(mut s)
     s.ptr = SesPointer { inside: true, x, y, down: true, moved: false, sx: x, sy: y, shift: mods.shift, clicks, mode: 1, ..ses_pointer_none() }
     // Photo mode has no tools: a drag turns or moves the view.
     if s.fx.photo { return }
@@ -58,12 +60,14 @@ pub fn ses_down(mut s: Session, x: f64, y: f64, mods: SesMods, clicks: u64) {
     } else if !mods.shift && ses_pull_at(s, x, y) is .Some(a) {
         // A selected edge under the pointer: a drag pulls it, a click still selects.
         s.ptr.mode = 7
+        s.typed = ""
         s.ptr.arrow = a
         s.ptr.pull = ses_pull_screen(s, x, y, a)
         s.ptr.pulling = false
     } else if !mods.shift && ses_pull_fresh(s, x, y) is .Some(g) {
         // The edge under the pointer, not selected yet: one motion selects and pulls it.
         s.ptr.mode = 7
+        s.typed = ""
         s.ptr.arrow = g.arrow
         s.ptr.pull = ses_pull_screen(s, x, y, g.arrow)
         s.ptr.pulling = false
@@ -71,6 +75,7 @@ pub fn ses_down(mut s: Session, x: f64, y: f64, mods: SesMods, clicks: u64) {
     } else if !mods.shift && ses_face_grab_at(s, x, y) is .Some(a) {
         // A selected flat face or round wall: a drag changes it, a click still selects.
         s.ptr.mode = 8
+        s.typed = ""
         s.ptr.arrow = a
         // The way the face moves, as drawn. Seen head-on it has no direction: up is out.
         let q0 = s.cam.project(a.o, s.vw, s.vh)
@@ -83,8 +88,43 @@ pub fn ses_down(mut s: Session, x: f64, y: f64, mods: SesMods, clicks: u64) {
             s.ptr.mode = 4
             s.typed = ""
             s.ptr.arrow = a
-            if ses_step_index(s) is .Some(i) { s.ptr.flip = s.doc.d.features[i].flag_on(1) }
+            if ses_step_index(s) is .Some(i) {
+                s.ptr.flip = s.doc.d.features[i].flag_on(1)
+                s.ptr.size = ses_slot_text(s, i, 0)
+            }
         }
+    }
+}
+
+/// True while the button holds a handle that sets a size: the arrow of a tool, an edge or a face.
+pub fn ses_holding(s: Session) -> bool { s.ptr.down && (s.ptr.mode == 4 || s.ptr.mode == 7 || s.ptr.mode == 8) }
+
+/// True while the button holds something of the model or the sketch: a handle, a point of a curve, a shape that is drawn
+/// or moved, a label. A press that turns or moves the view holds nothing.
+pub fn ses_in_hand(s: Session) -> bool { s.ptr.down && s.ptr.mode >= 4 }
+
+/// The held handle sets its size: by the way from the press to the pointer.
+priv fn ses_hold_drag(mut s: Session) {
+    let by = v2(s.ptr.x - s.ptr.sx, s.ptr.y - s.ptr.sy)
+    if s.ptr.mode == 4 {
+        ses_arrow_drag(mut s, s.ptr.arrow, s.ptr.flip, by)
+    } else if s.ptr.mode == 7 {
+        ses_pull_drag(mut s, s.ptr.pull, by)
+    } else if s.ptr.mode == 8 {
+        ses_face_pull(mut s, s.ptr.arrow, by)
+    }
+}
+
+/// The typed number is empty again while a handle is held: the hand sets the size at once, where it is now. A hand that
+/// did not move yet gives the size from before the press back.
+pub fn ses_hold_again(mut s: Session) {
+    // A refused number is gone too.
+    s.live.bad.clear()
+    s.live.errs.clear()
+    if s.ptr.moved {
+        ses_hold_drag(mut s)
+    } else if s.ptr.mode == 4 && ses_step_index(s) is .Some(i) {
+        ses_arrow_write(mut s, i, s.ptr.size, s.ptr.flip)
     }
 }
 
@@ -151,19 +191,16 @@ pub fn ses_move_to(mut s: Session, x: f64, y: f64) -> bool {
                 s.ptr.mode = 2u8
             }
         }
+        // A typed number wins over the hand until it is empty again.
+        if s.typed != "" && ses_holding(s) { return false }
         if s.ptr.mode == 2 {
             ses_orbit(mut s, dx, dy)
         } else if s.ptr.mode == 3 {
+            ses_land(mut s)
             s.cam.pan(dx, dy, s.vw, s.vh)
             s.view_dirty = true
-        } else if s.ptr.mode == 4 {
-            ses_arrow_drag(mut s, s.ptr.arrow, s.ptr.flip, v2(x - s.ptr.sx, y - s.ptr.sy))
-            return true
-        } else if s.ptr.mode == 7 {
-            ses_pull_drag(mut s, s.ptr.pull, v2(x - s.ptr.sx, y - s.ptr.sy))
-            return true
-        } else if s.ptr.mode == 8 {
-            ses_face_pull(mut s, s.ptr.arrow, v2(x - s.ptr.sx, y - s.ptr.sy))
+        } else if ses_holding(s) {
+            ses_hold_drag(mut s)
             return true
         } else if s.ptr.mode == 10 {
             sesc_drag(mut s, s.ptr.knot, s.ptr.knot_at, s.ptr.along, x, y)
@@ -266,16 +303,33 @@ pub fn ses_up(mut s: Session, x: f64, y: f64) {
     s.ptr.mode = 0
 }
 
+/// The window takes the pointer away in the middle of a press: another program comes to the front, for example. No release
+/// comes then. A drag ends where it is, and the press is no click. A shape that is drawn waits for its other corner.
+pub fn ses_let_go(mut s: Session) {
+    if !s.ptr.down { return }
+    s.ptr.moved = true
+    if s.sketching && s.ptr.mode == 5 { s.ptr.mode = 0 }
+    ses_up(mut s, s.ptr.x, s.ptr.y)
+}
+
+/// Two fingers on the touch pad (`precise`), or the wheel of a mouse. (dx, dy) is the way that a list under the pointer
+/// would scroll. The fingers go the opposite way, and the model goes with the fingers. Up is larger. `PadSet` has what
+/// the person set.
 pub fn ses_wheel(mut s: Session, x: f64, y: f64, dx: f64, dy: f64, precise: bool, mods: SesMods) {
     if dx == 0.0 && dy == 0.0 { return }
+    let what = if precise { pad_move(mut s, mods) } else { PAD_ZOOM }
+    if what == PAD_NONE { return }
+    ses_land(mut s)
+    let fx = if s.pad.reverse { dx } else { 0.0 - dx }
+    let fy = if s.pad.reverse { dy } else { 0.0 - dy }
     if !precise {
-        if dy != 0.0 { s.cam.zoom(if dy > 0.0 { 0.85 } else { 1.0 / 0.85 }, x, y, s.vw, s.vh) }
-    } else if mods.cmd || mods.opt || mods.ctrl {
-        s.cam.zoom(std.f64.exp(clampf(0.0 - dy * 0.01, 0.0 - 1.0, 1.0)), x, y, s.vw, s.vh)
-    } else if mods.shift {
-        s.cam.pan(dx, dy, s.vw, s.vh)
+        if fy != 0.0 { s.cam.zoom(if fy < 0.0 { 0.85 } else { 1.0 / 0.85 }, x, y, s.vw, s.vh) }
+    } else if what == PAD_ZOOM {
+        s.cam.zoom(std.f64.exp(clampf(fy * 0.01, 0.0 - 1.0, 1.0)), x, y, s.vw, s.vh)
+    } else if what == PAD_PAN {
+        s.cam.pan(fx, fy, s.vw, s.vh)
     } else {
-        ses_orbit(mut s, dx, dy)
+        ses_orbit(mut s, fx, fy)
     }
     s.view_dirty = true
     if s.live.on && s.live.grab != 0 { ses_grab_restart(mut s) }
@@ -297,6 +351,8 @@ pub fn ses_type(mut s: Session, ch: u32) {
         ses_apply_typed(mut s)
         return
     }
+    // A view that turns under a held handle would change the drag.
+    if ses_holding(s) { return }
     if ch == '1' { ses_do(mut s, CMD_VIEW_FRONT) }
     if ch == '3' { ses_do(mut s, CMD_VIEW_RIGHT) }
     if ch == '7' { ses_do(mut s, CMD_VIEW_TOP) }

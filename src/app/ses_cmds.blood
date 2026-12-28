@@ -153,6 +153,8 @@ pub fn ses_command_table() -> Vec<SesCmd> {
     t.push(ses_plain(CMD_CHECK, "Print check", "View", "", "checkmark.seal"))
     t.push(ses_plain(CMD_EDGES, "Show edges", "View", "", ""))
     t.push(ses_plain(CMD_SNAP, "Snap to grid", "View", "", ""))
+    t.push(ses_plain(CMD_PAD_TWO, "Touch pad: two fingers", "View", "", ""))
+    t.push(ses_plain(CMD_PAD_REVERSE, "Touch pad: reverse direction", "View", "", ""))
     t.push(ses_cmd(CMD_THEME, "Next theme", "Look", "Shift+T", 't', true, false, "paintpalette"))
     t.push(ses_cmd(CMD_PHOTO, "Photo mode (ray traced)", "Look", "Shift+P", 'p', true, false, "camera.aperture"))
     t.push(ses_cmd(CMD_PHOTO_SAVE, "Save photo", "Look", "Shift+Cmd+P", 'p', true, true, "camera"))
@@ -243,11 +245,10 @@ pub fn ses_toolbar(s: Session) -> Vec<SesGroup> {
 // ---------------- dispatch ----------------
 
 priv fn ses_view(mut s: Session, view: u8) {
-    s.cam.set_view(view)
-    // The person chose this view: it stays when the sketch closes.
-    s.look.turned = false
-    s.view_dirty = true
-    if s.live.on && s.live.grab != 0 { ses_grab_restart(mut s) }
+    let to = s.cam
+    to.set_view(view)
+    ses_go(mut s, to, MOT_LEN)
+    ses_view_chosen(mut s)
 }
 
 /// Fit does not come nearer than this, so the bed around a body stays in sight.
@@ -271,23 +272,23 @@ priv fn ses_fit_sketch(s: Session) -> Aabb {
     out
 }
 
-pub fn ses_fit(mut s: Session) {
-    let shapes = ses_fit_sketch(s)
+/// The camera `c` after Fit, with everything that shows and the box `shapes` of the open sketch.
+pub fn ses_fit_cam(s: Session, c: Camera, shapes: Aabb) -> Camera {
     let box = s.doc.bbox().join(sesc_box(s)).join(shapes)
-    if box.is_empty() {
-        s.cam.target = zero3()
-        s.cam.dist = ses_bed_dist(s.doc.d.printer)
-    } else {
-        s.cam.frame(box)
-        // The shapes of a sketch fill the view.
-        if shapes.is_empty() { s.cam.dist = maxf(s.cam.dist, minf(SES_FIT_NEAR, s.cam.dist * SES_FIT_ROOM)) }
-        // The camera fits the height; a tall viewport needs to step back for the width.
-        if s.vh > s.vw { s.cam.dist = s.cam.dist * s.vh / s.vw }
-    }
+    if box.is_empty() { return Camera { target: zero3(), dist: ses_bed_dist(s.doc.d.printer), ..c } }
+    let to = c
+    to.frame(box)
+    // The shapes of a sketch fill the view.
+    if shapes.is_empty() { to.dist = maxf(to.dist, minf(SES_FIT_NEAR, to.dist * SES_FIT_ROOM)) }
+    // The camera fits the height; a tall viewport needs to step back for the width.
+    if s.vh > s.vw { to.dist = to.dist * s.vh / s.vw }
+    to
+}
+
+pub fn ses_fit(mut s: Session) {
+    ses_go(mut s, ses_fit_cam(s, s.cam, ses_fit_sketch(s)), MOT_LEN)
     // The bodies that are not there yet: once more when they are.
     s.geo.fit = if s.doc.geo.waiting { .Some(s.cam) } else { .None }
-    s.view_dirty = true
-    if s.live.on && s.live.grab != 0 { ses_grab_restart(mut s) }
 }
 
 priv fn ses_undo_redo(mut s: Session, redo: bool) {
@@ -486,6 +487,18 @@ priv fn ses_do_look(mut s: Session, cmd: u64) {
 
 /// Carries out one command.
 pub fn ses_do(mut s: Session, cmd: u64) {
+    pad_end(mut s)
+    if (cmd == CMD_ACCEPT || cmd == CMD_CANCEL) && ses_holding(s) {
+        // The hand still holds the handle. The next move would start a second pull, and the release would be a click.
+        s.ptr.mode = 0
+        s.ptr.moved = true
+    }
+    // One Backspace more than the digits that were typed. What the hand holds is not deleted from under it.
+    if cmd == CMD_DELETE && s.typed == "" && ses_in_hand(s) { return }
+    if cmd == CMD_PAD_TWO || cmd == CMD_PAD_REVERSE {
+        pad_do(mut s, cmd)
+        return
+    }
     ses_pull_fit_stop(mut s)
     if cmd == CMD_KEEP_WAITING {
         s.geo.patient = s.geo.slow
@@ -582,6 +595,7 @@ pub fn ses_do(mut s: Session, cmd: u64) {
         if s.typed != "" {
             s.typed = ses_drop_last(s.typed)
             ses_apply_typed(mut s)
+            if s.typed == "" && ses_holding(s) { ses_hold_again(mut s) }
         } else {
             ses_delete(mut s)
         }
@@ -606,13 +620,14 @@ pub fn ses_do(mut s: Session, cmd: u64) {
     } else if cmd >= CMD_VIEW_FRONT && cmd <= CMD_VIEW_ISO {
         ses_view(mut s, (cmd - CMD_VIEW_FRONT).to_u8())
     } else if cmd == CMD_ORTHO {
+        ses_land(mut s)
         s.cam.ortho = !s.cam.ortho
         s.view_dirty = true
         if s.live.on && s.live.grab != 0 { ses_grab_restart(mut s) }
     } else if cmd == CMD_ZOOM_IN || cmd == CMD_ZOOM_OUT {
-        s.cam.zoom(if cmd == CMD_ZOOM_IN { 0.8 } else { 1.25 }, s.vw * 0.5, s.vh * 0.5, s.vw, s.vh)
-        s.view_dirty = true
-        if s.live.on && s.live.grab != 0 { ses_grab_restart(mut s) }
+        let to = s.cam
+        to.zoom(if cmd == CMD_ZOOM_IN { 0.8 } else { 1.25 }, s.vw * 0.5, s.vh * 0.5, s.vw, s.vh)
+        ses_go(mut s, to, MOT_ZOOM_LEN)
     } else if cmd == CMD_CHECK {
         s.check_on = !s.check_on
         s.check_key = ""
@@ -631,7 +646,9 @@ pub fn ses_do(mut s: Session, cmd: u64) {
 
 pub fn ses_put_param(mut s: Session, name: str, expr: str) -> bool {
     if !expr_valid_name(name) {
-        s.say("Use letters for a name, such as wall or thick")
+        // With a letter more it would be a name: so the word itself is the problem.
+        let word = !name.is_empty() && expr_valid_name("${name}x")
+        s.say(if word { "Formulas use the word $name already. Take another name, such as wall" } else { "A name has letters, digits and _, and a letter comes first: wall or lid_2" })
         return false
     }
     // One bad value would break every step that uses any value, so check them all first.
@@ -664,7 +681,7 @@ pub fn ses_put_param(mut s: Session, name: str, expr: str) -> bool {
         return false
     }
     ses_accept(mut s)
-    s.doc.checkpoint()
+    if s.run.more { s.doc.same_point() } else { s.doc.checkpoint() }
     let _ = s.doc.set_param(name, expr)
     s.doc.regen()
     s.view_dirty = true
@@ -794,9 +811,10 @@ pub fn ses_load(mut s: Session, move doc: Doc, path: str) {
     s.live = ses_live_none()
     s.sk = ses_sketch_none()
     s.sketching = false
-    s.look = ses_look_none()
+    s.back = .None
     s.tool = CMD_SELECT
     s.typed = ""
+    s.run = NudRun {}
     s.sel.clear()
     s.hover = ses_sel_none()
     // Another project gets the geometry process again.
@@ -820,6 +838,8 @@ pub fn ses_load(mut s: Session, move doc: Doc, path: str) {
     s.cam = Camera.default()
     s.cam.ortho = ortho
     ses_fit(mut s)
+    // Another project: there is no way from the old view to this one.
+    ses_land(mut s)
     s.view_dirty = true
 }
 
