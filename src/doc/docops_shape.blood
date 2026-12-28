@@ -31,8 +31,9 @@ priv fn dsh_same_frame(a: Frame, b: Frame) -> bool {
     a.o.dist(b.o) < 0.000000001 && a.x.dist(b.x) < 0.000000001 && a.z.dist(b.z) < 0.000000001
 }
 
-/// One section of a loft: the outline of the sketch, then its holes. `n` counts the sketches from 1.
-struct DshSection { pub n: u64, pub rings: Vec<ShpSection> }
+/// One section of a loft: the outline of the sketch, then its holes. `n` counts the sketches from 1. `aged`: the sketch is from
+/// before `SK_RULE`. `note`: what only such a sketch may have.
+struct DshSection { pub n: u64, pub rings: Vec<ShpSection>, pub aged: bool, pub note: str }
 
 /// True for a Loft that was saved before it had "Keep the holes". It takes the first closed shape of a sketch
 /// without its holes and leaves out the other shapes: a sketch of a Loft cannot be changed after the step is made.
@@ -51,14 +52,21 @@ priv fn dsh_section(f: Feature, sk: Sketch, fr: Frame, n: u64) -> DshSection fai
     if profs.len() > 1 && !dsh_old_loft(f) { fail DocError { msg: "Sketch $n has ${profs.len()} shapes. Keep one closed shape" } }
     let rings: Vec<ShpSection> = []
     let count = if f.flag_on(0) { profs[0].loops.len() } else { 1u64 }
+    let aged = sk.rule is .None
+    let note = ""
     if count > 1 {
         let left = MEET_MAX_WORK
         let meets = meet_loops(profs[0], mut left)
-        if meets.len() > 0 { fail DocError { msg: "Sketch $n: ${sk_meet_words(sk, profs[0], meets[0])}. Move one of them" } }
-        if left == 0 { fail doc_meet_full() }
+        if meets.len() > 0 {
+            note = "Sketch $n: ${sk_meet_words(sk, profs[0], meets[0])}"
+            // A section cannot be changed after its step is made: an older step keeps the body that it had.
+            if !aged || doc_profiles_old(sk).len() > 1 { fail DocError { msg: "$note. Move one of them" } }
+            note.push(": the wall has no thickness there")
+        }
+        if left == 0 && !aged { fail doc_meet_full() }
     }
     for l in 0..count { rings.push(ShpSection { ring: profs[0].loops[l].clone(), frame: fr }) }
-    DshSection { n, rings: move rings }
+    DshSection { n, rings: move rings, aged, note }
 }
 
 /// True when "Keep the holes" changes this Loft: a section has a hole. For an old step also no section may have a
@@ -189,7 +197,7 @@ priv fn dsh_tunnels(s: Solid) -> i64 {
 /// closed shape. A sketch of `parts` that has only an open path is the guide the side follows.
 /// With "Keep the holes" each hole of the sections is a loft too, which is cut out of the loft of the outlines.
 /// The frames of `parts` are in world coordinates.
-priv fn dsh_loft(f: Feature, bodies: [Body]) -> Solid fails { DocError } {
+priv fn dsh_loft(f: Feature, bodies: [Body], mut step: DocStep) -> Solid fails { DocError } {
     let secs: Vec<DshSection> = []
     let guide: Vec<V3> = []
     let guides: u64 = 0
@@ -246,9 +254,14 @@ priv fn dsh_loft(f: Feature, bodies: [Body]) -> Solid fails { DocError } {
     }
     // A hole that comes out of a side between the sections, or that meets another hole, takes less than its volume. A small
     // opening shows in the area and in the number of tunnels.
-    if absf(s.volume() - want) > slack || absf(s.area() - bare) > rim * 2.0 * DSH_HOLE_SLACK || dsh_tunnels(s) != tunnels {
-        fail DocError { msg: "A hole meets a side or a hole. Make it smaller" }
+    let open = absf(s.area() - bare) > rim * 2.0 * DSH_HOLE_SLACK || dsh_tunnels(s) != tunnels
+    let aged = true
+    for i in 0..secs.len() {
+        if !secs[i].aged { aged = false }
+        if step.note == "" { step.note = secs[i].note.clone() }
     }
+    if absf(s.volume() - want) > slack || open && !aged { fail DocError { msg: "A hole meets a side or a hole. Make it smaller" } }
+    if open && step.note == "" { step.note = "A hole meets a side or a hole, so the wall has a gap there. Draw the loft again with a smaller hole" }
     s
 }
 
@@ -792,7 +805,7 @@ pub fn dsh_exec(f: Feature, v: [f64], bodies: [Body], mut step: DocStep) fails {
         return
     }
     if k == FK_LOFT {
-        let s = dsh_loft(f, bodies)?
+        let s = dsh_loft(f, bodies, mut step)?
         if doc_has_text(f.sketch) { doc_split_bent(mut s) }
         doc_apply_shape(f, bodies, move s, mut step)?
         return
@@ -853,7 +866,7 @@ test "dsh sweep: the triangles of all shapes together are counted before the wor
     let v: Vec<f64> = [0.0f64, 1.0f64]
     let none: Vec<Body> = []
     let why = ""
-    let way = DocWay.of(f.sketch, false)?
+    let way = DocWay.of(f.sketch, false)
     let s = dsh_sweep(f, v, none, 8040, way) catch {
         DocError { msg } => {
             why = msg
@@ -880,7 +893,7 @@ test "dsh loft: the side of a section that lies along the loft does not depend o
         for x in [along, along.neg()] {
             let low = ShpSection { ring: plate.clone(), frame: Frame { o: v3(5.0, 3.0, 0.0), ..Frame.world() } }
             let high = ShpSection { ring: plate.clone(), frame: Frame { o: v3(5.0, 3.0, 40.0), x, y: up, z: x.cross(up) } }
-            let secs: Vec<DshSection> = [DshSection { n: 1, rings: [move low] }, DshSection { n: 2, rings: [move high] }]
+            let secs: Vec<DshSection> = [DshSection { n: 1, rings: [move low], aged: false, note: "" }, DshSection { n: 2, rings: [move high], aged: false, note: "" }]
             let ways = dsh_ways(secs)
             assert ways[0].dist(up) < 0.000001 && absf(ways[1].dot(x.cross(up))) > 0.999999
             if x.dist(along) < 0.5 { want = ways[1] } else { assert ways[1].dist(want) < 0.000001 }

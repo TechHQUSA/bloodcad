@@ -981,17 +981,18 @@ pub fn doc_apply_shape(f: Feature, bodies: [Body], move shape: Solid, mut step: 
 /// The closed shapes of a sketch as a step builds them. `meets[i]` lists the outlines of `profs[i]` that meet: they do not
 /// make a closed body in one piece, so the step makes the parts of `meet_split`, and `DocWay.join` takes all others out
 /// of the first. `old`: the way from before outlines could meet, all in one piece. `met`: the two ways can give different bodies.
-/// `clear`: a closed body of the old way is right. `touch`: the first two outlines that only touch.
-pub struct DocWay { pub sk: Sketch, pub profs: Vec<Profile>, pub meets: Vec<Vec<Meet>>, pub old: bool, pub met: bool, pub clear: bool, pub touch: str }
+/// `clear`: a closed body of the old way is right. `touch`: the first two outlines that only touch. `full`: the search did not
+/// come to its end.
+pub struct DocWay { pub sk: Sketch, pub profs: Vec<Profile>, pub meets: Vec<Vec<Meet>>, pub old: bool, pub met: bool, pub clear: bool, pub touch: str, pub full: bool }
 
 /// Why a sketch is refused when the search for outlines that meet is at the end of its budget.
 pub fn doc_meet_full() -> DocError { DocError { msg: "The sketch has too many lines to find holes that touch. Use fewer shapes in one sketch" } }
 
-pub fn DocWay.of(sk: Sketch, old: bool) -> DocWay fails { DocError } {
+pub fn DocWay.of(sk: Sketch, old: bool) -> DocWay {
     let left = MEET_MAX_WORK
     let differ = false
     let profs = doc_no_twins(sk_profiles_by(sk, old, mut differ, mut left))
-    let w = DocWay { sk: sk.clone(), profs: [], meets: [], old, met: differ, clear: !differ, touch: "" }
+    let w = DocWay { sk: sk.clone(), profs: [], meets: [], old, met: differ, clear: !differ, touch: "", full: false }
     for i in 0..profs.len() {
         w.meets.push(if old { [] } else { meet_loops(profs[i], mut left) })
         for m in w.meets[i] {
@@ -999,9 +1000,24 @@ pub fn DocWay.of(sk: Sketch, old: bool) -> DocWay fails { DocError } {
             if m.cross { w.clear = false } else if w.touch == "" { w.touch = sk_meet_words(sk, profs[i], m) }
         }
     }
-    if left == 0 && !old { fail doc_meet_full() }
+    w.full = left == 0 && !old
     w.profs = move profs
     w
+}
+
+/// What a new step makes of a sketch that has another body in an older project. `was` is the older way.
+priv fn DocWay.news(w: DocWay, was: DocWay) -> str {
+    let holes: Map<u64, bool> = Map.new()
+    for p in was.profs { for l in 1..p.loops.len() { holes.insert(p.loops[l].edges[0].id, true) } }
+    let more = ""
+    for i in 0..w.profs.len() {
+        for l in 1..w.profs[i].loops.len() {
+            let id = w.profs[i].loops[l].edges[0].id
+            if !holes.contains(id) { return "${sk_edge_words(w.sk, id)} is not cut out, but a new step does it. Change the sketch to cut it out" }
+        }
+        if more == "" && w.meets[i].len() > 0 { more = "${sk_meet_words(w.sk, w.profs[i], w.meets[i][0])}: a" }
+    }
+    "${if more == "" { "A" } else { more }} new step makes another body here. Change the sketch to get it"
 }
 
 /// The solid of profile `i` from the solids of its parts.
@@ -1020,27 +1036,39 @@ pub fn doc_way_solid(f: Feature, v: [f64], bodies: [Body], way: DocWay) -> Solid
     dsh_sweep(f, v, bodies, DOC_MAX_TRIS, way)?
 }
 
-/// The solid that an Extrude, Revolve or Sweep makes from its sketch. Where outlines meet, an older project can have the
-/// right solid in one piece: it keeps that mesh.
+/// The solid that an Extrude, Revolve or Sweep makes from its sketch. Where outlines meet, the old way can give the right
+/// solid in one piece: then it is taken. A sketch from before `SK_RULE` keeps every closed solid of the old way.
 pub fn doc_sketch_solid(f: Feature, v: [f64], bodies: [Body], mut step: DocStep) -> Solid fails { DocError } {
-    let way = DocWay.of(f.sketch, false)?
-    let old = Solid.new()
-    if way.met { old = doc_way_solid(f, v, bodies, DocWay.of(f.sketch, true)?) catch { DocError { .. } => Solid.new() } }
-    let keep = old.is_closed()
+    let way = DocWay.of(f.sketch, false)
+    if !way.met && !way.full {
+        let s = doc_way_solid(f, v, bodies, way)?
+        if doc_has_text(f.sketch) { doc_split_bent(mut s) }
+        return s
+    }
+    let was = DocWay.of(f.sketch, true)
+    let old = doc_way_solid(f, v, bodies, was) catch { DocError { .. } => Solid.new() }
+    let closed = old.is_closed()
+    let kept = closed && f.sketch.rule is .None
     // With a draft, holes that touch in the sketch plane overlap away from it.
-    let sure = keep && way.clear && !(f.kind == FK_EXTRUDE && v.len() > 1 && absf(v[1]) > 0.000000001)
-    let s = Solid.new()
-    if !sure || way.profs.len() > 1 {
+    let sure = closed && way.clear && !(f.kind == FK_EXTRUDE && v.len() > 1 && absf(v[1]) > 0.000000001)
+    let s = old.clone()
+    let why = if way.full { doc_meet_full().msg } else { "" }
+    if why == "" && (!sure || way.profs.len() > 1) {
         s = doc_way_solid(f, v, bodies, way) catch {
             DocError { msg } => {
-                if !sure { fail DocError { msg } }
+                why = msg
                 old.clone()
             }
         }
-        if absf(old.volume() - s.volume()) > s.area() * 0.000001 { keep = false }
     }
-    if keep { s = move old }
-    if way.touch != "" && (keep || s.problem() != "") { step.note = "${way.touch}: the wall has no thickness there" }
+    if why != "" && (way.full || !sure) {
+        if !kept { fail DocError { msg: why } }
+        step.note = move why
+    }
+    let same = closed && absf(old.volume() - s.volume()) <= s.area() * 0.000001
+    if kept && !same { step.note = way.news(was) }
+    if step.note == "" && way.touch != "" && (same || s.problem() != "") { step.note = "${way.touch}: the wall has no thickness there" }
+    if same || kept { s = move old }
     if doc_has_text(f.sketch) { doc_split_bent(mut s) }
     s
 }
@@ -2783,7 +2811,7 @@ test "doc extrude: the triangles of all shapes together are counted before the w
     let v: Vec<f64> = [5.0f64, 0.0f64]
     let none: Vec<Body> = []
     let why = ""
-    let way = DocWay.of(f.sketch, false)?
+    let way = DocWay.of(f.sketch, false)
     let s = doc_extrude(f, v, none, 300, way) catch {
         DocError { msg } => {
             why = msg
