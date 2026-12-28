@@ -27,7 +27,7 @@ mkdir -p "$OUT" || exit 2
 load() { sysctl -n vm.loadavg | awk '{ print $2 }'; }
 
 # The percent of all processors that did nothing in the last second.
-idle() { top -l 2 -s 1 -n 0 | awk '/^CPU usage/ { rest = $7 } END { print int(rest) }'; }
+idle() { iostat -n 0 -w 1 -c 2 | awk 'END { print int($3) }'; }
 
 # Waits for a quiet machine. NOW is the load then. STOP is the time when the waiting for this run ends.
 calm() {
