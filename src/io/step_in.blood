@@ -957,27 +957,31 @@ priv struct StpiLink { from: u64, to: u64, id: u64, back: bool }
 @derive(Copy)
 priv struct StpiRel { a: u64, b: u64, moved: bool, op: u64 }
 
+/// Two things that belong together: a representation and its node, or a representation and the use that it is of.
+@derive(Copy)
+priv struct StpiPair { a: u64, b: u64 }
+
 priv struct StpiTree {
     nodes: Vec<StpiNode>
-    /// The node of a product definition or of a representation.
+    /// The node of a product definition or of a representation. For a representation of two products it is the first.
     at: Map<u64, u64>
-    /// The representations that have a node.
-    reps: Vec<u64>
+    /// Every representation of every node.
+    reps: Vec<StpiPair>
+    /// The representations that a product or a use names itself.
+    named: Map<u64, bool>
     /// The relations of a representation, without those that are the place of a use.
     rels: Map<u64, Vec<u64>>
     links: Vec<StpiLink>
-    /// Keys of `stpi_pair`: a node and an item that it has, a representation and axes that it has.
+    /// Keys of `stpi_pair`: a node and a representation or an item that it has, a representation and axes that it has.
     items: Map<u64, bool>
     axes: Map<u64, bool>
-    /// Relations that have given a link.
-    linked: Map<u64, bool>
+    /// Relations that have given a link, each with the representation that shows the other one.
+    linked: Map<u64, u64>
+    /// Uses of parts that are not in the file.
+    gone: u64
     /// Millimetres in the length unit of the file.
     scale: f64
 }
-
-/// Two entities that belong together.
-@derive(Copy)
-priv struct StpiPair { a: u64, b: u64 }
 
 /// One number for two: nodes, or entities by their place in the table.
 priv fn stpi_pair(a: u64, b: u64) -> u64 { (a << 32u64) | b }
@@ -1175,11 +1179,14 @@ priv fn StpiTree.product(mut t: StpiTree, data: [u8], f: StpiFile, pd: u64) -> u
     i
 }
 
-/// Gives the representation `rep` to `node`, unless it has a node.
+/// Gives the representation `rep` to `node`. Two nodes can have it: then the shape is in both.
 priv fn StpiTree.claim(mut t: StpiTree, data: [u8], f: StpiFile, rep: u64, node: u64) fails { IoError } {
-    if rep == NONE || t.at.contains(rep) { return }
-    t.at.insert(rep, node)
-    t.reps.push(rep)
+    if rep == NONE { return }
+    if !t.at.contains(rep) { t.at.insert(rep, node) }
+    let key = stpi_pair(node, f.index.lookup(rep) ?? f.ents.len())
+    if t.items.contains(key) { return }
+    t.items.insert(key, true)
+    t.reps.push(StpiPair { a: rep, b: node })
     if t.nodes[node].unit > 0.0 { return }
     let ul = stpi_arg(f, stpi_part(f, stpi_ref(stpi_arg(f, stpi_rep(f, rep), 2)) ?? NONE, STPI_UNIT_CONTEXT), 0)
     for k in 0..stpi_count(ul) {
@@ -1193,14 +1200,15 @@ priv fn StpiTree.claim(mut t: StpiTree, data: [u8], f: StpiFile, rep: u64, node:
 /// The length unit of node `i`, in length units of the file.
 priv fn StpiTree.unit(t: StpiTree, i: u64) -> f64 { if i < t.nodes.len() && t.nodes[i].unit > 0.0 { t.nodes[i].unit } else { 1.0 } }
 
-/// Gives the node of representation number `i` to the representations with the same axes.
-priv fn StpiTree.spread(mut t: StpiTree, data: [u8], f: StpiFile, i: u64) fails { IoError } {
-    let rep = t.reps[i]
-    let node = t.at.lookup(rep) ?? 0
-    let rels = t.rels.lookup(rep) ?? []
+/// Gives the node of entry `i` of `reps` the representations with the same axes, but none that a product names itself.
+priv fn StpiTree.spread(mut t: StpiTree, data: [u8], f: StpiFile, i: u64, mut left: BrlBudget) fails { IoError } {
+    let x = t.reps[i]
+    let rels = t.rels.lookup(x.a) ?? []
     for id in rels {
+        left.visit()?
         let r = stpi_relation(f, id)
-        if !r.moved { t.claim(data, f, if r.a == rep { r.b } else { r.a }, node)? }
+        let other = if r.a == x.a { r.b } else { r.a }
+        if !r.moved && !t.named.contains(other) { t.claim(data, f, other, x.b)? }
     }
 }
 
@@ -1214,12 +1222,13 @@ priv fn StpiTree.link(mut t: StpiTree, data: [u8], f: StpiFile, node: u64, rep: 
     t.links.push(StpiLink { from: node, to: t.at.lookup(rep) ?? node, id, back })
 }
 
-/// Reads the items and the relations of representation number `i`.
-priv fn StpiTree.scan(mut t: StpiTree, data: [u8], f: StpiFile, made: Map<u64, StpiMade>, i: u64) fails { IoError } {
-    let rep = t.reps[i]
-    let node = t.at.lookup(rep) ?? 0
+/// Reads the items and the relations of entry `i` of `reps`.
+priv fn StpiTree.scan(mut t: StpiTree, data: [u8], f: StpiFile, made: Map<u64, StpiMade>, i: u64, mut left: BrlBudget) fails { IoError } {
+    let rep = t.reps[i].a
+    let node = t.reps[i].b
     let items = stpi_arg(f, stpi_rep(f, rep), 1)
     for k in 0..stpi_count(items) {
+        left.visit()?
         let id = stpi_item(f, items, k).a
         if stpi_item(f, items, k).k != STPI_REF { continue }
         let kind = stpi_kind(f, id)
@@ -1233,12 +1242,14 @@ priv fn StpiTree.scan(mut t: StpiTree, data: [u8], f: StpiFile, made: Map<u64, S
     }
     let rels = t.rels.lookup(rep) ?? []
     for id in rels {
+        left.visit()?
         let r = stpi_relation(f, id)
-        if !r.moved || t.linked.contains(id) { continue }
+        // Only one of the two shows the other, in each of its nodes.
+        if !r.moved || (t.linked.lookup(id) ?? rep) != rep { continue }
         let other = if r.a == rep { r.b } else { r.a }
         // Between two products rep_1 is the part. Else the representation of the product is the whole.
-        if r.a == rep && t.at.contains(other) { continue }
-        t.linked.insert(id, true)
+        if r.a == rep && t.at.contains(other) && !t.linked.contains(id) { continue }
+        t.linked.insert(id, rep)
         t.link(data, f, node, other, id, r.a == rep)?
     }
 }
@@ -1302,8 +1313,8 @@ priv fn StpiTree.link_place(t: StpiTree, f: StpiFile, l: StpiLink) -> M4 fails {
 }
 
 /// The product structure of the file.
-priv fn stpi_tree(data: [u8], f: StpiFile, made: Map<u64, StpiMade>, scale: f64) -> StpiTree fails { IoError } {
-    let t = StpiTree { nodes: [], at: Map.new(), reps: [], rels: Map.new(), links: [], items: Map.new(), axes: Map.new(), linked: Map.new(), scale }
+priv fn stpi_tree(data: [u8], f: StpiFile, made: Map<u64, StpiMade>, scale: f64, mut left: BrlBudget) -> StpiTree fails { IoError } {
+    let t = StpiTree { nodes: [], at: Map.new(), reps: [], named: Map.new(), rels: Map.new(), links: [], items: Map.new(), axes: Map.new(), linked: Map.new(), gone: 0, scale }
     let uses: Vec<u64> = []
     let relations: Vec<u64> = []
     // The relation that places a use, and all relations of uses.
@@ -1321,9 +1332,11 @@ priv fn stpi_tree(data: [u8], f: StpiFile, made: Map<u64, StpiMade>, scale: f64)
             relations.push(id)
         } else if kind == STPI_SHAPE_OF {
             let of = stpi_to(f, stpi_to(f, id, 0), 2)
-            if stpi_kind(f, of) == STPI_USE { shown.push(StpiPair { a: stpi_to(f, id, 1), b: of }) }
+            let rep = stpi_to(f, id, 1)
+            if stpi_kind(f, of) == STPI_USE { shown.push(StpiPair { a: rep, b: of }) }
             let node = t.product(data, f, of)
-            if node != NONE { t.claim(data, f, stpi_to(f, id, 1), node)? }
+            if node != NONE { t.claim(data, f, rep, node)? }
+            if node != NONE || stpi_kind(f, of) == STPI_USE { t.named.insert(rep, true) }
         } else if kind == STPI_USE_PLACE {
             let used = stpi_to(f, stpi_to(f, id, 1), 2)
             if stpi_kind(f, used) != STPI_USE { continue }
@@ -1345,13 +1358,13 @@ priv fn stpi_tree(data: [u8], f: StpiFile, made: Map<u64, StpiMade>, scale: f64)
     // All representations of the products first: a mapped item can name each of them.
     let i: u64 = 0
     while i < t.reps.len() {
-        t.spread(data, f, i)?
+        t.spread(data, f, i, mut left)?
         i += 1
     }
     i = 0
     while i < t.reps.len() {
-        t.spread(data, f, i)?
-        t.scan(data, f, made, i)?
+        t.spread(data, f, i, mut left)?
+        t.scan(data, f, made, i, mut left)?
         i += 1
     }
     // The uses. A pair of parts that has a relation for a use is placed by its relations. In a file without
@@ -1375,7 +1388,10 @@ priv fn stpi_tree(data: [u8], f: StpiFile, made: Map<u64, StpiMade>, scale: f64)
     for u in uses {
         let whole = t.product(data, f, stpi_to(f, u, 3))
         let part = t.product(data, f, stpi_to(f, u, 4))
-        if part == NONE { continue }
+        if part == NONE {
+            t.gone += 1
+            continue
+        }
         if whole == NONE {
             t.nodes[part].stray = true
             continue
@@ -1400,8 +1416,16 @@ priv fn stpi_tree(data: [u8], f: StpiFile, made: Map<u64, StpiMade>, scale: f64)
 }
 
 /// The bodies at their places. `first` is where a body of the file came in first: `of` is the number of the placed
-/// body, `NONE` for none. `lost` bodies stand without a place, and `cut` uses of parts are left out.
-priv struct StpiPlaced { m: BrlModel, first: Vec<BrlTwin>, lost: u64, cut: u64 }
+/// body, `NONE` for none. `lost` bodies stand without a place, `cut` uses of parts are left out, and `empty` parts have
+/// no body.
+priv struct StpiPlaced { m: BrlModel, first: Vec<BrlTwin>, lost: u64, cut: u64, empty: u64 }
+
+/// Says how many bodies stand without a place and how many parts have no body.
+priv fn stpi_say(mut m: BrlModel, lost: u64, empty: u64) {
+    if lost == 1 { brl_skip(mut m, "1 part of the assembly stands without its placement: the file does not give it, or it cannot be read") }
+    if lost > 1 { brl_skip(mut m, "$lost parts of the assembly stand without their placement: the file does not give it, or it cannot be read") }
+    if empty > 0 { brl_skip(mut m, "parts of the assembly without a shape that can be read: $empty") }
+}
 
 /// Puts body `b` of the file at `m`.
 priv fn stpi_put(mut cx: StpiCtx, mut out: StpiPlaced, b: u64, m: M4, name: str) fails { IoError } {
@@ -1427,6 +1451,7 @@ priv fn stpi_walk(mut cx: StpiCtx, mut t: StpiTree, made: Map<u64, StpiMade>, mu
         return
     }
     t.nodes[i].seen = true
+    if t.nodes[i].solids.len() == 0 && t.nodes[i].kids.len() == 0 { out.empty += 1 }
     let name = if t.nodes[i].name == "" { over.clone() } else { t.nodes[i].name.clone() }
     let size = t.unit(i)
     let at = if size == 1.0 { m } else { m.mul(M4.scale(v3(size, size, size))) }
@@ -1449,11 +1474,24 @@ priv fn stpi_walk(mut cx: StpiCtx, mut t: StpiTree, made: Map<u64, StpiMade>, mu
 
 /// Puts every body where the product structure has it, once for each use.
 priv fn stpi_assemble(data: [u8], f: StpiFile, mut cx: StpiCtx, made: Map<u64, StpiMade>, scale: f64) fails { IoError } {
-    let t = stpi_tree(data, f, made, scale)?
+    let t = stpi_tree(data, f, made, scale, mut cx.left)?
     let parts: u64 = 0
-    for k in 0..t.nodes.len() { if t.nodes[k].kids.len() > 0 || t.nodes[k].stray { parts += 1 } }
-    if parts == 0 { return }
-    let out = StpiPlaced { m: brl_model_new(), first: Vec.filled<BrlTwin>(cx.m.bodies.len(), BrlTwin { of: NONE, m: M4.identity() }), lost: 0, cut: 0 }
+    let has: Map<u64, bool> = Map.new()
+    for k in 0..t.nodes.len() {
+        if t.nodes[k].kids.len() > 0 || t.nodes[k].stray { parts += 1 }
+        for id in t.nodes[k].solids { has.insert(id, true) }
+    }
+    if parts == 0 {
+        // No product has another one in it. What the file places is a drawing, or bodies that no product has.
+        let lost: u64 = 0
+        for i in 0..f.ents.len() {
+            let id = f.ents[i].id
+            if stpi_last(f, i) && !has.contains(id) { lost += (made.lookup(id) ?? StpiMade { first: 0, n: 0 }).n }
+        }
+        stpi_say(mut cx.m, lost, t.gone)
+        return
+    }
+    let out = StpiPlaced { m: brl_model_new(), first: Vec.filled<BrlTwin>(cx.m.bodies.len(), BrlTwin { of: NONE, m: M4.identity() }), lost: 0, cut: 0, empty: t.gone }
     let tops: u64 = 0
     // First the parts that no other part of the file uses, then what they do not reach: a ring of parts, or a level
     // too deep.
@@ -1474,8 +1512,7 @@ priv fn stpi_assemble(data: [u8], f: StpiFile, mut cx: StpiCtx, made: Map<u64, S
         stpi_put(mut cx, mut out, b, M4.identity(), "")?
         out.lost += 1
     }
-    if out.lost == 1 { brl_skip(mut out.m, "1 part of the assembly stands without its placement: the file does not give it, or it cannot be read") }
-    if out.lost > 1 { brl_skip(mut out.m, "${out.lost} parts of the assembly stand without their placement: the file does not give it, or it cannot be read") }
+    stpi_say(mut out.m, out.lost, out.empty)
     if out.cut > 0 { brl_skip(mut out.m, "the assembly contains itself or has more than $STPI_MAX_LEVELS levels: uses of parts left out: ${out.cut}") }
     for k in 0..cx.m.skipped.len() { brl_skip(mut out.m, cx.m.skipped[k]) }
     out.m.assembly = true
