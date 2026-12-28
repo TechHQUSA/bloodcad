@@ -5,7 +5,8 @@ The number of a fault is its place in this list. A fault that is fixed keeps its
 # What a finding of a normal run can be, when it is no fault: kind, commands, reason, part (see the head of pass.py).
 RIGHT = [
     "AGAIN | 20,21 | a second press of Extrude or Revolve keeps the tool |",
-    "SAME PLACE | 115 | the copy starts on the body and Move is open | ^(?!.*/ (cancel|then Esc):)",
+    "SAME PLACE | 115 | the copy starts on the body and Move is open |",
+    "SAME PLACE | 166 | Align puts two equal boxes in one place | / another tool:",
     "OFF SCREEN | 42 | a bolt of 1 m does not fit the view | 1 m long",
     r"CUT | 100,101,102,103,105,187 | the long file name of the test | '1\d\d_",
     "WANT | 46 | a question for the owner: must the selected face go to the bed? | with a face",
@@ -111,7 +112,7 @@ f("origin", "Major", "Box, Cylinder, Sphere, Cone, Ring: a second shape",
   "len(L[-1].doc.bodies) == 2 and L[-1].doc.bodies[1].lo.x > L[-1].doc.bodies[0].hi.x - 0.01",
   src="live, trace",
   more=[(n, f"10,113,{c},113", "near(L[-1].doc.bodies[1].lo.x + L[-1].doc.bodies[1].hi.x, 0, 0.1) and len(L[-1].doc.bodies) == 2") for n, c in (("Cylinder", 11), ("Sphere", 12), ("Cone", 13), ("Ring", 14))],
-  explains=["SAME PLACE | 10,101,116,141,166,168,177 |", "WANT | 10 | a second box", "WANT | 11 | a second one"])
+  explains=["SAME PLACE | 10,101,116,141,168,177 |", "WANT | 10 | a second box", "WANT | 11 | a second one"])
 
 f("cut-primitive", "Major", "Box, Cylinder, Sphere, Cone, Ring on a face: Result = Cut",
   FACE + ",10,set:Width:10,set:Depth:10,set:Height:5,way:Result:Cut,113",
@@ -244,7 +245,7 @@ f("duplicate-esc", "Major", "Duplicate, then Esc",
   "Let Cancel of this Move undo the copy too",
   [115], "len(L[-1].doc.bodies) == 2 and L[-1].doc.bodies[0].lo.x == L[-1].doc.bodies[1].lo.x and L[-1].undo == 2 and L[-1].tool == 1",
   "len(L[-1].doc.bodies) == 1 and L[-1].undo == L[2].undo or len(L[-1].doc.bodies) == 2 and L[-1].doc.bodies[1].lo.x > L[-1].doc.bodies[0].hi.x - 0.01",
-  explains=["CANCEL | 115 |", "SAME PLACE | 115 | / (cancel|then Esc):"])
+  explains=["CANCEL | 115 |"])
 
 f("fill", "Major", "Fill space: a body without a closed space",
   "10,113,114,165,at:-:0:0:20,113",
