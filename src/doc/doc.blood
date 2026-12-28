@@ -474,6 +474,10 @@ pub struct DocParam { pub name: str, pub expr: str }
 @derive(std.Json)
 pub struct DocBodyProp { pub id: u64, pub name: str, pub color: u32, pub hidden: bool, pub group: Option<str>, pub place: Option<Frame> }
 
+/// The steps that go on to build a reference body: those that named it when it became one.
+@derive(std.Json)
+pub struct DocRefSteps { pub id: u64, pub steps: Vec<u64> }
+
 /// Everything that is saved and that undo restores.
 @derive(std.Json)
 pub struct DocData {
@@ -488,6 +492,9 @@ pub struct DocData {
     pub material: str
     /// Ids of reference bodies.
     pub refs: Option<Vec<u64>>
+    /// A body in `refs` without an entry here was a reference body from the start, or is from an older project:
+    /// then every step that changes it fails.
+    pub ref_steps: Option<Vec<DocRefSteps>> = .None
 }
 
 pub struct DocSet { pub id: u64, pub solid: Solid }
@@ -715,14 +722,8 @@ pub fn Doc.remove(mut doc: Doc, id: u64) -> bool {
     if doc.index_of(id) is .Some(i) {
         let gone = doc.d.features.remove(i) ?? feat_new(FK_BOX)
         if doc.d.cursor > i { doc.d.cursor -= 1 }
-        if gone.kind == FK_MAGNET_BODY {
-            // `add` made its body a reference body.
-            let refs: Vec<u64> = []
-            if doc.d.refs is .Some(rs) {
-                for k in 0..rs.len() { if rs[k] != id { refs.push(rs[k]) } }
-            }
-            doc.d.refs = if refs.len() == 0 { .None } else { .Some(move refs) }
-        }
+        // `add` made its body a reference body.
+        if gone.kind == FK_MAGNET_BODY { doc.set_body_reference(id, false) }
         return true
     }
     false
@@ -881,9 +882,16 @@ priv fn doc_same_profile(a: Profile, b: Profile) -> bool {
     true
 }
 
-/// The closed shapes of a sketch. A shape that lies exactly on an earlier one adds nothing and is left out.
-pub fn doc_profiles(sk: Sketch) -> Vec<Profile> {
-    let all = sk_profiles(sk)
+/// The closed shapes of a sketch, by the rule of the sketch (`Sketch.rule`): the steps, the panel and the drawing of the
+/// sketch all ask this. A shape that lies exactly on an earlier one adds nothing and is left out.
+pub fn doc_profiles(sk: Sketch) -> Vec<Profile> { doc_no_twins(sk_profiles(sk)) }
+
+/// The same by the rule of today, also for a sketch from before it.
+pub fn doc_profiles_now(sk: Sketch) -> Vec<Profile> {
+    if sk.rule is .Some(_) { doc_profiles(sk) } else { doc_profiles(Sketch { rule: .Some(SK_RULE), ..sk.clone() }) }
+}
+
+priv fn doc_no_twins(all: [Profile]) -> Vec<Profile> {
     let out: Vec<Profile> = []
     for i in 0..all.len() {
         let twin = false
@@ -968,51 +976,176 @@ pub fn doc_apply_shape(f: Feature, bodies: [Body], move shape: Solid, mut step: 
     step.set.push(DocSet { id: f.body, solid: move r })
 }
 
-priv fn doc_extrude(f: Feature, v: [f64], bodies: [Body], max: u64) -> Solid fails { DocError } {
-    let profs = doc_profiles(f.sketch)
-    if profs.len() == 0 { fail DocError { msg: "The sketch has no closed shape to extrude" } }
-    // At most four triangles per point (sides and caps), and a draft to both sides makes two parts.
-    if doc_profile_points(profs) * 8 > max { fail doc_too_big(max) }
-    let fr = doc_frame(f, bodies)
+/// The closed shapes of a sketch as a step builds them. `meets[i]` lists the outlines of `profs[i]` that meet: they do not
+/// make a closed body in one piece, so the step makes the parts of `meet_split`, and `DocWay.join` takes all others out
+/// of the first. `old`: the way from before outlines could meet, all in one piece. `met`: the two ways can give different bodies.
+/// `clear`: a closed body of the old way is right. `words[i]`: the first two outlines of `profs[i]` that meet, and where.
+/// `note`: what the person must know of the first two that only touch, or that run into each other in a draft.
+/// `full`: the search did not come to its end.
+pub struct DocWay { pub sk: Sketch, pub profs: Vec<Profile>, pub meets: Vec<Vec<Meet>>, pub words: Vec<str>, pub old: bool, pub met: bool, pub clear: bool, pub note: str, pub full: bool }
+
+/// Why a sketch is refused when the search for outlines that meet is at the end of its budget.
+pub fn doc_meet_full() -> DocError { DocError { msg: "The sketch has too many lines to find holes that touch. Use fewer shapes in one sketch" } }
+
+pub fn DocWay.of(sk: Sketch, old: bool) -> DocWay {
+    let left = MEET_MAX_WORK
+    let differ = false
+    let profs = doc_no_twins(sk_profiles_by(sk, old, mut differ, mut left))
+    let w = DocWay { sk: sk.clone(), profs: [], meets: [], words: [], old, met: differ, clear: !differ, note: "", full: false }
+    for i in 0..profs.len() {
+        w.meets.push(if old { [] } else { meet_loops(profs[i], mut left) })
+        w.words.push(if w.meets[i].len() > 0 { sk_meet_words(sk, profs[i], w.meets[i][0]) } else { "" })
+        for m in w.meets[i] {
+            w.met = true
+            if m.cross { w.clear = false } else if w.note == "" { w.note = "${sk_meet_words(sk, profs[i], m)}: the wall has no thickness there" }
+        }
+    }
+    w.full = left == 0 && !old
+    w.profs = move profs
+    w
+}
+
+/// With a draft a hole gets wider and the outline narrower: outlines that are apart in the sketch can meet at the other end,
+/// `h` away from it. In one piece that is no body, or one with a wrong volume.
+priv fn DocWay.widen(mut w: DocWay, h: f64, draft: f64) {
+    let left = MEET_MAX_WORK
+    for i in 0..w.profs.len() {
+        if w.profs[i].loops.len() < 2 { continue }
+        let .Some(far) = shp_draft_end(w.profs[i], h, draft) else { continue }
+        let n = w.profs[i].loops.len()
+        let known: Map<u64, bool> = Map.new()
+        for m in w.meets[i] { known.insert(m.a * n + m.b, true) }
+        for m in meet_loops(far, mut left) {
+            // Outlines that touch in the sketch are not in one piece at the other end.
+            w.met = true
+            w.clear = false
+            if known.contains(m.a * n + m.b) { continue }
+            w.meets[i].push(m)
+            if w.words[i] != "" { continue }
+            let (a, b) = (sk_edge_words(w.sk, w.profs[i].loops[m.a].edges[0].id), sk_edge_words(w.sk, w.profs[i].loops[m.b].edges[0].id))
+            w.words[i] = "The draft makes $b and $a run into each other"
+            if w.note == "" { w.note = w.words[i].clone() }
+        }
+    }
+    if left == 0 { w.full = true }
+}
+
+/// What a new step makes of a sketch that has another body in an older project. `was` is the older way.
+priv fn DocWay.news(w: DocWay, was: DocWay) -> str {
+    let holes: Map<u64, bool> = Map.new()
+    for p in was.profs { for l in 1..p.loops.len() { holes.insert(p.loops[l].edges[0].id, true) } }
+    let more = ""
+    for i in 0..w.profs.len() {
+        for l in 1..w.profs[i].loops.len() {
+            let id = w.profs[i].loops[l].edges[0].id
+            if !holes.contains(id) { return "${sk_edge_words(w.sk, id)} is not cut out, but a new step does it. Change the sketch to cut it out" }
+        }
+        if more == "" && w.words[i] != "" { more = "${w.words[i]}: a" }
+    }
+    "${if more == "" { "A" } else { more }} new step makes another body here. Change the sketch to get it"
+}
+
+/// The solid of profile `i` from the solids of its parts.
+pub fn DocWay.join(w: DocWay, i: u64, bits: [Solid], mut left: u64) -> Solid fails { DocError } {
+    let why = "The holes of the sketch do not make a closed body. Move one of them"
+    if w.words[i] != "" { why = "${w.words[i]}. Move one of them" }
+    let s = bits[0].clone()
+    for k in 1..bits.len() { s = doc_csg_in(s, bits[k], CSG_SUBTRACT, mut left) catch { DocError { .. } => fail DocError { msg: why } } }
+    if !w.old && w.profs[i].loops.len() > 1 && !s.is_empty() && !s.is_closed() { fail DocError { msg: why } }
+    s
+}
+
+pub fn doc_way_solid(f: Feature, v: [f64], bodies: [Body], way: DocWay) -> Solid fails { DocError } {
+    if f.kind == FK_EXTRUDE { return doc_extrude(f, v, bodies, DOC_MAX_TRIS, way)? }
+    if f.kind == FK_REVOLVE { return doc_revolve(f, v, bodies, way)? }
+    dsh_sweep(f, v, bodies, DOC_MAX_TRIS, way)?
+}
+
+/// The solid that an Extrude, Revolve or Sweep makes from its sketch. Where outlines meet, the old way can give the right
+/// solid in one piece: then it is taken. A sketch from before `SK_RULE` keeps every closed solid of the old way.
+pub fn doc_sketch_solid(f: Feature, v: [f64], bodies: [Body], mut step: DocStep) -> Solid fails { DocError } {
+    let way = DocWay.of(f.sketch, false)
+    if f.kind == FK_EXTRUDE && v.len() > 1 && absf(v[1]) > 0.000000001 {
+        let (z0, z1) = doc_extrude_span(f, v, bodies)?
+        way.widen(maxf(absf(z0), absf(z1)), v[1])
+    }
+    if !way.met && !way.full {
+        let s = doc_way_solid(f, v, bodies, way)?
+        if doc_has_text(f.sketch) { doc_split_bent(mut s) }
+        return s
+    }
+    let was = DocWay.of(f.sketch, true)
+    let old = doc_way_solid(f, v, bodies, was) catch { DocError { .. } => Solid.new() }
+    let closed = old.is_closed()
+    let kept = closed && f.sketch.rule is .None
+    let sure = closed && way.clear
+    let s = old.clone()
+    let why = if way.full { doc_meet_full().msg } else { "" }
+    if why == "" && (!sure || way.profs.len() > 1) {
+        s = doc_way_solid(f, v, bodies, way) catch {
+            DocError { msg } => {
+                why = msg
+                old.clone()
+            }
+        }
+    }
+    if why != "" && (way.full || !sure) {
+        if !kept { fail DocError { msg: why } }
+        step.note = move why
+    }
+    let same = closed && absf(old.volume() - s.volume()) <= s.area() * 0.000001
+    if kept && !same { step.note = way.news(was) }
+    // An outline that only touches the border from inside can leave a good body: then there is nothing to say.
+    if step.note == "" && (same || s.problem() != "" || way.note.starts_with("The draft")) { step.note = way.note.clone() }
+    if same || kept { s = move old }
+    if doc_has_text(f.sketch) { doc_split_bent(mut s) }
+    s
+}
+
+/// One profile of an extrude. With a draft the outline is exact in the sketch plane and gets narrower away from it.
+priv fn doc_extrude_part(p: Profile, fr: Frame, z0: f64, z1: f64, draft: f64, mut left: u64) -> Solid fails { DocError } {
+    if absf(draft) <= 0.000000001 { return prim_extrude(p, fr, z0, z1) }
+    if z0 < 0.0 && z1 > 0.0 {
+        // Both ways: one drafted half to each side of the sketch plane.
+        let up = shp_extrude_draft(p, fr, 0.0, z1, draft) catch { ShpError { msg } => fail DocError { msg } }
+        let down = shp_extrude_draft(p, fr, 0.0, z0, draft) catch { ShpError { msg } => fail DocError { msg } }
+        return doc_csg_in(up, down, CSG_UNION, mut left)?
+    }
+    let za = if z1 == 0.0 { z1 } else { z0 }
+    let zb = if z1 == 0.0 { z0 } else { z1 }
+    shp_extrude_draft(p, fr, za, zb, draft) catch { ShpError { msg } => fail DocError { msg } }
+}
+
+/// From where to where an Extrude goes along its axis. The sketch plane is at 0.
+priv fn doc_extrude_span(f: Feature, v: [f64], bodies: [Body]) -> (f64, f64) fails { DocError } {
     let d = v[0]
-    let draft = if v.len() > 1 { v[1] } else { 0.0 }
     let cut = doc_cuts(f)
-    let z0 = 0.0
-    let z1 = d
     if f.flag_on(2) && f.op != FOP_NEW {
         let ix = doc_body_at(bodies, f.body)?
         d = bodies[ix].solid.bbox().diag() + 1.0
-        z1 = d
     }
-    if f.flag_on(0) {
-        z0 = if cut { 0.0 - d } else { 0.0 - d * 0.5 }
-        z1 = if cut { d } else { d * 0.5 }
-    } else if cut != f.flag_on(1) {
-        // A cut goes into the material, which is behind the sketch plane.
-        z0 = 0.0 - d
-        z1 = 0.0
-    }
+    if f.flag_on(0) { return if cut { (0.0 - d, d) } else { (0.0 - d * 0.5, d * 0.5) } }
+    // A cut goes into the material, which is behind the sketch plane.
+    if cut != f.flag_on(1) { (0.0 - d, 0.0) } else { (0.0, d) }
+}
+
+priv fn doc_extrude(f: Feature, v: [f64], bodies: [Body], max: u64, way: DocWay) -> Solid fails { DocError } {
+    if way.profs.len() == 0 { fail DocError { msg: "The sketch has no closed shape to extrude" } }
+    // At most four triangles per point (sides and caps), and a draft to both sides makes two parts.
+    if doc_profile_points(way.profs) * 8 > max { fail doc_too_big(max) }
+    let fr = doc_frame(f, bodies)
+    let draft = if v.len() > 1 { v[1] } else { 0.0 }
+    let (z0, z1) = doc_extrude_span(f, v, bodies)?
     let out = Solid.new()
     let left = CSG_WORK_STEP
     // Parts whose boxes are apart cannot touch: they join without a boolean (hundreds of holes or pegs).
     let boxes: Vec<Aabb> = []
-    for i in 0..profs.len() {
-        let part = Solid.new()
-        if absf(draft) > 0.000000001 {
-            // The outline is exact in the sketch plane and gets narrower away from it.
-            if z0 < 0.0 && z1 > 0.0 {
-                // Both ways: one drafted half to each side of the sketch plane.
-                let up = shp_extrude_draft(profs[i], fr, 0.0, z1, draft) catch { ShpError { msg } => fail DocError { msg } }
-                let down = shp_extrude_draft(profs[i], fr, 0.0, z0, draft) catch { ShpError { msg } => fail DocError { msg } }
-                part = doc_csg_in(up, down, CSG_UNION, mut left)?
-            } else {
-                let za = if z1 == 0.0 { z1 } else { z0 }
-                let zb = if z1 == 0.0 { z0 } else { z1 }
-                part = shp_extrude_draft(profs[i], fr, za, zb, draft) catch { ShpError { msg } => fail DocError { msg } }
-            }
-        } else {
-            part = prim_extrude(profs[i], fr, z0, z1)
-        }
+    for i in 0..way.profs.len() {
+        let split = meet_split(way.profs[i], way.meets[i])
+        let bits: Vec<Solid> = []
+        // A hole gets wider where the outline gets narrower.
+        for k in 0..split.len() { bits.push(doc_extrude_part(split[k], fr, z0, z1, if k == 0 { draft } else { 0.0 - draft }, mut left)?) }
+        let part = way.join(i, bits, mut left)?
         if part.is_empty() { continue }
         let box = part.bbox().grow(0.001)
         let apart = true
@@ -1031,8 +1164,8 @@ priv fn doc_extrude(f: Feature, v: [f64], bodies: [Body], max: u64) -> Solid fai
     out
 }
 
-priv fn doc_revolve(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocError } {
-    let profs = doc_profiles(f.sketch)
+priv fn doc_revolve(f: Feature, v: [f64], bodies: [Body], way: DocWay) -> Solid fails { DocError } {
+    let profs = way.profs
     if profs.len() == 0 { fail DocError { msg: "The sketch has no closed shape to revolve" } }
     if absf(v[0]) < 0.005 { fail DocError { msg: "The angle is 0. Type another angle" } }
     let fr = doc_frame(f, bodies)
@@ -1099,7 +1232,10 @@ priv fn doc_revolve(f: Feature, v: [f64], bodies: [Body]) -> Solid fails { DocEr
         // The size is known before the work: refuse it here, not after the memory is used.
         for l in 0..q2.loops.len() { budget = budget + q2.loops[l].pts.len() * (segs + 2) * 2 }
         if budget > DOC_MAX_TRIS { fail DocError { msg: "This step makes more than 5,000,000 triangles" } }
-        let part = prim_revolve(q2, rf, ang, segs)
+        let split = meet_split(q2, way.meets[i])
+        let bits: Vec<Solid> = []
+        for k in 0..split.len() { bits.push(prim_revolve(split[k], rf, ang, segs)) }
+        let part = way.join(i, bits, mut left)?
         if part.is_empty() { continue }
         // Parts whose boxes are apart cannot touch: they join without a boolean.
         let box = part.bbox().grow(0.001)
@@ -1288,6 +1424,12 @@ pub fn doc_check_data(mut d: DocData) fails { DocError } {
             if rs[i] >= DOC_MAX_BODY_ID { fail DocError { msg: bad.clone() } }
         }
     }
+    if d.ref_steps is .Some(ks) {
+        if ks.len() > DOC_MAX_STEPS { fail DocError { msg: bad.clone() } }
+        for i in 0..ks.len() {
+            if ks[i].id >= DOC_MAX_BODY_ID || ks[i].steps.len() > DOC_MAX_STEPS { fail DocError { msg: bad.clone() } }
+        }
+    }
     if d.next_id <= top { d.next_id = top + 1 }
 }
 
@@ -1466,15 +1608,8 @@ priv fn doc_exec_kind(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], 
         doc_apply_shape(f, bodies, prim_torus(up, v[0] * 0.5, v[1] * 0.5), mut step)?
         return
     }
-    if k == FK_EXTRUDE {
-        let s = doc_extrude(f, v, bodies, DOC_MAX_TRIS)?
-        if doc_has_text(f.sketch) { doc_split_bent(mut s) }
-        doc_apply_shape(f, bodies, move s, mut step)?
-        return
-    }
-    if k == FK_REVOLVE {
-        let s = doc_revolve(f, v, bodies)?
-        if doc_has_text(f.sketch) { doc_split_bent(mut s) }
+    if k == FK_EXTRUDE || k == FK_REVOLVE {
+        let s = doc_sketch_solid(f, v, bodies, mut step)?
         doc_apply_shape(f, bodies, move s, mut step)?
         return
     }
@@ -1873,6 +2008,30 @@ priv fn doc_eval_params(d: DocData, mut err: str) -> Env {
     }
 }
 
+/// By step: the reference bodies that the step goes on to build (`DocData.ref_steps`).
+priv fn doc_ref_builds(d: DocData) -> Map<u64, Vec<u64>> {
+    let out: Map<u64, Vec<u64>> = Map.new()
+    if d.ref_steps is .Some(ks) {
+        for i in 0..ks.len() {
+            for step in ks[i].steps {
+                let ids = out.remove(step) ?? []
+                ids.push(ks[i].id)
+                out.insert(step, move ids)
+            }
+        }
+    }
+    out
+}
+
+/// The bodies that step `id` must treat as reference bodies. One that it goes on to build is a normal body for it.
+priv fn doc_refs_for(all: [u64], builds: Map<u64, Vec<u64>>, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if all.len() == 0 { return out }
+    let own = builds.lookup(id) ?? []
+    for i in 0..all.len() { if !doc_has(own, all[i]) { out.push(all[i]) } }
+    out
+}
+
 /// One pass over the steps. Stops early with `missing` set when it needs a mesh the cache dropped.
 /// `need` names dropped results to make again; with `strict` every dropped result is made again.
 /// `beat` gets the id of each step before it runs. When it returns false the walk stops there.
@@ -1889,10 +2048,11 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
         doc.notes.push("")
         doc.writes.push(DocWrite { set: [], del: [] })
     }
-    let refs: Vec<u64> = []
+    let all_refs: Vec<u64> = []
     if doc.d.refs is .Some(rs) {
-        for i in 0..rs.len() { refs.push(rs[i]) }
+        for i in 0..rs.len() { all_refs.push(rs[i]) }
     }
+    let builds = doc_ref_builds(doc.d)
     let n = if doc.d.cursor < doc.d.features.len() { doc.d.cursor } else { doc.d.features.len() }
     for i in 0..n {
         if doc.d.features[i].off { continue }
@@ -1910,6 +2070,7 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
         }
         let kind = doc.d.features[i].kind
         let fid = doc.d.features[i].id
+        let refs = doc_refs_for(all_refs, builds, fid)
         let reads = doc_graph_reads(doc.d.features[i])
         let all = doc_graph_reads_all(kind)
         // The bodies the step reads, by their place in the walk.
@@ -2087,6 +2248,8 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
                 w.stop = true
                 return w
             }
+            // Sew, Patch and Fill ask the bodies themselves.
+            for r in 0..rb.len() { w.bodies[rb[r]].reference = doc_has(refs, w.bodies[rb[r]].id) }
             let st = DocStep.new()
             let from = std.perf.now_ns()
             if has_base || leads.len() > 0 {
@@ -2183,7 +2346,7 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
                         if doc.d.features[fi].kind == FK_UNFOLD { name = if nth == 2 { doc.d.features[fi].name.clone() } else { "${doc.d.features[fi].name} (${nth - 1})" } }
                     }
                 }
-                w.bodies.push(Body { id, name, color: doc_palette(w.bodies.len()), hidden: false, solid: Solid.new(), group: "", reference: doc_has(refs, id), place: Frame.world() })
+                w.bodies.push(Body { id, name, color: doc_palette(w.bodies.len()), hidden: false, solid: Solid.new(), group: "", reference: false, place: Frame.world() })
                 w.tags.push(tag)
                 w.keys.push(key)
                 w.slots.push(k)
@@ -2340,9 +2503,7 @@ pub fn doc_replay(mut doc: Doc, beat: (u64) -> bool from { beat }) -> bool {
                 if doc_frame_near(fr) { bodies[b].place = doc_square_frame(fr) }
             }
         }
-        if doc.d.refs is .Some(rs) {
-            for r in 0..rs.len() { if rs[r] == bodies[b].id { bodies[b].reference = true } }
-        }
+        bodies[b].reference = doc.is_reference(bodies[b].id)
     }
     let want = std.mem.replace(mut w.want, [])
     for b in 0..w.keys.len() { want.push(w.keys[b]) }
@@ -2683,14 +2844,15 @@ test "doc extrude: the triangles of all shapes together are counted before the w
     let v: Vec<f64> = [5.0f64, 0.0f64]
     let none: Vec<Body> = []
     let why = ""
-    let s = doc_extrude(f, v, none, 300) catch {
+    let way = DocWay.of(f.sketch, false)
+    let s = doc_extrude(f, v, none, 300, way) catch {
         DocError { msg } => {
             why = msg
             Solid.new()
         }
     }
     assert why == "This step makes more than 300 triangles" && s.is_empty()
-    assert doc_extrude(f, v, none, 320)?.ntri() == 120
+    assert doc_extrude(f, v, none, 320, way)?.ntri() == 120
 }
 
 test "doc: an edge reference from face numbers that are out of range matches no edge" {
