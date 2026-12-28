@@ -802,10 +802,13 @@ pub fn igsi_decode_in(text: [u8], left: BrlBudget) -> BrlModel fails { IoError }
     let tol = IGSI_PAIR / f.scale
     let cx = IgsiCtx { m: brl_model_new(), w: Welder.new(tol), tol, ekey: Map.new(), used: [], lists: Map.new(), vmap: Map.new(), emap: Map.new(), fmap: Map.new(), smap: Map.new(), left: left.clone() }
     let other: u64 = 0
+    let placed: u64 = 0
     for i in 0..f.des.len() {
         let kind = f.des[i].kind
         if kind == 144 { let _ = igsi_face(f, mut cx, i)? }
         if kind == 143 { other = kind }
+        // Copies of a group of entities (408, in rows 412 and 414) and of solids (430, 184), and a move of a whole face or solid.
+        if kind == 408 || kind == 412 || kind == 414 || kind == 430 || kind == 184 || ((kind == 144 || kind == 186) && f.des[i].xf != 0) { placed += 1 }
     }
     // Trimmed surfaces that share an edge are one body.
     let nf = cx.m.faces.len()
@@ -849,6 +852,7 @@ pub fn igsi_decode_in(text: [u8], left: BrlBudget) -> BrlModel fails { IoError }
         fail igsi_bad("the file has no trimmed surface (type 144) and no solid (type 186) that can be read")
     }
     if other != 0 { brl_skip(mut cx.m, "entities of the IGES type $other are not read") }
+    if placed > 0 { brl_skip(mut cx.m, "the file places parts in a way that is not read, so parts can be missing or stand at a wrong place: $placed") }
     cx.m.nest = nf > 0
     cx.m.points = cx.w.pts.clone()
     let m = std.mem.replace(mut cx.m, brl_model_new())
@@ -927,4 +931,59 @@ test "igsi reads solids (entity 186) with their own edges and shells" {
         igsi_sample("spline_prism_solid", 1, 10046.4108, 2932.6985, mut bad)
     }
     assert bad == 0
+}
+
+/// `line` with the number `x` at the right end of the 8 columns that end at `end`.
+priv fn igsi_cols(line: str, end: u64, x: u64) -> str {
+    let n = "$x"
+    let out = line[0..end - 8].clone()
+    for _ in 0..(8 - n.len()) { out.push(" ") }
+    out.push(n)
+    out.push(line[end..line.len()])
+    out
+}
+
+/// The notes on the sample `two_solids_solid` with one more entity: its type and its parameters. `moved`: that entity
+/// is the matrix of the first solid.
+priv fn igsi_more(kind: u64, params: str, moved: bool) -> str needs { std.sys.Fs } {
+    let data = std.sys.Fs.read("tests/data/brep/two_solids_solid.igs") catch { std.sys.IoError { .. } => [] }
+    let blank = "                                                                        "
+    let head = ""
+    let tail = ""
+    let nd: u64 = 0
+    let np: u64 = 0
+    let done = !moved
+    for text in std.text.lines(std.text.from_utf8(data) ?? "") {
+        let line = text.clone()
+        let sec = if line.len() == 80 { line.byte(72) } else { ' ' }
+        if sec == 'D' { nd += 1 }
+        if sec == 'P' { np += 1 }
+        // The sample has 156 directory lines, so the new entity is number 157.
+        if sec == 'D' && nd % 2 == 1 && !done && line[0..8].contains("186") {
+            line = igsi_cols(line, 56, 157)
+            done = true
+        }
+        if sec == 'S' || sec == 'G' || sec == 'D' { head.push("$line\n") }
+        if sec == 'P' { tail.push("$line\n") }
+    }
+    assert nd == 156 && done
+    let a = igsi_cols(igsi_cols("${blank}D0000157", 8, kind), 16, np + 1)
+    let b = igsi_cols(igsi_cols("${blank}D0000158", 8, kind), 32, 1)
+    let p = "$kind,$params;"
+    let last = "$p${blank[p.len()..72]}P0000084"
+    let m = igsi_decode(std.bytes.of_str("$head$a\n$b\n$tail$last\nT\n")) catch { IoError { msg } => return msg }
+    let s = "${m.bodies.len()}"
+    for i in 0..m.skipped.len() { s.push(" | ${m.skipped[i]}") }
+    s
+}
+
+test "igsi says when a file places parts in a way that is not read" {
+    provide { std.sys.Host } {
+        let note = "2 | the file places parts in a way that is not read, so parts can be missing or stand at a wrong place: 1"
+        // A group shown once more, 50 mm to the right; a matrix that no solid has; the same matrix on a solid.
+        assert igsi_more(408, "1,50.,0.,0.,1.", false) == note
+        let move_x = "1.,0.,0.,50.,0.,1.,0.,0.,0.,0.,1.,0."
+        assert igsi_more(124, move_x, false) == "2"
+        assert igsi_more(124, move_x, true) == note
+    }
 }
