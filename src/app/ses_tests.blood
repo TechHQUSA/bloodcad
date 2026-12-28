@@ -1913,3 +1913,173 @@ test "session: sketch turn, the view turns with a plane that leans another way a
         assert !s.sketching && ses_t_same_cam(s.cam, if chosen { now } else { was })
     }
 }
+
+// ---------------- moves of the view ----------------
+
+/// A box seen from a free view, with moves of the view on.
+priv fn ses_t_gliding() -> Session {
+    let s = ses_t_box()
+    s.command(CMD_CANCEL)
+    let _ = ses_t_free_view(mut s)
+    s.view_dirty = true
+    let _ = s.render(false)
+    s.glide = true
+    s
+}
+
+/// Turns of the window's loop, `ms` apart, until the move is over. Returns the time from the first turn to the end picture.
+priv fn ses_t_glide_out(mut s: Session, ms: Vec<u64>) -> u64 {
+    let now: u64 = 7_000_000_000
+    let first = now
+    let k: u64 = 0
+    while s.tick(now) && k < 2000 {
+        now += ms[k % ms.len()] * 1_000_000
+        k += 1
+    }
+    assert k < 2000 && s.mot is .None
+    (now - first) / 1_000_000
+}
+
+test "session: camera move, the views, Fit, zoom, the turn of a sketch and its way back" {
+    // The view keys, Fit and zoom: the end view counts at once, the picture follows.
+    for cmd in [CMD_VIEW_FRONT, CMD_VIEW_BACK, CMD_VIEW_LEFT, CMD_VIEW_RIGHT, CMD_VIEW_TOP, CMD_VIEW_BOTTOM, CMD_VIEW_ISO, CMD_FIT, CMD_ZOOM_IN, CMD_ZOOM_OUT] {
+        let s = ses_t_gliding()
+        let was = s.cam
+        let jump = ses_t_gliding()
+        jump.glide = false
+        jump.command(cmd)
+        s.command(cmd)
+        assert ses_t_same_cam(s.cam, jump.cam) && !ses_t_same_cam(s.cam, was) && jump.mot is .None
+        assert ses_t_same_cam(ses_shown(s), was)
+        // The first turn only starts the clock.
+        assert s.tick(7_000_000_000) && ses_t_same_cam(ses_shown(s), was)
+        assert s.tick(7_016_000_000) && !ses_t_same_cam(ses_shown(s), was) && !ses_t_same_cam(ses_shown(s), s.cam)
+        let len: u64 = if cmd == CMD_ZOOM_IN || cmd == CMD_ZOOM_OUT { 150 } else { 280 }
+        let again = ses_t_gliding()
+        again.command(cmd)
+        assert ses_t_glide_out(mut again, [1u64]) == len && ses_t_same_cam(again.cam, s.cam)
+    }
+    // The turn of a sketch, and the way back.
+    let s = ses_t_gliding()
+    let was = s.cam
+    s.command(CMD_SKETCH)
+    let mid = s.cam
+    ses_t_click(mut s, v3(0.0, 0.0, 20.0))
+    assert ses_t_straight(s, true) && ses_t_same_cam(ses_shown(s), mid) && ses_t_same_cam(mid, was)
+    assert ses_t_glide_out(mut s, [10u64]) == 280 && ses_t_same_cam(ses_shown(s), s.cam)
+    let straight = s.cam
+    s.command(CMD_CANCEL)
+    assert ses_t_same_cam(s.cam, was) && ses_t_same_cam(ses_shown(s), straight)
+    assert ses_t_glide_out(mut s, [10u64]) == 280
+}
+
+test "session: camera move, the picture follows the clock, whatever a turn takes" {
+    // A turn of 1000 ms and mixed turns too. The third number is when the end picture is due.
+    let steps: Vec<Vec<u64>> = [[1], [5], [16], [33], [34], [50], [200], [1000], [16, 16, 16, 40], [5, 33, 12], [30, 1]]
+    let ends: Vec<u64> = [280, 280, 288, 297, 34, 50, 200, 1000, 88, 288, 309]
+    for i in 0..steps.len() {
+        let s = ses_t_gliding()
+        let was = s.cam
+        s.command(CMD_VIEW_TOP)
+        let whole = Mot { from: was, to: s.cam, start_ns: 7_000_000_000, last_ns: 7_000_000_000, len_ms: 280.0 }
+        let now: u64 = 7_000_000_000
+        let k: u64 = 0
+        while s.tick(now) {
+            // The picture of this turn: only the time since the first turn counts.
+            assert ses_t_same_cam(ses_shown(s), mot_at(whole, now)) && s.view_dirty
+            now += steps[i][k % steps[i].len()] * 1_000_000
+            k += 1
+        }
+        // At most one turn after its time, or after the first slow turn. Then it is the end picture, not one near it.
+        assert (now - 7_000_000_000) / 1_000_000 == ends[i]
+        assert s.view_dirty && s.mot is .None && ses_same_view(ses_shown(s), s.cam) && s.cam.pitch == PI * 0.5
+        let _ = s.render(false)
+        assert !s.tick(now + 1_000_000) && !s.view_dirty
+    }
+}
+
+test "session: camera move, the picture is drawn with the camera of the move, and a click finds what stands at its end" {
+    let s = ses_t_gliding()
+    s.command(CMD_VIEW_TOP)
+    let end = s.cam
+    let t = ses_t_box()
+    t.command(CMD_CANCEL)
+    for k in 0..6u64 {
+        assert s.tick(7_000_000_000 + k * 20_000_000) && s.render(false)
+        assert ses_same_view(s.cam, end)
+        t.cam = ses_shown(s)
+        t.doc.regen_ms = s.doc.regen_ms
+        t.view_dirty = true
+        assert t.render(false) && t.canvas.rgba == s.canvas.rgba
+    }
+    // The press takes the top of the box, which stands in the middle at the end, and ends the move.
+    s.pointer_down(450.0, 300.0, SesMods.none(), 1)
+    assert s.mot is .None && s.view_dirty && ses_same_view(s.cam, end)
+    s.pointer_up(450.0, 300.0)
+    assert s.sel.len() == 1 && s.sel[0].kind == SES_FACE && s.sel[0].fr.n.dist(V3.axis(2)) < EPS
+}
+
+test "session: camera move, a press, the wheel, a drag of the view and Persp end it" {
+    for how in 0..6u64 {
+        let s = ses_t_gliding()
+        if how == 4 || how == 5 {
+            // The key comes while the view is dragged.
+            s.pointer_down(20.0, 20.0, if how == 5 { SesMods { shift: true, cmd: false, opt: false, ctrl: false } } else { SesMods.none() }, 1)
+            s.pointer_move(40.0, 30.0)
+        }
+        s.command(CMD_VIEW_RIGHT)
+        let _ = s.tick(7_000_000_000)
+        assert s.tick(7_010_000_000) && s.mot is .Some(_)
+        s.view_dirty = false
+        if how == 0 { s.pointer_down(5.0, 5.0, SesMods.none(), 1) }
+        if how == 1 { s.wheel(450.0, 300.0, 0.0, 3.0, false, SesMods.none()) }
+        if how == 2 { s.wheel(450.0, 300.0, 9.0, 3.0, true, SesMods.none()) }
+        if how == 3 { s.command(CMD_ORTHO) }
+        if how >= 4 { s.pointer_move(60.0, 50.0) }
+        assert s.mot is .None && s.view_dirty && ses_same_view(ses_shown(s), s.cam)
+    }
+}
+
+test "session: camera move, a new one starts at the picture that shows" {
+    let s = ses_t_gliding()
+    s.command(CMD_VIEW_TOP)
+    for k in 0..5u64 { let _ = s.tick(7_000_000_000 + k * 16_000_000) }
+    let shown = ses_shown(s)
+    s.command(CMD_VIEW_FRONT)
+    assert ses_t_same_cam(ses_shown(s), shown) && s.cam.pitch == 0.0
+    assert s.tick(7_080_000_000) && ses_t_same_cam(ses_shown(s), shown)
+    // Two zoom keys count as two, also when the second one comes during the first move.
+    let far = s.cam.dist
+    s.command(CMD_ZOOM_IN)
+    let _ = s.tick(7_100_000_000)
+    s.command(CMD_ZOOM_IN)
+    assert absf(s.cam.dist - far * 0.64) < 0.000001
+    // The view that shows already needs no move.
+    assert ses_t_glide_out(mut s, [16u64]) == 160
+    s.command(CMD_VIEW_FRONT)
+    assert s.mot is .None
+}
+
+test "session: camera move, another project, a late Fit and Photo mode set the view at once" {
+    let s = ses_t_gliding()
+    s.command(CMD_VIEW_TOP)
+    s.open_doc(ses_demo_doc(), "")
+    assert s.mot is .None && s.view_dirty
+    s.command(CMD_VIEW_TOP)
+    assert s.mot is .Some(_)
+    s.reset()
+    assert s.mot is .None
+    let p = ses_t_gliding()
+    p.command(CMD_VIEW_TOP)
+    p.command(CMD_PHOTO)
+    assert p.photo_on() && p.mot is .None
+    p.command(CMD_VIEW_FRONT)
+    assert p.mot is .None && p.cam.pitch == 0.0
+    // The bodies of the second process come while Fit moves: Fit takes them in at once.
+    let f = ses_t_gliding()
+    f.command(CMD_FIT)
+    f.geo.fit = .Some(f.cam)
+    assert f.mot is .Some(_)
+    geo_after(mut f)
+    assert f.geo.fit is .None && f.mot is .None && f.view_dirty
+}
