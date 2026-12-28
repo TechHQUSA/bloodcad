@@ -392,16 +392,31 @@ priv fn doc_new_group(doc: Doc, name: str) -> str {
     out
 }
 
+/// How many steps a project can still get. Its lists of body properties and of reference bodies have the same limit,
+/// and a project that has more of one of them cannot be opened.
+priv fn doc_free_steps(doc: Doc) -> u64 {
+    let used = doc.d.features.len()
+    if doc.d.props.len() > used { used = doc.d.props.len() }
+    if doc.d.refs is .Some(rs) { if rs.len() > used { used = rs.len() } }
+    if used < DOC_MAX_STEPS { DOC_MAX_STEPS - used } else { 0 }
+}
+
 /// Adds one Import step per body, where the file has it, and replays. `how` is `DOC_IN_*`. One undo
 /// takes all back. When a body cannot come in, nothing changes and `err` says why. The parts of an assembly are a group.
+/// The bodies are joined when they need more than half of the steps that the project has left: the user needs steps
+/// too, also to delete the bodies again.
 pub fn Doc.import_meshes(mut doc: Doc, move m: DocMeshes, how: u8) -> DocImported {
     let mesh = move m
     let full: u64 = 0
     for i in 0..mesh.solids.len() { if !mesh.solids[i].is_empty() { full += 1 } }
-    if mesh.group == "" {
-        if full > DOC_IN_MAX { mesh.join_all("bodies") }
-    } else if full > DOC_IN_PARTS {
-        mesh.join_all("parts")
+    let word = if mesh.group == "" { "bodies" } else { "parts" }
+    let free = doc_free_steps(doc)
+    if full > (if mesh.group == "" { DOC_IN_MAX } else { DOC_IN_PARTS }) {
+        mesh.join_all(word)
+    } else if full > 1 && full > free / 2 {
+        mesh.join_all(word)
+        let last = mesh.notes.len() - 1
+        mesh.notes[last].push(", because the project has no room for so many steps (at most $DOC_MAX_STEPS)")
     }
     let out = DocImported { err: "", ids: [], notes: mesh.notes.clone() }
     let solids: Vec<Solid> = []
@@ -417,6 +432,10 @@ pub fn Doc.import_meshes(mut doc: Doc, move m: DocMeshes, how: u8) -> DocImporte
     }
     if solids.len() == 0 {
         out.err = "That file has no shape in it"
+        return out
+    }
+    if solids.len() > free {
+        out.err = "The project has no room for this file: it has at most $DOC_MAX_STEPS steps. Remove steps or bake a body, then import."
         return out
     }
     let open: Vec<bool> = []
@@ -467,6 +486,8 @@ pub fn Doc.import_meshes(mut doc: Doc, move m: DocMeshes, how: u8) -> DocImporte
         doc.last_id = was_last
         while doc.assets.len() > had { let _ = doc.assets.pop() catch { std.NotFound { .. } => break } }
         out.ids.clear()
+    } else if out.ids.len() > 1 && doc.bodies.len() > DOC_MAX_STEP_BODIES {
+        out.notes.push("The project has ${doc.bodies.len()} bodies now: Sew, Align and Fill take at most $DOC_MAX_STEP_BODIES of them in one step")
     }
     out
 }
@@ -824,6 +845,58 @@ test "import: one open part of a large file does not make the closed ones a refe
     let c = shut.import_meshes(doc_in_row(201, []), DOC_IN_AUTO)
     assert c.err == "" && shut.bodies.len() == 1 && !shut.bodies[0].reference
     assert c.notes[0] == "The file has 201 bodies: they are now one body"
+}
+
+/// `n` parts of an assembly with the name `name`.
+priv fn doc_in_set(n: u64, name: str) -> DocMeshes {
+    let m = doc_in_row(n, [])
+    m.group = name.clone()
+    m
+}
+
+test "import: a project keeps free steps, so that it can be saved" {
+    // 4000 steps that are off.
+    let doc = Doc.new()
+    for i in 0..4000u64 {
+        let f = feat_new(FK_BOX)
+        f.name = "Box $i"
+        f.off = true
+        let _ = doc.add(move f)
+    }
+    // Half of the free steps can be parts.
+    let a = doc.import_meshes(doc_in_set(500, "Board"), DOC_IN_AUTO)
+    assert a.err == "" && a.notes.len() == 0 && a.ids.len() == 500 && doc.d.features.len() == 4500
+    let b = doc.import_meshes(doc_in_set(500, "Board"), DOC_IN_AUTO)
+    assert b.err == "" && b.ids.len() == 1 && doc.d.features.len() == 4501 && doc.bodies.len() == 501
+    assert b.notes.len() == 1 && b.notes[0] == "The file has 500 parts: they are now one body, because the project has no room for so many steps (at most 5000)"
+    assert doc.bodies[500].name == "Board" && absf(doc.bodies[500].solid.volume() - 500000.0) < 0.01
+    // The properties and the reference bodies of a project have the same limit as its steps.
+    let _ = doc_load_bytes(doc_save_bytes(doc)?)?
+    for i in doc.d.props.len()..4990u64 { doc.d.props.push(DocBodyProp { id: 100000 + i, name: "", color: 0, hidden: false, group: .None, place: .None }) }
+    let c = doc.import_meshes(doc_in_set(8, "Lamp"), DOC_IN_AUTO)
+    assert c.err == "" && c.ids.len() == 1 && doc.d.props.len() == 4990
+    let d = doc.import_meshes(doc_in_row(5, []), DOC_IN_REF)
+    assert d.err == "" && d.ids.len() == 5
+    // No room: nothing changes, and the message says what to do.
+    while doc.d.features.len() < 5000 {
+        let f = feat_new(FK_BOX)
+        f.name = "Box"
+        f.off = true
+        let _ = doc.add(move f)
+    }
+    let had = doc.bodies.len()
+    let e = doc.import_meshes(doc_in_row(1, []), DOC_IN_AUTO)
+    assert e.err == "The project has no room for this file: it has at most 5000 steps. Remove steps or bake a body, then import." && e.ids.len() == 0
+    assert doc.d.features.len() == 5000 && doc.bodies.len() == had && doc_load_bytes(doc_save_bytes(doc)?)?.bodies.len() == had
+}
+
+test "import: more bodies than one step can name give a note" {
+    let doc = Doc.new()
+    let a = doc.import_meshes(doc_in_set(1000, "Board"), DOC_IN_AUTO)
+    assert a.err == "" && a.notes.len() == 0
+    let b = doc.import_meshes(doc_in_set(100, "Lamp"), DOC_IN_AUTO)
+    assert b.err == "" && b.ids.len() == 100
+    assert b.notes.len() == 1 && b.notes[0] == "The project has 1100 bodies now: Sew, Align and Fill take at most 1024 of them in one step"
 }
 
 test "import: the parts of an assembly stay bodies up to a limit of their own" {
