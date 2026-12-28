@@ -53,6 +53,7 @@ Left 210 pt, right 290 pt, top bar 44 pt, status 26 pt. Dark theme. Minimum wind
 | `G` move, `R` turn, `S` scale; then `X` `Y` `Z` lock an axis; digits type an exact value | on the selected body |
 | Digits while the button holds the arrow of a tool, an edge or a face | the exact size: the mouse no longer changes it, until `Backspace` has emptied it. `Enter` and `Esc` end the drag |
 | A drag of an arrow, a face or a locked axis that points at the eye | up on the screen is out |
+| `Up` and `Down` in a number field, or after digits typed in the view | one step more or less: 1 mm, 1 degree, 1 of a count, 0.1 of a factor. `Shift`: 10 times that, `Option`: a tenth of it (a count: 1). The number stops at the limits of the field. See Shell duties |
 | `K` sketch, `B` box, `C` cylinder, `E` extrude, `P` push/pull, `H` hole, `V` select | tools |
 | `Shift+P` Photo mode; `Shift+L` studio, `Shift+F` finish, `Shift+Q` quality of the photo | see Photo mode |
 
@@ -224,6 +225,7 @@ Quality, the flag Printed look, and the buttons Save photo and Back to model. `E
 - Step row: click = `click_step`; small buttons: on/off (`toggle_step`), delete (`delete_step`); a (!) with the error text under the row when `doc.errors[i] != ""`. A thin "history marker" row can be clicked into any position (`set_marker`).
 - Body row: eye (`toggle_body_hidden`), colour chip cycling 8 colours (`set_body_color`), click = `click_body`, double-click to rename.
 - Panel: one text field per `SesField` (commit on Enter, Tab or blur with `set_field`; Esc reverts; a click selects the whole number, so typed digits replace it, and the next click places the caret; the text of a sketch text keeps the caret), a checkbox per `SesFlag`, a segmented control or select per `SesChoice`, buttons per `SesButton` (`command(cmd)`). Re-sync the field texts whenever `panel_rev` changes. Field error text in red under the field.
+- Arrow keys (`ses_nudge.blood`, `shell_nudge.blood`): Up and Down in a number field change the number by the step of the field (`SesField.nud`: step, limits, whole numbers) and set it as Enter does. The field keeps the focus with the whole number selected. A typed number that is not set yet counts. In a formula, a name or a text the two keys move the caret. The presses in one field are one change for Undo, until another change, a command or the end of the focus. `Cmd+Z` in the field takes them back. The named values work the same. The value of a new name changes only its text, and in the view the keys change the last number that is typed.
 - Values section: rows "name = expression -> value"; add row; uses `set_param` / `remove_param`. A click selects the whole expression, as in the panel.
 - Command palette: all `ses_commands()` filtered by a case-insensitive substring. The exact name comes first, then the names that start with the text, then the rest. Enter runs the first match.
 - Toast when `toast_seq` changes (2.5 s).
