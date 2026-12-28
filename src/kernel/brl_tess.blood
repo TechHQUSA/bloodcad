@@ -6,8 +6,8 @@ namespace bw
 /// What `brl_mesh` gives back: one solid per body, and one sentence for each thing left out. For an assembly there is
 /// one solid per place: `place` has the number of its place, and `cut` how many faces of its body are left out (both are
 /// empty for other models). `far` of these solids are farther than 1 km from the origin at their place, so they stand
-/// where the points of the body are.
-pub struct BrlMeshed { pub solids: Vec<Solid>, pub skipped: Vec<str>, pub place: Vec<u64> = [], pub cut: Vec<u64> = [], pub far: u64 = 0 }
+/// where the points of the body are. `over` places have no solid, because the limits have no room for one more copy.
+pub struct BrlMeshed { pub solids: Vec<Solid>, pub skipped: Vec<str>, pub place: Vec<u64> = [], pub cut: Vec<u64> = [], pub far: u64 = 0, pub over: u64 = 0 }
 
 pub const BRL_MAX_TRIS: u64 = 5000000
 /// Points in the outline of one face: a plate with 2,000 round holes of 3 mm has about 54,000.
@@ -1440,7 +1440,7 @@ priv fn brl_within(s: Solid, m: M4) -> bool {
 }
 
 /// The solids of an assembly, one for each place. Each body is meshed once, at the largest size that it has, and the
-/// mesh is moved to its places.
+/// mesh is moved to its places. A body that is too heavy fails, but a copy without room is only counted.
 priv fn brl_mesh_places(m: BrlModel, w: f64, mut out: BrlMeshed, mut left: u64) fails { IoError } {
     let size: Vec<f64> = Vec.filled<f64>(m.bodies.len(), 0.0)
     let uses: Vec<u64> = Vec.filled<u64>(m.bodies.len(), 0)
@@ -1452,21 +1452,26 @@ priv fn brl_mesh_places(m: BrlModel, w: f64, mut out: BrlMeshed, mut left: u64) 
     let mesh: Vec<Solid> = []
     let cut: Vec<u64> = Vec.filled<u64>(m.bodies.len(), 0)
     let total: u64 = 0
+    // A quarter of the work is for the bodies that need geometry of their own.
+    let room = left / 4
     for b in 0..m.bodies.len() {
         if uses[b] == 0 {
             mesh.push(Solid.new())
             continue
         }
         if size[b] != 1.0 {
-            // The mesher works in millimetres, so the geometry gets its size first.
-            let own = brl_body_alone(m, b, M4.scale(v3(size[b], size[b], size[b])))
-            brl_spend(mut left, brl_model_cost(own))
-            if left == 0 { fail brl_too_long(w) }
-            if (try brl_model_check(own)).is_ok() {
-                mesh.push(brl_body_mesh(m, b, own, 0, w, mut out, mut total, mut cut[b], mut left)?)
-                continue
+            // The mesher works in millimetres, so the geometry gets its size first. Without that (no room, or it is
+            // larger than 1 km then) the mesh gets the size.
+            if room > 0 {
+                let own = brl_body_alone(m, b, M4.scale(v3(size[b], size[b], size[b])))
+                let cost = brl_model_cost(own)
+                brl_spend(mut room, cost)
+                brl_spend(mut left, cost)
+                if (try brl_model_check(own)).is_ok() {
+                    mesh.push(brl_body_mesh(m, b, own, 0, w, mut out, mut total, mut cut[b], mut left)?)
+                    continue
+                }
             }
-            // It is larger than 1 km then.
             size[b] = 1.0
         }
         mesh.push(brl_body_mesh(m, b, m, b, w, mut out, mut total, mut cut[b], mut left)?)
@@ -1478,10 +1483,12 @@ priv fn brl_mesh_places(m: BrlModel, w: f64, mut out: BrlMeshed, mut left: u64) 
         uses[b] = uses[b] - 1
         if n == 0 { continue }
         if !first[b] {
+            if total + n > BRL_MAX_TRIS || left <= n * 40 {
+                out.over += 1
+                continue
+            }
             total += n
-            if total > BRL_MAX_TRIS { fail brl_too_many(w) }
             brl_spend(mut left, n * 40)
-            if left == 0 { fail brl_too_long(w) }
         }
         first[b] = false
         let at = if size[b] == 1.0 { m.places[i].m } else { m.places[i].m.mul(M4.scale(v3(1.0 / size[b], 1.0 / size[b], 1.0 / size[b]))) }

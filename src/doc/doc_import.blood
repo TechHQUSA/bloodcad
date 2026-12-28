@@ -222,7 +222,7 @@ priv fn doc_body_names(m: BrlModel, got: BrlMeshed, spare: str) -> Vec<str> {
 }
 
 /// Meshes a model of a STEP, IGES or BREP file. Without `tol` it takes the default tolerance, and once
-/// more a coarser one when the model is too heavy. `work` is the budget of each try.
+/// more a coarser one when the model is too heavy or has no room for all its parts. `work` is the budget of each try.
 priv fn doc_mesh_model(model: BrlModel, stem: str, tol: Option<f64>, work: u64) -> DocMeshes fails { DocError } {
     let out = DocMeshes { names: [], solids: [], exact: true, notes: [], cut: [], tol }
     let at = tol ?? CHORD_TOL
@@ -234,14 +234,22 @@ priv fn doc_mesh_model(model: BrlModel, stem: str, tol: Option<f64>, work: u64) 
             BrlMeshed { solids: [], skipped: [] }
         }
     }
-    if why != "" {
-        if tol.is_some() || !doc_mesh_heavy(why) { fail doc_mesh_failed(why, at) }
+    if why != "" && (tol.is_some() || !doc_mesh_heavy(why)) { fail doc_mesh_failed(why, at) }
+    if why != "" || (got.over > 0 && tol.is_none()) {
+        // The first meshes give their memory back before the second try.
+        got = BrlMeshed { solids: [], skipped: [] }
         at = CHORD_TOL * DOC_TOL_RETRY
         left = work
         got = brl_mesh_in(model, at, mut left) catch { IoError { msg } => fail doc_mesh_failed(msg, at) }
         out.tol = .Some(at)
-        out.notes.push("Imported at a coarser tolerance of ${doc_tol_text(at)} mm")
     }
+    if got.over > 0 {
+        let t = if got.over == 1 { "1 part of the assembly is" } else { "${got.over} parts of the assembly are" }
+        t.push(" left out: the model is too large with all its parts")
+        if at < DOC_TOL_MAX { t.push(". $DOC_HEAVY_HINT") }
+        out.notes.push(move t)
+    }
+    if out.tol.is_some() && tol.is_none() { out.notes.push("Imported at a coarser tolerance of ${doc_tol_text(at)} mm") }
     if got.far == 1 { out.notes.push("1 part of the assembly is farther than 1 km from the origin: it stands without its placement") }
     if got.far > 1 { out.notes.push("${got.far} parts of the assembly are farther than 1 km from the origin: they stand without their placement") }
     for i in 0..got.skipped.len() { out.notes.push(got.skipped[i].clone()) }
@@ -645,6 +653,29 @@ test "import tolerance: a heavy model is tried once more at 4 times the default"
     // At the largest tolerance there is no larger one to advise.
     let top = doc_mesh_model(m, "ball", .Some(2.0), 1000) catch { DocError { msg } => DocMeshes { names: [msg], solids: [], exact: true, notes: [], cut: [], tol: .None } }
     assert top.names[0].ends_with("split it in the program it comes from.")
+}
+
+test "import tolerance: parts of an assembly that have no room are left out and counted" {
+    let m = doc_in_ball()
+    let left = BRL_MAX_WORK
+    let one = brl_mesh_in(m, 0.02, mut left)?
+    for i in 0..10u64 { m.places.push(BrlPlace { body: 0, m: M4.translate(v3(i.to_f64() * 40.0, 0.0, 0.0)), name: "Ball" }) }
+    let all = doc_mesh_model(m, "set", .None, BRL_MAX_WORK)?
+    assert all.solids.len() == 10 && all.notes.len() == 0 && all.tol.is_none()
+    // Room for the ball and four copies. At the coarser tolerance all have room.
+    let some = BRL_MAX_WORK - left + one.solids[0].ntri() * 40 * 5
+    let a = doc_mesh_model(m, "set", .None, some)?
+    assert a.solids.len() == 10 && a.notes.len() == 1 && a.notes[0] == "Imported at a coarser tolerance of 0.08 mm"
+    assert (a.tol ?? 0.0) == 0.08 && a.solids[9].ntri() < one.solids[0].ntri() && a.solids[9].bbox().center().x > 359.0
+    // A tolerance the user chose is not changed.
+    let b = doc_mesh_model(m, "set", .Some(0.02), some)?
+    assert b.solids.len() == 5 && b.names[4] == "Ball 5" && b.group == "set"
+    assert b.notes[0] == "5 parts of the assembly are left out: the model is too large with all its parts. $DOC_HEAVY_HINT"
+    let c = doc_mesh_model(m, "set", .Some(0.02), some + one.solids[0].ntri() * 40 * 4)?
+    assert c.solids.len() == 9 && c.notes[0].starts_with("1 part of the assembly is left out: ")
+    let doc = Doc.new()
+    let r = doc.import_meshes(move b, DOC_IN_SOLID)
+    assert r.err == "" && doc.bodies.len() == 5 && r.notes.len() == 1
 }
 
 test "import tolerance: only the messages a larger tolerance cures count as heavy" {
