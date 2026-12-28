@@ -132,58 +132,110 @@ priv const SES_EDGE_ON: f64 = 0.15
 /// True when the view looks along a plane with the normal `n`: the plane is a line on the screen, or nearly.
 pub fn ses_from_edge(s: Session, n: V3) -> bool { absf(s.cam.forward().dot(n)) < SES_EDGE_ON }
 
-/// What the program did with the view for the open sketch.
+/// The view before a sketch turned it, and the angles that the sketch gave it.
 @derive(Copy)
-pub struct SesLook {
-    /// The sketch plane that was looked at: its normal, and how many sketches of the tool came before it.
-    pub on: bool
-    pub n: V3
-    pub before: u64
-    /// The program turned the view from `yaw` and `pitch`, and the person did not turn it since then.
-    pub turned: bool
+pub struct SesBack {
+    pub cam: Camera
     pub yaw: f64
     pub pitch: f64
+    /// The person turned the view since then: it stays when the sketch closes.
+    pub turned: bool
 }
 
-pub fn ses_look_none() -> SesLook {
-    SesLook { on: false, n: zero3(), before: 0, turned: false, yaw: 0.0, pitch: 0.0 }
-}
-
-/// A sketch that opens on a plane that the view sees from its edge turns the view to look straight at it. When the
-/// sketch closes, the view turns back, but not when the person turned it in between. A later turn to the edge is
-/// what the person wants: `ses_down` says then why nothing can be drawn.
-pub fn ses_sketch_look(mut s: Session) {
-    if !s.sketching {
-        if s.look.turned { ses_turn_view(mut s, s.look.yaw, s.look.pitch) }
-        if s.look.on { s.look = ses_look_none() }
-        return
-    }
-    let n = s.sk.frame.z
-    if s.look.on && s.look.before == s.sk.loft.len() && n.dist(s.look.n) < EPS { return }
-    s.look.on = true
-    s.look.n = n
-    s.look.before = s.sk.loft.len()
-    if !ses_from_edge(s, n) { return }
-    if !s.look.turned {
-        s.look.yaw = s.cam.yaw
-        s.look.pitch = s.cam.pitch
-    }
-    s.look.turned = true
-    let level = v2(n.x, n.y).len()
-    ses_turn_view(mut s, if level < EPS { 0.0 } else { std.f64.atan2(n.x, 0.0 - n.y) }, std.f64.atan2(n.z, level))
-}
-
-priv fn ses_turn_view(mut s: Session, yaw: f64, pitch: f64) {
-    s.cam.yaw = yaw
-    s.cam.pitch = pitch
+/// Every view that the program or a view command sets goes through here. (A drag and the wheel change `cam` directly.)
+pub fn ses_go(mut s: Session, to: Camera) {
+    s.cam = to
     s.view_dirty = true
+    // The view turned under the pointer: measure the next movement from here.
+    if s.live.on && s.live.grab != 0 { ses_grab_restart(mut s) }
 }
 
-/// The person turns the view by a drag or on the trackpad. It stays like that when the sketch closes.
+pub fn ses_same_view(a: Camera, b: Camera) -> bool {
+    a.target.dist(b.target) == 0.0 && a.dist == b.dist && a.yaw == b.yaw && a.pitch == b.pitch
+}
+
+/// A change of the view by a sketch. The person did not move the view, so a fit that waits for the bodies still comes.
+priv fn ses_go_along(mut s: Session, to: Camera) {
+    let waits = if s.geo.fit is .Some(c) { ses_same_view(c, s.cam) } else { false }
+    ses_go(mut s, to)
+    if waits { s.geo.fit = .Some(s.cam) }
+}
+
+/// The view of the person: the one before a sketch turned it, or the one they chose in the sketch.
+pub fn ses_own_view(s: Session) -> Camera {
+    if s.back is .Some(b) && !b.turned { return b.cam }
+    s.cam
+}
+
+/// Turns the view to look straight at the plane through `o`, from the side where its unit normal `n` points.
+/// `ses_look_back` gives the view of the person back when the last sketch is closed.
+pub fn ses_look_at(mut s: Session, o: V3, n: V3) {
+    let to = s.cam.face(o, n)
+    s.back = .Some(SesBack { cam: ses_own_view(s), yaw: to.yaw, pitch: to.pitch, turned: false })
+    ses_go_along(mut s, to)
+}
+
+/// The side of the plane `f` that the person sees: its normal or the opposite. A plane that is a line on the screen, or
+/// nearly, shows no side. Then the view before the sketch counts, and last the plane's own normal.
+pub fn ses_eye_side(s: Session, f: Frame) -> V3 {
+    for c in [s.cam, ses_own_view(s)] {
+        let d = c.forward().dot(f.z)
+        if absf(d) >= SES_EDGE_ON { return if d > 0.0 { f.z.neg() } else { f.z } }
+    }
+    f.z
+}
+
+/// Looks straight at the plane of the open sketch from the side of the eye. `p` is where the work goes on: it stays in
+/// the view.
+pub fn ses_look_sketch(mut s: Session, p: V3) {
+    ses_look_at(mut s, s.sk.frame.o, ses_eye_side(s, s.sk.frame))
+    ses_keep_in_view(mut s, p)
+}
+
+/// The plane of the open sketch changed with the model. When it leans another way now, the view turns with it, but not
+/// when the person chose the view.
+pub fn ses_look_along(mut s: Session) {
+    s.view_dirty = true
+    let .Some(b) = s.back else { return }
+    let now = Camera { yaw: b.yaw, pitch: b.pitch, ..s.cam }
+    if b.turned || absf(now.forward().dot(s.sk.frame.z)) > 1.0 - 0.000000001 { return }
+    ses_look_at(mut s, s.sk.frame.o, ses_eye_side(s, s.sk.frame))
+}
+
+/// Brings `p` to the middle of the view when it is outside.
+pub fn ses_keep_in_view(mut s: Session, p: V3) {
+    let q = s.cam.project(p, s.vw, s.vh)
+    if q.z > 0.0 && q.x >= 0.0 && q.x <= s.vw && q.y >= 0.0 && q.y <= s.vh { return }
+    ses_go_along(mut s, Camera { target: p, ..s.cam })
+}
+
+/// No sketch is open any more: the view goes back to where it was before the first one, but not when the person turned
+/// it. Perspective or flat stays as it is now.
+pub fn ses_look_back(mut s: Session) {
+    if s.sketching { return }
+    if s.back is .Some(b) {
+        if !b.turned { ses_go_along(mut s, Camera { ortho: s.cam.ortho, ..b.cam }) }
+        s.back = .None
+    }
+}
+
+/// A turn of the view by less than this is a touch, not a choice.
+priv const SES_TURN_MIN: f64 = 0.01
+
+/// The person turns the view by a drag or on the trackpad.
 pub fn ses_orbit(mut s: Session, dx: f64, dy: f64) {
     s.cam.orbit(dx, dy)
-    s.look.turned = false
     s.view_dirty = true
+    if s.back is .Some(b) {
+        // An orbit stops a little before straight above and below. That alone is no turn.
+        let pitch = clampf(b.pitch, 0.0 - RS_PITCH_MAX, RS_PITCH_MAX)
+        if absf(s.cam.yaw - b.yaw) > SES_TURN_MIN || absf(s.cam.pitch - pitch) > SES_TURN_MIN { ses_view_chosen(mut s) }
+    }
+}
+
+/// The person chose this view: it stays when the sketch closes.
+pub fn ses_view_chosen(mut s: Session) {
+    if s.back is .Some(b) { s.back = .Some(SesBack { turned: true, ..b }) }
 }
 
 // ---------------- drawing ----------------
