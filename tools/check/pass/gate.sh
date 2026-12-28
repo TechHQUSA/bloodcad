@@ -15,6 +15,8 @@
 # the script stops it there. A program that does not print them in LIMIT seconds (120) hangs: the script stops it too,
 # and ends with 2. (On an M4 a run needs 1 to 4 seconds.)
 # BIN is the program (out/bloodcad_next), OUT the folder of the picture and the output (out/gate), RUNS the runs (3).
+# To time the live window by hand, start it without BLOODCAD_LOG_A11Y=1: with that log each turn first builds the list of
+# all nodes. --bench, so this script, does not read it.
 cd "$(dirname "$0")/../../.." || exit 2
 BIN="${BIN:-out/bloodcad_next}"
 OUT="${OUT:-out/gate}"
