@@ -12,7 +12,8 @@
 # build or one ray tracer less than 60.) Both must hold directly after the run too. If not, other work disturbed it:
 # the number does not count, and the run is made again. Load and idle time stand beside each number.
 # After the lines that count, --bench goes on with photo mode. That would only heat the machine for the next run, so
-# the script stops it there.
+# the script stops it there. A program that does not print them in LIMIT seconds (120) hangs: the script stops it too,
+# and ends with 2. (On an M4 a run needs 1 to 4 seconds.)
 # BIN is the program (out/bloodcad_next), OUT the folder of the picture and the output (out/gate), RUNS the runs (3).
 cd "$(dirname "$0")/../../.." || exit 2
 BIN="${BIN:-out/bloodcad_next}"
@@ -21,6 +22,7 @@ RUNS="${RUNS:-3}"
 LOAD="${LOAD:-6}"
 IDLE="${IDLE:-75}"
 WAIT="${WAIT:-1800}"
+LIMIT="${LIMIT:-120}"
 [ -x "$BIN" ] || { echo "gate: no program $BIN" >&2; exit 2; }
 mkdir -p "$OUT" || exit 2
 
@@ -61,10 +63,15 @@ one() {
     else
         "$BIN" "$@" >"$log" 2>&1 &
     fi
+    # (taskpolicy becomes the program, so this is the number of the program on slow cores too.)
     pid=$!
+    late=$(($(date +%s) + LIMIT))
     # "view" is the first line after "turn".
-    while kill -0 "$pid" 2>/dev/null && ! grep -q '^view ' "$log"; do sleep 0.5; done
-    kill "$pid" 2>/dev/null
+    while kill -0 "$pid" 2>/dev/null && ! grep -q '^view ' "$log"; do
+        [ "$(date +%s)" -lt "$late" ] || { echo "gate: $cores $size: no line \"view\" in $LIMIT s. See $log" >&2; exit 2; }
+        sleep 0.5
+    done
+    kill -9 "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
     code=$?
     pid=
@@ -87,7 +94,8 @@ one() {
 }
 
 pid=
-trap '[ -z "$pid" ] || kill "$pid" 2>/dev/null' EXIT
+# By force: a program that hangs may not obey.
+trap '[ -z "$pid" ] || kill -9 "$pid" 2>/dev/null' EXIT
 trap 'exit 2' INT TERM
 : >"$OUT/turns.txt"
 round=1

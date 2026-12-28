@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Tests of pass.py with a small stand-in for the program: python3 -B tools/check/pass/test_pass.py
+"""Tests of pass.py and gate.sh with small stand-ins for the program: python3 -B tools/check/pass/test_pass.py
 
-The stand-in knows the actions of the group files below and writes the lines of a trace. The program itself has its own
-tests in src/app/shell_trace.blood."""
+The stand-in of pass.py knows the actions of the group files below and writes the lines of a trace. The program itself has
+its own tests in src/app/shell_trace.blood."""
 import contextlib
 import fcntl
 import importlib.util
@@ -10,8 +10,10 @@ import io
 import math
 import os
 import stat
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -363,6 +365,78 @@ class Pass(unittest.TestCase):
         # The program changes files only in the folder of the trace: all that a scenario writes is there.
         for path in (m.FILES, m.WORK, m.WRITES):
             self.assertEqual(os.path.dirname(path), m.OUT)
+
+
+# Stand-ins for gate.sh: the program, and the two that say how busy the machine is. The program prints the lines of
+# --bench, but no turn when TURN is "no", and nothing at start number HANGS. There it also does not obey a kill.
+GATE = {
+    "program": r'''#!/bin/sh
+while [ $# -gt 0 ]; do [ "$1" = --size ] && size=$2; shift; done
+case "$size" in
+1280x800) view="1560 x 1412" turn=10.5 ;;
+1724x836) view="2448 x 1484" turn=11 ;;
+1000x640) view="1000 x 1092" turn=6.5 ;;
+1444x676) view="1888 x 1164" turn="$TURN" ;;
+esac
+echo $$ >>"$OUT/started"
+if [ "$(wc -l <"$OUT/started")" -eq "$HANGS" ]; then trap "" TERM; exec sleep 30; fi
+[ "$TURN" = no ] || echo "turn $turn ms"
+echo "view $view px, scale 2.0"
+exec sleep 30
+''',
+    "sysctl": "#!/bin/sh\necho '{ 3.10 2.00 2.00 }'\n",
+    "iostat": "#!/bin/sh\necho ' us sy id   1m   5m   15m'\necho '  4  6 90  3.10 2.00 2.00'\n",
+}
+
+
+class Gate(unittest.TestCase):
+    def start(self, turn="7", hangs=0, limit=20):
+        folder = tempfile.mkdtemp(prefix="gate-test-")
+        for name, text in GATE.items():
+            path = os.path.join(folder, name)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.chmod(path, 0o755)
+        out = os.path.join(folder, "out")
+        env = dict(os.environ, PATH=folder + ":" + os.environ["PATH"], BIN=os.path.join(folder, "program"), OUT=out, RUNS="1", WAIT="5", LIMIT=str(limit), TURN=turn, HANGS=str(hangs))
+        run = subprocess.Popen([os.path.join(HERE, "gate.sh")], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        run.started = os.path.join(out, "started")
+        return run
+
+    def end(self, run):
+        """The exit code and the text of the gate, and whether each program that it started is gone."""
+        try:
+            text, _ = run.communicate(timeout=25)
+        except subprocess.TimeoutExpired:
+            run.kill()
+            self.fail("the gate does not end")
+        with open(run.started, encoding="utf-8") as f:
+            pids = [int(x) for x in f.read().split()]
+        self.assertTrue(pids)
+        for pid in pids:
+            self.assertRaises(ProcessLookupError, os.kill, pid, 0)
+        return run.returncode, text, len(pids)
+
+    def test_pass_and_fail(self):
+        # On slow cores the small Quiet window may need at most 1.10 times the 6.5 ms of today's.
+        good, bad = self.start(turn="7.1"), self.start(turn="7.2")
+        code, text, n = self.end(good)
+        self.assertEqual((code, n, text.splitlines()[-1]), (0, 8, "PASS"), text)
+        code, text, n = self.end(bad)
+        self.assertEqual((code, n, text.splitlines()[-1]), (1, 8, "FAIL"), text)
+
+    def test_no_turn_is_not_measured(self):
+        code, text, n = self.end(self.start(turn="no"))
+        self.assertEqual((code, n), (2, 1), text)
+
+    def test_a_program_that_hangs_is_stopped(self):
+        # The first start is on normal cores, the fifth one on slow cores.
+        t0 = time.monotonic()
+        for hangs, run in [(k, self.start(hangs=k, limit=1)) for k in (1, 5)]:
+            code, text, n = self.end(run)
+            self.assertEqual((code, n), (2, hangs), text)
+            self.assertIn("in 1 s", text.splitlines()[-1])
+        self.assertLess(time.monotonic() - t0, 12)
 
 
 if __name__ == "__main__":
