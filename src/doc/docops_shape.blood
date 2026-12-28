@@ -38,12 +38,25 @@ struct DshSection { pub n: u64, pub rings: Vec<ShpSection> }
 /// without its holes and leaves out the other shapes: a sketch of a Loft cannot be changed after the step is made.
 priv fn dsh_old_loft(f: Feature) -> bool { f.flag.len() == 0 }
 
+/// The closed shapes of a section. With the rule of older projects, a shape that touches another one from inside can be a
+/// second shape: an old Loft takes the first one.
+priv fn dsh_shapes(f: Feature, sk: Sketch) -> Vec<Profile> {
+    let old = doc_profiles_old(sk)
+    if old.len() < 2 || dsh_old_loft(f) { old } else { doc_profiles(sk) }
+}
+
 priv fn dsh_section(f: Feature, sk: Sketch, fr: Frame, n: u64) -> DshSection fails { DocError } {
-    let profs = doc_profiles_old(sk)
+    let profs = dsh_shapes(f, sk)
     if profs.len() == 0 || profs[0].loops.len() == 0 { fail DocError { msg: "Sketch $n of the loft has no closed shape" } }
     if profs.len() > 1 && !dsh_old_loft(f) { fail DocError { msg: "Sketch $n has ${profs.len()} shapes. Keep one closed shape" } }
     let rings: Vec<ShpSection> = []
     let count = if f.flag_on(0) { profs[0].loops.len() } else { 1u64 }
+    if count > 1 {
+        let left = MEET_MAX_WORK
+        let meets = meet_loops(profs[0], mut left)
+        if meets.len() > 0 { fail DocError { msg: "Sketch $n: ${sk_meet_words(sk, profs[0], meets[0])}. Move one of them" } }
+        if left == 0 { fail doc_meet_full() }
+    }
     for l in 0..count { rings.push(ShpSection { ring: profs[0].loops[l].clone(), frame: fr }) }
     DshSection { n, rings: move rings }
 }
@@ -55,7 +68,7 @@ pub fn dsh_loft_holes(f: Feature) -> bool {
     if f.parts is .Some(ps) { for i in 0..ps.len() { sks.push(ps[i].sketch.clone()) } }
     let holes = false
     for i in 0..sks.len() {
-        let profs = doc_profiles_old(sks[i])
+        let profs = dsh_shapes(f, sks[i])
         if profs.len() > 1 { return false }
         if profs.len() == 1 && profs[0].loops.len() > 1 { holes = true }
         if holes && !dsh_old_loft(f) { return true }
@@ -160,6 +173,18 @@ priv fn dsh_pair_holes(mut secs: Vec<DshSection>) {
 /// How far a boolean may move a corner, in mm: a hole can miss its volume by this much on all of its surface.
 priv const DSH_HOLE_SLACK: f64 = 0.00002
 
+/// Twice the points less the triangles of a closed solid: 4 for one piece, and 4 less for each tunnel through it. Where two
+/// walls meet it is something else.
+priv fn dsh_tunnels(s: Solid) -> i64 {
+    let used: Vec<bool> = Vec.filled<bool>(s.pos.len(), false)
+    let n: i64 = 0
+    for i in s.tri {
+        if !used[i] { n += 2 }
+        used[i] = true
+    }
+    n - s.ntri().to_i64()
+}
+
 /// Through the sections in their order: the step's own sketch, then each sketch of `parts` with a
 /// closed shape. A sketch of `parts` that has only an open path is the guide the side follows.
 /// With "Keep the holes" each hole of the sections is a loft too, which is cut out of the loft of the outlines.
@@ -202,15 +227,28 @@ priv fn dsh_loft(f: Feature, bodies: [Body]) -> Solid fails { DocError } {
     dsh_pair_holes(mut secs)
     let want = s.volume()
     let slack: f64 = 0.0
+    let bare = s.area()
+    let rim: f64 = 0.0
+    let tunnels = dsh_tunnels(s)
     let left = CSG_WORK_STEP
     for k in 1..rings {
         let hole = dsh_loft_ring(secs, k)?
         want -= hole.volume()
         slack += hole.area() * DSH_HOLE_SLACK
+        // The two ends of the hole are open, and they are gone from the ends of the loft.
+        bare += hole.area()
+        for i in [0u64, secs.len() - 1] {
+            bare -= 2.0 * absf(secs[i].rings[k].ring.area())
+            rim += dsh_ring(secs[i].rings[k]).len
+        }
+        tunnels += dsh_tunnels(hole) - 8
         s = doc_csg_in(s, hole, CSG_SUBTRACT, mut left)?
     }
-    // A hole that comes out of a side between the sections, or that meets another hole, takes less than its volume.
-    if absf(s.volume() - want) > slack { fail DocError { msg: "A hole meets a side or a hole. Make it smaller" } }
+    // A hole that comes out of a side between the sections, or that meets another hole, takes less than its volume. A small
+    // opening shows in the area and in the number of tunnels.
+    if absf(s.volume() - want) > slack || absf(s.area() - bare) > rim * 2.0 * DSH_HOLE_SLACK || dsh_tunnels(s) != tunnels {
+        fail DocError { msg: "A hole meets a side or a hole. Make it smaller" }
+    }
     s
 }
 
