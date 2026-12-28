@@ -13,6 +13,8 @@ pub struct GeoFar { pub id: u64, pub err: str }
 pub struct GeoDoc {
     /// Steps run in the geometry process. False: `regen` runs all steps itself, as the command line does.
     pub away: bool
+    /// A session has the document and cuts its undo list: an edit that is taken back needs the points of before it.
+    pub session: bool
     /// The bodies on screen are older than the steps.
     pub waiting: bool
     /// Goes up at every replay, so an answer can be matched with the state it was made for.
@@ -20,12 +22,22 @@ pub struct GeoDoc {
     /// The answer for this state is in the cache. What is still missing now has no result.
     pub last_word: bool
     pub far: Vec<GeoFar>
-    /// The document of the last complete replay, to go back to.
+    /// The document that Esc goes back to: after the last complete replay, or right before the change that made the
+    /// next one wait.
     pub have_good: bool
     pub good: DocData
-    /// Undo points made less undo points taken back, now and at the last complete replay.
+    /// Undo points made less undo points taken back, so the place in the history: now, and that of `good`.
     pub moves: i64
     pub good_moves: i64
+    /// How many redo steps `good` has.
+    pub good_redos: u64
+    /// `good` is not like the file. When the file was written while the replay waits: how many steps the file has.
+    pub good_dirty: bool
+    pub good_saved: Option<u64>
+    /// Since `good`: the oldest place where a new undo point was made, and the redo list that ended there. It leads
+    /// back to `good`.
+    pub fork: Option<i64>
+    pub fork_redo: Vec<DocData>
     /// The step ids that `errors`, `notes` and `writes` stand for.
     pub ids: Vec<u64>
 }
@@ -35,7 +47,10 @@ priv fn geo_no_data() -> DocData {
 }
 
 pub fn geo_doc_none() -> GeoDoc {
-    GeoDoc { away: false, waiting: false, ask: 0, last_word: false, far: [], have_good: false, good: geo_no_data(), moves: 0, good_moves: 0, ids: [] }
+    GeoDoc {
+        away: false, session: false, waiting: false, ask: 0, last_word: false, far: [], have_good: false, good: geo_no_data(), moves: 0,
+        good_moves: 0, good_redos: 0, good_dirty: false, good_saved: .None, fork: .None, fork_redo: [], ids: [],
+    }
 }
 
 /// What a step without a result says.
@@ -62,13 +77,55 @@ priv fn geo_ids(d: DocData) -> Vec<u64> {
     out
 }
 
-/// The state now is complete: Cancel goes back to it.
+/// The state now is complete: Esc goes back to it.
 pub fn geo_mark_good(mut doc: Doc) {
     doc.geo.waiting = false
     doc.geo.have_good = true
+    geo_hold(mut doc)
+    doc.geo.ids = geo_ids(doc.d)
+}
+
+priv fn geo_hold(mut doc: Doc) {
     doc.geo.good = doc.d.clone()
     doc.geo.good_moves = doc.geo.moves
-    doc.geo.ids = geo_ids(doc.d)
+    doc.geo.good_redos = doc.redo_stack.len()
+    doc.geo.good_dirty = doc.dirty
+    doc.geo.good_saved = .None
+    doc.geo.fork = .None
+    doc.geo.fork_redo.clear()
+}
+
+/// Before an undo, a redo or a new undo point. When no replay waits, Esc goes back to the state now. It can be newer
+/// than the last replay: Rename and Hide need none.
+pub fn geo_begin(mut doc: Doc) {
+    if doc.geo.away && doc.geo.have_good && !doc.geo.waiting { geo_hold(mut doc) }
+}
+
+/// Before a new undo point ends the redo list: keeps the redo steps that lead back to `good`.
+pub fn geo_fork(mut doc: Doc) {
+    if !doc.geo.away || !doc.geo.have_good { return }
+    let at = doc.geo.moves
+    let from: u64 = 0
+    if doc.geo.fork is .Some(f) {
+        if at >= f { return }
+        // Undo went further back than the last fork. Only the steps up to that one are on the way.
+        let n = (f - at).to_u64()
+        if n < doc.redo_stack.len() { from = doc.redo_stack.len() - n }
+    }
+    while doc.redo_stack.len() > from { doc.geo.fork_redo.push(doc.redo_stack.remove(from) ?? geo_no_data()) }
+    doc.geo.fork = .Some(at)
+}
+
+/// The file was written with the state now. Esc goes back to that state, or, while a replay waits, to an older one that
+/// the file can be without.
+pub fn geo_saved(mut doc: Doc) {
+    if !doc.geo.have_good { return }
+    if !doc.geo.waiting {
+        geo_hold(mut doc)
+        return
+    }
+    doc.geo.good_dirty = std.json.encode(doc.geo.good) != std.json.encode(doc.d)
+    doc.geo.good_saved = if doc.geo.good_dirty { .Some(doc.d.features.len()) } else { .None }
 }
 
 /// `Doc.regen` of a window. When the replay must wait, each step keeps what the list said about it.
@@ -144,22 +201,38 @@ pub fn geo_show_older(mut doc: Doc, d: DocData) {
     doc.writes = move writes
 }
 
-/// Goes back to the last complete state, with the undo list as it was then. False when there is none.
+/// Goes back to `good`, with the undo list, the redo list and the `dirty` mark that belong to it. False when there is none.
 pub fn geo_go_back(mut doc: Doc) -> bool {
     if !doc.geo.have_good { return false }
-    while doc.geo.moves > doc.geo.good_moves && doc.undo_stack.len() > 0 {
-        let _ = doc.undo_stack.pop() ?? geo_no_data()
+    let good = doc.geo.good_moves
+    // The new undo points go.
+    geo_fork(mut doc)
+    let at = doc.geo.fork ?? good
+    while doc.geo.moves > at && doc.undo_stack.len() > 0 {
+        doc.d = doc.undo_stack.pop() ?? geo_no_data()
         doc.geo.moves -= 1
     }
-    // An undo that is taken back: its states move from the redo list to the undo list again.
-    while doc.geo.moves < doc.geo.good_moves && doc.redo_stack.len() > 0 {
-        let next = doc.redo_stack.pop() ?? geo_no_data()
-        let cur = std.mem.replace(mut doc.d, move next)
-        doc.undo_stack.push(move cur)
-        doc.geo.moves += 1
+    doc.redo_stack = std.mem.replace(mut doc.geo.fork_redo, [])
+    doc.geo.fork = .None
+    // A redo since then is taken back.
+    while doc.geo.moves > good && doc.undo_stack.len() > 0 {
+        let prev = doc.undo_stack.pop() ?? geo_no_data()
+        doc.redo_stack.push(std.mem.replace(mut doc.d, move prev))
+        doc.geo.moves -= 1
     }
-    doc.geo.moves = doc.geo.good_moves
+    // An undo since then is done again. An edit that was taken back can have put its own redo list there. That one does
+    // not lead to `good`, so one undo point stands for the way.
+    if doc.geo.moves < good && doc.geo.moves + doc.redo_stack.len().to_i64() != good + doc.geo.good_redos.to_i64() {
+        doc.redo_stack.clear()
+    }
+    while doc.geo.moves < good {
+        doc.geo.moves = if doc.redo_stack.len() > 0 { doc.geo.moves + 1 } else { good }
+        let next = doc.redo_stack.pop() ?? geo_no_data()
+        doc.undo_stack.push(std.mem.replace(mut doc.d, move next))
+    }
+    doc.geo.moves = good
     doc.d = doc.geo.good.clone()
+    doc.dirty = doc.geo.good_dirty
     doc.regen()
     true
 }
@@ -216,4 +289,71 @@ test "geo doc: going back also restores the undo and redo lists" {
     assert geo_go_back(mut doc)
     assert doc.undo_stack.len() == undos && doc.redo_stack.len() == 0
     assert doc.d.features[1].x[0] == "6"
+}
+
+/// The undo list, the document and the redo list, as numbers made from the states.
+priv fn geo_test_lists(doc: Doc) -> str {
+    let out = "${doc.undo_stack.len()}:"
+    for d in doc.undo_stack { out.push(" ${doc_hash(0, std.json.encode(d))}") }
+    out.push(" now ${doc_hash(0, std.json.encode(doc.d))} redo")
+    for d in doc.redo_stack { out.push(" ${doc_hash(0, std.json.encode(d))}") }
+    out
+}
+
+test "geo doc: going back gives the lists as they were, whatever undo, redo, new points and saves came since" {
+    let rnd: u64 = 7
+    let waits: u64 = 0
+    let changed: u64 = 0
+    for round in 0..60u64 {
+        let doc = geo_test_box_cut()
+        // Every state has the cut, which waits without its result.
+        doc.undo_stack.clear()
+        doc.geo.session = true
+        doc.geo.away = true
+        doc.regen()
+        let was = ""
+        let model = ""
+        let dirty = false
+        // First changes that need no replay. Then the results leave the cache, so the next change waits.
+        let first = round % 7 * 6
+        for k in 0..first + 5 + round * 3 {
+            if k == first {
+                doc.cache = Map.new()
+                doc.cache_tris = 0
+            }
+            if !doc.geo.waiting {
+                was = geo_test_lists(doc)
+                model = std.json.encode(doc.d)
+                dirty = doc.dirty
+            }
+            rnd = (rnd * 1103515245 + 12345) % 2147483648
+            let way = rnd / 65536 % 10
+            if way < 3 {
+                let _ = doc.undo()
+            } else if way < 5 {
+                let _ = doc.redo()
+            } else if way == 5 && k < first {
+                // No undo point and no replay, as for the material.
+                doc.d.material = "m$k"
+            } else if way == 6 && k > first && doc.geo.waiting {
+                // Esc more than once.
+                assert geo_go_back(mut doc) && geo_test_lists(doc) == was && doc.dirty == dirty
+            } else if way == 9 {
+                // Save: from now on the file has this state.
+                doc.dirty = false
+                geo_saved(mut doc)
+                if doc.geo.waiting { dirty = std.json.encode(doc.d) != model }
+            } else {
+                doc.checkpoint()
+                let _ = doc.set_param("n", "$k")
+                if way != 7 { doc.regen() }
+            }
+        }
+        if doc.geo.waiting {
+            waits += 1
+            if dirty { changed += 1 }
+            assert geo_go_back(mut doc) && geo_test_lists(doc) == was && doc.dirty == dirty
+        }
+    }
+    assert waits > 50 && changed > 10 && waits - changed > 10
 }
