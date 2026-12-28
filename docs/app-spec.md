@@ -44,7 +44,7 @@ Left 210 pt, right 290 pt, top bar 44 pt, status 26 pt. Dark theme. Minimum wind
 | Left click | pick / place, by tool |
 | Left drag (more than 4 pt) in Select, or starting on empty space in any tool | orbit |
 | Shift + left drag | pan |
-| Two-finger scroll (`precise`) | orbit. With Shift: pan. With Cmd, Opt or Ctrl: zoom. The model goes with the fingers, as with a drag; up is larger |
+| Two-finger scroll (`precise`) | orbit. With Shift: pan. With Cmd, Opt or Ctrl: zoom. The model goes with the fingers, as with a drag; up is larger. See Touch pad |
 | Mouse wheel (not `precise`) | zoom at the cursor |
 | `F` fit, `1` front, `3` right, `7` top, `0` iso, `5` ortho on/off, `+` (with or without Shift) `-` zoom | views |
 | `Esc` cancel the tool (in a sketch: see Sketch mode), `Enter` accept, `Delete`/`Backspace` delete | |
@@ -58,6 +58,16 @@ Left 210 pt, right 290 pt, top bar 44 pt, status 26 pt. Dark theme. Minimum wind
 | `Shift+P` Photo mode; `Shift+L` studio, `Shift+F` finish, `Shift+Q` quality of the photo | see Photo mode |
 
 Modifiers arrive only on `pointer_down` and `wheel`; the session latches them for the drag.
+
+### Touch pad
+
+`ses_wheel` (`ses_input.blood`) moves the view, `ses_pad.blood` has the settings, `shell_pad.blood` the settings file.
+
+- "Touch pad: two fingers" (147) goes through Orbit, Pan and Zoom: what two fingers do without a key. Shift stays Pan, and Cmd, Opt or
+  Ctrl stays Zoom. The key of the move that needs no key now gives Orbit. The message says it.
+- "Touch pad: reverse direction" (148) turns every move of two fingers around, and the mouse wheel. A drag and a list stay as they are.
+- Both stay in `settings.json` (`two_fingers`, `scroll_reverse`). A file without them has Orbit and the normal direction.
+- No pinch reaches the program: the Mac window of `ui` v0.0.23 does not take it. Set two fingers to Zoom, or hold Cmd.
 
 ## Tools = live steps
 
