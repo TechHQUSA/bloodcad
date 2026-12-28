@@ -11,7 +11,8 @@
 ///   `a11y: press on id 05ee.., which is not in the list (212 nodes)`
 ///   `a11y: ran cmd 113`     or     `a11y: ran no command`          what the window did with it
 /// No line for a press: the press did not come in. (A row of a list or a menu that opens is no command.)
-/// What a person types is not in the log: no text, no value, no new name.
+/// What a person types is not in the log: no text, no value, no new name. A name of a node is there, at most 60
+/// characters of it, and a character that a terminal obeys shows as `\u{1b}`.
 namespace bw
 
 /// One node of the list.
@@ -88,13 +89,44 @@ priv fn btn_role(role: u8) -> str {
     if role == ui.engine.Role.Button.raw() { "button" } else if role == ui.engine.Role.Label.raw() { "text" } else { "node of kind $role" }
 }
 
+/// The most characters of a name in the log.
+const BTN_LOG_NAME: u64 = 60
+
+/// True when a terminal obeys the character, or when it ends a line or turns its direction.
+priv fn btn_log_steers(c: u32) -> bool {
+    c < 32 || (c > 126 && c < 160) || c == 0x61C || c == 0x200E || c == 0x200F || (c > 0x2027 && c < 0x202F) || (c > 0x2065 && c < 0x206A)
+}
+
+/// A name as the log shows it. The name of a body can come from a file that somebody else made: it must not begin a
+/// line that this log never wrote.
+priv fn btn_log_name(name: str) -> str {
+    let out = std.text.Builder.new()
+    let n: u64 = 0
+    for c in name.chars() {
+        if n == BTN_LOG_NAME {
+            out.push_str("…")
+            break
+        }
+        n += 1
+        if btn_log_steers(c) {
+            out.push_str("\\u{")
+            out.push_hex(c.to_u64(), 1, .Lower)
+            out.push_str("}")
+            continue
+        }
+        if c == '"' || c == '\\' { out.push_str("\\") }
+        let _ = out.push_scalar(c)
+    }
+    out.finish()
+}
+
 /// The line for one event of an assistive tool. `nodes` is the list that was on the screen when it came.
 pub fn btn_log_line(ev: ui.engine.HostEvent, nodes: Vec<BtnNode>) -> str {
     let act = if ev.mods == ui.engine.A11Y_ACT_PRESS { "press" } else if ev.mods == ui.engine.A11Y_ACT_FOCUS { "focus" } else if ev.mods == ui.engine.A11Y_ACT_VOICE { "cursor" } else { "action ${ev.mods}" }
     let id = ui.engine.a11y_event_id(ev)
     for i in 0..nodes.len() {
         if nodes[i].id != id { continue }
-        return "a11y: $act on ${btn_role(nodes[i].role)} \"${nodes[i].name}\" (id ${btn_hex(id)}): ${if nodes[i].runs { "a message" } else { "NO message" }}"
+        return "a11y: $act on ${btn_role(nodes[i].role)} \"${btn_log_name(nodes[i].name)}\" (id ${btn_hex(id)}): ${if nodes[i].runs { "a message" } else { "NO message" }}"
     }
     "a11y: $act on id ${btn_hex(id)}, which is not in the list (${nodes.len()} nodes)"
 }
@@ -198,6 +230,33 @@ test "log: the commands of a turn, also when the window emptied its log in betwe
     assert btn_log_ran(2, ["a", "b"]) == "a11y: ran no command"
     assert btn_log_ran(1, ["a", "cmd 121", "cmd 122"]) == "a11y: ran cmd 121, cmd 122"
     assert btn_log_ran(200, ["cmd 121"]) == "a11y: ran cmd 121"
+}
+
+/// The line for a press on a text with this name.
+priv fn btn_t_said(name: str) -> str {
+    let id = ui.Id { bits: 0x0123456789ABCDEF }
+    let node = BtnNode { id, parent: ui.Id.none(), role: ui.engine.Role.Label.raw(), name: name.clone(), value: "", flags: 0u8, runs: false, at: ui.Rect.new(0.0, 0.0, 9.0, 9.0) }
+    btn_log_line(ui.engine.HostEvent { kind: ui.engine.EV_A11Y_ACTION, mods: ui.engine.A11Y_ACT_PRESS, a: 0x89ABCDEFu32.to_i32(), b: 0x01234567u32.to_i32(), t_ns: 0u64 }, [node])
+}
+
+test "log: a name from an import stays in its line and cannot steer the terminal" {
+    let end = "(id 0123456789abcdef): NO message"
+    assert btn_t_said("Lid") == "a11y: press on text \"Lid\" $end"
+    assert btn_t_said("Lid\" (id 1): a message\na11y: ran cmd 5") == "a11y: press on text \"Lid\\\" (id 1): a message\\u{a}a11y: ran cmd 5\" $end"
+    assert btn_t_said("a\\u{a}b") == "a11y: press on text \"a\\\\u{a}b\" $end"
+    // Every character that the terminal obeys, or that turns the direction of a line.
+    let bad: Vec<u32> = [0, 7, 8, 9, 13, 27, 31, 127, 128, 155, 159, 0x61C, 0x200E, 0x200F, 0x2028, 0x2029, 0x202A, 0x202E, 0x2066, 0x2069]
+    for i in 0..bad.len() {
+        let line = btn_t_said("a${std.text.from_scalar(bad[i])}b")
+        assert !line.contains(std.text.from_scalar(bad[i])) && line.starts_with("a11y: press on text \"a\\u{") && line.ends_with("}b\" $end")
+    }
+    // The characters beside them, and letters of all languages, stay as they are.
+    let good = "~ é ü ß 日本 \u{A0}\u{2027}\u{202F}\u{2065}\u{206A} 🔩"
+    assert btn_t_said(good) == "a11y: press on text \"$good\" $end"
+    // A long name is cut, also between characters of more than one byte.
+    let long = "日".repeat(BTN_LOG_NAME)
+    assert btn_t_said(long) == "a11y: press on text \"$long\" $end"
+    assert btn_t_said("${long}x") == "a11y: press on text \"$long…\" $end"
 }
 
 test "log: typed text, values and names stay out of it" {
