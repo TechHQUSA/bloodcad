@@ -63,7 +63,8 @@ the preview is the real result. The panel shows the step's fields (`feat_slots`)
 shape steps the choice **New body / Add / Cut / Intersect** (`op`). Each change: write the slot, `doc.regen()`.
 Another Result does not move a shape that stands free, also when its body or the body it joins was placed. A step on a
 face of a placed body that becomes a body of its own stays on that face, where it shows (`ses_stand`). But a body that it
-was before the edit goes back to its own place. A click puts a shape where the click is, also when a body was placed.
+was before the edit goes back to its own place. A new body on such a face stands there too, also when its tool closes
+while the model still updates. A click puts a shape where the click is, also when a body was placed.
 `CMD_ACCEPT` keeps it. `CMD_CANCEL` does `doc.undo()` and drops the redo entry. Starting another tool accepts the current one.
 Clicking a step in the list opens the same panel on that step (one checkpoint for the whole edit; Cancel restores).
 If the last regen took more than 60 ms, drags update a cheap ghost (lines) and regen on release.
