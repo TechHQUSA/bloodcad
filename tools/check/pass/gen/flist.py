@@ -9,6 +9,14 @@ RIGHT = [
     "SAME PLACE | 166 | Align puts two equal boxes in one place | / another tool:",
     "OFF SCREEN | 42 | a bolt of 1 m does not fit the view | 1 m long",
     r"CUT | 100,101,102,103,105,187 | the long file name of the test | '1\d\d_",
+    "SILENT | 1 | Select is on already in a new document, and the hint says where to start | / empty: nothing changes and nothing is said",
+    "SILENT | 113 | Enter has nothing to keep: a second Enter after a step must not bring a message, and no OK button shows | / empty: nothing changes and nothing is said",
+    "SILENT | 114 | Esc has nothing to close: a person presses it more than once to be sure | / empty: nothing changes and nothing is said",
+    "SILENT | 127 | a new document is in the Iso view already, and its button is lit | / empty: nothing changes and nothing is said",
+    "SILENT | 183 | only the box of a slow model has the button, so a person cannot press it here | / empty: nothing changes and nothing is said",
+    "SILENT | 193 | only a row of the recent projects starts it, so a person cannot press it here | / empty: nothing changes and nothing is said",
+    "SILENT | 194 | only the question about unsaved work has the button, so a person cannot press it here | / empty: nothing changes and nothing is said",
+    "SILENT | 195 | only the question about unsaved work has the button, so a person cannot press it here | / empty: nothing changes and nothing is said",
     "WANT | 46 | a question for the owner: must the selected face go to the bed? | with a face",
 ]
 
