@@ -96,8 +96,8 @@ one() {
 }
 
 pid=
-# By force: a program that hangs may not obey.
-trap '[ -z "$pid" ] || kill -9 "$pid" 2>/dev/null' EXIT
+# By force: a program that hangs may not obey. The script ends when the program is gone.
+trap '[ -z "$pid" ] || { kill -9 "$pid"; wait "$pid"; } 2>/dev/null' EXIT
 trap 'exit 2' INT TERM
 : >"$OUT/turns.txt"
 round=1
