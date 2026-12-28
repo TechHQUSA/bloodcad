@@ -975,6 +975,10 @@ priv struct StpiTree {
     scale: f64
 }
 
+/// Two entities that belong together.
+@derive(Copy)
+priv struct StpiPair { a: u64, b: u64 }
+
 /// One number for two: nodes, or entities by their place in the table.
 priv fn stpi_pair(a: u64, b: u64) -> u64 { (a << 32u64) | b }
 
@@ -1143,6 +1147,14 @@ priv fn stpi_operator(f: StpiFile, id: u64, unit: f64) -> M4 fails { IoError } {
     Frame { o: o.scale(unit), x: x.scale(k), y: y.scale(k), z: z.scale(k) }.matrix()
 }
 
+/// True for an operator, also when it is in parts.
+priv fn stpi_is_operator(f: StpiFile, id: u64) -> bool { stpi_part(f, id, STPI_OPERATOR_3D).code == STPI_OPERATOR_3D }
+
+/// Axes or an operator as a matrix.
+priv fn stpi_place(f: StpiFile, id: u64, unit: f64) -> M4 fails { IoError } {
+    if stpi_is_operator(f, id) { stpi_operator(f, id, unit)? } else { stpi_frame(f, id, unit)? }
+}
+
 /// True for a place that can be used: finite, inside 1 km, and not flat.
 priv fn stpi_good(m: M4, scale: f64) -> bool {
     for k in 0..12u64 { if !brl_fin(m.m[k]) || !brl_fin(m.m[k] * scale) { return false } }
@@ -1212,7 +1224,7 @@ priv fn StpiTree.scan(mut t: StpiTree, data: [u8], f: StpiFile, made: Map<u64, S
         if stpi_item(f, items, k).k != STPI_REF { continue }
         let kind = stpi_kind(f, id)
         let here = f.index.lookup(id) ?? 0
-        if kind == STPI_AXIS2 { t.axes.insert(stpi_pair(f.index.lookup(rep) ?? 0, here), true) }
+        if kind == STPI_AXIS2 || stpi_is_operator(f, id) { t.axes.insert(stpi_pair(f.index.lookup(rep) ?? 0, here), true) }
         if !made.contains(id) && kind != STPI_MAPPED { continue }
         // Two representations of one part can name the same solid.
         if t.items.contains(stpi_pair(node, here)) { continue }
@@ -1246,14 +1258,16 @@ priv fn StpiTree.moved(t: StpiTree, f: StpiFile, r: StpiRel) -> M4 fails { IoErr
     let kb = t.unit(t.at.lookup(r.b) ?? NONE)
     let p = stpi_part(f, r.op, 0)
     if p.code != STPI_ITEM_MOVE { return stpi_operator(f, r.op, kb)? }
-    // (name, text, axes in r.a, axes in r.b). In some files each is in the representation of the other.
+    // (name, text, axes in r.a, axes in r.b): the move takes the first axes to the second (ISO 10303-43). FreeCAD
+    // multiplies the other way round, which is the same only when one of the two stands at the origin. In some files
+    // each is in the representation of the other.
     let from = stpi_ref(stpi_arg(f, p, 2))?
     let to = stpi_ref(stpi_arg(f, p, 3))?
     let right = t.has_axes(f, r.a, from) && t.has_axes(f, r.b, to)
     if !right && t.has_axes(f, r.a, to) && t.has_axes(f, r.b, from) {
-        return stpi_frame(f, from, kb)?.mul(brpi_inv(stpi_frame(f, to, ka)?)?)
+        return stpi_place(f, from, kb)?.mul(brpi_inv(stpi_place(f, to, ka)?)?)
     }
-    stpi_frame(f, to, kb)?.mul(brpi_inv(stpi_frame(f, from, ka)?)?)
+    stpi_place(f, to, kb)?.mul(brpi_inv(stpi_place(f, from, ka)?)?)
 }
 
 /// The place of node `part` in node `whole` by the relation `id` of their use.
@@ -1284,10 +1298,7 @@ priv fn StpiTree.link_place(t: StpiTree, f: StpiFile, l: StpiLink) -> M4 fails {
         return if l.back { brpi_inv(m)? } else { m }
     }
     let item = stpi_mapped(f, l.id)
-    let ku = t.unit(l.from)
-    let whole = stpi_part(f, item.target, STPI_OPERATOR_3D).code == STPI_OPERATOR_3D
-    let to = if whole { stpi_operator(f, item.target, ku)? } else { stpi_frame(f, item.target, ku)? }
-    to.mul(brpi_inv(stpi_frame(f, stpi_to(f, item.a, 0), t.unit(l.to))?)?)
+    stpi_place(f, item.target, t.unit(l.from))?.mul(brpi_inv(stpi_frame(f, stpi_to(f, item.a, 0), t.unit(l.to))?)?)
 }
 
 /// The product structure of the file.
@@ -1298,6 +1309,8 @@ priv fn stpi_tree(data: [u8], f: StpiFile, made: Map<u64, StpiMade>, scale: f64)
     // The relation that places a use, and all relations of uses.
     let places: Map<u64, u64> = Map.new()
     let taken: Map<u64, bool> = Map.new()
+    // The representations of uses, each with its use. It has the mapped item that places the part.
+    let shown: Vec<StpiPair> = []
     for i in 0..f.ents.len() {
         if !stpi_last(f, i) { continue }
         let id = f.ents[i].id
@@ -1307,7 +1320,9 @@ priv fn stpi_tree(data: [u8], f: StpiFile, made: Map<u64, StpiMade>, scale: f64)
         } else if kind == STPI_RELATION || kind == STPI_RELATION_MOVED {
             relations.push(id)
         } else if kind == STPI_SHAPE_OF {
-            let node = t.product(data, f, stpi_to(f, stpi_to(f, id, 0), 2))
+            let of = stpi_to(f, stpi_to(f, id, 0), 2)
+            if stpi_kind(f, of) == STPI_USE { shown.push(StpiPair { a: stpi_to(f, id, 1), b: of }) }
+            let node = t.product(data, f, of)
             if node != NONE { t.claim(data, f, stpi_to(f, id, 1), node)? }
         } else if kind == STPI_USE_PLACE {
             let used = stpi_to(f, stpi_to(f, id, 1), 2)
@@ -1321,6 +1336,11 @@ priv fn stpi_tree(data: [u8], f: StpiFile, made: Map<u64, StpiMade>, scale: f64)
         if taken.contains(id) || r.a == NONE || r.a == r.b { continue }
         t.rels.push_entry(r.a, id)
         t.rels.push_entry(r.b, id)
+    }
+    // Such a mapped item is in the whole. Most files name it there too, and it counts once.
+    for x in shown {
+        let whole = t.product(data, f, stpi_to(f, x.b, 3))
+        if whole != NONE { t.claim(data, f, x.a, whole)? }
     }
     // All representations of the products first: a mapped item can name each of them.
     let i: u64 = 0
@@ -1379,9 +1399,25 @@ priv fn stpi_tree(data: [u8], f: StpiFile, made: Map<u64, StpiMade>, scale: f64)
     t
 }
 
-/// The bodies at their places. `used`: this body of the file has a place. `lost` bodies stand without one, and `cut`
-/// uses of parts are left out.
-priv struct StpiPlaced { m: BrlModel, used: Vec<bool>, lost: u64, cut: u64 }
+/// The bodies at their places. `first` is where a body of the file came in first: `of` is the number of the placed
+/// body, `NONE` for none. `lost` bodies stand without a place, and `cut` uses of parts are left out.
+priv struct StpiPlaced { m: BrlModel, first: Vec<BrlTwin>, lost: u64, cut: u64 }
+
+/// Puts body `b` of the file at `m`.
+priv fn stpi_put(mut cx: StpiCtx, mut out: StpiPlaced, b: u64, m: M4, name: str) fails { IoError } {
+    let old = out.first[b]
+    let at = out.m.bodies.len()
+    brl_body_place(cx.m, b, m, name, old.of != NONE, mut out.m, mut cx.left)?
+    if old.of == NONE {
+        out.first[b] = BrlTwin { of: at, m }
+        return
+    }
+    if (try brpi_inv(old.m)) is .Ok(back) {
+        let by = m.mul(back)
+        // A copy of another size needs a mesh of its own.
+        if (by.det().abs() - 1.0).abs() < 0.000000001 { out.m.bodies[at].twin = .Some(BrlTwin { of: old.of, m: by }) }
+    }
+}
 
 /// Puts the parts of node `i`, which stands at `m`, and all below it.
 priv fn stpi_walk(mut cx: StpiCtx, mut t: StpiTree, made: Map<u64, StpiMade>, mut out: StpiPlaced, i: u64, m: M4, lost: bool, over: str, depth: u64) fails { IoError } {
@@ -1397,8 +1433,7 @@ priv fn stpi_walk(mut cx: StpiCtx, mut t: StpiTree, made: Map<u64, StpiMade>, mu
     for id in t.nodes[i].solids {
         let s = made.lookup(id) ?? StpiMade { first: 0, n: 0 }
         for b in s.first..(s.first + s.n) {
-            brl_body_place(cx.m, b, at, name, out.used[b], mut out.m, mut cx.left)?
-            out.used[b] = true
+            stpi_put(mut cx, mut out, b, at, name)?
             if lost { out.lost += 1 }
         }
     }
@@ -1418,12 +1453,15 @@ priv fn stpi_assemble(data: [u8], f: StpiFile, mut cx: StpiCtx, made: Map<u64, S
     let parts: u64 = 0
     for k in 0..t.nodes.len() { if t.nodes[k].kids.len() > 0 || t.nodes[k].stray { parts += 1 } }
     if parts == 0 { return }
-    let out = StpiPlaced { m: brl_model_new(), used: Vec.filled<bool>(cx.m.bodies.len(), false), lost: 0, cut: 0 }
+    let out = StpiPlaced { m: brl_model_new(), first: Vec.filled<BrlTwin>(cx.m.bodies.len(), BrlTwin { of: NONE, m: M4.identity() }), lost: 0, cut: 0 }
     let tops: u64 = 0
-    // First the parts that no other part uses, then what they do not reach: a ring of parts, or a level too deep.
+    // First the parts that no other part of the file uses, then what they do not reach: a ring of parts, or a level
+    // too deep.
     for round in 0..2u64 {
         for k in 0..t.nodes.len() {
-            if t.nodes[k].seen || (round == 0 && t.nodes[k].used) || (t.nodes[k].kids.len() == 0 && t.nodes[k].solids.len() == 0) { continue }
+            if t.nodes[k].kids.len() == 0 && t.nodes[k].solids.len() == 0 { continue }
+            if round == 0 && t.nodes[k].used && !t.nodes[k].stray { continue }
+            if round == 1 && t.nodes[k].seen { continue }
             let lost = round == 1 || t.nodes[k].stray
             stpi_walk(mut cx, mut t, made, mut out, k, M4.identity(), lost, "", 0)?
             tops += 1
@@ -1432,8 +1470,8 @@ priv fn stpi_assemble(data: [u8], f: StpiFile, mut cx: StpiCtx, made: Map<u64, S
     }
     // Bodies that no part has.
     for b in 0..cx.m.bodies.len() {
-        if out.used[b] { continue }
-        brl_body_place(cx.m, b, M4.identity(), "", false, mut out.m, mut cx.left)?
+        if out.first[b].of != NONE { continue }
+        stpi_put(mut cx, mut out, b, M4.identity(), "")?
         out.lost += 1
     }
     if out.lost == 1 { brl_skip(mut out.m, "1 part of the assembly stands without its placement: the file does not give it, or it cannot be read") }

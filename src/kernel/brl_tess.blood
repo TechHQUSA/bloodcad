@@ -1378,8 +1378,32 @@ pub fn brl_mesh(m: BrlModel, tol: f64) -> BrlMeshed fails { IoError } {
     brl_mesh_in(m, tol, mut left)?
 }
 
+/// The body that body `b` is a copy of, when their faces match one to one and the move keeps all lengths.
+priv fn brl_twin_of(m: BrlModel, b: u64) -> Option<BrlTwin> {
+    if m.bodies[b].twin is .Some(t) {
+        if t.of >= b || !((t.m.det().abs() - 1.0).abs() < 0.000001) { return .None }
+        if m.bodies[t.of].shells.len() != m.bodies[b].shells.len() { return .None }
+        for sh in 0..m.bodies[b].shells.len() { if m.bodies[t.of].shells[sh].len() != m.bodies[b].shells[sh].len() { return .None } }
+        return .Some(t)
+    }
+    .None
+}
+
+/// The mesh `s` of body `t.of` as the mesh of its copy `b`.
+priv fn brl_twin_mesh(m: BrlModel, s: Solid, t: BrlTwin, b: u64) -> Solid {
+    let face: Map<u64, u64> = Map.new()
+    for sh in 0..m.bodies[b].shells.len() {
+        for k in 0..m.bodies[b].shells[sh].len() { face.insert(m.bodies[t.of].shells[sh][k], m.bodies[b].shells[sh][k]) }
+    }
+    let out = s.clone()
+    out.transform(t.m)
+    for f in mut out.faces { f = Face { local: face.lookup(f.local) ?? f.local, ..f } }
+    out
+}
+
 /// The same with a work budget: `left` goes down by about one for each nanosecond of work. One
 /// budget serves all faces of all bodies, so many heavy faces cannot add up without end.
+/// A copy of a body has no notes of its own.
 pub fn brl_mesh_in(m: BrlModel, tol: f64, mut left: u64) -> BrlMeshed fails { IoError } {
     if !(tol > 0.0) || !(tol < 1000.0) { fail IoError { msg: "the tolerance must be above 0" } }
     brl_model_check(m)?
@@ -1387,7 +1411,19 @@ pub fn brl_mesh_in(m: BrlModel, tol: f64, mut left: u64) -> BrlMeshed fails { Io
     let out = BrlMeshed { solids: [], skipped: [] }
     for t in m.skipped { out.skipped.push(t.clone()) }
     let total: u64 = 0
+    // The solid of each body, for its copies.
+    let solid: Vec<u64> = Vec.filled<u64>(m.bodies.len(), NONE)
     for bi in 0..m.bodies.len() {
+        if brl_twin_of(m, bi) is .Some(t) {
+            if solid[t.of] == NONE { continue }
+            total += out.solids[solid[t.of]].ntri()
+            if total > BRL_MAX_TRIS { fail brl_too_many(w) }
+            brl_spend(mut left, out.solids[solid[t.of]].ntri() * 40)
+            if left == 0 { fail brl_too_long(w) }
+            solid[bi] = out.solids.len()
+            out.solids.push(brl_twin_mesh(m, out.solids[solid[t.of]], t, bi))
+            continue
+        }
         let job = BrlJob { s: Solid.new(), pmap: Map.new(), espan: Map.new(), eids: [], ntri: total }
         for sh in 0..m.bodies[bi].shells.len() {
             for k in 0..m.bodies[bi].shells[sh].len() {
@@ -1413,6 +1449,7 @@ pub fn brl_mesh_in(m: BrlModel, tol: f64, mut left: u64) -> BrlMeshed fails { Io
         brl_orient(mut job.s, m.bodies[bi].shells.len() > 1)
         job.s.compact()
         job.s.fix_plane_normals()
+        solid[bi] = out.solids.len()
         out.solids.push(std.mem.replace(mut job.s, Solid.new()))
     }
     if m.nest && out.solids.len() > 1 {

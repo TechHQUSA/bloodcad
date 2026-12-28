@@ -14,6 +14,8 @@ pub const DOC_IN_REF: u8 = 2u8
 /// The most bodies of one file that get a step each. The bodies of a larger file are
 /// joined: the closed ones to one body, the open ones to another.
 pub const DOC_IN_MAX: u64 = 200
+/// The same for the parts of an assembly: they have names and a group, and a board has some hundred of them.
+pub const DOC_IN_PARTS: u64 = 1000
 /// The file names that `doc_read_meshes` takes, for messages.
 pub const DOC_IN_EXTS: str = ".stl, .3mf, .step, .iges or .brep"
 
@@ -30,7 +32,8 @@ pub const DOC_HEAVY_HINT: str = "Import it with a larger tolerance (up to 2 mm).
 /// from the file (STEP, IGES, BREP). `notes` says what the reader left out, one sentence each.
 /// `cut` has the number of left out faces per solid (no entry means 0). `tol` is the tolerance of the
 /// meshes when it is not the default. `who` has, for a solid that `join_all` made from several parts that are
-/// not closed, the names of those parts for a message (no entry or "" means one part).
+/// not closed, the names of those parts for a message (no entry or "" means one part). `group` is the name of the
+/// assembly that the solids are the parts of, or "".
 pub struct DocMeshes {
     pub names: Vec<str>
     pub solids: Vec<Solid>
@@ -39,6 +42,7 @@ pub struct DocMeshes {
     pub cut: Vec<u64>
     pub tol: Option<f64>
     pub who: Vec<str> = []
+    pub group: str = ""
 }
 
 /// What an import did. `err` is "" or why the document is as it was. `ids` are the new bodies.
@@ -176,6 +180,8 @@ priv fn doc_cut_faces(m: BrlModel, got: BrlMeshed) -> Vec<u64> {
                 if gone[f] { lost[b] = lost[b] + 1 }
             }
         }
+        // The mesher says it once for all copies of a body.
+        if m.bodies[b].twin is .Some(t) { if t.of < b { lost[b] = lost[t.of] } }
     }
     for i in 0..got.solids.len() {
         let last = NONE
@@ -185,6 +191,38 @@ priv fn doc_cut_faces(m: BrlModel, got: BrlMeshed) -> Vec<u64> {
             last = home[f]
             if lost[last] > out[i] { out[i] = lost[last] }
         }
+    }
+    out
+}
+
+/// The names of the bodies of the solids. A body without a name has the name `spare`. A name that comes more than
+/// once gets a number.
+priv fn doc_body_names(m: BrlModel, solids: [Solid], spare: str) -> Vec<str> {
+    let home: Vec<u64> = Vec.filled<u64>(m.faces.len(), NONE)
+    for b in 0..m.bodies.len() {
+        for sh in 0..m.bodies[b].shells.len() { for f in m.bodies[b].shells[sh] { home[f] = b } }
+    }
+    let plain: Vec<str> = []
+    let times: Map<str, u64> = Map.new()
+    for i in 0..solids.len() {
+        // The mesher leaves out empty bodies, so a solid finds its body by its faces.
+        let b = if solids[i].faces.len() > 0 && solids[i].faces[0].local < home.len() { home[solids[i].faces[0].local] } else { NONE }
+        let name = if b != NONE && m.bodies[b].name != "" { m.bodies[b].name.clone() } else { spare.clone() }
+        times.insert(name.clone(), (times.lookup(name) ?? 0) + 1)
+        plain.push(move name)
+    }
+    let last: Map<str, u64> = Map.new()
+    let out: Vec<str> = []
+    for i in 0..plain.len() {
+        if (times.lookup(plain[i]) ?? 0) < 2 {
+            out.push(plain[i].clone())
+            continue
+        }
+        let n = (last.lookup(plain[i]) ?? 0) + 1
+        // Another part can have the name with this number.
+        while times.contains("${plain[i]} $n") { n += 1 }
+        last.insert(plain[i].clone(), n)
+        out.push("${plain[i]} $n")
     }
     out
 }
@@ -218,7 +256,8 @@ priv fn doc_mesh_model(model: BrlModel, stem: str, tol: Option<f64>, work: u64) 
         if got.skipped.len() > 0 { t.push(": ${got.skipped[0]}") }
         fail DocError { msg: t }
     }
-    for i in 0..out.solids.len() { out.names.push(if out.solids.len() == 1 { stem.clone() } else { "$stem ${i + 1}" }) }
+    out.names = doc_body_names(model, out.solids, stem)
+    if model.assembly && out.solids.len() > 1 { out.group = if model.name == "" { stem.clone() } else { model.name.clone() } }
     out
 }
 
@@ -283,7 +322,7 @@ priv fn doc_name_list(names: [str]) -> str {
 
 /// Joins the solids of a file with many bodies: the closed ones become one solid and the others
 /// another one, so an open part does not turn the closed ones into a reference body. A note says so;
-/// `word` is what it calls the bodies.
+/// `word` is what it calls the bodies. A joined body has the name of its first part, or of the assembly.
 pub fn DocMeshes.join_all(mut m: DocMeshes, word: str) {
     let shut = Solid.new()
     let open = Solid.new()
@@ -310,6 +349,7 @@ pub fn DocMeshes.join_all(mut m: DocMeshes, word: str) {
     m.cut = []
     m.who = []
     let both = !shut.is_empty() && !open.is_empty()
+    if m.group != "" { shut_name = m.group.clone() }
     if !shut.is_empty() {
         m.solids.push(move shut)
         m.names.push(move shut_name)
@@ -318,20 +358,37 @@ pub fn DocMeshes.join_all(mut m: DocMeshes, word: str) {
     }
     if !open.is_empty() {
         m.solids.push(move open)
-        m.names.push(open_names[0].clone())
+        m.names.push(if m.group == "" { open_names[0].clone() } else if both { "${m.group}, open parts" } else { m.group.clone() })
         m.cut.push(left_out)
         m.who.push(if open_names.len() > 1 { doc_name_list(open_names) } else { "" })
     }
     m.notes.push("The file has $count $word: ${if both { "the closed ones are now one body and the open ones are another" } else { "they are now one body" }}")
 }
 
+/// A name for a new group: `name`, with a number when a group has it already.
+priv fn doc_new_group(doc: Doc, name: str) -> str {
+    if name == "" { return "" }
+    let all = doc.groups()
+    let out = name.clone()
+    let n: u64 = 2
+    while all.contains(out) {
+        out = "$name $n"
+        n += 1
+    }
+    out
+}
+
 /// Adds one Import step per body, where the file has it, and replays. `how` is `DOC_IN_*`. One undo
-/// takes all back. When a body cannot come in, nothing changes and `err` says why.
+/// takes all back. When a body cannot come in, nothing changes and `err` says why. The parts of an assembly are a group.
 pub fn Doc.import_meshes(mut doc: Doc, move m: DocMeshes, how: u8) -> DocImported {
     let mesh = move m
     let full: u64 = 0
     for i in 0..mesh.solids.len() { if !mesh.solids[i].is_empty() { full += 1 } }
-    if full > DOC_IN_MAX { mesh.join_all("bodies") }
+    if mesh.group == "" {
+        if full > DOC_IN_MAX { mesh.join_all("bodies") }
+    } else if full > DOC_IN_PARTS {
+        mesh.join_all("parts")
+    }
     let out = DocImported { err: "", ids: [], notes: mesh.notes.clone() }
     let solids: Vec<Solid> = []
     let names: Vec<str> = []
@@ -373,6 +430,7 @@ pub fn Doc.import_meshes(mut doc: Doc, move m: DocMeshes, how: u8) -> DocImporte
     let was_dirty = doc.dirty
     let was_last = doc.last_id
     let had = doc.assets.len()
+    let group = if solids.len() > 1 { doc_new_group(doc, mesh.group) } else { "" }
     let redo = doc.checkpoint_redo()
     for i in 0..solids.len() {
         let s = std.mem.replace(mut solids[i], Solid.new())
@@ -382,6 +440,7 @@ pub fn Doc.import_meshes(mut doc: Doc, move m: DocMeshes, how: u8) -> DocImporte
         f.tol = mesh.tol
         let id = doc.add(move f)
         if open[i] || how == DOC_IN_REF { doc.set_body_reference(id, true) }
+        if group != "" { doc.set_body_group(id, group) }
         out.ids.push(id)
     }
     doc.regen()

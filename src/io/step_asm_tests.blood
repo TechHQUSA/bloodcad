@@ -2,11 +2,12 @@
 /// compares where the bodies stand.
 namespace bw
 
-/// A product of a test file: the numbers of its definition and of its representation, and the items of the latter.
-priv struct AsmtPart { pd: u64, rep: u64, items: Vec<u64> }
+/// A product of a test file: the numbers of its definition, of its representation and of the context with the units,
+/// and the items of the representation. `there`: the text has the representation already.
+priv struct AsmtPart { pd: u64, rep: u64, ctx: u64, items: Vec<u64>, there: bool }
 
-/// A STEP file that a test builds. `last` is the number of the newest entity.
-priv struct AsmtFile { text: str, last: u64, parts: Vec<AsmtPart> }
+/// A STEP file that a test builds. `last` is the number of the newest entity, and `base` the one before the units.
+priv struct AsmtFile { text: str, last: u64, parts: Vec<AsmtPart>, base: u64 }
 
 /// How a file writes the relation of a use: which representation and which axes come first.
 priv const ASMT_CHILD_FIRST: u8 = 0u8
@@ -14,20 +15,41 @@ priv const ASMT_PARENT_FIRST: u8 = 1u8
 /// The axes are the other way round than the representations.
 priv const ASMT_AXES_SWAPPED: u8 = 2u8
 
-/// A new file with lengths in `unit`, the text of a length unit.
-priv fn asmt_new_in(unit: str) -> AsmtFile {
-    let f = AsmtFile { text: "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('CONFIG_CONTROL_DESIGN'));\nENDSEC;\nDATA;\n", last: 0, parts: [] }
+priv const ASMT_MM: str = "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))"
+
+/// The seven entities that all parts of a file share, after the entities in `text`.
+priv fn asmt_start(move text: str, base: u64, unit: str) -> AsmtFile {
+    let f = AsmtFile { text: move text, last: base, parts: [], base }
     let _ = f.add(unit)
     let _ = f.add("(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))")
     let _ = f.add("(NAMED_UNIT(*)SI_UNIT($,.STERADIAN.)SOLID_ANGLE_UNIT())")
-    let _ = f.add("(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#1,#2,#3))REPRESENTATION_CONTEXT('',''))")
+    let _ = f.context(base + 1)
     let _ = f.add("APPLICATION_CONTEXT('mechanical design')")
-    let _ = f.add("MECHANICAL_CONTEXT('',#5,'mechanical')")
-    let _ = f.add("DESIGN_CONTEXT('',#5,'design')")
+    let _ = f.add("MECHANICAL_CONTEXT('',#${base + 5},'mechanical')")
+    let _ = f.add("DESIGN_CONTEXT('',#${base + 5},'design')")
     f
 }
 
-priv fn asmt_new() -> AsmtFile { asmt_new_in("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))") }
+/// A context for representations with lengths in the unit `unit`.
+priv fn AsmtFile.context(mut f: AsmtFile, unit: u64) -> u64 {
+    f.add("(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#$unit,#${f.base + 2},#${f.base + 3}))REPRESENTATION_CONTEXT('',''))")
+}
+
+/// A new file with lengths in `unit`, the text of a length unit.
+priv fn asmt_new_in(unit: str) -> AsmtFile { asmt_start("ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('CONFIG_CONTROL_DESIGN'));\nENDSEC;\nDATA;\n", 0, unit) }
+
+priv fn asmt_new() -> AsmtFile { asmt_new_in(ASMT_MM) }
+
+/// A sample file (`tests/data/brep`) as the start of a new file: its product is part 0.
+priv fn asmt_around(name: str) -> AsmtFile needs { std.sys.Fs } {
+    let data = std.sys.Fs.read("tests/data/brep/$name.step") catch { std.sys.IoError { .. } => [] }
+    let text = std.text.from_utf8(data) ?? ""
+    let end = "ENDSEC;\nEND-ISO-10303-21;\n"
+    assert text.ends_with(end)
+    let f = asmt_start(text[0..(text.len() - end.len())].clone(), 1000, ASMT_MM)
+    f.parts.push(AsmtPart { pd: 5, rep: 10, ctx: 0, items: [], there: true })
+    f
+}
 
 /// Adds one entity and gives its number.
 priv fn AsmtFile.add(mut f: AsmtFile, line: str) -> u64 {
@@ -52,8 +74,8 @@ priv fn asmt_refs(ids: [u64]) -> str {
     s
 }
 
-/// An upright solid on the outline `base`, which is counter-clockwise seen from above.
-priv fn AsmtFile.prism(mut f: AsmtFile, base: [V2], z0: f64, z1: f64) -> u64 {
+/// The faces of an upright solid on the outline `base`, which is counter-clockwise seen from above.
+priv fn AsmtFile.prism_faces(mut f: AsmtFile, base: [V2], z0: f64, z1: f64) -> Vec<u64> {
     let n = base.len()
     let low: Vec<u64> = []
     let high: Vec<u64> = []
@@ -85,29 +107,38 @@ priv fn AsmtFile.prism(mut f: AsmtFile, base: [V2], z0: f64, z1: f64) -> u64 {
         let bound = f.add("FACE_OUTER_BOUND('',#$loop_id,.T.)")
         faces.push(f.add("ADVANCED_FACE('',(#$bound),#$plane,.T.)"))
     }
+    faces
+}
+
+priv fn AsmtFile.solid(mut f: AsmtFile, faces: [u64]) -> u64 {
     let shell = f.add("CLOSED_SHELL('',(${asmt_refs(faces)}))")
     f.add("MANIFOLD_SOLID_BREP('',#$shell)")
 }
 
+/// The solid that is a box.
+priv fn AsmtFile.block(mut f: AsmtFile, lo: V3, hi: V3) -> u64 {
+    let faces = f.prism_faces([v2(lo.x, lo.y), v2(hi.x, lo.y), v2(hi.x, hi.y), v2(lo.x, hi.y)], lo.z, hi.z)
+    f.solid(faces)
+}
+
 /// The number of a new product with the name `name` (a STEP text), as an index of `parts`.
 priv fn AsmtFile.part(mut f: AsmtFile, name: str) -> u64 {
-    let product = f.add("PRODUCT('$name','$name','',(#6))")
+    let product = f.add("PRODUCT('$name','$name','',(#${f.base + 6}))")
     let version = f.add("PRODUCT_DEFINITION_FORMATION('1','',#$product)")
-    let pd = f.add("PRODUCT_DEFINITION('design','',#$version,#7)")
+    let pd = f.add("PRODUCT_DEFINITION('design','',#$version,#${f.base + 7})")
     let shape = f.add("PRODUCT_DEFINITION_SHAPE('','',#$pd)")
     // The representation is written at the end, when all its items are known.
     f.last += 1
     let rep = f.last
     let _ = f.add("SHAPE_DEFINITION_REPRESENTATION(#$shape,#$rep)")
-    f.parts.push(AsmtPart { pd, rep, items: [] })
+    f.parts.push(AsmtPart { pd, rep, ctx: f.base + 4, items: [], there: false })
     f.parts.len() - 1
 }
 
 /// A product that is a box.
 priv fn AsmtFile.box(mut f: AsmtFile, name: str, lo: V3, hi: V3) -> u64 {
     let p = f.part(name)
-    let solid = f.prism([v2(lo.x, lo.y), v2(hi.x, lo.y), v2(hi.x, hi.y), v2(lo.x, hi.y)], lo.z, hi.z)
-    f.parts[p].items.push(solid)
+    f.parts[p].items.push(f.block(lo, hi))
     p
 }
 
@@ -138,7 +169,17 @@ priv fn AsmtFile.put_way(mut f: AsmtFile, parent: u64, child: u64, from: Frame, 
 
 priv fn AsmtFile.put(mut f: AsmtFile, parent: u64, child: u64, from: Frame, to: Frame) { f.put_way(parent, child, from, to, ASMT_CHILD_FIRST) }
 
-/// `parent` uses `child` where the operator with the text `args` puts it.
+/// An operator with the axes `at`, which can be a mirror, and the scale `k`. `whole`: as one entity, else in parts.
+priv fn AsmtFile.operator(mut f: AsmtFile, at: Frame, k: f64, whole: bool) -> u64 {
+    let x = f.dir(at.x)
+    let y = f.dir(at.y)
+    let o = f.point(at.o)
+    let z = f.dir(at.z)
+    if whole { return f.add("CARTESIAN_TRANSFORMATION_OPERATOR_3D('','','',#$x,#$y,#$o,$k,#$z)") }
+    f.add("(CARTESIAN_TRANSFORMATION_OPERATOR(#$x,#$y,#$o,$k)CARTESIAN_TRANSFORMATION_OPERATOR_3D(#$z)FUNCTIONALLY_DEFINED_TRANSFORMATION('','')GEOMETRIC_REPRESENTATION_ITEM()REPRESENTATION_ITEM(''))")
+}
+
+/// `parent` uses `child` where the operator `op` puts it.
 priv fn AsmtFile.put_by(mut f: AsmtFile, parent: u64, child: u64, op: u64) {
     let nauo = f.use_only(parent, child)
     f.relate(nauo, f.parts[child].rep, f.parts[parent].rep, op)
@@ -153,10 +194,13 @@ priv fn AsmtFile.map_item(mut f: AsmtFile, parent: u64, rep: u64, from: Frame, t
 }
 
 /// The text of the file.
-priv fn AsmtFile.done(mut f: AsmtFile) -> str {
-    for i in 0..f.parts.len() { f.text.push("#${f.parts[i].rep}=SHAPE_REPRESENTATION('',(${asmt_refs(f.parts[i].items)}),#4);\n") }
-    f.text.push("ENDSEC;\nEND-ISO-10303-21;\n")
-    f.text.clone()
+priv fn AsmtFile.done(f: AsmtFile) -> str {
+    let t = f.text.clone()
+    for i in 0..f.parts.len() {
+        if !f.parts[i].there { t.push("#${f.parts[i].rep}=SHAPE_REPRESENTATION('',(${asmt_refs(f.parts[i].items)}),#${f.parts[i].ctx});\n") }
+    }
+    t.push("ENDSEC;\nEND-ISO-10303-21;\n")
+    t
 }
 
 /// The axes at `o` without a turn.
@@ -198,6 +242,34 @@ priv fn asmt_where(text: str) -> str {
     }
     s
 }
+
+/// The names of the bodies and what the reader says, one after the other.
+priv fn asmt_names(text: str) -> str {
+    let m = stpi_decode(std.bytes.of_str(text)) catch { IoError { msg } => return msg }
+    let s = ""
+    for i in 0..m.bodies.len() { s.push(if i == 0 { "${m.bodies[i].name}" } else { " | ${m.bodies[i].name}" }) }
+    s
+}
+
+priv fn asmt_notes(text: str) -> str {
+    let m = stpi_decode(std.bytes.of_str(text)) catch { IoError { msg } => return msg }
+    let s = ""
+    for i in 0..m.skipped.len() { s.push(if i == 0 { "${m.skipped[i]}" } else { " | ${m.skipped[i]}" }) }
+    s
+}
+
+/// True when the solid has a corner at `p`.
+priv fn asmt_corner(s: Solid, p: V3) -> bool {
+    for q in s.pos { if q.dist(p) < 0.000001 { return true } }
+    false
+}
+
+/// The axes at `o` mirrored: x looks to the other side.
+priv fn asmt_mirror(o: V3) -> Frame { Frame { o, x: v3(0.0 - 1.0, 0.0, 0.0), y: V3.axis(1), z: V3.axis(2) } }
+
+priv const ASMT_ONE: str = "1 part of the assembly stands without its placement: the file does not give it, or it cannot be read"
+priv fn asmt_some(n: u64) -> str { "$n parts of the assembly stand without their placement: the file does not give it, or it cannot be read" }
+priv fn asmt_cut(n: u64) -> str { "the assembly contains itself or has more than 64 levels: uses of parts left out: $n" }
 
 test "assembly: two boxes stand where ITEM_DEFINED_TRANSFORMATION puts them" {
     let f = asmt_new()
@@ -258,4 +330,333 @@ test "assembly: MAPPED_ITEM places a part, with and without a use in the product
         let two = "100 50 0 .. 120 60 30 | 0 0 7 .. 10 20 37"
         assert asmt_where(f.done()) == if uses == 3 { "$two | 0 0 0 .. 10 20 30" } else { two }
     }
+}
+
+test "assembly: a mirrored part is mirrored and its faces look out" {
+    for whole in [true, false] {
+        let f = asmt_new()
+        let top = f.part("Pair")
+        let a = f.part("Wedge")
+        let faces = f.prism_faces([v2(0.0, 0.0), v2(10.0, 0.0), v2(0.0, 20.0)], 0.0, 5.0)
+        f.parts[a].items.push(f.solid(faces))
+        f.put(top, a, Frame.world(), Frame.world())
+        let op = f.operator(asmt_mirror(v3(0.0 - 1.0, 0.0, 0.0)), 1.0, whole)
+        f.put_by(top, a, op)
+        assert asmt_where(f.done()) == "0 0 0 .. 10 20 5 | -11 0 0 .. -1 20 5"
+        assert asmt_notes(f.done()) == ""
+        let r = asmt_read(f.done())?
+        assert absf(r.solids[1].volume() - 500.0) < 0.000001
+        // The square corner is at the mirror, the slope away from it.
+        assert asmt_corner(r.solids[1], v3(0.0 - 1.0, 20.0, 5.0)) && !asmt_corner(r.solids[1], v3(0.0 - 11.0, 20.0, 5.0))
+    }
+}
+
+test "assembly: the second item of a transformation can be an operator" {
+    for swapped in [false, true] {
+        let f = asmt_new()
+        let top = f.part("Pair")
+        let a = f.box("Foot", zero3(), v3(10.0, 20.0, 30.0))
+        // The axes of the foot are 10 to the right of its origin. The mirror of (x, y, z) is (90 - x + 10, y, z).
+        let from = f.axis(asmt_at(10.0, 0.0, 0.0))
+        let to = f.operator(asmt_mirror(v3(90.0, 0.0, 0.0)), 1.0, swapped)
+        f.parts[a].items.push(from)
+        f.parts[top].items.push(to)
+        f.put_by(top, a, f.add(if swapped { "ITEM_DEFINED_TRANSFORMATION('','',#$to,#$from)" } else { "ITEM_DEFINED_TRANSFORMATION('','',#$from,#$to)" }))
+        assert asmt_where(f.done()) == "90 0 0 .. 100 20 30" && asmt_notes(f.done()) == ""
+    }
+}
+
+test "assembly: a scale factor in a placement is applied, and one without a size is refused" {
+    let f = asmt_new()
+    let top = f.part("Pair")
+    let a = f.box("Foot", zero3(), v3(10.0, 20.0, 30.0))
+    f.put(top, a, Frame.world(), Frame.world())
+    let twice = f.operator(asmt_at(100.0, 0.0, 0.0), 2.0, true)
+    f.put_by(top, a, twice)
+    assert asmt_where(f.done()) == "0 0 0 .. 10 20 30 | 100 0 0 .. 120 40 60"
+    assert asmt_notes(f.done()) == ""
+    assert absf(asmt_read(f.done())?.solids[1].volume() - 48000.0) < 0.000001
+    let flat = f.operator(asmt_at(100.0, 0.0, 0.0), 0.0, true)
+    f.put_by(top, a, flat)
+    assert asmt_where(f.done()) == "0 0 0 .. 10 20 30 | 100 0 0 .. 120 40 60 | 0 0 0 .. 10 20 30"
+    assert asmt_notes(f.done()) == ASMT_ONE
+}
+
+test "assembly: curved parts stay right when they are mirrored, turned and scaled" {
+    provide { std.sys.Host } {
+        for name in ["box_hole", "box_fillet", "bracket", "cone", "cylinder", "hollow", "loft", "sphere", "spline_prism", "torus", "two_solids"] {
+            let f = asmt_around(name)
+            let own = asmt_read(f.done())?
+            let n = own.solids.len()
+            let top = f.part("Top")
+            let ways = [asmt_mirror(v3(5.0, 6.0, 7.0)), asmt_turned(v3(50.0, 0.0, 9.0), V3.axis(1), V3.axis(0)), asmt_at(0.0, 80.0, 0.0)]
+            let size: Vec<f64> = [1.0, 1.0, 1.5]
+            f.put_by(top, 0, f.operator(ways[0], 1.0, false))
+            f.put(top, 0, Frame.world(), ways[1])
+            f.put_by(top, 0, f.operator(ways[2], 1.5, true))
+            let got = asmt_read(f.done())?
+            assert got.solids.len() == 3 * n && got.skipped.len() == own.skipped.len()
+            for i in 0..(3 * n) {
+                let k = i / n
+                let want = own.solids[i % n].clone()
+                want.transform(ways[k].matrix().mul(M4.scale(v3(size[k], size[k], size[k]))))
+                let s = got.solids[i]
+                assert s.is_closed() && absf(s.volume() - want.volume()) < want.volume() * 0.003
+                assert s.bbox().lo.dist(want.bbox().lo) < 0.06 && s.bbox().hi.dist(want.bbox().hi) < 0.06
+                assert s.faces.len() == want.faces.len()
+                for j in 0..s.faces.len() {
+                    assert s.faces[j].kind == want.faces[j].kind && absf(s.faces[j].r - want.faces[j].r) < 0.000001
+                    if s.faces[j].kind == PLANE { assert s.faces[j].n.dist(want.faces[j].n) < 0.000001 }
+                }
+            }
+        }
+    }
+}
+
+test "assembly: the mesh of a copy is the mesh of the part, moved" {
+    provide { std.sys.Host } {
+        for name in ["box_fillet", "torus", "hollow", "spline_prism", "two_solids"] {
+            let f = asmt_around(name)
+            let n = asmt_read(f.done())?.solids.len()
+            let top = f.part("Top")
+            f.put(top, 0, Frame.world(), asmt_turned(v3(50.0, 0.0, 9.0), V3.axis(1), V3.axis(0)))
+            f.put(top, 0, asmt_at(1.0, 2.0, 3.0), asmt_turned(v3(0.0, 90.0, 0.0), V3.axis(2), V3.axis(1)))
+            f.put_by(top, 0, f.operator(asmt_mirror(v3(0.0 - 40.0, 0.0, 0.0)), 1.0, true))
+            f.put_by(top, 0, f.operator(asmt_at(0.0, 0.0, 200.0), 1.5, true))
+            let m = stpi_decode(std.bytes.of_str(f.done()))?
+            let alone = m.clone()
+            for i in 0..m.bodies.len() {
+                // A copy of another size has a mesh of its own.
+                assert m.bodies[i].twin.is_some() == (i >= n && i < 3 * n)
+                alone.bodies[i].twin = .None
+            }
+            let a = brl_mesh(m, 0.02)?
+            let b = brl_mesh(alone, 0.02)?
+            assert a.solids.len() == 4 * n && b.solids.len() == 4 * n
+            for i in 0..a.solids.len() {
+                assert a.solids[i].is_closed() && a.solids[i].faces.len() == b.solids[i].faces.len()
+                assert a.solids[i].bbox().lo.dist(b.solids[i].bbox().lo) < 0.03 && a.solids[i].bbox().hi.dist(b.solids[i].bbox().hi) < 0.03
+                assert absf(a.solids[i].volume() - b.solids[i].volume()) < b.solids[i].volume() * 0.001
+                for j in 0..a.solids[i].faces.len() {
+                    assert a.solids[i].faces[j].local == b.solids[i].faces[j].local && a.solids[i].faces[j].kind == b.solids[i].faces[j].kind
+                }
+            }
+        }
+    }
+}
+
+test "assembly: a part without a placement that can be read comes in and is counted" {
+    let f = asmt_new()
+    let top = f.part("Lamp")
+    let a = f.box("Foot", zero3(), v3(10.0, 20.0, 30.0))
+    f.put(top, a, Frame.world(), asmt_at(50.0, 0.0, 0.0))
+    let here = "0 0 0 .. 10 20 30"
+    assert asmt_notes(f.done()) == ""
+    // A use that nothing places.
+    let _ = f.use_only(top, a)
+    assert asmt_where(f.done()) == "50 0 0 .. 60 20 30 | $here"
+    assert asmt_notes(f.done()) == ASMT_ONE
+    // A transformation that is not in the file, and one with axes that are not in the file.
+    f.put_by(top, a, 99990)
+    f.put_by(top, a, f.add("ITEM_DEFINED_TRANSFORMATION('','',#99991,#99992)"))
+    assert asmt_where(f.done()) == "50 0 0 .. 60 20 30 | $here | $here | $here"
+    assert asmt_notes(f.done()) == asmt_some(3)
+    // Farther than 1 km from the origin.
+    f.put(top, a, Frame.world(), asmt_at(2000000.0, 0.0, 0.0))
+    assert asmt_where(f.done()) == "50 0 0 .. 60 20 30 | $here | $here | $here | $here"
+    assert asmt_notes(f.done()) == asmt_some(4)
+    // All parts below such a part count, and they keep their places in it.
+    let g = asmt_new()
+    let main = g.part("Machine")
+    let sub = g.part("Arm")
+    let b = g.box("Rod", zero3(), v3(1.0, 1.0, 1.0))
+    g.put(sub, b, Frame.world(), asmt_at(5.0, 0.0, 0.0))
+    g.put(sub, b, Frame.world(), asmt_at(7.0, 0.0, 0.0))
+    let _ = g.use_only(main, sub)
+    assert asmt_where(g.done()) == "5 0 0 .. 6 1 1 | 7 0 0 .. 8 1 1"
+    assert asmt_notes(g.done()) == asmt_some(2)
+}
+
+test "assembly: a use whose whole is not in the file is counted" {
+    let f = asmt_new()
+    let a = f.box("Foot", zero3(), v3(10.0, 20.0, 30.0))
+    let _ = f.add("NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#99990,#${f.parts[a].pd},$)")
+    assert asmt_where(f.done()) == "0 0 0 .. 10 20 30" && asmt_notes(f.done()) == ASMT_ONE
+    // The other use of the part has its place.
+    let top = f.part("Lamp")
+    f.put(top, a, Frame.world(), asmt_at(50.0, 0.0, 0.0))
+    assert asmt_where(f.done()) == "0 0 0 .. 10 20 30 | 50 0 0 .. 60 20 30" && asmt_notes(f.done()) == ASMT_ONE
+}
+
+test "assembly: parts that contain each other end with a note" {
+    let f = asmt_new()
+    let a = f.box("Hen", zero3(), v3(10.0, 10.0, 10.0))
+    let b = f.box("Egg", zero3(), v3(1.0, 1.0, 1.0))
+    f.put(a, b, Frame.world(), asmt_at(50.0, 0.0, 0.0))
+    f.put(b, a, Frame.world(), asmt_at(0.0, 50.0, 0.0))
+    // No part is the top, so no place is sure.
+    assert asmt_where(f.done()) == "0 0 0 .. 10 10 10 | 50 0 0 .. 51 1 1"
+    assert asmt_notes(f.done()) == "${asmt_some(2)} | ${asmt_cut(1)}"
+    // Below a top the first round has its place.
+    let top = f.part("Farm")
+    f.put(top, a, Frame.world(), asmt_at(0.0, 0.0, 7.0))
+    assert asmt_where(f.done()) == "0 0 7 .. 10 10 17 | 50 0 7 .. 51 1 8"
+    assert asmt_notes(f.done()) == asmt_cut(1)
+    // A part that uses itself.
+    let g = asmt_new()
+    let c = g.box("Snake", zero3(), v3(10.0, 10.0, 10.0))
+    g.put(c, c, Frame.world(), asmt_at(50.0, 0.0, 0.0))
+    assert asmt_where(g.done()) == "0 0 0 .. 10 10 10" && asmt_notes(g.done()) == asmt_cut(1)
+}
+
+test "assembly: more than 64 levels end with a note, and no part is lost" {
+    let f = asmt_new()
+    let above = f.box("Link 0", zero3(), v3(1.0, 1.0, 1.0))
+    for i in 1..70u64 {
+        let next = f.box("Link $i", zero3(), v3(1.0, 1.0, 1.0))
+        f.put(above, next, Frame.world(), asmt_at(10.0, 0.0, 0.0))
+        above = next
+    }
+    let r = asmt_read(f.done())?
+    assert r.solids.len() == 70 && asmt_notes(f.done()) == "${asmt_some(6)} | ${asmt_cut(1)}"
+    for i in 0..70u64 { assert absf(r.solids[i].bbox().lo.x - (if i < 64 { i } else { i - 64 }).to_f64() * 10.0) < 0.000001 }
+}
+
+/// Each part has the one below it twice, `levels` times. The last one is a box, or nothing.
+priv fn asmt_doubling(levels: u64, full: bool) -> str {
+    let f = asmt_new()
+    let below = if full { f.box("Leaf", zero3(), v3(1.0, 1.0, 1.0)) } else { f.part("Leaf") }
+    for i in 0..levels {
+        let next = f.part("Level $i")
+        f.put(next, below, Frame.world(), Frame.world())
+        f.put(next, below, Frame.world(), asmt_at(2.0, 0.0, 0.0))
+        below = next
+    }
+    if !full { let _ = f.box("Base", zero3(), v3(1.0, 1.0, 1.0)) }
+    f.done()
+}
+
+/// The number of bodies, or why the file is not read.
+priv fn asmt_count(text: str, left: BrlBudget) -> str {
+    let m = stpi_decode_in(std.bytes.of_str(text), left) catch { IoError { msg } => return msg }
+    "${m.bodies.len()}"
+}
+
+test "assembly: parts that repeat without end stop the reader" {
+    let many = "This file repeats its parts too many times"
+    let small = BrlBudget { uses: 20000, ..brl_budget() }
+    assert asmt_count(asmt_doubling(40, true), small) == many && asmt_count(asmt_doubling(40, false), small) == many
+    // A plain assembly has room in the same limits.
+    assert asmt_count(asmt_doubling(5, true), small) == "32"
+}
+
+test "assembly: a mapped item can be in a representation of the use" {
+    for both in [true, false] {
+        let f = asmt_new()
+        let nauo = f.last + 1
+        // The representation of the use comes before the ones of the parts.
+        let _ = f.add("NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','','',#${nauo + 5},#${nauo + 11},$)")
+        let shape = f.add("PRODUCT_DEFINITION_SHAPE('','',#$nauo)")
+        let _ = f.add("SHAPE_DEFINITION_REPRESENTATION(#$shape,#90000)")
+        let top = f.part("Lamp")
+        let a = f.part("Foot")
+        assert f.parts[top].pd == nauo + 5 && f.parts[a].pd == nauo + 11
+        f.parts[a].items.push(f.block(zero3(), v3(10.0, 20.0, 30.0)))
+        f.map_item(top, f.parts[a].rep, Frame.world(), asmt_at(50.0, 0.0, 0.0))
+        let item = f.parts[top].items[0]
+        if !both { f.parts[top].items.clear() }
+        f.text.push("#90000=SHAPE_REPRESENTATION('',(#$item),#4);\n")
+        assert asmt_where(f.done()) == "50 0 0 .. 60 20 30" && asmt_notes(f.done()) == ""
+        assert asmt_names(f.done()) == "Foot"
+    }
+}
+
+test "assembly: a place that the file gives in two ways is one place" {
+    let f = asmt_new()
+    let top = f.part("Lamp")
+    let a = f.box("Foot", zero3(), v3(10.0, 20.0, 30.0))
+    f.put(top, a, Frame.world(), asmt_at(50.0, 0.0, 0.0))
+    f.map_item(top, f.parts[a].rep, Frame.world(), asmt_at(50.0, 0.0, 0.0))
+    assert asmt_where(f.done()) == "50 0 0 .. 60 20 30" && asmt_notes(f.done()) == ""
+}
+
+test "assembly: the shape of a part can be in a representation of its own" {
+    for back in [true, false] {
+        for both in [true, false] {
+            let f = asmt_new()
+            let top = f.part("Lamp")
+            let a = f.part("Foot")
+            let solid = f.block(zero3(), v3(10.0, 20.0, 30.0))
+            let own = f.add("ADVANCED_BREP_SHAPE_REPRESENTATION('',(#$solid),#4)")
+            let rep = f.parts[a].rep
+            let _ = f.add(if back { "SHAPE_REPRESENTATION_RELATIONSHIP('','',#$own,#$rep)" } else { "SHAPE_REPRESENTATION_RELATIONSHIP('','',#$rep,#$own)" })
+            // Some files name the solid in both.
+            if both { f.parts[a].items.push(solid) }
+            f.put(top, a, Frame.world(), asmt_at(50.0, 0.0, 0.0))
+            f.put(top, a, Frame.world(), asmt_at(0.0, 50.0, 0.0))
+            assert asmt_where(f.done()) == "50 0 0 .. 60 20 30 | 0 50 0 .. 10 70 30"
+            assert asmt_names(f.done()) == "Foot | Foot" && asmt_notes(f.done()) == ""
+        }
+    }
+}
+
+/// A file whose first unit is the inch.
+priv fn asmt_inch() -> AsmtFile {
+    let f = asmt_new_in("(CONVERSION_BASED_UNIT('INCH',#8)LENGTH_UNIT()NAMED_UNIT(#9))")
+    let _ = f.add("LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#10)")
+    let _ = f.add("DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.)")
+    let _ = f.add(ASMT_MM)
+    f
+}
+
+test "assembly: places in inches, and parts with units of their own" {
+    let f = asmt_inch()
+    let top = f.part("Lamp")
+    let a = f.box("Foot", zero3(), v3(1.0, 2.0, 3.0))
+    f.put(top, a, asmt_at(1.0, 0.0, 0.0), asmt_at(10.0, 0.0, 0.0))
+    f.put(top, a, asmt_at(1.0, 0.0, 0.0), asmt_at(20.0, 0.0, 0.0))
+    assert asmt_where(f.done()) == "228.6 0 0 .. 254 50.8 76.2 | 482.6 0 0 .. 508 50.8 76.2"
+    // The same part in millimetres, in an assembly in inches.
+    let mm = f.context(10)
+    f.parts[a].ctx = mm
+    assert asmt_where(f.done()) == "253 0 0 .. 254 2 3 | 507 0 0 .. 508 2 3"
+    // The part is in inches and the assembly in millimetres.
+    f.parts[a].ctx = 4
+    f.parts[top].ctx = mm
+    assert asmt_where(f.done()) == "-15.4 0 0 .. 10 50.8 76.2 | -5.4 0 0 .. 20 50.8 76.2"
+    assert asmt_notes(f.done()) == ""
+}
+
+test "assembly: a body has the name of its part" {
+    let f = asmt_new()
+    let top = f.part("Lamp")
+    let sub = f.part("Head")
+    let bare = f.box("", zero3(), v3(1.0, 1.0, 1.0))
+    let odd = f.box("It''s \\X2\\00C4\\X0\\ \\X\\E9 \\S\\i a\\\\b", zero3(), v3(1.0, 1.0, 1.0))
+    f.put(top, odd, Frame.world(), Frame.world())
+    f.put(top, sub, Frame.world(), Frame.world())
+    f.put(sub, bare, Frame.world(), asmt_at(5.0, 0.0, 0.0))
+    // A part without a name has the name of the part above it.
+    assert asmt_names(f.done()) == "It's \u{C4} \u{E9} \u{E9} a\\b | Head"
+    let m = stpi_decode(std.bytes.of_str(f.done()))?
+    assert m.assembly && m.name == "Lamp"
+}
+
+test "assembly: a file without parts of parts reads as before" {
+    provide { std.sys.Host } {
+        for name in ["box", "two_solids", "hollow"] {
+            let f = asmt_around(name)
+            let m = stpi_decode(std.bytes.of_str(f.done()))?
+            assert !m.assembly && m.name == "" && m.skipped.len() == 0 && m.bodies.len() == if name == "two_solids" { 2u64 } else { 1u64 }
+            for i in 0..m.bodies.len() { assert m.bodies[i].name == "" && m.bodies[i].twin.is_none() }
+        }
+    }
+    // A mapped item that no part has is not an assembly.
+    let f = asmt_new()
+    let a = f.box("Foot", zero3(), v3(10.0, 20.0, 30.0))
+    let axes = f.axis(Frame.world())
+    let map = f.add("REPRESENTATION_MAP(#$axes,#${f.parts[a].rep})")
+    let _ = f.add("MAPPED_ITEM('',#$map,#$axes)")
+    let m = stpi_decode(std.bytes.of_str(f.done()))?
+    assert !m.assembly && m.bodies.len() == 1 && m.bodies[0].name == "" && m.skipped.len() == 0
 }
