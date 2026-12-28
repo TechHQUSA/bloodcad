@@ -60,8 +60,9 @@ FINDINGS = P.read(os.path.join(OUT, "findings.txt"))
 DAY = time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(os.path.join(OUT, "totals.json"))))
 assert T["commands"] > 150 and T["pictures"], "make a full run with --shots first"
 assert "TRAP" not in T["kinds"], "the program stopped in the last full run, and this document says that it does not"
-assert "<- not explained" not in FINDINGS, "a finding has no reason, and this document says that each one has: see run.sh --strict"
 OPEN = flist.open_faults(T)
+LOST = flist.unexplained(FINDINGS, OPEN)
+assert not LOST, "\n".join(["these findings have no reason, and this document says that each one has (see run.sh --strict):"] + LOST)
 OTHER = flist.other_state(FINDINGS, T["kinds"])
 
 pieces, blocks, lines = {}, {}, []

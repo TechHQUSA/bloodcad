@@ -799,6 +799,12 @@ def open_faults(totals, count=len(F)):
     return {int(n) for n, fixed in ran.items() if not fixed}
 
 
+def unexplained(findings, still):
+    """The findings of a run (the text of findings.txt) that neither an open fault nor a line `right` explains."""
+    said = re.findall(r"^(\S.*)\n.*\n +<- (.+)$", findings, re.M)
+    return [what for what, why in said if not why.startswith("right: ") and ", right: " not in why and not {int(n) for n in re.findall(r"\bF(\d+) ", why)} & still]
+
+
 def command_state(ours, still):
     """The state of a command in the document, and the numbers of its faults for the note. `ours`: its faults as
     (weight, number), the worst first. `still`: the open faults."""

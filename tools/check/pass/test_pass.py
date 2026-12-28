@@ -233,6 +233,19 @@ class Pass(unittest.TestCase):
             self.go(groups, *args)
             self.assertRaisesRegex(AssertionError, "--expect-gone", m.open_faults, self.totals, 6)
 
+    def test_the_document_needs_a_reason_for_each_finding(self):
+        """mkdoc.py: a finding that only a fixed fault explains has no reason, as for --strict."""
+        m = fault_list()
+        ours = ["WANT          one 940 One / no body: n == 0"]
+        there = STILL.replace("-- it", "explains = WANT | 940 | / no body:\n-- it")
+        self.go({"one": ONE + WRONG, "faults": there}, "one", "faults")
+        self.assertEqual(m.unexplained(self.findings, {1}), [])
+        self.assertEqual(m.unexplained(self.findings, {2, 11}), ours)
+        self.go({"one": ONE + WRONG, "faults": STILL}, "one", "faults")
+        self.assertEqual(m.unexplained(self.findings, {1}), ours)
+        self.go({"one": ONE + WRONG, "faults": "right = WANT | 940 | the test wants it, F1 too | / no body:\n" + STILL}, "one")
+        self.assertEqual(m.unexplained(self.findings, set()), [])
+
     def test_the_words_of_the_document_for_a_command(self):
         m = fault_list()
         ours = [("Blocker", 2), ("Major", 1), ("Major", 7), ("Minor", 3)]
