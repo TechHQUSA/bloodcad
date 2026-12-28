@@ -146,3 +146,13 @@ Minor points of the last review, open:
 - `docs/click-through.md` is not regenerated (`mkdoc.py` needs a run with `--shots`).
 - `docs/app-spec.md` lacks three behaviours of the last tools round: Esc stops the update that runs before anything else; printer and material are a setting of the project, not a step (Undo keeps them); a new sketch goes along with its face or plane. It also lacks the tools-branch behaviours listed further up.
 - Fixed in tests and traces, not yet seen in the live window: F5, F48, F22 (the macOS Save panel), F6, F15, the view jump, Cancel in the update box, Esc that stops an update.
+
+## Owner's requests of 2026-12-28 (after the first cut, after the public repository and the sharing)
+
+In the owner's order of work: first cut done, public git, sharing, then these.
+- Settings: a settings window, and control styles the user can choose. The touch pad is reversed now. Pinch to zoom, two fingers up and down, and hotkeys that the user can set.
+- The "Value" field in the lower right corner (the named-value row, `shell.blood:1857`): nobody knows what it is. It needs a label, help and a hint for what to type.
+- Millimetres, not inches (find where the owner sees inches; the program's unit is mm).
+- A better view cube that can look Normal to a plane or face.
+- More maker tools. The owner names: picture to Gridfinity cutouts, 3D scan mesh to solid, reverse engineering, mesh bump mapping, automatic supports made of wedges. A search of the old Bendwright chats for the full list runs.
+- Imported assemblies: one node that moves as one (a group).
