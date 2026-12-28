@@ -277,6 +277,33 @@ pub fn ses_conflict_text(s: Session) -> str {
     "Over-constrained: $names cannot all hold. Change or remove one."
 }
 
+/// Why a drag of the selected shapes moved nothing, and what to do now. `hov` is the part that was dragged.
+pub fn ses_stuck_text(s: Session) -> str {
+    let what = ""
+    let who = ses_sel_shapes(s)
+    let alone = ses_drags_point(s)
+    let cs = sk_cons(s.sk.sk)
+    for i in 0..cs.len() {
+        let a = cs[i].a
+        // A fixed radius does not hold its circle in place.
+        if cs[i].kind != SKC_FIX || a.kind == SKR_RADIUS { continue }
+        let mine = false
+        for w in who { if w + 1 == a.shape { mine = true } }
+        if !mine { continue }
+        if ses_ref_same(a, s.sk.hov) || (a.kind == SKR_SIDE && ses_on_side(s.sk.sk, s.sk.hov, a)) {
+            what = if a.kind == SKR_SIDE { "This line" } else { "This point" }
+            break
+        }
+        // It holds a shape that moves as a whole. A point that moves alone can still go another way.
+        if !alone { what = if who.len() > 1 { "One of these shapes" } else { "A part of this shape" } }
+    }
+    if what == "" {
+        let it = if alone { "this point" } else if who.len() > 1 { "these shapes" } else { "this shape" }
+        return "The constraints do not let $it move that way. Try another way, or remove a constraint"
+    }
+    "$what is fixed. Click its ${ses_con_short(SKC_FIX)} mark and press Delete to free it"
+}
+
 // ---------------- which constraints fit ----------------
 
 priv fn ses_same_box(sk: Sketch, a: SkRef, b: SkRef) -> bool {
@@ -296,8 +323,9 @@ priv fn ses_on_side(sk: Sketch, p: SkRef, l: SkRef) -> bool {
 
 pub fn ses_is_parallel(a: SksLine, b: SksLine) -> bool { absf(a.b.sub(a.a).norm().cross(b.b.sub(b.a).norm())) < 0.00001 }
 
-/// The pairs of parts that a constraint of this kind would join, empty when it does not fit the selection.
-pub fn ses_con_pairs(sk: Sketch, sel: [SkRef], kind: u8) -> Vec<(SkRef, SkRef)> {
+/// The pairs of parts that a constraint of this kind can join, also when they have it already. Empty when it
+/// does not fit the selection.
+priv fn ses_con_fit(sk: Sketch, sel: [SkRef], kind: u8) -> Vec<(SkRef, SkRef)> {
     let none = skr_none()
     let out: Vec<(SkRef, SkRef)> = []
     let pts: Vec<SkRef> = []
@@ -362,11 +390,16 @@ pub fn ses_con_pairs(sk: Sketch, sel: [SkRef], kind: u8) -> Vec<(SkRef, SkRef)> 
     } else if kind == SKC_CONCENTRIC {
         if n == 2 && all_c && rounds[0].shape != rounds[1].shape { out.push((rounds[0], rounds[1])) }
     }
-    // One that is already there is not offered again.
+    out
+}
+
+/// The pairs of parts that a constraint of this kind would join. One that is there already is not offered again.
+pub fn ses_con_pairs(sk: Sketch, sel: [SkRef], kind: u8) -> Vec<(SkRef, SkRef)> {
+    let all = ses_con_fit(sk, sel, kind)
     let cs = sk_cons(sk)
     let fresh: Vec<(SkRef, SkRef)> = []
-    for i in 0..out.len() {
-        let (a, b) = out[i]
+    for i in 0..all.len() {
+        let (a, b) = all[i]
         let there = false
         for k in 0..cs.len() {
             if cs[k].kind != kind { continue }
@@ -375,6 +408,53 @@ pub fn ses_con_pairs(sk: Sketch, sel: [SkRef], kind: u8) -> Vec<(SkRef, SkRef)> 
         if !there { fresh.push((a, b)) }
     }
     fresh
+}
+
+/// What a constraint of this kind takes, and what to do now.
+priv fn ses_con_takes(kind: u8) -> str {
+    if kind == SKC_ON_LINE { return "Coincident puts a point on a line. Take that one" }
+    let what = [
+        "points of two shapes, or a point and a line or circle", "a line or two points", "a line or two points", "two lines", "two lines",
+        "two lines or two circles", "a line, two points, a point and a line, or two parallel lines", "two lines that are not parallel",
+        "a circle or an arc", "a point, a line or a circle", "a line and a circle, or two circles", "a point and a line", "two circles or arcs",
+    ]
+    let one = kind == SKC_HORIZONTAL || kind == SKC_VERTICAL || kind == SKC_DISTANCE || kind == SKC_RADIUS || kind == SKC_FIX
+    "${ses_con_name(kind)} takes ${what[kind.to_u64() - 1]}. ${if one { "Click one first" } else { "Shift+click adds the second one" }}"
+}
+
+/// What a part is called in a message.
+priv fn ses_part_noun(sk: Sketch, r: SkRef) -> str {
+    if r.kind == SKR_SIDE { return "line" }
+    if r.kind != SKR_RADIUS { return "point" }
+    if sk.shapes[r.shape - 1].kind == SK_PATH { "arc" } else { "circle" }
+}
+
+/// Why a constraint of this kind does not go on the selected parts, for the case that `ses_con_pairs` is empty.
+priv fn ses_con_why(sk: Sketch, sel: [SkRef], kind: u8) -> str {
+    for r in sel { if r.shape == 0 || r.shape > sk.shapes.len() { return ses_con_takes(kind) } }
+    let name = ses_con_name(kind)
+    let there = ses_con_fit(sk, sel, kind)
+    if there.len() > 0 {
+        if ses_con_has_value(kind) { return "This ${shell_lower(name)} is set already. Click its number to change it" }
+        if kind == SKC_MIDPOINT { return "This point is in the middle of the line already" }
+        let word = if kind == SKC_FIX { "fixed" } else { shell_lower(name) }
+        let noun = ses_part_noun(sk, there[0].0)
+        if there.len() == 1 && there[0].1.shape == 0 { return "This $noun is $word already" }
+        for i in 0..there.len() { for r in [there[i].0, there[i].1] { if r.shape != 0 && ses_part_noun(sk, r) != noun { noun = "part" } } }
+        return "These ${noun}s are $word already"
+    }
+    if kind == SKC_HORIZONTAL || kind == SKC_VERTICAL {
+        let sides = sel.len() > 0
+        for r in sel { if r.kind != SKR_SIDE || !ses_box_side(sk, r) { sides = false } }
+        if sides { return "The sides of a rectangle stay horizontal and vertical by themselves" }
+    }
+    if sel.len() == 2 && sel[0].shape == sel[1].shape {
+        // Would the same two parts of two shapes do?
+        let two = sk.clone()
+        let _ = two.add(sk.shapes[sel[1].shape - 1].clone())
+        if ses_con_fit(two, [sel[0], skr(two.shapes.len(), sel[1].kind, sel[1].index)], kind).len() > 0 { return "$name cannot join these two parts of one shape. Take a part of another shape" }
+    }
+    ses_con_takes(kind)
 }
 
 /// What the parts measure now, as the first value of a new dimension.
@@ -423,7 +503,7 @@ priv fn ses_foot(p: V2, l: SksLine) -> V2 {
 pub fn ses_con_add(mut s: Session, kind: u8) {
     let pairs = ses_con_pairs(s.sk.sk, s.sk.sel, kind)
     if pairs.len() == 0 {
-        s.say("${ses_con_name(kind)} does not fit what is selected. Pick points, lines or circles first (Shift+click adds)")
+        s.say(ses_con_why(s.sk.sk, s.sk.sel, kind))
         return
     }
     for i in 0..pairs.len() {
@@ -448,9 +528,12 @@ pub fn ses_con_add(mut s: Session, kind: u8) {
     s.sk.con = if ses_con_has_value(kind) { last } else { 0u64 }
 }
 
-/// Removes a constraint.
+/// Removes a constraint. Without one a message says what to do.
 pub fn ses_con_remove(mut s: Session, id: u64) {
-    if ses_con_at_id(s.sk.sk, id) is .None { return }
+    if ses_con_at_id(s.sk.sk, id) is .None {
+        s.say(if sk_cons(s.sk.sk).len() == 0 { "This sketch has no constraint" } else { "Click a constraint in the sketch first" })
+        return
+    }
     ses_sketch_mark(mut s)
     let _ = s.sk.sk.remove_con(id)
     s.sk.con = 0

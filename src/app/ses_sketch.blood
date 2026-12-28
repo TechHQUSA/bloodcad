@@ -35,10 +35,14 @@ pub struct SesSketchState {
     pub revolve: bool
     pub grab: V2
     pub moved_once: bool
+    /// The constraints refused a move of this drag, or put it back.
+    pub refused: bool
     /// The sketch is a section of a Loft. `loft` holds the sections before it; `up_from` is the
     /// plane of the last one and `up` the distance to it. `loft_step` is an existing Loft, or 0.
     pub lofting: bool
     pub loft: Vec<FeatPart>
+    /// `loft` was drawn in the sketch before this one, and no step has it yet.
+    pub brought: bool
     pub loft_step: u64
     pub loft_body: u64
     pub up_from: Frame
@@ -82,8 +86,8 @@ pub fn ses_sketch_none() -> SesSketchState {
     SesSketchState {
         sk: Sketch.new(), frame: Frame.world(), home: Frame.world(), plane: 0, has_face: false, face: FRef { body: 0, feat: 0, local: 0, p: zero3(), n: zero3() },
         body: 0, edit_step: 0, tool: CMD_SK_RECT, pts: [], fresh: false, cur: v2(0.0, 0.0), have_cur: false, snap: SK_SNAP_NONE,
-        undo: [], redo: [], pick: 0, sides: 6, slot_w: 8.0, naca: "2412", chord: 100.0, revolve: false, grab: v2(0.0, 0.0), moved_once: false,
-        lofting: false, loft: [], loft_step: 0, loft_body: 0, up_from: Frame.world(), up: 0.0, pockets: false,
+        undo: [], redo: [], pick: 0, sides: 6, slot_w: 8.0, naca: "2412", chord: 100.0, revolve: false, grab: v2(0.0, 0.0), moved_once: false, refused: false,
+        lofting: false, loft: [], brought: false, loft_step: 0, loft_body: 0, up_from: Frame.world(), up: 0.0, pockets: false,
         stage: SES_STAGE_NONE, side: 0, edit_part: 0, marks: [],
         sel: [], hov: skr_none(), con: 0, solve: SesSolve { free: 0, failed: [] }, op: 0, op_x: [], op_way: 0, held: ses_held_none(),
         trim: ses_trim_memo(), drawn: [], degree: 3, join: skr_none(), rebuild: sesc_rebuild_none(),
@@ -234,9 +238,12 @@ pub fn ses_sketch_leave(mut s: Session) {
 /// Finish sketch: on to Extrude (or Revolve).
 pub fn ses_sketch_finish(mut s: Session, revolve: bool) {
     if !s.sketching { return }
-    // A path with three or more points closes itself.
-    if s.sk.tool == CMD_SK_LINE && s.sk.pts.len() >= 3 && !ses_wants_open(s) { ses_close_path(mut s) }
-    if ses_is_point_tool(s.sk.tool) && s.sk.pts.len() >= 2 { ses_end_path(mut s) }
+    if ses_is_point_tool(s.sk.tool) && s.sk.pts.len() >= 2 {
+        // A path with three or more points closes itself.
+        if s.sk.tool == CMD_SK_LINE && s.sk.pts.len() >= 3 && !ses_wants_open(s) { ses_close_path(mut s) } else { ses_end_path(mut s) }
+        // They make no shape: a message said why, and the points are still there.
+        if s.sk.pts.len() > 0 { return }
+    }
     if s.sk.op != 0 { ses_op_apply(mut s) }
     let pockets = s.sk.pockets
     if ses_wants_open(s) {
@@ -250,11 +257,14 @@ pub fn ses_sketch_finish(mut s: Session, revolve: bool) {
     }
     if s.sk.lofting {
         ses_loft_finish(mut s)
+        // The first section goes on into the sketch of the second one.
+        if s.sketching { s.sk.brought = true }
         return
     }
     if s.sk.stage == SES_STAGE_PROFILE {
         let part = FeatPart { frame: s.sk.frame, sketch: s.sk.sk.clone() }
         ses_sweep_path(mut s, move part, s.sk.body)
+        s.sk.brought = true
         return
     }
     let sk = s.sk.sk.clone()
@@ -399,6 +409,14 @@ pub fn ses_sketch_mark(mut s: Session) {
     s.sk.redo.clear()
 }
 
+/// The undo step of a change that is made already. `was` is the sketch before it. A change that can be refused is
+/// tried first, because a step clears Redo.
+priv fn ses_sketch_mark_from(mut s: Session, move was: Sketch) {
+    let now = std.mem.replace(mut s.sk.sk, was)
+    ses_sketch_mark(mut s)
+    s.sk.sk = move now
+}
+
 pub fn ses_sketch_undo(mut s: Session, redo: bool) {
     if !redo && s.sk.join.shape != 0 {
         // Only the first end of a bridge is there: that goes, and nothing else.
@@ -458,7 +476,15 @@ pub fn ses_sketch_delete(mut s: Session) {
     s.say("Pick a shape to delete it")
 }
 
-/// Esc: drops the half-drawn shape first, then an open edit, then the selection, then the sketch.
+/// True when leaving the sketch now loses something that was drawn: the shapes of a new sketch, a change to an old
+/// one (also when all its shapes were deleted), or the section or profile that was drawn before this sketch.
+pub fn ses_sketch_has_work(s: Session) -> bool {
+    s.sk.brought || (if s.sk.edit_step == 0 { !s.sk.sk.is_empty() } else { s.sk.undo.len() > 0 })
+}
+
+/// Esc: drops the half-drawn shape first, then an open edit, then the selection, then ends the tool, then leaves
+/// the sketch. When that loses something that was drawn it only sets `request` to CMD_CANCEL: the window asks,
+/// and `answer_cancel` has the answer. (An open sketch is not in the undo list of the document.)
 pub fn ses_sketch_cancel(mut s: Session) {
     if s.sk.pts.len() > 0 || s.typed != "" || s.sk.join.shape != 0 {
         s.sk.pts.clear()
@@ -478,6 +504,28 @@ pub fn ses_sketch_cancel(mut s: Session) {
         s.view_dirty = true
         return
     }
+    if s.sk.tool != CMD_SK_PICK && !s.sk.sk.is_empty() {
+        ses_sketch_set_tool(mut s, CMD_SK_PICK)
+        s.say("Your shapes stay. Press Finish sketch to use them, or Esc again to leave")
+        return
+    }
+    if ses_sketch_has_work(s) {
+        s.request = CMD_CANCEL
+        return
+    }
+    ses_sketch_drop(mut s)
+}
+
+/// The answer to `request` = CMD_CANCEL. `drop`: the sketch closes and what was drawn in it is lost. Else it stays
+/// open as it is.
+pub fn Session.answer_cancel(mut s: Session, drop: bool) {
+    if !s.sketching || !drop { return }
+    ses_sketch_drop(mut s)
+    ses_sync(mut s)
+}
+
+/// Leaves the sketch without its changes.
+priv fn ses_sketch_drop(mut s: Session) {
     let step = if s.sk.edit_step != 0 { s.sk.edit_step } else { s.sk.loft_step }
     let held = std.mem.replace(mut s.sk.held, ses_held_none())
     ses_sketch_leave(mut s)
@@ -485,12 +533,58 @@ pub fn ses_sketch_cancel(mut s: Session) {
     if held.on && s.doc.index_of(step) is .Some(_) { ses_held_open(mut s, step, move held) }
 }
 
+/// True when two sides of a closed outline cross. Sides that only touch do not.
+priv fn ses_lines_cross(pts: [V2]) -> bool {
+    let n = pts.len()
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        for j in (i + 2)..n {
+            // The last side ends where the first one starts.
+            if i == 0 && j + 1 == n { continue }
+            let c = pts[j]
+            let d = pts[(j + 1) % n]
+            let e = 0.000000001 * (1.0 + a.dist(b) * c.dist(d))
+            let c1 = b.sub(a).cross(c.sub(a))
+            let d1 = b.sub(a).cross(d.sub(a))
+            let a1 = d.sub(c).cross(a.sub(c))
+            let b1 = d.sub(c).cross(b.sub(c))
+            if ((c1 > e && d1 < 0.0 - e) || (c1 < 0.0 - e && d1 > e)) && ((a1 > e && b1 < 0.0 - e) || (a1 < 0.0 - e && b1 > e)) { return true }
+        }
+    }
+    false
+}
+
+/// Why a drawn shape cannot be used, and what to do now. "" when it can.
+priv fn ses_shape_fault(sh: SkShape) -> str {
+    let crossed = sh.kind == SK_PATH && !sk_is_open(sh) && ses_lines_cross(sh.pts)
+    if sk_valid(sh) && !crossed { return "" }
+    if sh.pts.len() == 0 { return "This shape has no size" }
+    if sh.pts.len() > SK_MAX_POINTS { return "An outline has at most $SK_MAX_POINTS points. Press Backspace to take back the last one" }
+    let far = sh.pts[0]
+    for p in sh.pts { if p.dist(sh.pts[0]) > far.dist(sh.pts[0]) { far = p } }
+    let d = far.sub(sh.pts[0])
+    let straight = true
+    for p in sh.pts { if absf(p.sub(sh.pts[0]).cross(d)) > d.dot(d) * 0.000001 { straight = false } }
+    if straight { return "The points are on one line. Click a point beside it" }
+    "The lines cross. Press Backspace to take back the last point"
+}
+
+/// Adds a drawn shape. When it cannot be used its points stay, and a message says why.
 priv fn ses_add_shape(mut s: Session, move sh: SkShape) {
     let shape = move sh
+    let why = ses_shape_fault(shape)
+    if why != "" {
+        s.say(why)
+        return
+    }
+    if shape.kind == SK_PATH && sk_is_open(shape) {
+        ses_add_open(mut s, move shape)
+        return
+    }
     s.sk.pts.clear()
     s.typed = ""
     s.view_dirty = true
-    if !sk_valid(shape) { return }
     ses_sketch_mark(mut s)
     s.sk.pick = s.sk.sk.add(move shape)
 }
@@ -503,7 +597,7 @@ priv fn ses_close_path(mut s: Session) {
 /// Ends the clicked points as an open line or curve.
 priv fn ses_end_path(mut s: Session) {
     if s.sk.pts.len() < 2 { return }
-    if s.sk.tool == CMD_SK_CURVE { ses_add_shape(mut s, sk_curve(s.sk.pts, s.sk.degree, false)) } else if s.sk.tool == CMD_SK_SPLINE { ses_add_shape(mut s, sk_spline(s.sk.pts, false)) } else { ses_add_open(mut s, sk_open_path(s.sk.pts)) }
+    if s.sk.tool == CMD_SK_CURVE { ses_add_shape(mut s, sk_curve(s.sk.pts, s.sk.degree, false)) } else if s.sk.tool == CMD_SK_SPLINE { ses_add_shape(mut s, sk_spline(s.sk.pts, false)) } else { ses_add_shape(mut s, sk_open_path(s.sk.pts)) }
 }
 
 /// A click on the first point closes the shape.
@@ -570,10 +664,15 @@ pub fn ses_sketch_enter_key(mut s: Session) {
             s.view_dirty = true
             return
         }
-        if ses_wants_open(s) {
+        let close = s.sk.tool == CMD_SK_LINE && !ses_wants_open(s)
+        if close && s.sk.pts.len() < 3 {
+            s.say("A closed path needs 3 points. Click the next one first")
+        } else if s.sk.pts.len() < 2 {
+            s.say("Click the next point first")
+        } else if ses_wants_open(s) {
             // One path is enough: Enter ends it and goes on.
-            if s.sk.pts.len() >= 2 { ses_sketch_finish(mut s, false) } else { s.say("Click the next point first") }
-        } else if s.sk.tool == CMD_SK_LINE {
+            ses_sketch_finish(mut s, false)
+        } else if close {
             ses_close_path(mut s)
         } else {
             ses_end_path(mut s)
@@ -581,11 +680,11 @@ pub fn ses_sketch_enter_key(mut s: Session) {
         return
     }
     if ses_sketch_drawing(s) && s.sk.tool == CMD_SK_ARC {
-        ses_arc_enter(mut s)
+        if s.sk.pts.len() == 1 && s.typed == "" { s.say("Click the other end of the arc first") } else { ses_arc_enter(mut s) }
         return
     }
     if ses_sketch_drawing(s) {
-        if ses_preview_shape(s) is .Some(sh) { ses_add_shape(mut s, move sh) }
+        if ses_preview_shape(s) is .Some(sh) { ses_add_shape(mut s, move sh) } else { s.say("Move the pointer or type a size first") }
         return
     }
     ses_sketch_finish(mut s, s.sk.revolve)
@@ -678,6 +777,7 @@ pub fn ses_sketch_down(mut s: Session, x: f64, y: f64) {
             if r.shape != 0 {
                 s.sk.grab = p
                 s.sk.moved_once = false
+                s.sk.refused = false
                 s.ptr.mode = 6
             }
             s.view_dirty = true
@@ -701,7 +801,7 @@ pub fn ses_sketch_drag(mut s: Session, x: f64, y: f64) {
     if s.ptr.mode != 6 { return }
     if ses_plane_point(s, x, y) is .Some(p) {
         let one = s.sk.hov
-        if one.kind == SKR_POINT && s.sk.sel.len() == 1 && ses_point_moves(s.sk.sk, one) {
+        if ses_drags_point(s) {
             ses_point_drag(mut s, one, p)
             return
         }
@@ -720,19 +820,43 @@ pub fn ses_sketch_drag(mut s: Session, x: f64, y: f64) {
             let held = if one.kind == SKR_POINT || one.kind == SKR_CENTRE { one } else { skr(one.shape, SKR_CENTRE, 0) }
             if sks_point(next, held) is .None { held = skr(one.shape, SKR_POINT, 0) }
             if sks_point(next, held) is .None { held = skr_none() }
-            ses_drag_mark(mut s)
-            let _ = ses_try_change(mut s, move next, held)
-            s.sk.grab = s.sk.grab.add(d)
+            if ses_drag_to(mut s, move next, held) { s.sk.grab = s.sk.grab.add(d) }
         }
     }
 }
 
-/// One undo step for a whole drag.
-priv fn ses_drag_mark(mut s: Session) {
-    if s.sk.moved_once { return }
-    ses_sketch_mark(mut s)
-    s.sk.moved_once = true
+/// Takes one move of a drag, when the constraints allow it. The first change makes the one undo step of the
+/// whole drag, and until then the sketch stays exactly as it was. False when the next move must count from the
+/// same place: this one was too small, or the solver put everything back. So the steps of a slow drag add up.
+priv fn ses_drag_to(mut s: Session, move next: Sketch, held: SkRef) -> bool {
+    if s.sk.moved_once {
+        let _ = ses_try_change(mut s, move next, held)
+        return true
+    }
+    let before = s.sk.sk.clone()
+    if !ses_shapes_moved(before, next) { return false }
+    let took = ses_try_change(mut s, move next, held)
+    if took && ses_shapes_moved(before, s.sk.sk) {
+        ses_sketch_mark_from(mut s, move before)
+        s.sk.moved_once = true
+        return true
+    }
+    s.sk.sk = move before
+    s.sk.refused = true
+    !took
 }
+
+/// True when a number that a drag or the solver can change is not what it was. Both sketches have the same shapes.
+/// The limit is that of `ses_try_change`: the solver puts a shape back a little less exactly than it was.
+priv fn ses_shapes_moved(was: Sketch, now: Sketch) -> bool {
+    for i in 0..was.shapes.len() {
+        for k in 0..sks_slots(was.shapes[i]) { if absf(sks_read(was.shapes[i], k) - sks_read(now.shapes[i], k)) > 0.00001 { return true } }
+    }
+    false
+}
+
+/// True when a drag takes only the point under the pointer, not its whole shape.
+pub fn ses_drags_point(s: Session) -> bool { s.sk.hov.kind == SKR_POINT && s.sk.sel.len() == 1 && ses_point_moves(s.sk.sk, s.sk.hov) }
 
 /// True when the point can move without the rest of its shape.
 priv fn ses_point_moves(sk: Sketch, r: SkRef) -> bool {
@@ -768,8 +892,8 @@ priv fn ses_point_drag(mut s: Session, r: SkRef, p: V2) {
         next.shapes[i].b = b
     }
     if !sk_valid(next.shapes[i]) { return }
-    ses_drag_mark(mut s)
-    let _ = ses_try_change(mut s, move next, r)
+    // The point goes to the pointer, so nothing has to add up.
+    let _ = ses_drag_to(mut s, move next, r)
 }
 
 pub fn ses_sketch_up(mut s: Session, x: f64, y: f64) {
@@ -793,6 +917,8 @@ pub fn ses_sketch_up(mut s: Session, x: f64, y: f64) {
         return
     }
     if s.ptr.mode == 6 && !s.ptr.moved && s.sk.sel.len() > 1 { ses_sk_select(mut s, s.sk.hov, false) }
+    // The whole drag moved nothing.
+    if s.ptr.mode == 6 && s.sk.refused && !s.sk.moved_once { s.say(ses_stuck_text(s)) }
     if s.ptr.mode != 5 { return }
     ses_cursor_to(mut s, x, y)
     if !s.sk.have_cur { return }
@@ -875,7 +1001,7 @@ pub fn ses_sketch_hint(s: Session) -> str {
 /// The editable numbers: the picked shape's sizes, else the settings of the drawing tool.
 pub fn ses_sketch_fields(s: Session) -> Vec<SesField> {
     let out: Vec<SesField> = []
-    if ses_loft_has_height(s) { out.push(SesField { label: "Above the last section", value: expr_fmt(s.sk.up), suffix: "mm", error: "" }) }
+    if ses_loft_has_height(s) { out.push(SesField { label: "Height above", value: expr_fmt(s.sk.up), suffix: "mm", error: "" }) }
     if s.sk.op != 0 {
         let labels = ses_op_labels(s.sk.op)
         for k in 0..labels.len() {
@@ -965,15 +1091,18 @@ pub fn ses_sketch_set_field(mut s: Session, at_field: u64, text: str) {
             if s.sk.sk.shapes[at].kind == SK_TEXT { i -= 1 }
             if i >= dims.len() || absf(dims[i].value - x) < 0.00001 { return }
             let sh = s.sk.sk.shapes[at].clone()
-            if !sk_set_dim(mut sh, i, x) {
+            if !sk_set_dim(mut sh, i, x) || absf(sk_dims(sh)[i].value - dims[i].value) < 0.00001 {
                 s.say("That size does not work")
                 return
             }
+            let before = s.sk.sk.clone()
             let next = s.sk.sk.clone()
             next.shapes[at] = move sh
-            ses_sketch_mark(mut s)
-            if !ses_try_change(mut s, move next, skr_none()) {
-                let _ = s.sk.undo.pop() ?? Sketch.new()
+            // The solver can also take the change and put the old size back.
+            if ses_try_change(mut s, move next, skr_none()) && absf(sk_dims(s.sk.sk.shapes[at])[i].value - dims[i].value) >= 0.00001 {
+                ses_sketch_mark_from(mut s, move before)
+            } else {
+                s.sk.sk = move before
                 s.say("The constraints of the sketch do not allow this size")
             }
         }
