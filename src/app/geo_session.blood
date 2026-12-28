@@ -36,13 +36,15 @@ pub struct SesGeo {
     pub accept: bool
     /// Steps that were left before their result was known.
     pub checks: Vec<SesCheck>
+    /// The replay (`Doc.rev`) that the plane of an open sketch comes from: see `geo_sketch_follow`.
+    pub sketch_rev: u64
 }
 
 pub fn ses_geo_none() -> SesGeo {
     SesGeo {
         base_due: false, settle_id: 0, settle_made: 0, right: 0, place: false, select: 0, fit: .None,
         moved: false, moved_at: 0, moved_failed: [], moved_redo: [], moved_dirty: false, moved_name: "", busy: false, step: 0, secs: 0, slow: 0, patient: 0,
-        accept: false, checks: [],
+        accept: false, checks: [], sketch_rev: 0,
     }
 }
 
@@ -138,12 +140,61 @@ pub fn geo_not_yet(mut s: Session) -> bool {
     true
 }
 
-/// Stops the replay that runs and goes back to the last good state. An open tool closes without a step.
-/// False when no replay runs.
+/// A new sketch on a face or on a construction plane goes along with it when the model changes, as the step of that sketch
+/// will do. What is drawn stays as it is in its plane. (Until the result of an update is there, the document has the old
+/// bodies and planes, so the sketch stays on the model that shows.)
+pub fn geo_sketch_follow(mut s: Session) {
+    if !s.sketching || s.sk.edit_step != 0 || s.geo.sketch_rev == s.doc.rev { return }
+    s.geo.sketch_rev = s.doc.rev
+    let home = s.sk.home
+    let at = s.sk.frame
+    if s.sk.plane != 0 {
+        at = s.doc.frame_of(s.sk.plane) ?? at
+    } else if s.sk.has_face && ses_find_body(s.doc.bodies, s.sk.body) is .Some(b) {
+        home = doc_frame(Feature { frame: home, faces: [s.sk.face], ..feat_new(FK_EXTRUDE) }, s.doc.bodies)
+        at = doc_frame_in(s.doc.bodies[b].place, home)
+    }
+    if at.o.dist(s.sk.frame.o) + at.x.dist(s.sk.frame.x) + at.y.dist(s.sk.frame.y) <= 0.000000001 { return }
+    s.sk.home = home
+    s.sk.frame = at
+    s.view_dirty = true
+}
+
+/// True when the state that Esc goes back to has the step whose sketch is open.
+priv fn geo_good_sketch(s: Session) -> bool {
+    if !s.sketching || !s.doc.geo.have_good { return true }
+    for id in [s.sk.edit_step, s.sk.loft_step] {
+        let there = id == 0
+        for i in 0..s.doc.geo.good.features.len() { if s.doc.geo.good.features[i].id == id { there = true } }
+        if !there { return false }
+    }
+    true
+}
+
+/// The sketch that the document has where the open sketch goes, "" for none.
+priv fn geo_drawn(s: Session) -> str {
+    let .Some(i) = s.doc.index_of(s.sk.edit_step) else { return "" }
+    let f = s.doc.d.features[i].clone()
+    if s.sk.edit_part == 0 { return std.json.encode(f.sketch) }
+    if f.parts is .Some(ps) && s.sk.edit_part <= ps.len() { return std.json.encode(ps[s.sk.edit_part - 1].sketch) }
+    ""
+}
+
+/// Stops the replay that runs and goes back to the last good state. An open tool closes without a step, and an open sketch
+/// stays as it is. False when no replay runs, or when that state does not have the step of the open sketch.
 pub fn geo_cancel(mut s: Session) -> bool {
-    if !s.doc.geo.waiting { return false }
+    if !s.doc.geo.waiting || !geo_good_sketch(s) { return false }
     let saved = s.doc.geo.good_saved
-    if s.live.on { ses_cancel(mut s) }
+    let drawn = geo_drawn(s)
+    // The edit that the open sketch is a part of goes too, when its undo point came with the update.
+    if s.sk.held.on && s.doc.geo.have_good && !geo_good_has(s.doc, s.sk.held.at) { s.sk.held = ses_held_none() }
+    if s.live.on {
+        // The open edit has the last undo point, or the last ones after Duplicate. When the state that comes back has this
+        // edit, that state comes first, and then the edit goes from it.
+        let first = if s.live.copied is .Some(c) { c.moves + 1 } else { s.doc.geo.moves }
+        if geo_good_has(s.doc, first) { let _ = geo_go_back(mut s.doc) }
+        ses_cancel(mut s)
+    }
     if s.doc.geo.waiting {
         if !s.doc.geo.have_good {
             if s.doc.index_of(s.geo.step) is .None {
@@ -162,6 +213,8 @@ pub fn geo_cancel(mut s: Session) -> bool {
         }
         let _ = geo_go_back(mut s.doc)
     }
+    // The shapes of the open sketch came with the update: no step has them any more.
+    if geo_drawn(s) != drawn { s.sk.brought = true }
     s.geo = ses_geo_none()
     let said = "The model is as it was before"
     if saved is .Some(n) && s.doc.dirty {
@@ -175,7 +228,7 @@ pub fn geo_cancel(mut s: Session) -> bool {
 
 /// Turns a step off, not away, and says so. The open tool closes; what the user typed stays in the step.
 pub fn geo_step_off(mut s: Session, id: u64, before: str, after: str) {
-    let marked = s.live.on && s.live.checkpointed
+    let marked = (s.live.on && s.live.checkpointed) || s.sk.held.on
     let fit = s.geo.fit
     if s.live.on { ses_live_clear(mut s) }
     s.ptr.mode = 0
