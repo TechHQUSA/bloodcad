@@ -8,8 +8,9 @@
 # Exit code: 0 PASS, 1 FAIL, 2 not measured.
 # Nothing else may work on the machine. Before each run the script waits until the load of the last minute is under
 # LOAD (6), for at most WAIT seconds (1800). It prints that load beside each number. The load does not show a job
-# that began a moment ago. So IDLE percent (85) of the processors must also have nothing to do, directly before and
-# directly after a run. If not, the number does not count, and the run is made again.
+# that began a moment ago. So IDLE percent (75) of the processors must also have nothing to do, directly before and
+# directly after a run. If not, the number does not count, and the run is made again. (On an M4 the desktop alone
+# leaves 79 to 88 percent idle, and one build or one ray tracer less than 60.)
 # After the lines that count, --bench goes on with photo mode. That would only heat the machine for the next run, so
 # the script stops it there.
 # BIN is the program (out/bloodcad_next), OUT the folder of the picture and the output (out/gate), RUNS the runs (3).
@@ -18,7 +19,7 @@ BIN="${BIN:-out/bloodcad_next}"
 OUT="${OUT:-out/gate}"
 RUNS="${RUNS:-3}"
 LOAD="${LOAD:-6}"
-IDLE="${IDLE:-85}"
+IDLE="${IDLE:-75}"
 WAIT="${WAIT:-1800}"
 [ -x "$BIN" ] || { echo "gate: no program $BIN" >&2; exit 2; }
 mkdir -p "$OUT" || exit 2
