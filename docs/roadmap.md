@@ -7,7 +7,7 @@ The order the owner set on 2026-12-28. Details are in `docs/faults-after-batch-1
 - Quiet layout: stage 1, the speed gate, stage 2 behind a setting. Rules for stage 2: controls large enough for a finger, no command needs a key, panels reflow at a narrow width. Proposed for stage 2: a Parameters table and a step list that reads as a feature tree.
 - A faster photo mode.
 - STEP assemblies come in placed.
-- Proposed by the orchestrator for the first cut (the owner has not confirmed): touch pad direction and pinch to zoom; a title and hint for the named-values row.
+- In the first cut (owner, 2026-12-28): touch pad direction and pinch to zoom; a title and hint for the named-values row.
 
 ## 2. Public repository
 GPL 3 (decided). A clean history, Forgejo canonical and GitHub mirror, a licence line on the site.
