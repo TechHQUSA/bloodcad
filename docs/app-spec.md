@@ -141,7 +141,10 @@ was undone too.
 
 The sketch of a step opens where its step stands. The document knows the place of a body, so this is right also before the model is
 there. A construction plane or a face comes with the model: the open sketch goes there when the model arrives, and it goes along when
-a named value moves the plane (`ses_sketch_follow`). What is drawn stays as it is in its plane.
+an update moves the plane or the face, for example after another named value or material (`ses_sketch_follow`). A new sketch does the
+same. What is drawn stays as it is in its plane. The place on a face is made each time from the plane that the sketch got when it
+opened, as the step does it at each replay. So when a face tilts and comes back, the sketch is where it was. Until the result is there,
+the old model shows, and the sketch stays on that.
 
 The path of a new Sweep and the sections of a Loft stand on a body where the document has that body, also when Sweep takes an open sketch
 on a face of it. Add section on a Loft that was placed opens above the Loft where it shows; the step keeps its sections in its own space.
