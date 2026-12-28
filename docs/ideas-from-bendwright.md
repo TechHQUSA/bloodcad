@@ -49,3 +49,16 @@ The owner decides these; none is built.
 ## Not found
 
 The search found no words of the owner about hinges, snap fits, print in place, heat-set inserts, dovetails, knurls, lithophanes, kerf or box joints for this program. The desktop app's own chat store could not be read (binary), and about 430 deep transcript files were not searched.
+
+## Added by the owner on 2026-12-28
+
+"ah yes, animation studio, living hinges, ect. to compete with the big cad programs. Nobody else offers that in a easy to create and use package that is open source and free. Onshape has a cool mate feature."
+
+| Idea | What it means here | Builds on |
+|---|---|---|
+| Mates, as in Onshape | One mate between two parts, placed on a point of each (a "mate connector"), with a kind: fastened, revolute, slider, cylindrical, planar, ball. Drag a part and it moves only as the mate allows | The group node for assemblies; face and edge references (`FRef`, `ERef`) |
+| Animation studio | Key frames on mate values, camera and visibility; an exploded view; a turntable; export as a film or pictures through the photo mode | Mates; the smooth camera of the small wins; the photo mode |
+| Living hinges | A hinge tool for printed parts: a thin web with the right thickness for the material, with a bend relief and a check of the bend radius; also print-in-place hinges with clearance from the printer profile | `MaterialProfile`, the print check |
+| "ect.": the maker joints | Snap fits, heat-set insert holes, dovetails, with sizes from tables and clearance from the printer profile | `fasteners.blood`, `thread.blood` |
+
+The position the owner names: easy to create and use, open source and free, with tools the big programs keep for paid tiers.
