@@ -10,7 +10,7 @@ pub struct SesSketchState {
     /// The sketch plane where it shows.
     pub frame: Frame
     /// The same plane as the steps of the body see it: what the new step stores. For the path of a new Sweep and a
-    /// section of a new Loft: the place of `loft_body` that `frame`, `loft` and `up_from` were made with.
+    /// section of a Loft: the place (`ses_sketch_stand`) that `frame`, `loft` and `up_from` were made with.
     pub home: Frame
     /// The Plane step the sketch lies on, 0 = none.
     pub plane: u64
@@ -217,23 +217,23 @@ priv fn ses_sketch_plane(s: Session, i: u64, part: u64) -> Frame {
     fr
 }
 
-/// Where the document has the body on which the path of a new Sweep or a section of a new Loft is drawn.
-fn ses_sketch_stand(s: Session) -> Frame { ses_place_of(s.doc, if s.sk.loft_step == 0 { s.sk.loft_body } else { 0u64 }) }
+/// Where the document has the body on which the path of a new Sweep or a section of a Loft is drawn. A section of a Loft
+/// that is there already belongs to the body of that step.
+fn ses_sketch_stand(s: Session) -> Frame {
+    if s.sk.loft_step == 0 { return ses_place_of(s.doc, s.sk.loft_body) }
+    if s.doc.index_of(s.sk.loft_step) is .Some(i) { ses_step_place(s, i) } else { s.sk.home }
+}
 
 /// True for the path of a new Sweep and a section of a Loft: `home` is then a place.
 priv fn ses_on_place(k: SesSketchState) -> bool { k.edit_step == 0 && (k.stage == SES_STAGE_PATH || k.lofting) }
 
 priv fn ses_same_place(a: Frame, b: Frame) -> bool { a.o.dist(b.o) + a.x.dist(b.x) + a.y.dist(b.y) <= 0.000000001 }
 
-/// Takes such a sketch, with what was drawn before it, to another place of its body.
-priv fn ses_sketch_carry(mut k: SesSketchState, now: Frame) {
-    let was = k.home
-    k.frame = doc_frame_in(now, ses_frame_into(was, k.frame))
-    k.up_from = doc_frame_in(now, ses_frame_into(was, k.up_from))
-    let next: Vec<FeatPart> = []
-    for i in 0..k.loft.len() { next.push(FeatPart { frame: doc_frame_in(now, ses_frame_into(was, k.loft[i].frame)), sketch: k.loft[i].sketch.clone() }) }
-    k.loft = move next
-    k.home = now
+/// The sketches `ps` of a body that goes from the place `was` to the place `now`.
+pub fn ses_parts_carry(ps: [FeatPart], was: Frame, now: Frame) -> Vec<FeatPart> {
+    let out: Vec<FeatPart> = []
+    for i in 0..ps.len() { out.push(FeatPart { frame: doc_frame_in(now, ses_frame_into(was, ps[i].frame)), sketch: ps[i].sketch.clone() }) }
+    out
 }
 
 /// The sketch of a step can stand on a construction plane or on a face. These come with the model, or move with it,
@@ -242,8 +242,12 @@ priv fn ses_sketch_carry(mut k: SesSketchState, now: Frame) {
 pub fn ses_sketch_follow(mut s: Session) {
     if s.sketching && ses_on_place(s.sk) {
         let now = ses_sketch_stand(s)
-        if !ses_same_place(now, s.sk.home) {
-            ses_sketch_carry(mut s.sk, now)
+        let was = s.sk.home
+        if !ses_same_place(now, was) {
+            s.sk.frame = doc_frame_in(now, ses_frame_into(was, s.sk.frame))
+            s.sk.up_from = doc_frame_in(now, ses_frame_into(was, s.sk.up_from))
+            s.sk.loft = ses_parts_carry(s.sk.loft, was, now)
+            s.sk.home = now
             s.view_dirty = true
         }
         return
@@ -1267,12 +1271,22 @@ fn ses_kept_step(k: SesSketchState) -> Feature {
 /// The open sketch for the journal, `.None` when nothing in it could be lost.
 pub fn ses_sketch_kept(s: Session) -> Option<SesKept> {
     if !ses_sketch_unsaved(s) { return .None }
+    let step = ses_kept_step(s.sk)
+    let home = s.sk.home
+    let up_from = s.sk.up_from
+    if s.sk.loft_step != 0 {
+        // As the step has its sections, so that an older build can go on with the copy too.
+        step.frame = ses_frame_into(home, step.frame)
+        step.parts = .Some(ses_parts_carry(s.sk.loft, home, Frame.world()))
+        up_from = ses_frame_into(home, up_from)
+        home = Frame.world()
+    }
     .Some(SesKept {
-        step: ses_kept_step(s.sk), home: s.sk.home, tool: s.sk.tool, pts: s.sk.pts.clone(), marks: s.sk.marks.clone()
+        step: move step, home, tool: s.sk.tool, pts: s.sk.pts.clone(), marks: s.sk.marks.clone()
         revolve: s.sk.revolve, pockets: s.sk.pockets, stage: s.sk.stage, side: s.sk.side
         edit_step: s.sk.edit_step, edit_part: s.sk.edit_part, changed: s.sk.edit_step != 0 && s.sk.undo.len() > 0
         lofting: s.sk.lofting, brought: s.sk.brought, loft_step: s.sk.loft_step, loft_body: s.sk.loft_body
-        up_from: s.sk.up_from, up: s.sk.up, clean: !s.doc.dirty
+        up_from, up: s.sk.up, clean: !s.doc.dirty
     })
 }
 
@@ -1318,8 +1332,9 @@ pub fn ses_sketch_back(mut s: Session, text: str) -> bool {
     s.sk.loft_body = k.loft_body
     s.sk.up_from = k.up_from
     s.sk.up = k.up
-    // An older copy has another frame here. The place is that of the document beside the sketch.
-    if ses_on_place(s.sk) { s.sk.home = ses_sketch_stand(s) }
+    // An older copy has another frame here. The place is that of the document beside the sketch, and the sections of
+    // a Loft that is there already are in the space of its step.
+    if ses_on_place(s.sk) { s.sk.home = if k.loft_step == 0 { ses_sketch_stand(s) } else { Frame.world() } }
     // The mark of a changed sketch: see `ses_sketch_has_work`.
     if k.changed && s.doc.index_of(k.edit_step) is .Some(i) { s.sk.undo.push(ses_sketch_of(s.doc.d.features[i], k.edit_part)) }
     let _ = ses_solve(mut s, skr_none())

@@ -137,7 +137,8 @@ The sketch of a step opens where its step stands. The document knows the place o
 there. A construction plane or a face comes with the model: the open sketch goes there when the model arrives, and it goes along when
 a named value moves the plane (`ses_sketch_follow`). What is drawn stays as it is in its plane.
 
-The path of a new Sweep and the sections of a new Loft stand on a body where the document has that body. While the model is updating,
+The path of a new Sweep and the sections of a Loft stand on a body where the document has that body. Add section on a Loft that was
+placed opens above the Loft where it shows; the step keeps its sections in its own space. While the model is updating,
 the screen can still show the body at another place (after Undo or Redo of Place). Cancel of the update can give it its old place
 back. The open sketch goes along each time, so the result always stands on the body as it was drawn.
 
