@@ -708,3 +708,500 @@ test "live: a saved project with a scale along one axis reads back" {
     for k in 0..d.bodies[0].solid.pos.len() { assert d.bodies[0].solid.pos[k].dist(s.doc.bodies[0].solid.pos[k]) == 0.0 }
     assert ses_lv_near(d.bodies[0].solid.bbox().size().x, 80.0, 0.000001)
 }
+
+// ---------------- F9: several selected bodies ----------------
+
+/// Two boxes, 40 x 30 x 20 in the middle and 10 x 10 x 10 at x = 60. Both are selected, and Redo has one step.
+priv fn ses_lv_pair() -> Session {
+    let s = ses_lv_small()
+    let two = ses_lv_add(mut s, FK_BOX, ["10", "10", "10"], v3(60.0, 0.0, 0.0))
+    let _ = ses_lv_add(mut s, FK_BOX, ["5", "5", "5"], v3(0.0, 60.0, 0.0))
+    s.command(CMD_UNDO)
+    s.sel = [ses_sel_body(s.doc.bodies[0].id), ses_sel_body(two)]
+    s.doc.dirty = false
+    s
+}
+
+/// The same with both boxes 5 mm above the bed and leaning 20 degrees.
+priv fn ses_lv_leaning() -> Session {
+    let s = ses_lv_pair()
+    let ids = ses_selected_bodies(s)
+    for id in ids {
+        let f = feat_new(FK_MOVE)
+        f.body = id
+        f.x[2] = "5"
+        f.x[3] = "20"
+        let _ = s.doc.push(move f)
+    }
+    let _ = s.render(false)
+    s
+}
+
+/// No tool is open, the document is as `was`, and the selection and both histories are those of a pair.
+priv fn ses_lv_is_back(s: Session, was: str, depth: u64) -> bool {
+    let ok = !s.live.on && std.json.encode(s.doc.d) == was && s.doc.undo_stack.len() == depth && s.doc.redo_stack.len() == 1 && !s.doc.dirty && ses_selected_bodies(s).len() == 2
+    if !ok { let _ = dbg("tool ${s.tool}: ${s.doc.d.features.len()} steps, undo ${s.doc.undo_stack.len()} of $depth, redo ${s.doc.redo_stack.len()}, ${s.sel.len()} selected") }
+    ok
+}
+
+/// The face that shows at `p`, as a click on it selects it. A small face is hard to hit: an edge is near.
+priv fn ses_lv_face(s: Session, p: V3) -> SesSel {
+    let q = s.cam.project(p, s.vw, s.vh)
+    if ses_pick_face(s.doc.bodies, s.cam, s.vw, s.vh, q.x, q.y) is .Some(h) { return ses_sel_face(s.doc.bodies[h.bi], h.face, h.p) }
+    ses_sel_none()
+}
+
+priv fn ses_lv_vol(s: Session, i: u64) -> f64 { if i < s.doc.bodies.len() { s.doc.bodies[i].solid.volume() } else { 0.0 } }
+
+test "live: a tool for whole bodies changes every selected body, as one edit" {
+    let tools: Vec<u64> = [CMD_OFFSET, CMD_SHELL, CMD_PATTERN, CMD_CIRCULAR, CMD_TAPER]
+    let labels: Vec<str> = ["Amount", "Wall", "Count", "Count", "Angle"]
+    let texts: Vec<str> = ["1", "1", "2", "2", "3"]
+    for n in 0..tools.len() {
+        let s = ses_lv_pair()
+        let was = std.json.encode(s.doc.d)
+        let depth = s.doc.undo_stack.len()
+        let big = ses_lv_vol(s, 0)
+        let small = ses_lv_vol(s, 1)
+        s.command(tools[n])
+        assert s.live.on && ses_lv_good(s) && s.panel().title.ends_with(" 2 bodies")
+        // One step for each body, in one undo point.
+        assert s.doc.d.features.len() == 4 && s.doc.undo_stack.len() == depth + 1
+        assert absf(ses_lv_vol(s, 0) - big) > 1.0 && absf(ses_lv_vol(s, 1) - small) > 1.0
+        // A size in the panel is the size for both.
+        big = ses_lv_vol(s, 0)
+        small = ses_lv_vol(s, 1)
+        assert ses_lv_set(mut s, labels[n], texts[n]) && ses_lv_good(s)
+        assert absf(ses_lv_vol(s, 0) - big) > 1.0 && absf(ses_lv_vol(s, 1) - small) > 1.0
+        s.command(CMD_CANCEL)
+        assert ses_lv_is_back(s, was, depth)
+        s.command(tools[n])
+        s.command(CMD_ACCEPT)
+        assert !s.live.on && ses_lv_good(s) && s.doc.d.features.len() == 4 && s.doc.undo_stack.len() == depth + 1
+        s.command(CMD_UNDO)
+        assert std.json.encode(s.doc.d) == was && s.doc.undo_stack.len() == depth
+    }
+    // The sizes are right for both.
+    let g = ses_lv_pair()
+    g.command(CMD_OFFSET)
+    assert ses_lv_set(mut g, "Amount", "1") && ses_lv_is_size(g, 0, 42.0, 32.0, 22.0) && ses_lv_is_size(g, 1, 12.0, 12.0, 12.0)
+}
+
+test "live: with several bodies open, another tool keeps the steps and a bad size names its body" {
+    let s = ses_lv_pair()
+    s.command(CMD_SHELL)
+    // Move is another tool: it does not go on with the steps of Shell.
+    s.command(CMD_MOVE)
+    assert s.doc.d.features.len() == 6 && s.doc.d.features[4].kind == FK_MOVE && s.live.many.len() == 2
+    assert ses_lv_set(mut s, "Move Y", "7") && ses_lv_near(ses_shown_box(s.doc.bodies[1]).center().y, 7.0, 0.000001)
+    s.command(CMD_CANCEL)
+    assert s.doc.d.features.len() == 4
+    // A wall of 6 mm fits the large box, not the small one.
+    let t = ses_lv_pair()
+    let was = std.json.encode(t.doc.d)
+    let depth = t.doc.undo_stack.len()
+    t.command(CMD_SHELL)
+    assert ses_lv_set(mut t, "Wall", "6")
+    t.command(CMD_ACCEPT)
+    assert t.live.on && t.panel().error.starts_with("Not kept: ") && t.panel().error.contains("(${t.doc.bodies[1].name})")
+    t.command(CMD_CANCEL)
+    assert ses_lv_is_back(t, was, depth)
+}
+
+test "live: a pattern repeats the selected bodies together" {
+    let s = ses_lv_pair()
+    s.command(CMD_PATTERN)
+    // The two are 85 mm wide together: each copy of the pair stands 5 mm beside the one before it.
+    let a = ses_shown_box(s.doc.bodies[0])
+    let b = ses_shown_box(s.doc.bodies[1])
+    assert ses_lv_near(a.hi.x, 20.0 + 180.0, 0.000001) && ses_lv_near(b.lo.x, 55.0, 0.000001) && ses_lv_near(b.hi.x, 65.0 + 180.0, 0.000001)
+    s.command(CMD_CANCEL)
+    // Around the middle of the selected face, also when its body is placed: both take that axis.
+    let small = s.doc.bodies[1].id
+    let big = s.doc.bodies[0].id
+    s.doc.place(small, Frame { o: v3(0.0, 40.0, 0.0), ..Frame.world() })
+    let _ = s.render(false)
+    s.sel = [ses_lv_face(s, v3(60.0, 40.0, 10.0)), ses_sel_body(big)]
+    assert s.sel[0].kind == SES_FACE && s.sel[0].body == small
+    s.command(CMD_CIRCULAR)
+    assert ses_lv_set(mut s, "Count", "2") && ses_lv_good(s)
+    a = ses_body_box(s.doc.bodies, big)
+    b = ses_body_box(s.doc.bodies, small)
+    assert a.lo.dist(v3(0.0 - 20.0, 0.0 - 15.0, 0.0)) < 0.000001 && a.hi.dist(v3(140.0, 95.0, 20.0)) < 0.000001
+    assert b.lo.dist(v3(55.0, 35.0, 0.0)) < 0.000001 && b.hi.dist(v3(65.0, 45.0, 10.0)) < 0.000001
+}
+
+test "live: with several bodies open, a click on a face changes the step of its body" {
+    let s = ses_lv_pair()
+    s.command(CMD_SHELL)
+    let big = ses_lv_vol(s, 0)
+    ses_lv_click(mut s, v3(60.0, 0.0, 10.0), false, 1)
+    assert s.doc.d.features[2].faces.len() == 0 && s.doc.d.features[3].faces.len() == 1
+    assert ses_lv_near(ses_lv_vol(s, 0), big, 0.000001) && ses_lv_near(ses_lv_vol(s, 1), 1000.0 - 6.0 * 6.0 * 8.0, 0.001)
+    ses_lv_click(mut s, v3(0.0, 0.0, 20.0), false, 1)
+    assert s.doc.d.features[2].faces.len() == 1 && ses_lv_near(ses_lv_vol(s, 0), 24000.0 - 36.0 * 26.0 * 18.0, 0.001)
+    // The wall is one size for both, and the openings stay.
+    assert ses_lv_set(mut s, "Wall", "1") && ses_lv_good(s)
+    assert ses_lv_near(ses_lv_vol(s, 0), 24000.0 - 38.0 * 28.0 * 19.0, 0.001) && ses_lv_near(ses_lv_vol(s, 1), 1000.0 - 8.0 * 8.0 * 9.0, 0.001)
+    ses_lv_click(mut s, v3(60.0, 0.0, 10.0), false, 1)
+    assert s.doc.d.features[3].faces.len() == 0
+    // Selected faces open their own body from the start.
+    let f = ses_lv_pair()
+    f.sel = [ses_lv_face(f, v3(0.0, 0.0, 20.0)), ses_lv_face(f, v3(60.0, 0.0, 10.0))]
+    f.command(CMD_SHELL)
+    assert f.doc.d.features.len() == 4 && f.doc.d.features[2].faces.len() == 1 && f.doc.d.features[3].faces.len() == 1 && ses_lv_good(f)
+    let t = ses_lv_pair()
+    t.command(CMD_TAPER)
+    ses_lv_click(mut t, v3(60.0, 0.0 - 5.0, 5.0), false, 1)
+    assert t.doc.d.features[2].faces.len() == 0 && t.doc.d.features[3].faces.len() == 1 && ses_lv_good(t)
+    // The small box now gets narrower away from its front.
+    assert ses_lv_near(ses_lv_size(t, 1).x, 10.0, 0.000001) && ses_lv_near(ses_lv_size(t, 1).z, 10.0, 0.000001)
+}
+
+/// A box 10 x 20 x 20 without its top, imported as a reference body.
+priv fn ses_lv_import_open(mut s: Session, x: f64) -> u64 {
+    let whole = prim_box(v3(x, 0.0, 0.0), v3(x + 10.0, 20.0, 20.0))
+    let open = Solid.new()
+    for i in 0..whole.pos.len() { let _ = open.vert(whole.pos[i]) }
+    for i in 0..whole.faces.len() { let _ = open.face(whole.faces[i]) }
+    for t in 0..whole.ntri() {
+        if whole.tri_normal(t).z > 0.0 { continue }
+        open.add_tri(whole.tri[t * 3], whole.tri[t * 3 + 1], whole.tri[t * 3 + 2], whole.tface[t])
+    }
+    let im = feat_new(FK_IMPORT)
+    im.text = s.doc.add_asset("open $x", move open)
+    if s.doc.try_push_as(move im, true) != "" { return 0 }
+    s.doc.last_id
+}
+
+test "live: Separate and Patch work on every selected body" {
+    let s = ses_lv_pair()
+    s.command(CMD_PATTERN)
+    assert ses_lv_set(mut s, "Count", "2")
+    s.command(CMD_ACCEPT)
+    let depth = s.doc.undo_stack.len()
+    s.command(CMD_SEPARATE)
+    assert s.live.on && ses_lv_good(s) && s.doc.bodies.len() == 4
+    s.command(CMD_ACCEPT)
+    assert !s.live.on && s.doc.bodies.len() == 4 && s.doc.undo_stack.len() == depth + 1
+    s.command(CMD_UNDO)
+    assert s.doc.bodies.len() == 2
+    // A body of one piece is named, and nothing is kept.
+    let t = ses_lv_pair()
+    let both = t.sel.clone()
+    t.sel = [both[0]]
+    t.command(CMD_PATTERN)
+    t.command(CMD_ACCEPT)
+    t.sel = both.clone()
+    t.command(CMD_SEPARATE)
+    t.command(CMD_ACCEPT)
+    assert t.live.on && t.panel().error.contains("one piece (${t.doc.bodies[1].name})")
+    t.command(CMD_CANCEL)
+    assert t.doc.bodies.len() == 2 && t.doc.d.features.len() == 3
+    // Two open bodies.
+    let p = ses_lv_new()
+    let a = ses_lv_import_open(mut p, 0.0)
+    let b = ses_lv_import_open(mut p, 30.0)
+    assert a != 0 && b != 0 && p.doc.bodies.len() == 2
+    p.sel = [ses_sel_body(a), ses_sel_body(b)]
+    let _ = p.render(false)
+    p.command(CMD_PATCH)
+    p.command(CMD_ACCEPT)
+    assert !p.live.on && p.doc.bodies.len() == 4
+    for i in 0..4u64 { if !p.doc.bodies[i].reference { assert ses_lv_near(ses_lv_vol(p, i), 4000.0, 0.001) } }
+    let solid: u64 = 0
+    for i in 0..4u64 { if !p.doc.bodies[i].reference { solid += 1 } }
+    assert solid == 2
+}
+
+test "live: Mirror, Split and Combine say how many bodies they take, and the next click goes on" {
+    for cmd in [CMD_MIRROR, CMD_SPLIT] {
+        let s = ses_lv_pair()
+        let was = std.json.encode(s.doc.d)
+        let depth = s.doc.undo_stack.len()
+        let two = s.doc.bodies[1].id
+        s.command(cmd)
+        assert s.toast.contains(" takes one body. ") && s.live.on && s.live.step == 0
+        assert std.json.encode(s.doc.d) == was && s.doc.undo_stack.len() == depth
+        ses_lv_click(mut s, v3(60.0, 0.0, 10.0), false, 1)
+        assert s.live.step != 0 && s.doc.d.features.len() == 3 && s.doc.d.features[2].body == two
+        assert s.sel.len() == 1 && s.body_selected(two)
+        s.command(CMD_CANCEL)
+        assert std.json.encode(s.doc.d) == was && s.doc.undo_stack.len() == depth && s.doc.redo_stack.len() == 1 && !s.doc.dirty
+    }
+    // Combine still takes a pair as it is selected.
+    let c = ses_lv_pair()
+    c.command(CMD_COMBINE)
+    assert c.live.step != 0 && c.doc.d.features[2].body == c.doc.d.features[0].id && c.doc.d.features[2].tool == c.doc.d.features[1].id
+    c.command(CMD_CANCEL)
+    // With three it cannot know which two.
+    let three = ses_lv_add(mut c, FK_BOX, ["10", "10", "10"], v3(0.0 - 60.0, 0.0, 0.0))
+    c.sel = [ses_sel_body(c.doc.bodies[0].id), ses_sel_body(c.doc.bodies[1].id), ses_sel_body(three)]
+    let steps = c.doc.d.features.len()
+    c.command(CMD_COMBINE)
+    assert c.toast.contains(" takes two bodies. ") && c.live.on && c.live.step == 0 && c.doc.d.features.len() == steps && c.sel.len() == 0
+    ses_lv_click(mut c, v3(0.0, 0.0, 20.0), false, 1)
+    ses_lv_click(mut c, v3(0.0 - 60.0, 0.0, 10.0), false, 1)
+    assert c.live.step != 0 && c.doc.d.features[steps].body == c.doc.d.features[0].id && c.doc.d.features[steps].tool == three
+}
+
+test "live: Drop to bed and Lay flat work on every selected body, in one undo point" {
+    for cmd in [CMD_DROP, CMD_ORIENT] {
+        let s = ses_lv_leaning()
+        let was = std.json.encode(s.doc.d)
+        let depth = s.doc.undo_stack.len()
+        s.command(cmd)
+        assert ses_lv_good(s) && s.doc.d.features.len() == 6 && s.doc.undo_stack.len() == depth + 1
+        for i in 0..2u64 {
+            assert ses_lv_near(ses_shown_box(s.doc.bodies[i]).lo.z, 0.0, 0.000001)
+            // Lay flat puts a whole side on the bed: the height is then a side of the box.
+            if cmd == CMD_ORIENT { assert ses_lv_near(ses_lv_size(s, i).z, if i == 0 { 20.0 } else { 10.0 }, 0.000001) }
+        }
+        s.command(CMD_UNDO)
+        assert std.json.encode(s.doc.d) == was && s.doc.undo_stack.len() == depth
+    }
+    // A body that rests on the bed stays as it is; the other one drops.
+    let s = ses_lv_pair()
+    let f = feat_new(FK_MOVE)
+    f.body = s.doc.bodies[1].id
+    f.x[2] = "5"
+    let _ = s.doc.push(move f)
+    s.command(CMD_DROP)
+    assert s.doc.d.features.len() == 4 && ses_lv_near(ses_shown_box(s.doc.bodies[1]).lo.z, 0.0, 0.000001)
+    let depth = s.doc.undo_stack.len()
+    s.command(CMD_DROP)
+    assert s.toast == "They already rest on the bed" && s.doc.d.features.len() == 4 && s.doc.undo_stack.len() == depth
+}
+
+test "live: Bake makes one step of every selected body, or changes nothing and names the body" {
+    let s = ses_lv_leaning()
+    let was = std.json.encode(s.doc.d)
+    let depth = s.doc.undo_stack.len()
+    let big = ses_lv_vol(s, 0)
+    let small = ses_lv_vol(s, 1)
+    s.command(CMD_BAKE)
+    assert s.doc.d.features.len() == 2 && s.doc.d.features[0].kind == FK_IMPORT && s.doc.d.features[1].kind == FK_IMPORT
+    assert ses_lv_near(ses_lv_vol(s, 0), big, 0.001) && ses_lv_near(ses_lv_vol(s, 1), small, 0.001)
+    assert ses_selected_bodies(s).len() == 2 && s.doc.undo_stack.len() == depth + 1
+    s.command(CMD_UNDO)
+    assert std.json.encode(s.doc.d) == was && s.doc.undo_stack.len() == depth
+    // A copy made before the last step of the second body: that one cannot be baked.
+    let t = ses_lv_pair()
+    let c = feat_new(FK_COPY)
+    c.body = t.doc.bodies[1].id
+    let _ = t.doc.push(move c)
+    let m = feat_new(FK_MOVE)
+    m.body = t.doc.bodies[1].id
+    m.x[0] = "30"
+    let _ = t.doc.push(move m)
+    t.command(CMD_UNDO)
+    t.command(CMD_REDO)
+    let now = std.json.encode(t.doc.d)
+    let before = t.doc.undo_stack.len()
+    t.doc.dirty = false
+    t.command(CMD_BAKE)
+    assert t.toast.contains(t.doc.bodies[1].name) && t.toast.contains("cannot be baked")
+    assert std.json.encode(t.doc.d) == now && t.doc.undo_stack.len() == before && !t.doc.dirty
+}
+
+test "live: Bake needs no step of a body that was only selected when the shape started" {
+    let s = ses_lv_new()
+    for i in 0..2u64 {
+        s.command(CMD_BOX)
+        s.command(CMD_ACCEPT)
+    }
+    let a = s.doc.bodies[0].id
+    let b = s.doc.bodies[1].id
+    // The second box still knows the first one, for a later Result = Cut.
+    assert s.doc.d.features[1].body == a && s.doc.d.features[1].op == FOP_NEW
+    s.sel = [ses_sel_body(b)]
+    s.command(CMD_BAKE)
+    assert s.toast.starts_with("Baked: ") && s.doc.d.features.len() == 2 && s.doc.d.features[1].kind == FK_IMPORT && s.doc.d.features[1].id == b
+    s.command(CMD_UNDO)
+    // The first box with a later step, and then both at once.
+    s.sel = [ses_sel_body(a)]
+    s.command(CMD_OFFSET)
+    s.command(CMD_ACCEPT)
+    s.sel = [ses_sel_body(a)]
+    s.command(CMD_BAKE)
+    assert s.toast.starts_with("Baked: 2 steps") && s.doc.d.features.len() == 2 && s.doc.d.features[0].id == a
+    s.command(CMD_UNDO)
+    s.sel = [ses_sel_body(a), ses_sel_body(b)]
+    s.command(CMD_BAKE)
+    assert s.toast == "Baked 2 bodies. Undo brings their steps back" && s.doc.d.features.len() == 2
+    s.command(CMD_UNDO)
+    // The list does not tie them together either. A Cut does.
+    assert ses_move_step(mut s, b, 0) && s.doc.error_count() == 0
+    s.command(CMD_UNDO)
+    s.doc.d.features[1].op = FOP_CUT
+    assert !ses_move_step(mut s, b, 0) && s.toast.contains("so it stays after it")
+}
+
+test "live: Duplicate copies every selected body, and Esc takes all copies back" {
+    let s = ses_lv_pair()
+    let was = std.json.encode(s.doc.d)
+    let depth = s.doc.undo_stack.len()
+    s.command(CMD_DUPLICATE)
+    assert s.doc.bodies.len() == 4 && s.live.on && s.panel().title.ends_with(" 2 bodies")
+    // The copies move together, the originals stay.
+    assert ses_lv_set(mut s, "Move Y", "50")
+    let mid = v3(0.0, 0.0, 10.0)
+    let far = v3(60.0, 0.0, 5.0)
+    assert ses_shown_box(s.doc.bodies[0]).center().dist(mid) < 0.000001 && ses_shown_box(s.doc.bodies[1]).center().dist(far) < 0.000001
+    assert ses_shown_box(s.doc.bodies[2]).center().dist(mid.add(v3(0.0, 50.0, 0.0))) < 0.000001
+    assert ses_shown_box(s.doc.bodies[3]).center().dist(far.add(v3(0.0, 50.0, 0.0))) < 0.000001
+    s.command(CMD_CANCEL)
+    assert ses_lv_is_back(s, was, depth)
+    // OK keeps them: one undo point for the copies and one for their way.
+    s.command(CMD_DUPLICATE)
+    assert ses_lv_set(mut s, "Move Y", "50")
+    s.command(CMD_ACCEPT)
+    assert ses_lv_good(s) && s.doc.bodies.len() == 4 && s.doc.undo_stack.len() == depth + 2
+    s.command(CMD_UNDO)
+    s.command(CMD_UNDO)
+    assert std.json.encode(s.doc.d) == was
+}
+
+test "live: Place moves and turns all selected bodies about their common middle" {
+    let s = ses_lv_pair()
+    let was = std.json.encode(s.doc.d)
+    let depth = s.doc.undo_stack.len()
+    s.command(CMD_PLACE)
+    assert s.panel().title == "Place 2 bodies"
+    assert ses_lv_set(mut s, "Move Y", "10")
+    let a = ses_shown_box(s.doc.bodies[0])
+    let b = ses_shown_box(s.doc.bodies[1])
+    assert a.center().dist(v3(0.0, 10.0, 10.0)) < 0.000001 && b.center().dist(v3(60.0, 10.0, 5.0)) < 0.000001
+    // The box of the marks is around both of them.
+    let marks = ses_grab_box(s, s.doc.bodies)
+    assert marks.lo.dist(a.join(b).lo) < 0.000001 && marks.hi.dist(a.join(b).hi) < 0.000001
+    // The common box goes from -20 to 65 in X, so a turn is about x = 22.5.
+    assert ses_lv_set(mut s, "Turn Z", "90")
+    assert ses_shown_box(s.doc.bodies[0]).center().dist(v3(22.5, 10.0 - 22.5, 10.0)) < 0.000001
+    assert ses_shown_box(s.doc.bodies[1]).center().dist(v3(22.5, 10.0 + 37.5, 5.0)) < 0.000001
+    // No step, one undo point.
+    assert s.doc.d.features.len() == 2 && s.doc.undo_stack.len() == depth + 1
+    s.command(CMD_CANCEL)
+    assert ses_lv_is_back(s, was, depth)
+    s.command(CMD_PLACE)
+    assert ses_lv_set(mut s, "Move X", "7")
+    s.command(CMD_ACCEPT)
+    assert !s.live.on && s.doc.bodies[0].is_placed() && s.doc.bodies[1].is_placed() && s.doc.undo_stack.len() == depth + 1
+    // A second Place goes on from there.
+    s.command(CMD_PLACE)
+    assert ses_lv_set(mut s, "Move X", "3") && ses_lv_near(ses_shown_box(s.doc.bodies[1]).center().x, 70.0, 0.000001)
+    s.command(CMD_CANCEL)
+    s.command(CMD_UNDO)
+    assert std.json.encode(s.doc.d) == was
+    // Too far for the second one, which stands 90 mm from its start: both stay where they are.
+    let t = ses_lv_pair()
+    t.doc.place(t.doc.bodies[1].id, Frame { o: v3(90.0, 0.0, 0.0), ..Frame.world() })
+    t.command(CMD_PLACE)
+    assert ses_lv_set(mut t, "Move Y", "4") && ses_lv_set(mut t, "Move X", "99950")
+    assert t.toast.contains("more than 100,000 mm")
+    assert ses_shown_box(t.doc.bodies[0]).center().dist(v3(0.0, 4.0, 10.0)) < 0.000001 && ses_shown_box(t.doc.bodies[1]).center().dist(v3(150.0, 4.0, 5.0)) < 0.000001
+}
+
+test "live: Place of one body turns it about its own middle" {
+    let s = ses_lv_pair()
+    let was = std.json.encode(s.doc.d)
+    let depth = s.doc.undo_stack.len()
+    s.sel = [ses_sel_body(s.doc.bodies[1].id)]
+    s.command(CMD_PLACE)
+    assert s.panel().title == "Place" && s.sel.len() == 1 && s.live.follow
+    assert ses_lv_set(mut s, "Move X", "5") && ses_lv_set(mut s, "Turn Z", "45")
+    let b = ses_shown_box(s.doc.bodies[1])
+    assert b.center().dist(v3(65.0, 0.0, 5.0)) < 0.000001 && ses_lv_near(b.size().x, 200.0f64.sqrt(), 0.000001)
+    assert !s.doc.bodies[0].is_placed() && s.doc.d.features.len() == 2 && s.doc.undo_stack.len() == depth + 1
+    // Turn from the panel, locked to Z, goes on from there: 90 degrees more.
+    s.command(CMD_ROTATE)
+    s.command(CMD_AXIS_Z)
+    s.type_char('9')
+    s.type_char('0')
+    assert ses_shown_box(s.doc.bodies[1]).center().dist(v3(65.0, 0.0, 5.0)) < 0.000001 && ses_lv_near(ses_grab_value(s, 5), 135.0, 0.000001)
+    s.command(CMD_CANCEL)
+    assert std.json.encode(s.doc.d) == was && s.doc.undo_stack.len() == depth && s.doc.redo_stack.len() == 1 && !s.doc.dirty
+}
+
+// ---------------- the geometry process ----------------
+
+/// What the window does when the results of the geometry process are there.
+priv fn ses_lv_results(mut s: Session) {
+    s.doc.geo.away = false
+    s.doc.regen()
+    s.doc.geo.away = true
+    s.doc.regen()
+    geo_take_base(mut s)
+    geo_after(mut s)
+}
+
+/// Shell on two boxes in the geometry process, with a wall that is too thick for the smaller one.
+priv fn ses_lv_thick(away: bool) -> Session {
+    let s = ses_lv_pair()
+    s.doc.geo.away = away
+    s.command(CMD_SHELL)
+    if !ses_lv_set(mut s, "Wall", "6") { let _ = dbg("no wall") }
+    s
+}
+
+test "live: several bodies wait for the geometry process, and OK keeps or refuses them together" {
+    let s = ses_lv_pair()
+    let was = std.json.encode(s.doc.d)
+    let depth = s.doc.undo_stack.len()
+    s.doc.geo.away = true
+    s.command(CMD_SHELL)
+    assert s.live.many.len() == 2 && s.doc.geo.waiting
+    s.command(CMD_ACCEPT)
+    assert s.live.on
+    ses_lv_results(mut s)
+    assert !s.live.on && !s.doc.geo.waiting && ses_lv_good(s) && s.doc.undo_stack.len() == depth + 1
+    for i in 0..2u64 { assert s.doc.bodies[i].solid.ntri() > 12 }
+    s.command(CMD_UNDO)
+    assert std.json.encode(s.doc.d) == was
+    // A wall that one of them cannot have: the tool stays open and names that body.
+    let r = ses_lv_thick(true)
+    assert r.doc.geo.waiting
+    r.command(CMD_ACCEPT)
+    ses_lv_results(mut r)
+    assert r.live.on && r.live.many.len() == 2 && r.panel().error.contains("(Box 2)")
+}
+
+test "live: another tool takes the steps of several bodies back together, also before their results are there" {
+    let docs: Vec<str> = []
+    for way in 0..4u64 {
+        let away = way == 1 || way == 3
+        let s = ses_lv_thick(away)
+        let depth = s.doc.undo_stack.len() - 1
+        let edits: u64 = if way < 2 { 1 } else { 2 }
+        // With two edits, one of them is closed again before the results are there.
+        s.command(CMD_SPHERE)
+        if edits == 2 {
+            s.command(CMD_ACCEPT)
+            s.command(CMD_CONE)
+        }
+        if away {
+            assert s.doc.geo.waiting && s.doc.d.features.len() == 4 + edits
+            ses_lv_results(mut s)
+        }
+        assert s.toast == "Shell 1 was not kept. The wall is too thick for this shape (Box 2)."
+        assert s.live.on && ses_lv_good(s) && s.doc.d.features.len() == 2 + edits && s.doc.undo_stack.len() == depth + edits
+        s.command(CMD_ACCEPT)
+        // Each later edit has its own undo point, and none of them brings a step back.
+        s.command(CMD_UNDO)
+        assert s.doc.d.features.len() == 1 + edits && ses_lv_good(s)
+        if edits == 2 { s.command(CMD_UNDO) }
+        docs.push(std.json.encode(s.doc.d))
+    }
+    for k in 1..docs.len() { assert docs[k] == docs[0] }
+}
+
+test "live: the steps of several bodies that wait go back in one undo point when no other tool is open" {
+    let s = ses_lv_thick(true)
+    let depth = s.doc.undo_stack.len() - 1
+    // Select takes over: nothing else is open when the results come.
+    s.command(CMD_SELECT)
+    assert !s.live.on && s.doc.geo.waiting && s.doc.d.features.len() == 4
+    ses_lv_results(mut s)
+    assert s.toast.contains("(Box 2)") && ses_lv_good(s)
+    assert s.doc.d.features.len() == 2 && s.doc.undo_stack.len() == depth && s.doc.redo_stack.len() == 1
+}
