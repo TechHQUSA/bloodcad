@@ -144,3 +144,5 @@ Minor points of the last review, open:
 - A new Box on a face of a placed block, while an update waits after Undo of a Place: the undone place comes back as a Move step.
 - Add section on a Loft whose last section came with an update that Esc stops: leaving the empty sketch can lose that section (read only).
 - `docs/click-through.md` is not regenerated (`mkdoc.py` needs a run with `--shots`).
+- `docs/app-spec.md` lacks three behaviours of the last tools round: Esc stops the update that runs before anything else; printer and material are a setting of the project, not a step (Undo keeps them); a new sketch goes along with its face or plane. It also lacks the tools-branch behaviours listed further up.
+- Fixed in tests and traces, not yet seen in the live window: F5, F48, F22 (the macOS Save panel), F6, F15, the view jump, Cancel in the update box, Esc that stops an update.
