@@ -1609,6 +1609,211 @@ test "w3 result: a shape that was placed stays where it is, however often its Re
     assert wrong == ""
 }
 
+/// A new shape on the top of body 0, with Result `op`: an Extrude of a sketch there (`cmd` is Sketch), or the shape of a
+/// tool after a click there. Returns the id of its step.
+priv fn shell_w3_on_top(mut s: Session, cmd: u64, op: str) -> u64 {
+    if cmd == CMD_SKETCH {
+        ses_w3_face(mut s, V3.axis(2))
+        s.command(CMD_SKETCH)
+        shell_w3_add(mut s, sk_rect(v2(4.0, 0.0), v2(14.0, 8.0)))
+        s.command(CMD_SK_FINISH)
+    } else {
+        s.sel.clear()
+        s.command(cmd)
+        ses_w3_click(mut s, v3(4.0, 0.0, 20.0))
+    }
+    assert s.live.on && s.live.is_new && shell_w3_choose(mut s, "Result", op)
+    s.command(CMD_ACCEPT)
+    let i = s.doc.d.features.len() - 1
+    assert !s.live.on && s.doc.error_count() == 0 && s.doc.d.features[i].faces.len() == 1
+    s.doc.d.features[i].id
+}
+
+test "w3 result: an old step on a face of a placed body stays there as a body of its own" {
+    let wrong = ""
+    let far = Frame { o: v3(100.0, 0.0, 0.0), ..Frame.world() }
+    for cmd in [CMD_SKETCH, CMD_BOX, CMD_BOLT, CMD_NUT, CMD_GF_BIN] {
+        for first in ["Add", "Cut"] {
+            // A nut and a bin have no Cut.
+            if first == "Cut" && cmd != CMD_SKETCH && cmd != CMD_BOX { continue }
+            let own = Aabb.empty()
+            for at in [Frame.world(), far, shell_w3_spot(1)] {
+                let s = shell_w3_block(false)
+                let block = s.doc.d.features[0].id
+                let id = shell_w3_on_top(mut s, cmd, first)
+                // The block gets its place after the step was made.
+                assert s.doc.bodies.len() == 1 && s.doc.try_place(block, at) == ""
+                let was = std.json.encode(s.doc.d)
+                for end in [CMD_ACCEPT, CMD_CANCEL] {
+                    s.click_step(id)
+                    for op in ["New body", "Add", "New body", "Cut", "New body", "Intersect", "New body", "New body"] {
+                        if !shell_w3_choose(mut s, "Result", op) { continue }
+                        if op != "New body" {
+                            if s.doc.bodies.len() != 1 || !shell_w3_same(s.doc.bodies[0].place, at) { wrong.push("\n$cmd $first ${at.o.x} $op: ${s.doc.bodies.len()} bodies") }
+                            continue
+                        }
+                        assert s.doc.error_count() == 0 && s.doc.bodies.len() == 2
+                        let b = s.doc.bodies[1].solid.bbox()
+                        if own.is_empty() { own = b }
+                        if !shell_w3_same(s.doc.bodies[1].place, at) || !shell_w3_same(ses_place_of(s.doc, id), at) || !shell_w3_same(s.doc.bodies[0].place, at) || b.lo.dist(own.lo) + b.hi.dist(own.hi) > 0.0001 {
+                            let c = ses_shown_box(s.doc.bodies[1])
+                            wrong.push("\n$cmd $first ${at.o.x}: from ${c.lo.x} ${c.lo.y} ${c.lo.z}, not ${own.lo.x + at.o.x} ${own.lo.y} ${own.lo.z}")
+                        }
+                    }
+                    if end == CMD_ACCEPT && cmd == CMD_SKETCH && at.o.x == 100.0 {
+                        // The numbers of the report: 4 to 14 in the block, and that is 104 to 114 now.
+                        let c = ses_shown_box(s.doc.bodies[1])
+                        if c.lo.dist(v3(104.0, 0.0, 20.0)) + c.hi.dist(v3(114.0, 8.0, 30.0)) > 0.0001 { wrong.push("\n$first: ${c.lo.x} to ${c.hi.x}") }
+                    }
+                    s.command(end)
+                    if end == CMD_ACCEPT { s.command(CMD_UNDO) }
+                    assert !s.live.on && std.json.encode(s.doc.d) == was
+                }
+            }
+        }
+    }
+    assert wrong == ""
+}
+
+test "w3 result: a body of its own on a face goes back to its place with its Result, and not after a click" {
+    let wrong = ""
+    let far = Frame { o: v3(100.0, 0.0, 0.0), ..Frame.world() }
+    for cmd in [CMD_SKETCH, CMD_BOX, CMD_BOLT] {
+        for spot in 0..3u64 {
+            let s = shell_w3_block(false)
+            let block = s.doc.d.features[0].id
+            let id = shell_w3_on_top(mut s, cmd, "New body")
+            assert s.doc.bodies.len() == 2 && s.doc.try_place(block, far) == "" && s.doc.try_place(id, shell_w3_spot(spot)) == ""
+            let was = std.json.encode(s.doc.d)
+            s.click_step(id)
+            for op in ["New body", "Add", "New body", "Cut", "New body", "Intersect", "New body"] {
+                assert shell_w3_choose(mut s, "Result", op)
+                if op == "New body" && (std.json.encode(s.doc.d) != was || !shell_w3_same(s.doc.bodies[1].place, shell_w3_spot(spot))) { wrong.push("\n$cmd $spot: at ${s.doc.bodies[1].place.o.x} ${s.doc.bodies[1].place.o.y} ${s.doc.bodies[1].place.o.z}") }
+            }
+            if cmd == CMD_SKETCH { continue }
+            // A click puts it on the block where that shows. It stays there as a new body.
+            assert shell_w3_choose(mut s, "Result", "Add")
+            ses_w3_click(mut s, v3(95.0, 5.0, 20.0))
+            assert shell_w3_choose(mut s, "Result", "New body")
+            let f = s.doc.d.features[1].frame
+            if !shell_w3_same(s.doc.bodies[1].place, far) || f.o.dist(v3(0.0 - 5.0, 5.0, 20.0)) > 0.0001 { wrong.push("\n$cmd $spot after a click: at ${s.doc.bodies[1].place.o.x} with ${f.o.x} ${f.o.y} ${f.o.z}") }
+        }
+    }
+    assert wrong == ""
+}
+
+test "w3 result: a click puts an old shape where the click is, also when it or the body there was placed" {
+    let wrong = ""
+    let far = Frame { o: v3(100.0, 0.0, 0.0), ..Frame.world() }
+    let bed = v3(0.0 - 60.0, 10.0, 0.0)
+    let top = v3(95.0, 5.0, 20.0)
+    for cmd in [CMD_BOX, CMD_NUT, CMD_GF_BIN] {
+        for old in [true, false] {
+            for op in ["New body", "Add"] {
+                for spot in 0..2u64 {
+                    let s = shell_w3_block(false)
+                    let block = s.doc.d.features[0].id
+                    let id: u64 = 0
+                    if old {
+                        id = shell_w3_on_top(mut s, cmd, op)
+                        assert s.doc.try_place(block, far) == "" && s.doc.try_place(id, shell_w3_spot(spot)) == ""
+                        s.click_step(id)
+                    } else {
+                        if spot > 0 { continue }
+                        assert s.doc.try_place(block, far) == ""
+                        s.command(cmd)
+                        id = s.live.step
+                        assert shell_w3_choose(mut s, "Result", op)
+                    }
+                    // From where it stands (an old one on the top) to the bed, to the top, and back.
+                    for p in [bed, top, bed] {
+                        ses_w3_click(mut s, p)
+                        assert s.live.on && s.live.step == id && s.doc.error_count() == 0
+                        let i = s.doc.index_of(id) ?? NONE
+                        let at = shell_w3_planes(s, i)[0]
+                        if at.o.dist(p) + at.z.dist(V3.axis(2)) > 0.0001 { wrong.push("\n$cmd old $old $op $spot: at ${at.o.x} ${at.o.y} ${at.o.z}, not ${p.x} ${p.y} ${p.z}") }
+                        if s.doc.d.features[i].op == FOP_NEW && !shell_w3_same(s.doc.bodies[s.doc.bodies.len() - 1].place, ses_step_place(s, i)) { wrong.push("\n$cmd old $old $op $spot: the body stands somewhere else") }
+                    }
+                }
+            }
+        }
+    }
+    assert wrong == ""
+}
+
+test "w3 result: an old step on a face of a placed body stays there also when the model updates" {
+    provide { std.sys.Host } {
+        let l = geo_link_new("", [], "")
+        let w = geo_work_new()
+        let wrong = ""
+        let t = ses_w3_open(shell_w3_yard(Frame.world()))
+        let id = shell_w3_on_top(mut t, CMD_SKETCH, "Add")
+        let doc = t.doc.clone()
+        provide { std.sys.MemFs } {
+            for first in 0..2u64 {
+                for how in 0..4u64 {
+                    // The answer comes before the step opens (0), before its Result changes (1), or after that (2).
+                    for way in 0..3u64 {
+                        let s = shell_w3_yard_open(mut l, mut w, doc, shell_w3_spot(first), how)
+                        let block = s.doc.d.features[0].id
+                        if way == 0 { shell_w3_answer(mut l, mut w, mut s) }
+                        s.click_step(id)
+                        if way == 1 { shell_w3_answer(mut l, mut w, mut s) }
+                        assert s.live.on && s.live.step == id && shell_w3_choose(mut s, "Result", "New body")
+                        shell_w3_answer(mut l, mut w, mut s)
+                        s.command(CMD_ACCEPT)
+                        shell_w3_answer(mut l, mut w, mut s)
+                        assert !s.live.on && !s.doc.geo.waiting && s.doc.error_count() == 0 && s.doc.bodies.len() == 3
+                        let at = ses_place_of(s.doc, block)
+                        assert shell_w3_same(at, shell_w3_spot(if how == 1 || how == 3 { first } else { 2 }))
+                        let own = s.doc.bodies[s.doc.body_index(id) ?? NONE].place
+                        if !shell_w3_same(own, at) || !shell_w3_same(ses_place_of(s.doc, id), at) { wrong.push("\n$first $how $way: at ${own.o.x} ${own.o.y} ${own.o.z}, not ${at.o.x} ${at.o.y} ${at.o.z}") }
+                    }
+                }
+            }
+        }
+        geo_link_close(move l)
+        assert wrong == ""
+    }
+}
+
+test "w3 result: after a click the screen shows the shape where it was until the model is there" {
+    provide { std.sys.Host } {
+        let l = geo_link_new("", [], "")
+        let w = geo_work_new()
+        let wrong = ""
+        let doc = shell_w3_yard(Frame.world())
+        provide { std.sys.MemFs } {
+            for old in [true, false] {
+                let s = shell_w3_yard_open(mut l, mut w, doc, shell_w3_spot(1), 3)
+                shell_w3_answer(mut l, mut w, mut s)
+                s.command(CMD_NUT)
+                shell_w3_answer(mut l, mut w, mut s)
+                let id = s.live.step
+                if old {
+                    s.command(CMD_ACCEPT)
+                    assert s.doc.try_place(id, Frame { o: v3(0.0, 90.0, 0.0), ..Frame.world() }) == ""
+                    s.click_step(id)
+                }
+                for p in [s.doc.bodies[0].to_shown(v3(4.0, 0.0, 20.0)), v3(0.0 - 60.0, 10.0, 0.0), s.doc.bodies[0].to_shown(v3(0.0 - 6.0, 4.0, 20.0))] {
+                    let b = s.doc.body_index(id) ?? NONE
+                    let was = ses_shown_box(s.doc.bodies[b])
+                    ses_w3_click(mut s, p)
+                    assert s.live.on && s.live.step == id && s.doc.geo.waiting
+                    let now = ses_shown_box(s.doc.bodies[b])
+                    if now.lo.dist(was.lo) + now.hi.dist(was.hi) > 0.0001 { wrong.push("\n$old: waits at ${now.lo.x} ${now.lo.y} ${now.lo.z}, not ${was.lo.x} ${was.lo.y} ${was.lo.z}") }
+                    shell_w3_answer(mut l, mut w, mut s)
+                    let i = s.doc.index_of(id) ?? NONE
+                    let at = doc_frame_in(s.doc.bodies[s.doc.body_index(id) ?? NONE].place, s.doc.d.features[i].frame).o
+                    if at.dist(p) > 1.0 { wrong.push("\n$old: at ${at.x} ${at.y} ${at.z}, not ${p.x} ${p.y} ${p.z}") }
+                }
+            }
+        }
+        geo_link_close(move l)
+        assert wrong == ""
+    }
+}
+
 /// A block, at its first place or placed, and a new step on it that is still open: a Sweep from its top (0), from a new
 /// Extrude (1) or from a drawn profile (2), a Loft from its top (3) or from the bed (4).
 priv fn shell_w3_fresh(n: u64, spot: u64) -> Session {
