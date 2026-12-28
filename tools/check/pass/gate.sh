@@ -63,6 +63,7 @@ one() {
     kill "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
     code=$?
+    pid=
     turn=$(awk '$1 == "turn" && $3 == "ms" { print $2 }' "$log")
     # "view 1560 x 1412 px, scale 2": the table of the design has points.
     seen=$(awk '$1 == "view" && $7 > 0 { print $2 / $7 "x" $4 / $7; exit }' "$log")
