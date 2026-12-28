@@ -130,7 +130,7 @@ new and has a shape, when an old sketch was changed, or when a section or a prof
 | The check mark that turns a step on | The step goes on and the sketch stays open: it can need the body of that step. Only the sketch of a step that is not kept yet gets the same messages. |
 | Cancel in the box "Working on ..." | Stops the update. The sketch stays as it is. When the model before the update does not have the step of this sketch, the update goes on and the message is "Finish or cancel the sketch first". |
 | Finish of the path of a Sweep, and the body that the Sweep joins is not there | The sketch stays open. While the model is updating: "The model is still updating. Finish the sketch when it is there". Else: "The body of this sweep is not there. Turn its step on first", or "... Its step has an error: repair it first". |
-| Undo in a sketch that came back from a recovery | Takes back what was drawn or clicked since then. After that: "The sketch came back from a recovery. Its earlier steps cannot be undone". Nothing is dropped. |
+| Undo in a sketch that came back from a recovery | Takes back what was drawn or clicked since then. After that: "The sketch came back from a recovery. Its earlier steps cannot be undone". Nothing is dropped: the points of an unfinished line stay, also when Backspace took some of them. |
 
 The sketch of a step opens where its step stands. The document knows the place of a body, so this is right also before the model is
 there. A construction plane or a face comes with the model: the open sketch goes there when the model arrives, and it goes along when
