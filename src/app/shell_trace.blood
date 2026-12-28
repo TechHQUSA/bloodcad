@@ -38,6 +38,7 @@
 ///   `vclick:MODS:x:y`  `vdrag:MODS:x0:y0:x1:y1`  `vover:x:y`     as click, drag and move, through the window
 ///   `vwheel:x:y:dx:dy` two fingers go by dx, dy at a place: scrolls the panel that is there (x and y count from the
 ///                      view's corner)
+///   `vcoast:x:y:dx:dy` the same after the fingers left the touch pad: a part of the rest that the system adds
 ///   `voice:CMD`        press the button as an assistive tool does
 ///   `hover:CMD`        the pointer on the button, without a press (its tip is in the next `look`)
 ///   `reply:save:PATH`  `reply:open:PATH`         the answer of the next file panel (without one: Cancel)
@@ -617,7 +618,19 @@ fn sht_send(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: S
     w.input_with(mut s, .Tick { now_ns: r.now }, shell_draw, shell_on)
     let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: r.now }
     let _ = sh.route_event_with(ev, mut w, mut s, shell_draw, shell_on)
+    shp_note(mut s.ses, ev)
     sht_turn(mut s, mut w, mut sh, mut r)
+}
+
+/// A part of a swipe with two fingers. The fingers come to the touch pad, or leave it (`coasts`), first when they must.
+fn sht_swipe(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun, dx: f64, dy: f64, coasts: bool) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
+    let on = s.ses.swipe.stage == PAD_ON
+    if coasts == on {
+        let edge = ui.engine.pack_wheel_mods(ui.Mods {}, if coasts { .Ended } else { .MayBegin }, .None, true)
+        sht_send(mut s, mut w, mut sh, mut r, 10, ui.engine.EV_SCROLL, edge, 0, 0)
+    }
+    let bits = ui.engine.pack_wheel_mods(ui.Mods {}, if coasts { .None } else { .Changed }, if coasts { .Changed } else { .None }, true)
+    sht_send(mut s, mut w, mut sh, mut r, 40, ui.engine.EV_SCROLL, bits, sht_fx(dx), sht_fx(dy))
 }
 
 fn sht_fx(x: f64) -> i32 { (clampf(x, 0.0 - 8000.0, 8000.0) * 16.0).to_i32() }
@@ -920,7 +933,7 @@ fn sht_odd(op: str, a: Vec<str>) -> str {
     }
     let all: Vec<ShtNumbers> = [
         ShtNumbers { ops: "c s 2 m vover", from: 1, to: 2, whole: false },
-        ShtNumbers { ops: "d vwheel", from: 1, to: 4, whole: false },
+        ShtNumbers { ops: "d vwheel vcoast", from: 1, to: 4, whole: false },
         ShtNumbers { ops: "arrow wait", from: 1, to: 1, whole: false },
         ShtNumbers { ops: "over twice", from: 1, to: 3, whole: false },
         ShtNumbers { ops: "click vclick", from: 2, to: 3, whole: false },
@@ -1126,7 +1139,7 @@ fn sht_window(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r:
         }
         return true
     }
-    let known: Vec<str> = ["do", "press", "tap", "field", "key", "type", "vclick", "vdrag", "vover", "vwheel", "voice", "hover", "wait", "look", "turns"]
+    let known: Vec<str> = ["do", "press", "tap", "field", "key", "type", "vclick", "vdrag", "vover", "vwheel", "vcoast", "voice", "hover", "wait", "look", "turns"]
     let mine = false
     for i in 0..known.len() { if known[i] == op { mine = true } }
     if !mine { return false }
@@ -1254,9 +1267,9 @@ fn sht_window(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r:
         sht_send(mut s, mut w, mut sh, mut r, 700, ui.engine.EV_MOVE, 0u32, sht_fx(x0 + sht_num(a, 1)), sht_fx(y0 + sht_num(a, 2)))
         return true
     }
-    if op == "vwheel" && a.len() >= 5 {
+    if (op == "vwheel" || op == "vcoast") && a.len() >= 5 {
         sht_send(mut s, mut w, mut sh, mut r, 700, ui.engine.EV_MOVE, 0u32, sht_fx(x0 + sht_num(a, 1)), sht_fx(y0 + sht_num(a, 2)))
-        sht_send(mut s, mut w, mut sh, mut r, 40, ui.engine.EV_SCROLL, ui.engine.WHEEL_PRECISE, sht_fx(sht_num(a, 3)), sht_fx(sht_num(a, 4)))
+        sht_swipe(mut s, mut w, mut sh, mut r, sht_num(a, 3), sht_num(a, 4), op == "vcoast")
         return true
     }
     if op == "vdrag" && a.len() >= 6 {
@@ -1581,6 +1594,29 @@ test "trace: two fingers scroll the panel under the pointer, and move the view w
     assert before > 0.0 && after > 0.0 && after < before - 40.0
     assert lines[4].view.yaw == lines[2].view.yaw && lines[4].view.dist == lines[2].view.dist
     assert lines[5].view.yaw != lines[4].view.yaw
+}
+
+test "trace: the rest of a swipe goes on when the fingers left the touch pad, until a press" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/run")?
+        let l = sht_t_run("10,113,vwheel:350:300:30:0,vcoast:350:300:30:0,vcoast:350:300:30:0,vclick:-:60:640,vcoast:350:300:30:0,vcoast:350:300:30:0,vwheel:350:300:30:0,vcoast:350:300:30:0,$CMD_VIEW_ISO,vcoast:350:300:30:0", "/run/t.jsonl").lines
+        for i in 0..l.len() { assert l[i].miss == "" }
+        let step = l[3].view.yaw - l[2].view.yaw
+        assert absf(step) > 0.1
+        // Lines 4 and 5: the rest. 7 and 8: after the press. 9 and 10: a new swipe. 11: the view command, 12: after it.
+        for i in [4u64, 5u64, 9u64, 10u64] { assert absf(l[i].view.yaw - l[i - 1].view.yaw - step) < 0.000001 }
+        for i in [6u64, 7u64, 8u64] { assert l[i].view.yaw == l[5].view.yaw && l[i].view.pitch == l[5].view.pitch }
+        assert l[11].view.name == "Iso" && l[12].view.name == "Iso" && l[12].view.yaw == l[11].view.yaw
+        // A press on a button, not in the view. The rest over a panel scrolls it, as the swipe did.
+        let b = sht_t_run("10,113,vwheel:350:300:30:0,vcoast:350:300:30:0,press:$CMD_BOX,vcoast:350:300:30:0,key:esc", "/run/t.jsonl").lines
+        for i in 0..b.len() { assert b[i].miss == "" }
+        assert b[5].live != 0 && b[6].view.yaw == b[4].view.yaw && b[4].view.yaw != b[3].view.yaw
+        let p = sht_t_run("40,look,vwheel:800:400:0:-30,vcoast:800:400:0:-30,look,vcoast:350:300:30:0", "/run/t.jsonl").lines
+        for i in 0..p.len() { assert p[i].miss == "" }
+        assert sht_t_top(p[2], "Floor") > sht_t_top(p[5], "Floor") + 40.0
+        // The pointer comes to the view while the panel still scrolls.
+        assert p[6].view.yaw == p[2].view.yaw
+    }
 }
 
 test "trace: the pointer on a button shows its tip and does not press it" {
@@ -1924,7 +1960,7 @@ test "trace: a word where a number belongs is a miss, and the action does nothin
         std.sys.Fs.make_dir_all("/run")?
         let bad: Vec<str> = [
             "click:-:3O0:300", "drag:-:1:2:3:x", "wheel:-:1:2:3:up", "notch:-:1:2:nan", "at:-:0:0:2O", "twice:0:y:0", "over:0:0:inf",
-            "pull:-:0:0:0:1:1:1z", "tug:-:0:0:0:1:", "arrow:five", "vclick:-:x:1", "vdrag:-:1:1:1:x", "vover:1:x", "vwheel:1:1:0:x",
+            "pull:-:0:0:0:1:1:1z", "tug:-:0:0:0:1:", "arrow:five", "vclick:-:x:1", "vdrag:-:1:1:1:x", "vover:1:x", "vwheel:1:1:0:x", "vcoast:1:1:0:x",
             "down:-:0:0:2O", "to:-:x:0:0", "wait:soon", "turns:x:16", "turns:5:1.5", "do:save", "do:1.5", "press:OK", "voice:-3", "hover:x", "tap:OK:first", "c:5:x", "s:x:5", "2:x:x", "m:1:x", "d:1:2:3:x",
             "f:x:5", "g:x", "k:0:x", "o:x:0", "h:0:x", "b:x", "e:x",
         ]

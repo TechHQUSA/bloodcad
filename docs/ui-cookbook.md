@@ -146,6 +146,8 @@ v.on_input { move e =>
   Use Alt/Shift + left drag and the wheel for orbit/pan. Ctrl+click arrives as Left with `ctrl`.
 - **`Move` and `Up` carry no modifiers** [ran: `opt=true` on Down only; source for mac]. Latch at `Down`.
 - No pinch/magnify event found in the mac shell [source].
+- `Wheel` does not say if the fingers are still on the trackpad. The raw `HostEvent.mods` does
+  (`ui.engine.wheel_phase`, `wheel_momentum_phase`): read the event buffer after `poll_inputs_with` (`shp_seen`).
 
 Return value on `Down` [ran, `probe_cap_draw` test]:
 

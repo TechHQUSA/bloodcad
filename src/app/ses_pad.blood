@@ -4,6 +4,7 @@ namespace bw
 pub const PAD_ORBIT: u8 = 0u8
 pub const PAD_PAN: u8 = 1u8
 pub const PAD_ZOOM: u8 = 2u8
+pub const PAD_NONE: u8 = 3u8
 
 /// The two settings. They stay for the next start (`settings.json`).
 @derive(Copy)
@@ -12,6 +13,23 @@ pub struct PadSet {
     pub two: u8 = 0u8
     /// Every move goes the other way. The wheel of a mouse too.
     pub reverse: bool = false
+}
+
+// A swipe of two fingers. The system goes on with it for a time after the fingers left the pad: it coasts.
+/// The fingers are on the pad, or no swipe goes on.
+pub const PAD_ON: u8 = 0u8
+/// The fingers left the pad a moment ago.
+pub const PAD_UP: u8 = 1u8
+/// The rest of the swipe comes.
+pub const PAD_COASTS: u8 = 2u8
+
+@derive(Copy)
+pub struct PadSwipe {
+    /// PAD_ON, PAD_UP or PAD_COASTS.
+    pub stage: u8 = 0u8
+    /// What the fingers did last with the view. The rest goes on with it, also when Shift is up again. PAD_NONE: they
+    /// were in a panel, or a press or a command came since they left the pad.
+    pub what: u8 = 3u8
 }
 
 /// The name of a move, in the settings file and in the messages.
@@ -39,6 +57,24 @@ pub fn pad_do(mut s: Session, cmd: u64) {
     let hold = pad_what(s.pad, SesMods { cmd: true, ..SesMods.none() })
     s.say("Two fingers: ${pad_name(s.pad.two)}. With Shift: ${pad_name(shift)}. With Cmd: ${pad_name(hold)}")
 }
+
+/// What this part of a swipe does with the view. PAD_NONE: nothing.
+pub fn pad_move(mut s: Session, mods: SesMods) -> u8 {
+    let keys = pad_what(s.pad, mods)
+    if s.swipe.stage == PAD_ON { s.swipe.what = keys }
+    // The view gets a part before the window sees its stage. So after PAD_UP nobody knows yet if this is the rest or a
+    // new swipe: it counts only when both do the same.
+    if s.swipe.stage == PAD_UP && s.swipe.what != keys { return PAD_NONE }
+    s.swipe.what
+}
+
+/// The window saw the stage of a swipe (`shell_pad.blood`).
+pub fn pad_swiped(mut s: Session, stage: u8) {
+    s.swipe = if stage == PAD_ON && s.swipe.stage != PAD_ON { PadSwipe {} } else { PadSwipe { stage, ..s.swipe } }
+}
+
+/// A press or a command: the rest of a swipe no longer moves the view.
+pub fn pad_end(mut s: Session) { if s.swipe.stage != PAD_ON { s.swipe.what = PAD_NONE } }
 
 // ---------------- tests ----------------
 
@@ -140,4 +176,81 @@ test "touch pad: the commands change nothing else, in a tool, a sketch, Photo mo
         s.open_doc(Doc.new(), "")
         assert s.pad.two == kept.two && s.pad.reverse == kept.reverse && (kept.two != PAD_ORBIT || cmd == CMD_PAD_REVERSE)
     }
+}
+
+/// One part of a swipe, as the window gives it: the view gets it first, then the window sees its stage.
+priv fn pad_t_part(mut s: Session, mods: SesMods, stage: u8) -> str {
+    let did = pad_t_did(mut s, 12.0, 5.0, mods)
+    pad_swiped(mut s, stage)
+    did
+}
+
+/// A swipe up to the moment when the fingers leave the pad.
+priv fn pad_t_swipe(mods: SesMods) -> Session {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    let what = pad_name(pad_what(s.pad, mods))
+    for _ in 0..3u64 { assert pad_t_part(mut s, mods, PAD_ON) == what }
+    assert pad_t_part(mut s, mods, PAD_UP) == what
+    s
+}
+
+test "touch pad: a press or a command ends the rest of a swipe, and the next swipe works" {
+    let none = SesMods.none()
+    // 0 a press in the view, 1 a command, 2 a press beside the view.
+    for way in 0..3u64 {
+        let s = pad_t_swipe(none)
+        // The fingers are up: the view turns on.
+        for _ in 0..3u64 { assert pad_t_part(mut s, none, PAD_COASTS) == "Orbit" }
+        if way == 0 { s.pointer_down(400.0, 300.0, none, 1) }
+        if way == 1 { s.command(CMD_VIEW_FRONT) }
+        if way == 2 { pad_end(mut s) }
+        for _ in 0..3u64 { assert pad_t_part(mut s, none, PAD_COASTS) == "" }
+        if way == 0 { s.pointer_up(400.0, 300.0) }
+        assert pad_t_part(mut s, none, PAD_COASTS) == "" && (way != 1 || ses_view_name(s.cam) == "Front")
+        // The wheel of a mouse is no swipe.
+        let d = s.cam.dist
+        s.wheel(450.0, 300.0, 0.0, 1.0, false, none)
+        assert s.cam.dist < d
+        // The fingers are on the pad again.
+        pad_swiped(mut s, PAD_ON)
+        assert pad_t_part(mut s, none, PAD_ON) == "Orbit" && pad_t_part(mut s, none, PAD_COASTS) == "Orbit"
+    }
+    // A press before a swipe, or while the fingers are on the pad, stops nothing.
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    for _ in 0..2u64 {
+        s.pointer_down(400.0, 300.0, none, 1)
+        s.pointer_up(400.0, 300.0)
+        assert pad_t_part(mut s, none, PAD_ON) == "Orbit"
+    }
+    assert pad_t_part(mut s, none, PAD_UP) == "Orbit" && pad_t_part(mut s, none, PAD_COASTS) == "Orbit"
+}
+
+test "touch pad: the rest of a swipe does what the fingers did, whatever keys are held then" {
+    let none = SesMods.none()
+    let cmd = SesMods { cmd: true, ..none }
+    let s = pad_t_swipe(PAD_T_SHIFT)
+    for _ in 0..2u64 { assert pad_t_part(mut s, PAD_T_SHIFT, PAD_COASTS) == "Pan" }
+    for _ in 0..3u64 { assert pad_t_part(mut s, none, PAD_COASTS) == "Pan" }
+    for _ in 0..3u64 { assert pad_t_part(mut s, cmd, PAD_COASTS) == "Pan" }
+    // Shift goes up together with the fingers. The view does not turn.
+    s = pad_t_swipe(PAD_T_SHIFT)
+    assert pad_t_part(mut s, none, PAD_COASTS) == ""
+    for _ in 0..3u64 { assert pad_t_part(mut s, none, PAD_COASTS) == "Pan" }
+    // A swipe with no rest, then one with another key: only its first part is lost.
+    s = pad_t_swipe(none)
+    assert pad_t_part(mut s, cmd, PAD_ON) == ""
+    for _ in 0..3u64 { assert pad_t_part(mut s, cmd, PAD_ON) == "Zoom" }
+}
+
+test "touch pad: the rest of a swipe in a panel does not move the view when the pointer comes there" {
+    let none = SesMods.none()
+    let s = pad_t_swipe(none)
+    assert pad_t_part(mut s, none, PAD_COASTS) == "Orbit"
+    // The next swipe goes to a panel: the window sees it, the view gets nothing.
+    for stage in [PAD_ON, PAD_ON, PAD_UP, PAD_COASTS] { pad_swiped(mut s, stage) }
+    for _ in 0..3u64 { assert pad_t_part(mut s, none, PAD_COASTS) == "" }
+    pad_swiped(mut s, PAD_ON)
+    assert pad_t_part(mut s, none, PAD_ON) == "Orbit"
 }
