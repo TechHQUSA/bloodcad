@@ -174,8 +174,8 @@ support area, thinnest wall, plus each `PcIssue`. Printer and material are choic
 
 ## The journal: unsaved work after a crash or a closed window
 
-Each window has one folder, `~/.bloodcad/journal-N` (N from 1 to 40). A lock keeps other windows out. The project file format does not
-change, and nothing is written outside this folder.
+Each window has one folder, `~/.bloodcad/journal-N` (N from 1 to 40). A lock file beside it keeps other windows out. The journal writes
+nowhere else, and it does not change the project file format.
 
 | File | Holds |
 |---|---|
