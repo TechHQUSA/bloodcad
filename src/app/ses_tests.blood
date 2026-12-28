@@ -2083,3 +2083,205 @@ test "session: camera move, another project, a late Fit and Photo mode set the v
     geo_after(mut f)
     assert f.geo.fit is .None && f.mot is .None && f.view_dirty
 }
+
+// ---------------- the arrow keys in a number field ----------------
+
+/// Presses Up `n` times in the field with this label, or Down when `n` is less than 0. False when a press did nothing.
+priv fn ses_t_nudge(mut s: Session, label: str, n: i64) -> bool {
+    let left = if n < 0 { 0 - n } else { n }
+    while left > 0 {
+        let fields = s.panel().fields
+        let at = NONE
+        for i in 0..fields.len() { if fields[i].label == label { at = i } }
+        assert at != NONE
+        if !s.nudge_field(at, fields[at].value, NudKey { up: n > 0 }) { return false }
+        left -= 1
+    }
+    true
+}
+
+/// What the field with this label shows, "" without one.
+priv fn ses_t_shown(s: Session, label: str) -> str {
+    let fields = s.panel().fields
+    for i in 0..fields.len() { if fields[i].label == label { return fields[i].value.clone() } }
+    ""
+}
+
+test "session: arrow keys, an open step follows each press and stays one change for Undo" {
+    let s = ses_t_new()
+    s.command(CMD_BOX)
+    for k in 1..4u64 {
+        assert ses_t_nudge(mut s, "Width", 1)
+        assert ses_t_near(ses_t_vol(s), (40.0 + k.to_f64()) * 600.0, 0.001)
+    }
+    assert ses_t_nudge(mut s, "Height", 0 - 5) && ses_t_near(ses_t_vol(s), 43.0 * 30.0 * 15.0, 0.001)
+    // The limit of the size, without an error.
+    assert s.nudge_field(2, "15", NudKey { up: false, shift: true }) && s.nudge_field(2, "5", NudKey { up: false, shift: true })
+    assert ses_t_shown(s, "Height") == "0.01" && !ses_t_nudge(mut s, "Height", 0 - 1) && s.panel().fields[2].error == "" && s.doc.error_count() == 0
+    s.set_field(2, "20")
+    // A formula stays as it is.
+    assert s.set_param("wall", "2")
+    s.click_step(s.doc.d.features[0].id)
+    s.set_field(0, "wall * 10")
+    assert !ses_t_nudge(mut s, "Width", 1) && ses_t_shown(s, "Width") == "wall * 10"
+    // The number that was typed and not set yet is where the step starts.
+    let undos = s.doc.undo_stack.len()
+    assert s.nudge_field(1, "50", NudKey { up: true }) && ses_t_shown(s, "Depth") == "51"
+    s.command(CMD_ACCEPT)
+    assert s.doc.undo_stack.len() == undos && ses_t_near(ses_t_vol(s), 20.0 * 51.0 * 20.0, 0.001)
+    s.command(CMD_UNDO)
+    assert ses_t_near(ses_t_vol(s), 43.0 * 30.0 * 20.0, 0.001)
+}
+
+test "session: arrow keys, the presses in one named value are one change for Undo" {
+    let s = ses_t_new()
+    assert s.set_param("wide", "40") && s.set_param("deep", "wide / 2")
+    s.command(CMD_BOX)
+    s.set_field(0, "wide")
+    s.command(CMD_ACCEPT)
+    let undos = s.doc.undo_stack.len()
+    for want in ["41", "42", "43"] {
+        assert s.nudge_param("wide", s.doc.d.params[0].expr.clone(), NudKey { up: true })
+        assert s.doc.d.params[0].expr == want && ses_t_near(ses_t_vol(s), std.num.parse_f64(want)? * 600.0, 0.001)
+    }
+    assert s.doc.undo_stack.len() == undos + 1
+    s.command(CMD_UNDO)
+    assert s.doc.d.params[0].expr == "40" && ses_t_near(ses_t_vol(s), 24000.0, 0.001)
+    s.command(CMD_REDO)
+    assert s.doc.d.params[0].expr == "43" && s.doc.undo_stack.len() == undos + 1
+    s.command(CMD_UNDO)
+    // After Undo a press is a new change, and it ends Redo.
+    assert s.nudge_param("wide", "40", NudKey { up: false }) && s.doc.undo_stack.len() == undos + 1 && s.doc.redo_stack.len() == 0
+    assert s.nudge_param("wide", "39", NudKey { up: false }) && s.doc.undo_stack.len() == undos + 1
+    // A formula stays. Another value, or a typed one, is another change.
+    assert !s.nudge_param("deep", "wide / 2", NudKey { up: true }) && s.doc.undo_stack.len() == undos + 1
+    assert s.set_param("deep", "7") && s.nudge_param("deep", "7", NudKey { up: true }) && s.doc.undo_stack.len() == undos + 3
+    assert s.nudge_param("wide", "38", NudKey { up: true }) && s.doc.undo_stack.len() == undos + 4
+    // After Save too: the state of the file stays one that Undo comes back to.
+    s.command(CMD_SAVE)
+    s.saved("/a.bloodcad")
+    assert !s.unsaved() && s.nudge_param("wide", "39", NudKey { up: true }) && s.unsaved() && s.doc.undo_stack.len() == undos + 5
+    s.command(CMD_UNDO)
+    assert s.doc.d.params[0].expr == "39"
+    // One that breaks another value is refused, with its reason.
+    assert s.set_param("part", "1 / (wide - 41)") && s.set_param("wide", "40")
+    let points = s.doc.undo_stack.len()
+    assert s.nudge_param("wide", "40", NudKey { up: true }) && s.toast.contains("part") && s.doc.d.params[0].expr == "40"
+    assert s.doc.undo_stack.len() == points && s.nudge_param("wide", "42", NudKey { up: true }) && s.doc.undo_stack.len() == points + 1
+}
+
+test "session: arrow keys, a scale along one axis passes 1 and its field stays" {
+    let s = ses_t_box()
+    ses_t_click(mut s, v3(0.0, 0.0, 20.0))
+    s.command(CMD_SCALE)
+    s.command(CMD_AXIS_X)
+    ses_t_type(mut s, "1.2")
+    let rows = s.panel().fields.len()
+    assert ses_t_shown(s, "Scale X") == "1.2"
+    for want in ["1.1", "1", "0.9", "0.8"] {
+        assert ses_t_nudge(mut s, "Scale X", 0 - 1)
+        assert ses_t_shown(s, "Scale X") == want && s.panel().fields.len() == rows
+        assert ses_t_near(ses_t_vol(s), 24000.0 * std.num.parse_f64(want)?, 0.001)
+    }
+    // A typed 1 too: the field under the next click is still the one that the person sees.
+    s.set_field(rows - 1, "1")
+    assert ses_t_shown(s, "Scale X") == "1" && s.panel().fields.len() == rows
+    s.command(CMD_ACCEPT)
+    s.click_step(s.doc.d.features[1].id)
+    assert ses_t_shown(s, "Scale X") == "" && s.panel().fields.len() == rows - 1
+}
+
+test "session: arrow keys, the fields of Place move the body and are one change for Undo" {
+    let s = ses_t_box()
+    ses_t_click(mut s, v3(0.0, 0.0, 20.0))
+    s.command(CMD_PLACE)
+    let undos = s.doc.undo_stack.len()
+    assert ses_t_nudge(mut s, "Move X", 3) && ses_t_nudge(mut s, "Move Z", 2) && ses_t_nudge(mut s, "Turn Z", 1)
+    let box = ses_shown_box(s.doc.bodies[0])
+    assert ses_t_near(box.center().x, 3.0, 0.000001) && ses_t_near(box.lo.z, 2.0, 0.000001) && box.hi.x - box.lo.x > 40.2
+    s.command(CMD_ACCEPT)
+    assert s.doc.undo_stack.len() == undos + 1
+    s.command(CMD_UNDO)
+    assert ses_t_near(ses_shown_box(s.doc.bodies[0]).center().x, 0.0, 0.000001)
+}
+
+test "session: arrow keys, the number typed while a handle is held" {
+    let s = ses_t_held(4.0, false)
+    assert !s.nudge_typed(NudKey { up: true }) && s.panel().fields[0].value != "5"
+    ses_t_type(mut s, "3")
+    assert s.nudge_typed(NudKey { up: true }) && s.typed == "4" && s.panel().fields[0].value == "4"
+    assert s.nudge_typed(NudKey { up: false, opt: true }) && s.panel().fields[0].value == "3.9"
+    ses_t_pull(mut s, 6.0)
+    assert s.panel().fields[0].value == "3.9"
+    s.pointer_up(s.ptr.x, s.ptr.y)
+    // The round has 8 flat parts, which take 3.06 more than the arc.
+    assert s.live.on && s.panel().fields[0].value == "3.9" && ses_t_near(ses_t_vol(s), 24000.0 - 40.0 * 3.9 * 3.9 * (1.0 - PI / 4.0) - 3.06, 0.01)
+    // Down stops at the smallest size, and Backspace still takes a digit away.
+    assert s.nudge_typed(NudKey { up: false, shift: true }) && s.typed == "0.01" && !s.nudge_typed(NudKey { up: false })
+    s.command(CMD_ACCEPT)
+    assert s.typed == "" && !s.nudge_typed(NudKey { up: true })
+}
+
+test "session: arrow keys, the last of the typed numbers changes, within what the tool takes" {
+    // Move: X, then Y.
+    let s = ses_t_box()
+    ses_t_click(mut s, v3(0.0, 0.0, 20.0))
+    s.command(CMD_MOVE)
+    ses_t_type(mut s, "10,5")
+    assert s.nudge_typed(NudKey { up: true }) && s.typed == "10,6"
+    let mid = ses_shown_box(s.doc.bodies[0]).center()
+    assert ses_t_near(mid.x, 10.0, 0.000001) && ses_t_near(mid.y, 6.0, 0.000001)
+    ses_t_type(mut s, ",")
+    assert !s.nudge_typed(NudKey { up: true }) && s.typed == "10,6,"
+    s.command(CMD_CANCEL)
+    // Turn is in degrees, Scale is a factor that stays more than 0.
+    ses_t_click(mut s, v3(0.0, 0.0, 20.0))
+    s.command(CMD_ROTATE)
+    ses_t_type(mut s, "45")
+    assert s.nudge_typed(NudKey { up: false }) && s.typed == "44" && ses_t_shown(s, "Turn Z") == "44"
+    s.command(CMD_CANCEL)
+    ses_t_click(mut s, v3(0.0, 0.0, 20.0))
+    s.command(CMD_SCALE)
+    ses_t_type(mut s, "2")
+    assert s.nudge_typed(NudKey { up: true }) && s.typed == "2.1" && ses_t_shown(s, "Scale") == "2.1"
+    assert s.nudge_typed(NudKey { up: false, shift: true }) && s.nudge_typed(NudKey { up: false, shift: true }) && s.nudge_typed(NudKey { up: false, shift: true })
+    assert s.typed == "0.001" && ses_t_shown(s, "Scale") == "0.001"
+}
+
+test "session: arrow keys, a typed distance of Extrude stays on its side" {
+    let s = ses_t_new()
+    s.command(CMD_SKETCH)
+    ses_t_click(mut s, zero3())
+    ses_t_rect(mut s, 10.0)
+    s.command(CMD_SK_FINISH)
+    ses_t_type(mut s, "-2")
+    assert s.nudge_typed(NudKey { up: true }) && s.typed == "-1" && ses_t_shown(s, "Distance") == "1"
+    assert ses_t_near(s.doc.bodies[0].solid.bbox().lo.z, 0.0 - 1.0, 0.000001)
+    assert s.nudge_typed(NudKey { up: true }) && s.typed == "-0.01" && !s.nudge_typed(NudKey { up: true })
+    assert s.nudge_typed(NudKey { up: false }) && s.typed == "-1.01" && ses_t_near(s.doc.bodies[0].solid.bbox().lo.z, 0.0 - 1.01, 0.000001)
+    // The size of a shape that is drawn now.
+    let d = ses_t_new()
+    d.command(CMD_SKETCH)
+    ses_t_click(mut d, zero3())
+    d.command(CMD_SK_CIRCLE)
+    ses_t_click(mut d, d.sk.frame.at(0.0, 0.0, 0.0))
+    ses_t_move(mut d, d.sk.frame.at(20.0, 0.0, 0.0))
+    ses_t_type(mut d, "30")
+    assert d.nudge_typed(NudKey { up: true }) && d.typed == "31"
+    d.command(CMD_ACCEPT)
+    assert d.sk.sk.shapes.len() == 1 && ses_t_near(d.sk.sk.shapes[0].r, 15.5, 0.000001)
+}
+
+test "session: arrow keys, the height of a section of a Loft stays on its side" {
+    let s = ses_t_new()
+    s.command(CMD_LOFT)
+    ses_t_click(mut s, zero3())
+    ses_t_rect(mut s, 10.0)
+    s.command(CMD_SK_FINISH)
+    assert ses_t_shown(s, "Height above") == "20"
+    assert ses_t_nudge(mut s, "Height above", 0 - 19) && ses_t_shown(s, "Height above") == "1" && ses_t_near(s.sk.frame.o.z, 1.0, 0.000001)
+    assert ses_t_nudge(mut s, "Height above", 0 - 1) && ses_t_shown(s, "Height above") == "0.1" && !ses_t_nudge(mut s, "Height above", 0 - 1)
+    s.set_field(0, "-5")
+    let seq = s.toast_seq
+    assert ses_t_nudge(mut s, "Height above", 5) && ses_t_shown(s, "Height above") == "-0.1" && s.toast_seq == seq
+}
