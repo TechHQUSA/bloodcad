@@ -59,6 +59,8 @@ Left 210 pt, right 290 pt, top bar 44 pt, status 26 pt. Dark theme. Minimum wind
 
 Modifiers arrive only on `pointer_down` and `wheel`; the session latches them for the drag.
 
+When another program comes to the front in the middle of a drag, no release comes. The window calls `pointer_leave`, and the drag ends where it is (`ses_let_go`). A press that did not move is no click then.
+
 ### Touch pad
 
 `ses_wheel` (`ses_input.blood`) moves the view, `ses_pad.blood` has the settings, `shell_pad.blood` the settings file.
