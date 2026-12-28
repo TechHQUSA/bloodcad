@@ -47,7 +47,7 @@ Left 210 pt, right 290 pt, top bar 44 pt, status 26 pt. Dark theme. Minimum wind
 | Two-finger scroll (`precise`) | orbit. With Shift: pan. With Cmd, Opt or Ctrl: zoom. The model goes with the fingers, as with a drag; up is larger. See Touch pad |
 | Mouse wheel (not `precise`) | zoom at the cursor |
 | `F` fit, `1` front, `3` right, `7` top, `0` iso, `5` ortho on/off, `+` (with or without Shift) `-` zoom | views |
-| `Esc` cancel the tool (in a sketch: see Sketch mode), `Enter` accept, `Delete`/`Backspace` delete | |
+| `Esc` cancel the tool (in a sketch: see Sketch mode), `Enter` accept, `Delete`/`Backspace` delete | `Delete`/`Backspace` take typed digits away first. While the button holds a handle, a point, a shape or a label, they delete nothing |
 | `Cmd+Z`, `Shift+Cmd+Z` undo, redo. `Cmd+S` save, `Cmd+O` open, `Cmd+N` new, `Cmd+E` export STL | |
 | `Space` or `Cmd+K` | command palette (shell) |
 | `G` move, `R` turn, `S` scale; then `X` `Y` `Z` lock an axis; digits type an exact value | on the selected body |
