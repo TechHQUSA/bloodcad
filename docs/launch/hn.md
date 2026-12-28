@@ -55,7 +55,7 @@ An older version of this program used it, with a C++ engine and a viewer in Rust
 
 ### 4. What is the licence?
 
-`[owner]` The repository has a GPLv3 `LICENSE` file, and the README says GPL-3.0-or-later. Confirm this before you answer.
+GPL 3 (the owner confirmed it on 2026-12-28). Copies and changed versions must stay open under the same licence. The repository has the GPLv3 `LICENSE` file, and the README says GPL-3.0-or-later.
 
 ### 5. Can I use it for real parts?
 
