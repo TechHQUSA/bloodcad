@@ -121,8 +121,8 @@ new and has a shape, when an old sketch was changed, or when a section or a prof
 
 | With an open sketch | What happens |
 |---|---|
-| New, Open, Example, a recent file, Save, Save as, Import, Export | With work or a started shape: "Finish or cancel the sketch first". When all shapes were deleted: "The sketch has no shapes now. Undo that, or cancel the sketch first". Without work the command runs. |
-| A click on a step, Delete of a step, a step moved in the list | The same messages. A sketch without work closes, and the command goes on. |
+| New, Open, Example, a recent file, Save, Save as, Import, Export | With a shape, a started shape or other work: "Finish or cancel the sketch first", also when an old sketch was not changed. When all shapes were deleted: "The sketch has no shapes now. Undo that, or cancel the sketch first". With nothing in the sketch the command runs. |
+| A click on a step, Delete of a step, a step moved in the list | The same messages. A sketch with nothing in it closes, and the command goes on. |
 | Cancel in the box "Working on ..." | Stops the update. The sketch stays as it is. When the model before the update does not have the step of this sketch, the update goes on and the message is "Finish or cancel the sketch first". |
 | Finish of the path of a Sweep, and the body that the Sweep joins is not there yet | "The model is still updating. Finish the sketch when it is there" |
 | Undo in a sketch that came back from a recovery | Takes back what was drawn or clicked since then. After that: "The sketch came back from a recovery. Its earlier steps cannot be undone". Nothing is dropped. |
