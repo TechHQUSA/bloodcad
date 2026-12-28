@@ -159,3 +159,12 @@ Short names: **layout** is `docs/superpowers/specs/2026-12-27-quiet-layout-desig
 - Contrast: the lowest text value is 4.8 : 1 (AA needs 4.5). Tab order, the focus ring and reduced motion work.
 - Layout shift while the page loads and scrolls: 0 at 390, 768 and 1440 pixels.
 - Not checked: a real phone, a Safari window, a screen reader.
+
+## Post for the Blood Discord (owner asked, 2026-12-27)
+
+When the Quiet layout is done (stage 2 accepted by the owner), make these two things and tell the owner:
+
+1. **A screenshot of the program in the Blood theme** with the Quiet layout, as a PNG in `out/discord/` (not in git). Use the demo project or a nicer part, 1440x900 points, real program, no retouching. Make also one Photo mode render of the same part.
+2. **A short post draft** in `docs/launch/discord.md`: what it is, that it is pre-alpha software on a pre-alpha language, a hobby project with no connection to the Blood project, what works, what the language was like to build in (the owner fills that in), and the question whether the name is acceptable to them.
+
+The owner posts it. Claude does not post in any Discord. This is the one public place where the Blood theme is right: the readers are the Blood community. Everything else public stays in the neutral theme Slate.
