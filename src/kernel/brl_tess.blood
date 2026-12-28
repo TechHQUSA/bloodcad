@@ -3,8 +3,11 @@
 /// surface, triangulated there, and split until the triangles are within the tolerance.
 namespace bw
 
-/// What `brl_mesh` gives back: one solid per body, and one sentence for each thing left out.
-pub struct BrlMeshed { pub solids: Vec<Solid>, pub skipped: Vec<str> }
+/// What `brl_mesh` gives back: one solid per body, and one sentence for each thing left out. For an assembly there is
+/// one solid per place: `place` has the number of its place, and `cut` how many faces of its body are left out (both are
+/// empty for other models). `far` of these solids are farther than 1 km from the origin at their place, so they stand
+/// where the points of the body are.
+pub struct BrlMeshed { pub solids: Vec<Solid>, pub skipped: Vec<str>, pub place: Vec<u64> = [], pub cut: Vec<u64> = [], pub far: u64 = 0 }
 
 pub const BRL_MAX_TRIS: u64 = 5000000
 /// Points in the outline of one face: a plate with 2,000 round holes of 3 mm has about 54,000.
@@ -1378,79 +1381,141 @@ pub fn brl_mesh(m: BrlModel, tol: f64) -> BrlMeshed fails { IoError } {
     brl_mesh_in(m, tol, mut left)?
 }
 
-/// The body that body `b` is a copy of, when their faces match one to one and the move keeps all lengths.
-priv fn brl_twin_of(m: BrlModel, b: u64) -> Option<BrlTwin> {
-    if m.bodies[b].twin is .Some(t) {
-        if t.of >= b || !((t.m.det().abs() - 1.0).abs() < 0.000001) { return .None }
-        if m.bodies[t.of].shells.len() != m.bodies[b].shells.len() { return .None }
-        for sh in 0..m.bodies[b].shells.len() { if m.bodies[t.of].shells[sh].len() != m.bodies[b].shells[sh].len() { return .None } }
-        return .Some(t)
+/// The mesh of body `b` of `m`. Its geometry is body `at` of `from`: `m` itself, or a copy in another size. `total` counts
+/// the triangles of all bodies, and `cut` the faces of this one that are left out. An empty body gives an empty solid.
+priv fn brl_body_mesh(m: BrlModel, b: u64, from: BrlModel, at: u64, w: f64, mut out: BrlMeshed, mut total: u64, mut cut: u64, mut left: u64) -> Solid fails { IoError } {
+    let job = BrlJob { s: Solid.new(), pmap: Map.new(), espan: Map.new(), eids: [], ntri: total }
+    for sh in 0..m.bodies[b].shells.len() {
+        for k in 0..m.bodies[b].shells[sh].len() {
+            // The face has the number that it has in `m`.
+            let name = m.bodies[b].shells[sh][k]
+            let f = from.bodies[at].shells[sh][k]
+            let si = from.faces[f].surf
+            let kind = from.surfs[si].kind
+            let face = if kind == BRL_PLANE {
+                face_plane(name, from.surfs[si].o, from.surfs[si].z)
+            } else if kind == BRL_CYL {
+                face_cyl(name, from.surfs[si].o, from.surfs[si].z, from.surfs[si].r)
+            } else {
+                face_free(name)
+            }
+            let slot = job.s.face(face)
+            let why = brl_face_mesh(from, mut job, f, slot, w, mut left)?
+            if why != "" {
+                cut += 1
+                if out.skipped.len() < 200 { out.skipped.push("face ${name + 1} is left out: $why") }
+            }
+        }
     }
-    .None
+    total = job.ntri
+    if job.s.ntri() == 0 { return Solid.new() }
+    brl_spend(mut left, job.s.ntri() * 120)
+    if left == 0 { fail brl_too_long(w) }
+    brl_orient(mut job.s, m.bodies[b].shells.len() > 1)
+    job.s.compact()
+    job.s.fix_plane_normals()
+    std.mem.replace(mut job.s, Solid.new())
 }
 
-/// The mesh `s` of body `t.of` as the mesh of its copy `b`.
-priv fn brl_twin_mesh(m: BrlModel, s: Solid, t: BrlTwin, b: u64) -> Solid {
-    let face: Map<u64, u64> = Map.new()
-    for sh in 0..m.bodies[b].shells.len() {
-        for k in 0..m.bodies[b].shells[sh].len() { face.insert(m.bodies[t.of].shells[sh][k], m.bodies[b].shells[sh][k]) }
+/// About how many nanoseconds a copy of the geometry of `m` takes.
+priv fn brl_model_cost(m: BrlModel) -> u64 {
+    let n = m.points.len() + m.edges.len() * 4 + m.faces.len() * 4
+    for i in 0..m.curves.len() { n += 4 + m.curves[i].cps.len() }
+    for i in 0..m.surfs.len() { n += 8 + m.surfs[i].cps.len() }
+    n * 20
+}
+
+/// The scale factor of a place.
+priv fn brl_place_size(m: M4) -> f64 {
+    let k = std.f64.cbrt(m.det().abs())
+    if (k - 1.0).abs() < 0.000000001 { 1.0 } else { k }
+}
+
+/// True when all numbers of `s` are inside 1 km after the move `m`. A project with a larger one cannot be opened again.
+priv fn brl_within(s: Solid, m: M4) -> bool {
+    let k = std.f64.cbrt(m.det().abs())
+    for p in s.pos { if !brl_fin3(m.point(p)) { return false } }
+    for f in s.faces { if !brl_fin3(m.point(f.o)) || !brl_fin(f.r * k) { return false } }
+    true
+}
+
+/// The solids of an assembly, one for each place. Each body is meshed once, at the largest size that it has, and the
+/// mesh is moved to its places.
+priv fn brl_mesh_places(m: BrlModel, w: f64, mut out: BrlMeshed, mut left: u64) fails { IoError } {
+    let size: Vec<f64> = Vec.filled<f64>(m.bodies.len(), 0.0)
+    let uses: Vec<u64> = Vec.filled<u64>(m.bodies.len(), 0)
+    for i in 0..m.places.len() {
+        let b = m.places[i].body
+        size[b] = maxf(size[b], brl_place_size(m.places[i].m))
+        uses[b] = uses[b] + 1
     }
-    let out = s.clone()
-    out.transform(t.m)
-    for f in mut out.faces { f = Face { local: face.lookup(f.local) ?? f.local, ..f } }
-    out
+    let mesh: Vec<Solid> = []
+    let cut: Vec<u64> = Vec.filled<u64>(m.bodies.len(), 0)
+    let total: u64 = 0
+    for b in 0..m.bodies.len() {
+        if uses[b] == 0 {
+            mesh.push(Solid.new())
+            continue
+        }
+        if size[b] != 1.0 {
+            // The mesher works in millimetres, so the geometry gets its size first.
+            let own = brl_body_alone(m, b, M4.scale(v3(size[b], size[b], size[b])))
+            brl_spend(mut left, brl_model_cost(own))
+            if left == 0 { fail brl_too_long(w) }
+            if (try brl_model_check(own)).is_ok() {
+                mesh.push(brl_body_mesh(m, b, own, 0, w, mut out, mut total, mut cut[b], mut left)?)
+                continue
+            }
+            // It is larger than 1 km then.
+            size[b] = 1.0
+        }
+        mesh.push(brl_body_mesh(m, b, m, b, w, mut out, mut total, mut cut[b], mut left)?)
+    }
+    let first: Vec<bool> = Vec.filled<bool>(m.bodies.len(), true)
+    for i in 0..m.places.len() {
+        let b = m.places[i].body
+        let n = mesh[b].ntri()
+        uses[b] = uses[b] - 1
+        if n == 0 { continue }
+        if !first[b] {
+            total += n
+            if total > BRL_MAX_TRIS { fail brl_too_many(w) }
+            brl_spend(mut left, n * 40)
+            if left == 0 { fail brl_too_long(w) }
+        }
+        first[b] = false
+        let at = if size[b] == 1.0 { m.places[i].m } else { m.places[i].m.mul(M4.scale(v3(1.0 / size[b], 1.0 / size[b], 1.0 / size[b]))) }
+        if !brl_within(mesh[b], at) {
+            at = M4.identity()
+            out.far += 1
+        }
+        let s = if uses[b] == 0 { std.mem.replace(mut mesh[b], Solid.new()) } else { mesh[b].clone() }
+        s.transform(at)
+        // The faces of each place have numbers of their own, so that they stay apart when the solids are joined.
+        for f in mut s.faces { f = Face { local: i * m.faces.len() + f.local, ..f } }
+        out.solids.push(move s)
+        out.place.push(i)
+        out.cut.push(cut[b])
+    }
 }
 
 /// The same with a work budget: `left` goes down by about one for each nanosecond of work. One
 /// budget serves all faces of all bodies, so many heavy faces cannot add up without end.
-/// A copy of a body has no notes of its own.
 pub fn brl_mesh_in(m: BrlModel, tol: f64, mut left: u64) -> BrlMeshed fails { IoError } {
     if !(tol > 0.0) || !(tol < 1000.0) { fail IoError { msg: "the tolerance must be above 0" } }
     brl_model_check(m)?
     let w = tol * BRL_WORK
     let out = BrlMeshed { solids: [], skipped: [] }
     for t in m.skipped { out.skipped.push(t.clone()) }
+    if m.places.len() > 0 {
+        brl_mesh_places(m, w, mut out, mut left)?
+        return out
+    }
     let total: u64 = 0
-    // The solid of each body, for its copies.
-    let solid: Vec<u64> = Vec.filled<u64>(m.bodies.len(), NONE)
-    for bi in 0..m.bodies.len() {
-        if brl_twin_of(m, bi) is .Some(t) {
-            if solid[t.of] == NONE { continue }
-            total += out.solids[solid[t.of]].ntri()
-            if total > BRL_MAX_TRIS { fail brl_too_many(w) }
-            brl_spend(mut left, out.solids[solid[t.of]].ntri() * 40)
-            if left == 0 { fail brl_too_long(w) }
-            solid[bi] = out.solids.len()
-            out.solids.push(brl_twin_mesh(m, out.solids[solid[t.of]], t, bi))
-            continue
-        }
-        let job = BrlJob { s: Solid.new(), pmap: Map.new(), espan: Map.new(), eids: [], ntri: total }
-        for sh in 0..m.bodies[bi].shells.len() {
-            for k in 0..m.bodies[bi].shells[sh].len() {
-                let f = m.bodies[bi].shells[sh][k]
-                let si = m.faces[f].surf
-                let kind = m.surfs[si].kind
-                let face = if kind == BRL_PLANE {
-                    face_plane(f, m.surfs[si].o, m.surfs[si].z)
-                } else if kind == BRL_CYL {
-                    face_cyl(f, m.surfs[si].o, m.surfs[si].z, m.surfs[si].r)
-                } else {
-                    face_free(f)
-                }
-                let slot = job.s.face(face)
-                let why = brl_face_mesh(m, mut job, f, slot, w, mut left)?
-                if why != "" && out.skipped.len() < 200 { out.skipped.push("face ${f + 1} is left out: $why") }
-            }
-        }
-        total = job.ntri
-        if job.s.ntri() == 0 { continue }
-        brl_spend(mut left, job.s.ntri() * 120)
-        if left == 0 { fail brl_too_long(w) }
-        brl_orient(mut job.s, m.bodies[bi].shells.len() > 1)
-        job.s.compact()
-        job.s.fix_plane_normals()
-        solid[bi] = out.solids.len()
-        out.solids.push(std.mem.replace(mut job.s, Solid.new()))
+    let cut: u64 = 0
+    for b in 0..m.bodies.len() {
+        let s = brl_body_mesh(m, b, m, b, w, mut out, mut total, mut cut, mut left)?
+        if s.ntri() > 0 { out.solids.push(move s) }
     }
     if m.nest && out.solids.len() > 1 {
         brl_nest(mut out, mut left)

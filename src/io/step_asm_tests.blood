@@ -266,11 +266,11 @@ priv fn asmt_where(text: str) -> str {
     s
 }
 
-/// The names of the bodies and what the reader says, one after the other.
+/// The names of the placed bodies and what the reader says, one after the other.
 priv fn asmt_names(text: str) -> str {
     let m = stpi_decode(std.bytes.of_str(text)) catch { IoError { msg } => return msg }
     let s = ""
-    for i in 0..m.bodies.len() { s.push(if i == 0 { "${m.bodies[i].name}" } else { " | ${m.bodies[i].name}" }) }
+    for i in 0..m.places.len() { s.push(if i == 0 { "${m.places[i].name}" } else { " | ${m.places[i].name}" }) }
     s
 }
 
@@ -410,6 +410,35 @@ test "assembly: a scale factor in a placement is applied, and one without a size
     f.put_by(top, a, flat)
     assert asmt_where(f.done()) == "0 0 0 .. 10 20 30 | 100 0 0 .. 120 40 60 | 0 0 0 .. 10 20 30"
     assert asmt_notes(f.done()) == ASMT_ONE
+    // A very small factor is a size too.
+    let g = asmt_new()
+    let main = g.part("Pair")
+    let b = g.box("Foot", zero3(), v3(20000.0, 40000.0, 60000.0))
+    g.put_by(main, b, g.operator(asmt_at(100.0, 0.0, 0.0), 0.0005, true))
+    assert asmt_where(g.done()) == "100 0 0 .. 110 20 30" && asmt_notes(g.done()) == ""
+}
+
+test "assembly: a part that its place puts farther than 1 km from the origin stands without it" {
+    let f = asmt_new()
+    let top = f.part("Bridge")
+    let a = f.box("Foot", v3(900000.0, 0.0, 0.0), v3(900010.0, 20.0, 30.0))
+    // Turned about z by half a turn first, so this one comes back to the origin.
+    f.put(top, a, asmt_turned(v3(900000.0, 0.0, 0.0), V3.axis(0).neg(), V3.axis(2)), Frame.world())
+    f.put(top, a, Frame.world(), asmt_at(900000.0, 0.0, 0.0))
+    let doc = Doc.new()
+    let r = doc.import_file("/in/bridge.step", std.bytes.of_str(f.done()), DOC_IN_SOLID)
+    let places = "-10 -20 0 .. 0 0 30 | 900000 0 0 .. 900010 20 30"
+    assert r.err == "" && asmt_doc_where(doc) == places
+    assert r.notes.len() == 1 && r.notes[0] == "1 part of the assembly is farther than 1 km from the origin: it stands without its placement"
+    // The project opens again.
+    assert asmt_doc_where(doc_load_bytes(doc_save_bytes(doc)?)?) == places
+    // A part of 2 km has no room in the program. It keeps its numbers in the unit of the file.
+    let g = asmt_inch()
+    let main = g.part("Road")
+    let b = g.box("Lane", zero3(), v3(2000.0, 20.0, 30.0))
+    g.put(main, b, Frame.world(), asmt_at(50.0, 0.0, 0.0))
+    g.parts[b].ctx = g.context(g.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.))"))
+    assert asmt_where(g.done()) == "0 0 0 .. 50800 508 762" && asmt_read(g.done())?.far == 1
 }
 
 test "assembly: curved parts stay right when they are mirrored, turned and scaled" {
@@ -443,7 +472,7 @@ test "assembly: curved parts stay right when they are mirrored, turned and scale
     }
 }
 
-test "assembly: the mesh of a copy is the mesh of the part, moved" {
+test "assembly: a placed mesh is the mesh of the exact body at that place" {
     provide { std.sys.Host } {
         for name in ["box_fillet", "torus", "hollow", "spline_prism", "two_solids"] {
             let f = asmt_around(name)
@@ -454,21 +483,24 @@ test "assembly: the mesh of a copy is the mesh of the part, moved" {
             f.put_by(top, 0, f.operator(asmt_mirror(v3(0.0 - 40.0, 0.0, 0.0)), 1.0, true))
             f.put_by(top, 0, f.operator(asmt_at(0.0, 0.0, 200.0), 1.5, true))
             let m = stpi_decode(std.bytes.of_str(f.done()))?
-            let alone = m.clone()
-            for i in 0..m.bodies.len() {
-                // A copy of another size has a mesh of its own.
-                assert m.bodies[i].twin.is_some() == (i >= n && i < 3 * n)
-                alone.bodies[i].twin = .None
-            }
-            let a = brl_mesh(m, 0.02)?
-            let b = brl_mesh(alone, 0.02)?
-            assert a.solids.len() == 4 * n && b.solids.len() == 4 * n
-            for i in 0..a.solids.len() {
-                assert a.solids[i].is_closed() && a.solids[i].faces.len() == b.solids[i].faces.len()
-                assert a.solids[i].bbox().lo.dist(b.solids[i].bbox().lo) < 0.03 && a.solids[i].bbox().hi.dist(b.solids[i].bbox().hi) < 0.03
-                assert absf(a.solids[i].volume() - b.solids[i].volume()) < b.solids[i].volume() * 0.001
-                for j in 0..a.solids[i].faces.len() {
-                    assert a.solids[i].faces[j].local == b.solids[i].faces[j].local && a.solids[i].faces[j].kind == b.solids[i].faces[j].kind
+            // The shape is there once.
+            assert m.bodies.len() == n && m.places.len() == 4 * n
+            let got = brl_mesh(m, 0.02)?
+            assert got.solids.len() == 4 * n && got.far == 0
+            for i in 0..got.solids.len() {
+                assert got.place[i] == i && got.cut[i] == 0
+                let exact = brl_mesh(brl_body_alone(m, m.places[i].body, m.places[i].m), 0.02)?
+                let a = got.solids[i].clone()
+                let b = exact.solids[0].clone()
+                assert a.is_closed() && a.faces.len() == b.faces.len()
+                assert a.bbox().lo.dist(b.bbox().lo) < 0.03 && a.bbox().hi.dist(b.bbox().hi) < 0.03
+                // The part is meshed once, for its largest size, so the smaller ones have a finer mesh.
+                assert absf(a.volume() - b.volume()) < b.volume() * 0.003
+                for j in 0..a.faces.len() {
+                    // Faces of two places never have the same number.
+                    assert a.faces[j].local / m.faces.len() == i && a.faces[j].kind == b.faces[j].kind
+                    assert absf(a.faces[j].r - b.faces[j].r) < 0.000001
+                    if a.faces[j].kind == PLANE { assert a.faces[j].n.dist(b.faces[j].n) < 0.000001 }
                 }
             }
         }
@@ -566,10 +598,10 @@ priv fn asmt_doubling(levels: u64, full: bool) -> str {
     f.done()
 }
 
-/// The number of bodies, or why the file is not read.
+/// The number of placed bodies, or why the file is not read.
 priv fn asmt_count(text: str, left: BrlBudget) -> str {
     let m = stpi_decode_in(std.bytes.of_str(text), left) catch { IoError { msg } => return msg }
-    "${m.bodies.len()}"
+    "${m.places.len()}"
 }
 
 test "assembly: parts that repeat without end stop the reader" {
@@ -578,6 +610,56 @@ test "assembly: parts that repeat without end stop the reader" {
     assert asmt_count(asmt_doubling(40, true), small) == many && asmt_count(asmt_doubling(40, false), small) == many
     // A plain assembly has room in the same limits.
     assert asmt_count(asmt_doubling(5, true), small) == "32"
+}
+
+/// A file with one curved face of `side` x `side` points. `solids` solids have it as their shell, and no part has them.
+/// The assembly is a box in a frame.
+priv fn asmt_shared(solids: u64, side: u64) -> str {
+    let f = asmt_new()
+    let rows = ""
+    let times = ""
+    let knots = ""
+    for i in 0..side {
+        let row: Vec<u64> = []
+        for j in 0..side { row.push(f.point(v3(i.to_f64(), j.to_f64(), 0.0))) }
+        rows.push(if i == 0 { "(${asmt_refs(row)})" } else { ",(${asmt_refs(row)})" })
+        times.push(if i == 0 { "2" } else if i + 1 == side { ",2" } else { ",1" })
+        knots.push(if i == 0 { "0." } else { ",$i." })
+    }
+    let wall = f.add("B_SPLINE_SURFACE_WITH_KNOTS('',1,1,($rows),.UNSPECIFIED.,.F.,.F.,.F.,($times),($times),($knots),($knots),.UNSPECIFIED.)")
+    let far = (side - 1).to_f64()
+    let corners = [f.point(zero3()), f.point(v3(far, 0.0, 0.0)), f.point(v3(far, far, 0.0)), f.point(v3(0.0, far, 0.0))]
+    let loop_id = f.add("POLY_LOOP('',(${asmt_refs(corners)}))")
+    let bound = f.add("FACE_OUTER_BOUND('',#$loop_id,.T.)")
+    let shell = f.add("CLOSED_SHELL('',(#${f.add("ADVANCED_FACE('',(#$bound),#$wall,.T.)")}))")
+    for _ in 0..solids { let _ = f.add("MANIFOLD_SOLID_BREP('',#$shell)") }
+    let top = f.part("Frame")
+    let a = f.box("Bolt", zero3(), v3(2.0, 3.0, 4.0))
+    f.put(top, a, Frame.world(), asmt_at(50.0, 0.0, 0.0))
+    f.done()
+}
+
+test "assembly: solids that share a face do not store it once for each solid" {
+    let m = stpi_decode(std.bytes.of_str(asmt_shared(300, 40)))?
+    let poles: u64 = 0
+    for i in 0..m.surfs.len() { poles += m.surfs[i].cps.len() }
+    // The file has one face with 1600 points, and a box.
+    assert "$poles ${m.faces.len()} ${m.edges.len()}" == "1600 7 16"
+}
+
+test "assembly: a thousand uses of a part with 600 faces come in" {
+    let f = asmt_new()
+    let top = f.part("Rack")
+    let a = f.part("Gear")
+    let ring: Vec<V2> = []
+    for i in 0..598u64 {
+        let t = TAU * i.to_f64() / 598.0
+        ring.push(v2(20.0 * t.cos(), 20.0 * t.sin()))
+    }
+    let faces = f.prism_faces(ring, 0.0, 5.0)
+    f.parts[a].items.push(f.solid(faces))
+    for i in 0..1000u64 { f.put(top, a, Frame.world(), asmt_at(i.to_f64() * 50.0, 0.0, 0.0)) }
+    assert asmt_count(f.done(), brl_budget()) == "1000"
 }
 
 test "assembly: a mapped item can be in a representation of the use" {
@@ -791,7 +873,7 @@ test "assembly: a body has the name of its part" {
     // A part without a name has the name of the part above it.
     assert asmt_names(f.done()) == "It's \u{C4} \u{E9} \u{E9} a\\b | Head"
     let m = stpi_decode(std.bytes.of_str(f.done()))?
-    assert m.assembly && m.name == "Lamp"
+    assert m.places.len() == 2 && m.name == "Lamp"
 }
 
 test "assembly: a file without parts of parts reads as before" {
@@ -799,8 +881,7 @@ test "assembly: a file without parts of parts reads as before" {
         for name in ["box", "two_solids", "hollow"] {
             let f = asmt_around(name)
             let m = stpi_decode(std.bytes.of_str(f.done()))?
-            assert !m.assembly && m.name == "" && m.skipped.len() == 0 && m.bodies.len() == if name == "two_solids" { 2u64 } else { 1u64 }
-            for i in 0..m.bodies.len() { assert m.bodies[i].name == "" && m.bodies[i].twin.is_none() }
+            assert m.places.len() == 0 && m.name == "" && m.skipped.len() == 0 && m.bodies.len() == if name == "two_solids" { 2u64 } else { 1u64 }
         }
     }
     // A mapped item that no part has is not an assembly.
@@ -810,7 +891,7 @@ test "assembly: a file without parts of parts reads as before" {
     let map = f.add("REPRESENTATION_MAP(#$axes,#${f.parts[a].rep})")
     let _ = f.add("MAPPED_ITEM('',#$map,#$axes)")
     let m = stpi_decode(std.bytes.of_str(f.done()))?
-    assert !m.assembly && m.bodies.len() == 1 && m.bodies[0].name == "" && m.skipped.len() == 0
+    assert m.places.len() == 0 && m.bodies.len() == 1 && m.skipped.len() == 0
 }
 
 /// A small assembly: 0 has uses with places, 1 has a mapped item and a mirror too, 2 has parts that contain each other,

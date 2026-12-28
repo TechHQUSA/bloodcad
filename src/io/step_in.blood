@@ -1161,10 +1161,10 @@ priv fn stpi_place(f: StpiFile, id: u64, unit: f64) -> M4 fails { IoError } {
     if stpi_is_operator(f, id) { stpi_operator(f, id, unit)? } else { stpi_frame(f, id, unit)? }
 }
 
-/// True for a place that can be used: finite, inside 1 km, and not flat.
+/// True for a place that can be used, also in millimetres.
 priv fn stpi_good(m: M4, scale: f64) -> bool {
-    for k in 0..12u64 { if !brl_fin(m.m[k]) || !brl_fin(m.m[k] * scale) { return false } }
-    m.det().abs() > 0.000000001
+    for k in 0..12u64 { if !brl_fin(m.m[k] * scale) { return false } }
+    brl_place_ok(m)
 }
 
 priv fn StpiTree.add(mut t: StpiTree, move name: str) -> u64 {
@@ -1427,10 +1427,9 @@ priv fn stpi_tree(data: [u8], f: StpiFile, made: Map<u64, StpiMade>, scale: f64,
     t
 }
 
-/// The bodies at their places. `first` is where a body of the file came in first: `of` is the number of the placed
-/// body, `NONE` for none. `lost` bodies stand without a place, `cut` uses of parts are left out, and `empty` parts have
-/// a shape that is not read, or are not in the file.
-priv struct StpiPlaced { m: BrlModel, first: Vec<BrlTwin>, lost: u64, cut: u64, empty: u64 }
+/// The places of the bodies. `there` says which bodies of the file have one. `lost` bodies stand without a place, `cut`
+/// uses of parts are left out, and `empty` parts have a shape that is not read, or are not in the file.
+priv struct StpiPlaced { places: Vec<BrlPlace>, there: Vec<bool>, name: str, lost: u64, cut: u64, empty: u64 }
 
 /// Says how many bodies stand without a place and how many parts are missing.
 priv fn stpi_say(mut m: BrlModel, lost: u64, empty: u64) {
@@ -1439,20 +1438,11 @@ priv fn stpi_say(mut m: BrlModel, lost: u64, empty: u64) {
     if empty > 0 { brl_skip(mut m, "parts of the assembly without a shape that can be read: $empty") }
 }
 
-/// Puts body `b` of the file at `m`.
-priv fn stpi_put(mut cx: StpiCtx, mut out: StpiPlaced, b: u64, m: M4, name: str) fails { IoError } {
-    let old = out.first[b]
-    let at = out.m.bodies.len()
-    brl_body_place(cx.m, b, m, name, old.of != NONE, mut out.m, mut cx.left)?
-    if old.of == NONE {
-        out.first[b] = BrlTwin { of: at, m }
-        return
-    }
-    if (try brpi_inv(old.m)) is .Ok(back) {
-        let by = m.mul(back)
-        // A copy of another size needs a mesh of its own.
-        if (by.det().abs() - 1.0).abs() < 0.000000001 { out.m.bodies[at].twin = .Some(BrlTwin { of: old.of, m: by }) }
-    }
+/// Puts body `b` of the file at `m`. `lost`: this is not where the file has it.
+priv fn stpi_put(mut out: StpiPlaced, b: u64, m: M4, name: str, lost: bool) {
+    out.places.push(BrlPlace { body: b, m, name: name.clone() })
+    out.there[b] = true
+    if lost { out.lost += 1 }
 }
 
 /// Puts the parts of node `i`, which stands at `m`, and all below it.
@@ -1468,11 +1458,12 @@ priv fn stpi_walk(mut cx: StpiCtx, mut t: StpiTree, made: Map<u64, StpiMade>, mu
     let name = if t.nodes[i].name == "" { over.clone() } else { t.nodes[i].name.clone() }
     let size = t.unit(i)
     let at = if size == 1.0 { m } else { m.mul(M4.scale(v3(size, size, size))) }
+    let fits = stpi_good(at, t.scale)
     for id in t.nodes[i].solids {
         let s = made.lookup(id) ?? StpiMade { first: 0, n: 0 }
         for b in s.first..(s.first + s.n) {
-            stpi_put(mut cx, mut out, b, at, name)?
-            if lost { out.lost += 1 }
+            cx.left.place()?
+            stpi_put(mut out, b, if fits { at } else { M4.identity() }, name, lost || !fits)
         }
     }
     t.nodes[i].busy = true
@@ -1504,7 +1495,7 @@ priv fn stpi_assemble(data: [u8], f: StpiFile, mut cx: StpiCtx, made: Map<u64, S
         stpi_say(mut cx.m, lost, t.gone)
         return
     }
-    let out = StpiPlaced { m: brl_model_new(), first: Vec.filled<BrlTwin>(cx.m.bodies.len(), BrlTwin { of: NONE, m: M4.identity() }), lost: 0, cut: 0, empty: t.gone }
+    let out = StpiPlaced { places: [], there: Vec.filled<bool>(cx.m.bodies.len(), false), name: "", lost: 0, cut: 0, empty: t.gone }
     let tops: u64 = 0
     // First the parts that no other part of the file uses, then what they do not reach: a ring of parts, or a level
     // too deep.
@@ -1516,20 +1507,18 @@ priv fn stpi_assemble(data: [u8], f: StpiFile, mut cx: StpiCtx, made: Map<u64, S
             let lost = round == 1 || t.nodes[k].stray
             stpi_walk(mut cx, mut t, made, mut out, k, M4.identity(), lost, "", 0)?
             tops += 1
-            out.m.name = if tops == 1 { t.nodes[k].name.clone() } else { "" }
+            out.name = if tops == 1 { t.nodes[k].name.clone() } else { "" }
         }
     }
     // Bodies that no part has.
-    for b in 0..cx.m.bodies.len() {
-        if out.first[b].of != NONE { continue }
-        stpi_put(mut cx, mut out, b, M4.identity(), "")?
-        out.lost += 1
-    }
-    stpi_say(mut out.m, out.lost, out.empty)
-    if out.cut > 0 { brl_skip(mut out.m, "the assembly contains itself or has more than $STPI_MAX_LEVELS levels: uses of parts left out: ${out.cut}") }
-    for k in 0..cx.m.skipped.len() { brl_skip(mut out.m, cx.m.skipped[k]) }
-    out.m.assembly = true
-    cx.m = std.mem.replace(mut out.m, brl_model_new())
+    for b in 0..cx.m.bodies.len() { if !out.there[b] { stpi_put(mut out, b, M4.identity(), "", true) } }
+    // What is missing in the assembly comes before the notes on single shapes.
+    let own = std.mem.replace(mut cx.m.skipped, [])
+    stpi_say(mut cx.m, out.lost, out.empty)
+    if out.cut > 0 { brl_skip(mut cx.m, "the assembly contains itself or has more than $STPI_MAX_LEVELS levels: uses of parts left out: ${out.cut}") }
+    for k in 0..own.len() { brl_skip(mut cx.m, own[k]) }
+    cx.m.places = std.mem.replace(mut out.places, [])
+    cx.m.name = out.name.clone()
 }
 
 /// A STEP file as a model. Lengths are in millimetres.
