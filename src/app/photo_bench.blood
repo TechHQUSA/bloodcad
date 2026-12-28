@@ -1,0 +1,411 @@
+/// `bloodcad --photo-bench FOLDER [--scene NAME] ...`: how long Photo mode needs for its picture, and how far that
+/// picture is from the true one.
+///
+/// It drives a session as the window does: `photo_step` with the time slice of the live loop, until the picture is
+/// done. Two things of the window are not in it: the copy of the picture to the screen and the events
+/// (`--shot FILE --demo --bench` times the copy).
+///
+/// The last line of a scene is a sum of the bits of its film. Two versions of the tracer that give the same sum at
+/// the same pass give the same picture, so a change that is only for speed must keep it.
+///
+/// `--bare N` times N whole passes without the session. `--ref N` makes the true picture of each scene from N passes
+/// and keeps it in FOLDER; its passes start at `PHB_FAR`, so it shares no sample with the picture that is held
+/// against it. A run finds the file by its name. To compare two versions of the tracer whose sums differ, make the
+/// references with one of them and use them for both.
+namespace bw
+
+/// One slice of the live loop (`shell_live`).
+priv const PHB_SLICE_NS: u64 = 30000000
+/// The first pass of a reference.
+priv const PHB_FAR: u64 = 1000000
+
+pub struct PhbArgs {
+    pub dir: str
+    /// "" = all of `phb_scenes`.
+    pub scene: str
+    pub vw: f64
+    pub vh: f64
+    pub scale: f64
+    /// Above 0: make the references with this many passes.
+    pub refs: u64
+    /// Above 0: the picture gets exactly this many passes, whatever its grain is.
+    pub passes: u64
+    /// Above 0: only time this many whole passes.
+    pub bare: u64
+    pub quality: str
+    pub studio: str
+    pub finish: str
+    pub printed: bool
+    pub err: str
+}
+
+/// The view of a new window: 1280 x 800 points without the panels, on a Retina screen.
+pub fn phb_args_default() -> PhbArgs {
+    PhbArgs { dir: "", scene: "", vw: 780.0, vh: 730.0, scale: 2.0, refs: 0, passes: 0, bare: 0, quality: "Normal", studio: "Blood", finish: "Satin", printed: false, err: "" }
+}
+
+pub fn phb_scenes() -> Vec<str> { ["demo", "bin", "rod", "ball"] }
+
+pub fn phb_args(args: [str]) -> PhbArgs {
+    let o = phb_args_default()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        let takes = true
+        if a == "--scene" {
+            if !phb_scenes().contains(next) { o.err = "There is no scene '$next' (use ${std.text.join(phb_scenes(), ", ")})" }
+            o.scene = move next
+        } else if a == "--ref" {
+            o.refs = std.num.parse_u64(next) ?? 0
+            if o.refs == 0 || o.refs > 1000000 { o.err = "--ref needs a number of passes" }
+        } else if a == "--passes" {
+            o.passes = std.num.parse_u64(next) ?? 0
+            if o.passes == 0 || o.passes > 100000 { o.err = "--passes needs a number of passes" }
+        } else if a == "--bare" {
+            o.bare = std.num.parse_u64(next) ?? 0
+            if o.bare == 0 || o.bare > 100000 { o.err = "--bare needs a number of passes" }
+        } else if a == "--size" {
+            // In points, with the pixels per point: 780x730x2.
+            let part = next.split("x")
+            let ok = part.len() == 3
+            if ok {
+                o.vw = std.num.parse_f64(part[0]) ?? 0.0
+                o.vh = std.num.parse_f64(part[1]) ?? 0.0
+                o.scale = std.num.parse_f64(part[2]) ?? 0.0
+            }
+            if !ok || !(o.vw >= 16.0 && o.vw <= 8192.0 && o.vh >= 16.0 && o.vh <= 8192.0 && o.scale >= 1.0 && o.scale <= 4.0) { o.err = "--size needs points and pixels per point, as in 780x730x2" }
+        } else if a == "--quality" {
+            o.quality = move next
+        } else if a == "--studio" {
+            o.studio = move next
+        } else if a == "--finish" {
+            o.finish = move next
+        } else {
+            takes = false
+            if a == "--printed" { o.printed = true } else if a.starts_with("-") || a == "" || o.dir != "" { o.err = "This argument is not known: $a" } else { o.dir = a.clone() }
+        }
+        i += if takes { 2 } else { 1 }
+    }
+    if o.err == "" && o.dir == "" { o.err = "Give a folder for the pictures" }
+    o
+}
+
+/// A sphere of 199,808 even triangles. (`prim_sphere` stops at 16,128.)
+priv fn phb_ball(r: f64) -> Solid {
+    let m: u64 = 224
+    let l = Loop2.new()
+    for i in 0..(m + 1) {
+        let t = 0.0 - PI / 2.0 + PI * i.to_f64() / m.to_f64()
+        let p = if i == 0 { V2 { x: 0.0, y: 0.0 - r } } else if i == m { V2 { x: 0.0, y: r } } else { V2 { x: r * t.cos(), y: r * t.sin() } }
+        l.push(p, pedge_arc(0, V2 { x: 0.0, y: 0.0 }, r))
+    }
+    let f = Frame.world()
+    f.o = v3(0.0, 0.0, r)
+    prim_revolve(Profile.of(move l), f, TAU, m * 2)
+}
+
+/// The session of one scene, with the settings of the run and Photo mode on.
+priv fn phb_session(a: PhbArgs, scene: str) -> Session {
+    let s = Session.new()
+    s.set_viewport(a.vw, a.vh, a.scale)
+    if scene == "demo" {
+        s.open_doc(ses_demo_doc(), "")
+    } else if scene == "bin" {
+        s.import_mesh("bin", gf_bin(gf_bin_default()))
+    } else if scene == "rod" {
+        // 200 turns: 205,000 long and thin triangles, and grooves that light leaves after many bounces.
+        s.import_mesh("rod", th_rod(100.0, 1.0, 200.0))
+    } else {
+        s.import_mesh("ball", phb_ball(50.0))
+    }
+    s.command(CMD_VIEW_ISO)
+    s.command(CMD_FIT)
+    s.set_studio(a.studio)
+    s.set_finish(a.finish)
+    s.set_quality(a.quality)
+    s.set_printed(a.printed)
+    s.command(CMD_PHOTO)
+    if a.passes > 0 { s.photo_exact(a.passes) }
+    s
+}
+
+/// A sum of all the bits of a film.
+@overflow(wrap)
+priv fn phb_sum(film: RtFilm) -> u64 {
+    let h: u64 = 0xCBF29CE484222325
+    for v in film.sum { h = (h ^ v.to_bits().to_u64()) * 0x100000001B3 }
+    for n in film.n { h = (h ^ n.to_u64()) * 0x100000001B3 }
+    (h ^ film.passes) * 0x100000001B3
+}
+
+/// The mean light of each pixel of a film: 3 floats per pixel.
+priv fn phb_mean(film: RtFilm) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity<f32>(film.sum.len())
+    for y in 0..film.h {
+        let k = if film.n[y] == 0 { 1.0 } else { 1.0 / film.n[y].to_f64() }
+        for x in 0..film.w * 3 { out.push((film.sum[y * film.w * 3 + x].to_f64() * k).to_f32()) }
+    }
+    out
+}
+
+priv fn phb_ref_path(a: PhbArgs, scene: str, w: u64, h: u64) -> str {
+    "${a.dir}/ref-$scene-${a.studio}-${a.finish}${if a.printed { "-printed" } else { "" }}-${w}x$h.f32"
+}
+
+/// The true picture of the scene: `a.refs` passes that no other picture uses.
+priv fn phb_make_ref(a: PhbArgs, scene: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let s = phb_session(a, scene)
+    // The first steps build the scene and give the film its size.
+    let _ = s.photo_step(1)
+    let film = rt_film(s.fx.film.w, s.fx.film.h)
+    film.passes = PHB_FAR
+    let cam = s.cam
+    let t0 = std.perf.now_ns()
+    for i in 0..a.refs { rt_pass(s.fx.scene, cam, mut film) }
+    let k = 1.0 / a.refs.to_f64()
+    let b = std.bytes.Bytes.with_capacity(film.sum.len() * 4 + 12)
+    b.push_u32_le(film.w.to_u32())
+    b.push_u32_le(film.h.to_u32())
+    b.push_u32_le(a.refs.to_u32())
+    for v in film.sum { b.push_u32_le((v.to_f64() * k).to_f32().to_bits()) }
+    let path = phb_ref_path(a, scene, film.w, film.h)
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move b))?
+    std.sys.Stdio.eprintln("$scene: wrote $path, ${a.refs} passes in ${ses_num((std.perf.now_ns() - t0).to_f64() / 1.0e9)} s")
+}
+
+priv fn phb_u32(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24) }
+
+/// The reference of the scene, or an empty list when there is none of this size.
+priv fn phb_load_ref(a: PhbArgs, scene: str, w: u64, h: u64) -> Vec<f32> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read(phb_ref_path(a, scene, w, h)) catch { std.sys.IoError { .. } => [] }
+    let out: Vec<f32> = []
+    if b.len() != w * h * 12 + 12 || phb_u32(b, 0).to_u64() != w || phb_u32(b, 4).to_u64() != h { return out }
+    out = Vec.with_capacity<f32>(w * h * 3)
+    for i in 0..w * h * 3 { out.push(std.f32.from_bits(phb_u32(b, i * 4 + 12))) }
+    out
+}
+
+/// How far a picture is from the true one, in percent of full white on the screen.
+pub struct PhbError {
+    /// Root of the mean square error of all pixels and colours.
+    pub rms: f64
+    /// The same for the lightness in the worst place: of every 3 x 3 tiles the third worst one, and of these the
+    /// worst. This is the number that the grain meter estimates.
+    pub spot: f64
+    /// Root of the mean square error of the means of 32 x 32 pixels: light that is wrong over an area.
+    pub wide: f64
+    /// The mean difference of the lightness.
+    pub shift: f64
+}
+
+pub fn phb_error(a: [f32], b: [f32], w: u64, h: u64) -> PhbError {
+    let out = PhbError { rms: 0.0, spot: 0.0, wide: 0.0, shift: 0.0 }
+    if w == 0 || h == 0 || a.len() != w * h * 3 || b.len() != a.len() { return out }
+    let curve = rt_curve()
+    let light: Vec<f64> = Vec.with_capacity<f64>(w * h)
+    let sum: f64 = 0.0
+    let shift: f64 = 0.0
+    for i in 0..w * h {
+        let ca = V3 { x: a[i * 3].to_f64(), y: a[i * 3 + 1].to_f64(), z: a[i * 3 + 2].to_f64() }
+        let cb = V3 { x: b[i * 3].to_f64(), y: b[i * 3 + 1].to_f64(), z: b[i * 3 + 2].to_f64() }
+        let ta = rt_tone(rt_cap(ca, RT_CLAMP_FILM))
+        let tb = rt_tone(rt_cap(cb, RT_CLAMP_FILM))
+        let dx = (rt_curve_at(curve, ta.x) - rt_curve_at(curve, tb.x)) / 2.55
+        let dy = (rt_curve_at(curve, ta.y) - rt_curve_at(curve, tb.y)) / 2.55
+        let dz = (rt_curve_at(curve, ta.z) - rt_curve_at(curve, tb.z)) / 2.55
+        sum += dx * dx + dy * dy + dz * dz
+        let d = rt_shown(curve, ca) - rt_shown(curve, cb)
+        shift += d
+        light.push(d)
+    }
+    let n = (w * h).to_f64()
+    out.rms = (sum / (n * 3.0)).sqrt()
+    out.shift = shift / n
+    let bands: Vec<RtnBand> = []
+    let y: u64 = 0
+    while y < h {
+        let row = RtnBand { half: [], grain: [] }
+        let y1 = rtn_end(y, RTN_TILE, h)
+        let x: u64 = 0
+        while x < w {
+            let x1 = rtn_end(x, RTN_TILE, w)
+            let sq: f64 = 0.0
+            for j in y..y1 { for i in x..x1 { sq += light[j * w + i] * light[j * w + i] } }
+            row.grain.push((sq / ((x1 - x) * (y1 - y)).to_f64()).sqrt())
+            x = x1
+        }
+        bands.push(move row)
+        y = y1
+    }
+    out.spot = rtn_spot(bands)
+    let wide: f64 = 0.0
+    let count: f64 = 0.0
+    y = 0
+    while y + 32 <= h {
+        let x: u64 = 0
+        while x + 32 <= w {
+            let m: f64 = 0.0
+            for j in y..y + 32 { for i in x..x + 32 { m += light[j * w + i] } }
+            m = m / 1024.0
+            wide += m * m
+            count += 1.0
+            x += 32
+        }
+        y += 32
+    }
+    if count > 0.0 { out.wide = (wide / count).sqrt() }
+    out
+}
+
+priv fn phb_ms(from: u64, to: u64) -> f64 { if to > from { (to - from).to_f64() / 1000000.0 } else { 0.0 } }
+
+/// One picture from the press of the button to its end, with its times and its error to stderr.
+priv fn phb_run(a: PhbArgs, scene: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, IoError } {
+    let s = phb_session(a, scene)
+    // The window has the draw data of the bodies already when the mode starts.
+    ses_meshes(mut s)
+    let t0 = std.perf.now_ns()
+    let first: u64 = 0
+    let whole: u64 = 0
+    let steps: u64 = 0
+    let longest: u64 = 0
+    while s.photo_busy() && steps < 10000000 {
+        let t1 = std.perf.now_ns()
+        let shown = s.photo_step(PHB_SLICE_NS)
+        let t2 = std.perf.now_ns()
+        steps += 1
+        if t2 - t1 > longest { longest = t2 - t1 }
+        if shown && first == 0 { first = t2 }
+        if shown && whole == 0 && s.photo_passes() > 0 { whole = t2 }
+    }
+    let end = std.perf.now_ns()
+    let w = s.fx.film.w
+    let h = s.fx.film.h
+    let total = phb_ms(t0, end)
+    let trace = s.fx.trace_ns.to_f64() / 1000000.0
+    let meter = s.fx.meter_ns.to_f64() / 1000000.0
+    let show = s.fx.show_ns.to_f64() / 1000000.0
+    let build = s.fx.build_ns.to_f64() / 1000000.0
+    std.sys.Stdio.eprintln("$scene: ${s.fx.scene.tbody.len()} triangles, film $w x $h, ${a.studio} ${a.finish} ${a.quality}")
+    std.sys.Stdio.eprintln("$scene: first picture ${ses_num(phb_ms(t0, first))} ms, first whole pass shown ${ses_num(phb_ms(t0, whole))} ms, done ${ses_num(total)} ms at pass ${s.photo_passes()} (${s.photo_end()}), grain ${ses_num(s.fx.meter.grain)} %")
+    std.sys.Stdio.eprintln("$scene: scene ${ses_num(build)} ms, passes ${ses_num(trace)} ms (${ses_num(ses_photo_pass_ms(s))} each), meter ${ses_num(meter)} ms, ${s.fx.shows} pictures for the screen ${ses_num(show)} ms (${ses_num(show / maxf(s.fx.shows.to_f64(), 1.0))} each), the rest ${ses_num(total - build - trace - meter - show)} ms")
+    std.sys.Stdio.eprintln("$scene: $steps steps, the longest ${ses_num(longest.to_f64() / 1000000.0)} ms; sum of the film ${phb_sum(s.fx.film)}")
+    let mean = phb_mean(s.fx.film)
+    let truth = phb_load_ref(a, scene, w, h)
+    if truth.len() == mean.len() {
+        let e = phb_error(mean, truth, w, h)
+        std.sys.Stdio.eprintln("$scene: against the reference: error ${phb_num4(e.rms)} % of white, in the worst place ${phb_num4(e.spot)} %, over areas ${phb_num4(e.wide)} %, mean shift ${phb_num4(e.shift)} %")
+    }
+    std.sys.Fs.write("${a.dir}/$scene.png", s.photo_png())?
+}
+
+priv fn phb_median(v: Vec<f64>) -> f64 {
+    let w = v.clone()
+    w.sort_by() { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    if w.len() == 0 { 0.0 } else { w[w.len() / 2] }
+}
+
+/// The parts of the tracer without the session: the build of the ray tree, and whole passes.
+priv fn phb_bare(a: PhbArgs, scene: str) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let s = phb_session(a, scene)
+    let _ = s.photo_step(1)
+    let builds: Vec<f64> = []
+    for i in 0..5u64 {
+        let b = RtBvh.new()
+        b.pos = s.fx.scene.bvh.pos.clone()
+        let t0 = std.perf.now_ns()
+        let order = b.build()
+        let t1 = std.perf.now_ns()
+        if order.len() * 9 == b.pos.len() { builds.push(phb_ms(t0, t1)) }
+    }
+    let film = rt_film(s.fx.film.w, s.fx.film.h)
+    let cam = s.cam
+    let took: Vec<f64> = []
+    let all: f64 = 0.0
+    for i in 0..a.bare {
+        let t0 = std.perf.now_ns()
+        rt_pass(s.fx.scene, cam, mut film)
+        took.push(phb_ms(t0, std.perf.now_ns()))
+        all += took[i]
+    }
+    let least = took[0]
+    for t in took { least = minf(least, t) }
+    std.sys.Stdio.eprintln("$scene: ${s.fx.scene.tbody.len()} triangles, tree ${ses_num(phb_median(builds))} ms; ${a.bare} passes of ${film.w} x ${film.h}: ${ses_num(all)} ms, each ${ses_num(phb_median(took))} ms (least ${ses_num(least)}); sum of the film ${phb_sum(film)}")
+}
+
+/// Four decimals.
+priv fn phb_num4(x: f64) -> str {
+    let t = ""
+    std.text.push_f64_trimmed(mut t, if absf(x) < 0.00005 { 0.0 } else { x }, 4)
+    t
+}
+
+/// `args` are the arguments after `--photo-bench`.
+pub fn phb_main(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let a = phb_args(args)
+    if a.err != "" {
+        std.sys.Stdio.eprintln("${a.err}\nbloodcad --photo-bench FOLDER [--scene NAME] [--ref PASSES] [--bare PASSES] [--passes N] [--size 780x730x2] [--quality NAME] [--studio NAME] [--finish NAME] [--printed]")
+        return 2u8
+    }
+    try {
+        std.sys.Fs.make_dir_all(a.dir)?
+        for scene in phb_scenes() {
+            if a.scene != "" && scene != a.scene { continue }
+            if a.refs > 0 { phb_make_ref(a, scene)? } else if a.bare > 0 { phb_bare(a, scene) } else { phb_run(a, scene)? }
+        }
+        0u8
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("Could not write $path")
+            2u8
+        }
+        IoError { msg } => {
+            std.sys.Stdio.eprintln(msg)
+            2u8
+        }
+    }
+}
+
+test "photo bench: the arguments" {
+    let a = phb_args(["out/x", "--scene", "bin", "--size", "390x365x1", "--ref", "64", "--printed", "--finish", "Metal"])
+    assert a.err == "" && a.dir == "out/x" && a.scene == "bin" && a.vw == 390.0 && a.vh == 365.0 && a.scale == 1.0 && a.refs == 64 && a.printed && a.finish == "Metal"
+    assert phb_args([]).err != "" && phb_args(["d", "--scene", "none"]).err != "" && phb_args(["d", "--size", "10"]).err != ""
+    assert phb_args(["d", "--ref"]).err != "" && phb_args(["d", "e"]).err != "" && phb_args(["d", "--what"]).err != ""
+    assert phb_args(["d", "--bare", "8"]).bare == 8 && phb_args(["d", "--bare", "x"]).err != ""
+}
+
+test "photo bench: the scenes with many triangles are whole bodies" {
+    let ball = phb_ball(50.0)
+    assert ball.problem() == "" && ball.tri.len() / 3 == 199808
+    let rod = th_rod(100.0, 1.0, 200.0)
+    assert rod.problem() == "" && rod.tri.len() / 3 > 190000 && rod.tri.len() / 3 < 220000
+}
+
+test "photo bench: the sum of a film shows each change" {
+    let f = rt_film(4, 3)
+    let a = phb_sum(f)
+    f.sum[7] = 1.0e-30f32
+    let b = phb_sum(f)
+    f.sum[7] = 0.0f32
+    f.passes = 1
+    assert a != b && phb_sum(f) != a && phb_sum(rt_film(4, 3)) == a
+}
+
+test "photo bench: the error of a picture against itself, a lighter one and one bad place" {
+    let w: u64 = 96
+    let h: u64 = 64
+    let a: Vec<f32> = Vec.filled<f32>(w * h * 3, 0.2f32)
+    let same = phb_error(a, a, w, h)
+    assert same.rms == 0.0 && same.spot == 0.0 && same.wide == 0.0 && same.shift == 0.0
+    let b = Vec.filled<f32>(w * h * 3, 0.25f32)
+    let more = phb_error(b, a, w, h)
+    // All pixels differ by the same step: each of the numbers shows it.
+    assert more.shift > 1.0 && absf(more.rms - more.shift) < 0.01 && absf(more.spot - more.shift) < 0.01 && absf(more.wide - more.shift) < 0.01
+    // Four tiles of 16 x 16 pixels are wrong: the worst place shows them, the mean of the picture hides them.
+    let c = a.clone()
+    for y in 0..32u64 { for x in 0..32 * 3u64 { c[y * w * 3 + x] = 0.25f32 } }
+    let part = phb_error(c, a, w, h)
+    assert absf(part.spot - more.spot) < 0.01 && part.rms < more.rms * 0.5
+    assert phb_error(a, [], w, h).rms == 0.0
+}
