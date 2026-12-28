@@ -609,6 +609,86 @@ test "live: a click in the body list also gives Move, Turn, Scale and Place thei
     assert w.live.step != 0 && w.body_selected(first) && ses_lv_good(w)
 }
 
+test "live: a hidden body that the list gives to Move, Turn, Scale or Place shows, and Cancel and Undo hide it again" {
+    let tools: Vec<u64> = [CMD_MOVE, CMD_ROTATE, CMD_SCALE, CMD_PLACE]
+    for cmd in tools {
+        // The second time the body has a Move step at the end, which opens again.
+        for again in [false, true] {
+            let s = ses_lv_pair()
+            let two = s.doc.bodies[1].id
+            if again {
+                let m = feat_new(FK_MOVE)
+                m.body = two
+                m.x[0] = "5"
+                let _ = s.doc.push(move m)
+            }
+            s.doc.set_body_hidden(two, true)
+            s.sel.clear()
+            s.doc.dirty = false
+            let was = std.json.encode(s.doc.d)
+            let depth = s.doc.undo_stack.len()
+            let redo = s.doc.redo_stack.len()
+            s.command(cmd)
+            s.click_body(two, false)
+            assert s.live.on && s.tool == cmd && s.live.grab != 0 && s.body_selected(two)
+            assert !s.doc.bodies[1].hidden && s.toast == "Box 2 was hidden and shows now. Cancel hides it again"
+            s.command(CMD_CANCEL)
+            assert s.doc.bodies[1].hidden && std.json.encode(s.doc.d) == was && !s.doc.dirty
+            assert s.doc.undo_stack.len() == depth && s.doc.redo_stack.len() == redo
+            // OK keeps it, in the one undo point of the tool.
+            s.command(cmd)
+            s.click_body(two, false)
+            s.command(CMD_ACCEPT)
+            assert !s.live.on && !s.doc.bodies[1].hidden && ses_lv_good(s) && s.doc.undo_stack.len() == depth + 1
+            s.command(CMD_UNDO)
+            assert s.doc.bodies[1].hidden && std.json.encode(s.doc.d) == was
+            s.command(CMD_REDO)
+            assert !s.doc.bodies[1].hidden
+        }
+    }
+    // Also when the geometry process has not moved it yet.
+    for esc in [false, true] {
+        let w = ses_lv_pair()
+        let two = w.doc.bodies[1].id
+        w.doc.set_body_hidden(two, true)
+        w.sel.clear()
+        let was = std.json.encode(w.doc.d)
+        w.command(CMD_MOVE)
+        ses_lv_forget(mut w, 1)
+        w.click_body(two, false)
+        assert w.live.step != 0 && w.doc.geo.waiting && !w.doc.bodies[1].hidden
+        if esc { w.command(CMD_CANCEL) } else { ses_lv_results(mut w) }
+        assert w.live.on != esc && ses_lv_good(w) && w.doc.bodies[1].hidden == esc && (std.json.encode(w.doc.d) == was) == esc
+    }
+}
+
+test "live: a click on a group in the list says what to do while a tool waits for its body" {
+    let tools: Vec<u64> = [CMD_MOVE, CMD_ROTATE, CMD_SCALE, CMD_PLACE]
+    let verbs: Vec<str> = ["move", "turn", "scale", "place"]
+    let s = ses_lv_pair()
+    s.command(CMD_GROUP)
+    let name = s.doc.bodies[0].group.clone()
+    for k in 0..tools.len() {
+        s.sel.clear()
+        s.command(tools[k])
+        let said = s.toast_seq
+        ses_click_group(mut s, name, false)
+        assert s.live.on && s.live.step == 0 && s.sel.len() == 0
+        assert s.toast_seq > said && s.toast == "Click one body. To ${verbs[k]} the group, press Esc and click the group first"
+        // It works in the way that the message says.
+        s.command(CMD_CANCEL)
+        ses_click_group(mut s, name, false)
+        s.command(tools[k])
+        assert s.live.on && s.live.many.len() + s.live.places.len() == 2
+        s.command(CMD_CANCEL)
+    }
+    // Another tool that waits says its hint.
+    s.sel.clear()
+    s.command(CMD_SHELL)
+    ses_click_group(mut s, name, false)
+    assert s.live.on && s.live.step == 0 && s.sel.len() == 0 && s.toast == ses_live_hint(s) && s.toast.starts_with("Click ")
+}
+
 test "live: a tool that waits for its body gives way to another tool, and keeps a selected axis" {
     let s = ses_lv_box()
     let two = ses_lv_add(mut s, FK_BOX, ["10", "10", "10"], v3(60.0, 0.0, 0.0))
@@ -1317,6 +1397,72 @@ test "live: several bodies wait for the geometry process, and OK keeps or refuse
     assert r.live.on && r.live.many.len() == 2 && r.panel().error.contains("(Box 2)")
 }
 
+/// The cache gives up the meshes of all bodies but the first `n`, as it does when memory is short. A new step on
+/// one of the others then waits for the geometry process; the model without them does not.
+priv fn ses_lv_forget(mut s: Session, n: u64) {
+    s.doc.geo.away = true
+    let ids: Vec<u64> = []
+    for i in n..s.doc.bodies.len() { ids.push(s.doc.bodies[i].id) }
+    let keys = s.doc.cache.keys()
+    for key in keys {
+        let st = s.doc.cache.remove(key) ?? DocStep.new()
+        for k in 0..st.set.len() { if ids.contains(st.set[k].id) { st.set[k].solid = Solid.new() } }
+        s.doc.cache.insert(key, move st)
+    }
+}
+
+test "live: with several bodies a lock that needs a second step waits for the results, and Esc still takes the copies back" {
+    // One copy and two copies; Esc while the process works, and after its results.
+    for way in 0..4u64 {
+        let n = 1 + way / 2
+        let s = ses_lv_pair()
+        if n == 1 { s.sel = [ses_sel_body(s.doc.bodies[0].id)] }
+        let was = std.json.encode(s.doc.d)
+        let depth = s.doc.undo_stack.len()
+        s.command(CMD_DUPLICATE)
+        ses_lv_forget(mut s, 2)
+        s.command(CMD_ROTATE)
+        s.type_char('3')
+        s.type_char('0')
+        assert s.live.on && s.doc.geo.waiting
+        // A lock in the same step does not need the results.
+        s.command(CMD_AXIS_Z)
+        assert s.live.axis == 2
+        s.command(CMD_SCALE)
+        let now = std.json.encode(s.doc.d)
+        let points = s.doc.undo_stack.len()
+        let said = s.toast_seq
+        s.command(CMD_AXIS_X)
+        if n == 1 {
+            // One body goes on without them.
+            assert s.toast_seq == said && s.live.on && s.live.axis == 0 && s.doc.d.features.len() == 5 && s.doc.undo_stack.len() == points + 1
+        } else {
+            assert s.toast_seq > said && s.toast.starts_with("The model is still updating")
+            // Nothing changed, and the tool still knows the copies.
+            assert s.live.on && s.tool == CMD_SCALE && s.live.axis == 3 && std.json.encode(s.doc.d) == now && s.doc.undo_stack.len() == points
+        }
+        if way % 2 == 1 {
+            // The same press works when the results are there.
+            ses_lv_results(mut s)
+            if n == 2 {
+                // The lock starts from the values before the scale. When their result is gone it has to wait for
+                // them, so the tool stays there until they are back.
+                s.type_char('2')
+                assert !s.doc.geo.waiting && std.json.encode(s.doc.d) != now
+                ses_lv_forget(mut s, 2)
+                s.command(CMD_AXIS_X)
+                assert s.live.on && s.doc.geo.waiting && s.live.axis == 3 && s.live.follow && s.typed == "" && std.json.encode(s.doc.d) == now
+                ses_lv_results(mut s)
+                s.command(CMD_AXIS_X)
+            }
+            assert s.live.on && s.live.axis == 0 && ses_lv_good(s) && s.doc.d.features.len() == 2 + 3 * n
+        }
+        s.command(CMD_CANCEL)
+        assert !s.live.on && !s.doc.geo.waiting && s.doc.bodies.len() == 2 && std.json.encode(s.doc.d) == was
+        assert s.doc.undo_stack.len() == depth && s.doc.redo_stack.len() == 1 && !s.doc.dirty && ses_selected_bodies(s).len() == n
+    }
+}
+
 test "live: another tool takes the steps of several bodies back together, also before their results are there" {
     let docs: Vec<str> = []
     for way in 0..4u64 {
@@ -1420,6 +1566,50 @@ test "live: when Redo takes a step back, a body that Place moved stays where it 
     }
 }
 
+test "live: Undo after a Redo that took the steps back gives the state from before the Redo" {
+    let at = Frame { o: v3(0.0, 0.0 - 40.0, 0.0), ..Frame.world() }
+    // After Redo: nothing more, another tool open, or one closed and one open when the results come.
+    for edits in 0..3u64 {
+        let s = ses_lv_pair()
+        for id in ses_selected_bodies(s) { assert s.doc.try_place(id, at) == "" }
+        let was = std.json.encode(s.doc.d)
+        let depth = s.doc.undo_stack.len()
+        let a = ses_shown_box(s.doc.bodies[0]).center()
+        let b = ses_shown_box(s.doc.bodies[1]).center()
+        s.doc.geo.away = true
+        // Too steep for the small box. The placements become steps in front of it.
+        s.command(CMD_TAPER)
+        assert ses_lv_set(mut s, "Angle", "40")
+        s.command(CMD_UNDO)
+        assert std.json.encode(s.doc.d) == was
+        s.command(CMD_REDO)
+        if edits > 0 { s.command(CMD_SPHERE) }
+        if edits > 1 {
+            s.command(CMD_ACCEPT)
+            s.command(CMD_CONE)
+        }
+        assert s.doc.geo.waiting && s.doc.d.features.len() == 6 + edits
+        ses_lv_results(mut s)
+        assert s.toast.contains("(Box 2)") && ses_lv_good(s)
+        // With a later edit the placements stay steps. Without one the Redo is taken back as a whole.
+        assert s.doc.d.features.len() == 2 + (if edits > 0 { 2 + edits } else { 0 }) && s.doc.undo_stack.len() == depth + edits
+        s.command(CMD_ACCEPT)
+        let last = std.json.encode(s.doc.d)
+        for k in 0..edits {
+            s.command(CMD_UNDO)
+            assert ses_lv_good(s) && s.doc.undo_stack.len() == depth + edits - 1 - k
+            assert ses_shown_box(s.doc.bodies[0]).center().dist(a) < 0.000001 && ses_shown_box(s.doc.bodies[1]).center().dist(b) < 0.000001
+        }
+        // Both bodies are placed again, without a step.
+        assert std.json.encode(s.doc.d) == was && s.doc.undo_stack.len() == depth && s.doc.bodies[0].is_placed() && s.doc.bodies[1].is_placed()
+        assert s.doc.redo_stack.len() == edits
+        for _ in 0..edits { s.command(CMD_REDO) }
+        ses_lv_results(mut s)
+        assert std.json.encode(s.doc.d) == last && ses_lv_good(s) && !s.doc.geo.waiting
+        assert ses_shown_box(s.doc.bodies[0]).center().dist(a) < 0.000001 && ses_shown_box(s.doc.bodies[1]).center().dist(b) < 0.000001
+    }
+}
+
 /// Fills the undo list. Each state has another value of `n`, so the oldest one that is left shows how many went.
 priv fn ses_lv_fill(mut s: Session) {
     for k in 0..120u64 {
@@ -1429,6 +1619,53 @@ priv fn ses_lv_fill(mut s: Session) {
 }
 
 priv fn ses_lv_oldest(s: Session) -> str { "${s.doc.undo_stack.len()} states from ${s.doc.undo_stack[0].params[0].expr}" }
+
+/// The value of `n` in every state of the undo list, oldest first.
+priv fn ses_lv_states(s: Session) -> str {
+    let out = ""
+    for k in 0..s.doc.undo_stack.len() { out.push("${s.doc.undo_stack[k].params[0].expr} ") }
+    out
+}
+
+test "live: Esc gives back the old states that a full undo list lost to the tool" {
+    // One body, then two.
+    for n in 1..3u64 {
+        let s = ses_lv_pair()
+        let ids = ses_selected_bodies(s)
+        if n == 1 { let _ = ids.pop() ?? 0 }
+        ses_lv_fill(mut s)
+        s.doc.dirty = false
+        let was = std.json.encode(s.doc.d)
+        let list = ses_lv_states(s)
+        assert s.doc.undo_stack.len() == 100
+        let tools: Vec<u64> = [CMD_BOX, CMD_SHELL, CMD_MOVE, CMD_PLACE]
+        for cmd in tools {
+            s.sel.clear()
+            for id in ids { s.sel.push(ses_sel_body(id)) }
+            s.command(cmd)
+            assert cmd != CMD_PLACE || ses_lv_set(mut s, "Move X", "5")
+            assert s.live.checkpointed && s.doc.undo_stack.len() == 100
+            s.command(CMD_CANCEL)
+            assert std.json.encode(s.doc.d) == was && ses_lv_states(s) == list && !s.doc.dirty
+        }
+        // Duplicate: an undo point for the copies, one for their way and one more for each scale after a turn.
+        for more in 0..3u64 {
+            s.sel.clear()
+            for id in ids { s.sel.push(ses_sel_body(id)) }
+            s.command(CMD_DUPLICATE)
+            for k in 0..more {
+                s.command(CMD_ROTATE)
+                s.type_char('3')
+                s.type_char('0')
+                s.command(CMD_SCALE)
+                s.command(if k == 0 { CMD_AXIS_X } else { CMD_AXIS_Y })
+            }
+            assert s.live.on && ses_lv_good(s) && s.doc.d.features.len() == 2 + (2 + more) * n
+            s.command(CMD_CANCEL)
+            assert std.json.encode(s.doc.d) == was && ses_lv_states(s) == list && !s.doc.dirty && ses_selected_bodies(s).len() == n
+        }
+    }
+}
 
 test "live: Duplicate and Bake of several bodies cost no more undo points than one body, also in a full list" {
     let cmds: Vec<u64> = [CMD_DUPLICATE, CMD_BAKE]
@@ -1452,7 +1689,6 @@ test "live: Duplicate and Bake of several bodies cost no more undo points than o
     }
     // The same when the second body is refused. A project file can hold a placement that is too far for a step.
     let far = Frame { o: v3(0.0, 200000.0, 0.0), ..Frame.world() }
-    let left: Vec<str> = []
     for n in 1..3u64 {
         let s = ses_lv_pair()
         let two = s.doc.bodies[1].id
@@ -1462,11 +1698,11 @@ test "live: Duplicate and Bake of several bodies cost no more undo points than o
         if n == 1 { s.sel = [ses_sel_body(two)] }
         ses_lv_fill(mut s)
         let was = std.json.encode(s.doc.d)
+        let list = ses_lv_states(s)
         s.command(CMD_DUPLICATE)
         assert s.toast.starts_with("Could not duplicate: ") && !s.live.on && std.json.encode(s.doc.d) == was && ses_selected_bodies(s).len() == n
-        left.push(ses_lv_oldest(s))
+        assert ses_lv_states(s) == list
     }
-    assert left[1] == left[0]
     // Bake refuses a body that a copy uses as it was before its last step. Nothing is changed, not the list either.
     let t = ses_lv_pair()
     let c = feat_new(FK_COPY)

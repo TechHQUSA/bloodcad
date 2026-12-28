@@ -5,7 +5,7 @@ The number of a fault is its place in this list. A fault that is fixed keeps its
 # What a finding of a normal run can be, when it is no fault: kind, commands, reason, part (see the head of pass.py).
 RIGHT = [
     "AGAIN | 20,21 | a second press of Extrude or Revolve keeps the tool |",
-    "SAME PLACE | 115 | the copy starts on the body and Move is open |",
+    r"SAME PLACE | 115 | the copy starts on the body and Move is open | (?:/ by name: after key:enter|: after (?:do:|press:)?115|: after key:d:c): Box (\d+) and Copy \1 are",
     "SAME PLACE | 166 | Align puts two equal boxes in one place | / another tool:",
     "OFF SCREEN | 42 | a bolt of 1 m does not fit the view | 1 m long",
     r"CUT | 100,101,102,103,105,187 | the long file name of the test | '1\d\d_",
