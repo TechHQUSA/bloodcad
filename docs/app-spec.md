@@ -30,7 +30,7 @@ Goals, in order: **approachable** (a beginner makes a printable part in a minute
 | MAKER     |                                                          | <panel title>       |
 | Gridfinity|                                                          |  fields / options   |
 | Bolt Nut  |                                                          |  [OK] [Cancel]      |
-|           |                                                          | VALUES (parameters) |
+|           |                                                          | NAMED VALUES        |
 +-----------+----------------------------------------------------------+---------------------+
 | hint: what to do next                              | readout: measurement | 12 ms  2,340 triangles |
 +--------------------------------------------------------------------------------------------+
@@ -239,7 +239,9 @@ Quality, the flag Printed look, and the buttons Save photo and Back to model. `E
 - Body row: eye (`toggle_body_hidden`), colour chip cycling 8 colours (`set_body_color`), click = `click_body`, double-click to rename.
 - Panel: one text field per `SesField` (commit on Enter, Tab or blur with `set_field`; Esc reverts; a click selects the whole number, so typed digits replace it, and the next click places the caret; the text of a sketch text keeps the caret), a checkbox per `SesFlag`, a segmented control or select per `SesChoice`, buttons per `SesButton` (`command(cmd)`). Re-sync the field texts whenever `panel_rev` changes. Field error text in red under the field.
 - Arrow keys (`ses_nudge.blood`, `shell_nudge.blood`): Up and Down in a number field change the number by the step of the field (`SesField.nud`: step, limits, whole numbers) and set it as Enter does. The field keeps the focus with the whole number selected. A typed number that is not set yet counts. In a formula, a name or a text the two keys move the caret. The presses in one field are one change for Undo, until another change, a command or the end of the focus. `Cmd+Z` in the field takes them back. The named values work the same. The value of a new name changes only its text, and in the view the keys change the last number that is typed.
-- Values section: rows "name = expression -> value"; add row; uses `set_param` / `remove_param`. A click selects the whole expression, as in the panel.
+- Named values: rows "name = expression -> value"; add row; uses `set_param` / `remove_param`. A click selects the whole expression, as in the panel.
+  Each empty field of the add row shows an example (`wall`, `2.4 or width / 2`) and has a tip until it has the focus. A line under the row says what
+  the block is for while there is no value. A refused name or value stays in its fields, and the message gives the reason of the session.
 - Command palette: all `ses_commands()` filtered by a case-insensitive substring. The exact name comes first, then the names that start with the text, then the rest. Enter runs the first match.
 - Toast when `toast_seq` changes (2.5 s).
 - `request != 0`: run the file dialog / IO in the main loop (not in `on`), then call the matching session function and clear it. New, Open, Example and a recent file with unsaved changes ask "Save changes?" at the same press (`shell_next_action`; the live loop and `sht_turn_one` of the trace keep one order). Enter is Save, Esc is Cancel, and Discard needs a click.
