@@ -761,7 +761,7 @@ test "w3 open sketch: after Recover the sketch is there before the model, and Fi
         }
         geo_link_close(move l)
         assert wrong == ""
-        assert held == [5, 6, 10, 11, 14, 15, 22, 23]
+        assert held == [5, 6]
         // With the body on the screen nothing waits: only its place is needed.
         for n in held {
             let s = shell_w3_case(n)
@@ -770,6 +770,114 @@ test "w3 open sketch: after Recover the sketch is there before the model, and Fi
             s.command(CMD_SK_FINISH)
             assert !s.sketching
         }
+    }
+}
+
+/// A step with a path or a guide whose body got another place after it: a Sweep of its own, a Loft with and without a
+/// guide, a Sweep and a Loft that belong to a block.
+priv fn shell_w3_moved(n: u64) -> Session {
+    let s = if n == 1 || n == 2 { shell_w3_loft() } else { shell_w3_block(false) }
+    if n == 0 {
+        s = Session.new()
+        s.set_viewport(900.0, 600.0, 1.0)
+        ses_sketch_on_bed(mut s)
+        shell_w3_add(mut s, sk_rect(v2(4.0, 0.0), v2(14.0, 8.0)))
+    } else if n == 1 {
+        s.click_step(s.doc.d.features[0].id)
+        s.command(CMD_LOFT_GUIDE)
+        s.sk.pts = [v2(10.0, 0.0), v2(16.0, 15.0), v2(10.0, 30.0)]
+        s.command(CMD_SK_FINISH)
+    } else if n == 3 {
+        ses_w3_face(mut s, V3.axis(2))
+    } else if n == 4 {
+        let l = feat_new(FK_LOFT)
+        l.op = FOP_ADD
+        l.body = s.doc.d.features[0].id
+        l.frame = Frame { o: v3(0.0, 0.0, 20.0), ..Frame.world() }
+        let _ = l.sketch.add(sk_rect(v2(0.0 - 10.0, 0.0 - 10.0), v2(10.0, 10.0)))
+        l.parts = .Some([FeatPart { frame: Frame { o: v3(0.0, 0.0, 50.0), ..Frame.world() }, sketch: l.sketch.clone() }])
+        let _ = s.doc.push(move l)
+    }
+    if n == 0 || n == 3 {
+        s.command(CMD_SWEEP)
+        s.sk.pts.push(v2(0.0, 30.0))
+        s.command(CMD_SK_FINISH)
+    }
+    s.command(CMD_ACCEPT)
+    let _ = s.doc.try_place(s.doc.d.features[0].id, Frame.from_normal(v3(60.0, 10.0, 5.0), v3(1.0, 0.0, 1.0).norm()))
+    s
+}
+
+/// Opens the path or the guide of the last step and changes it, or draws the first guide.
+priv fn shell_w3_bend(mut s: Session, n: u64) {
+    s.click_step(s.doc.d.features[s.doc.d.features.len() - 1].id)
+    s.command(if n == 0 || n == 3 { CMD_EDIT_PATH } else { CMD_LOFT_GUIDE })
+    assert s.sketching
+    if n == 2 || n == 4 {
+        s.sk.pts = [v2(10.0, 0.0), v2(16.0, 15.0), v2(10.0, 30.0)]
+    } else {
+        ses_sketch_mark(mut s)
+        s.sk.sk.shapes[0].pts[1] = if n == 1 { v2(18.0, 14.0) } else { v2(2.0, 22.0) }
+    }
+}
+
+test "w3 sketch: a path or a guide stays in its plane, when its body has another place and when the model comes later" {
+    provide { std.sys.Host } {
+        let l = geo_link_new("", [], "")
+        let w = geo_work_new()
+        let wrong = ""
+        provide { std.sys.MemFs } {
+            for n in 0..5u64 {
+                let volume: f64 = 0.0
+                // With the model there; opened and finished before it; opened before and finished after it; and a sketch
+                // that Recover opened, finished before the model and after it.
+                for how in 0..5u64 {
+                    let made = shell_w3_moved(n)
+                    assert made.doc.bodies.len() == 1 && made.doc.bodies[0].is_placed() && made.doc.error_count() == 0
+                    let at = made.doc.d.features.len() - 1
+                    let was = made.doc.d.features[at].clone()
+                    let s = Session.new()
+                    s.set_viewport(900.0, 600.0, 1.0)
+                    s.doc.geo.away = how == 1 || how == 2
+                    let d = Doc.new()
+                    d.d = made.doc.d.clone()
+                    s.open_doc(move d, "/p.bloodcad")
+                    shell_w3_bend(mut s, n)
+                    if how > 2 {
+                        let a = shell_new(move s)
+                        a.jdir = "/j/a"
+                        shell_leave(mut a, "")
+                        let b = shell_w3_start("/j/a", "/j/b", true)
+                        s = std.mem.replace(mut b.ses, Session.new())
+                        shell_journal_clear("/j/b")
+                    }
+                    if how == 2 || how == 4 { shell_w3_answer(mut l, mut w, mut s) }
+                    s.command(CMD_SK_FINISH)
+                    if s.sketching { wrong.push(" $n/$how:${s.toast}") }
+                    shell_w3_answer(mut l, mut w, mut s)
+                    s.command(CMD_ACCEPT)
+                    shell_w3_answer(mut l, mut w, mut s)
+                    if s.doc.d.features.len() != at + 1 || s.doc.error_count() != 0 || s.doc.bodies.len() != 1 {
+                        wrong.push(" $n/$how:${s.doc.errors}")
+                        continue
+                    }
+                    let now = s.doc.d.features[at].parts ?? []
+                    let old = was.parts ?? []
+                    let last = now[now.len() - 1].frame
+                    if n == 2 || n == 4 {
+                        // A new guide stands on the middle of the first section.
+                        let up = if n == 4 { 20.0 } else { 0.0 }
+                        if now.len() != old.len() + 1 || last.o.dist(v3(0.0, 0.0, up)) > 0.000001 || last.y.dist(V3.axis(2)) > 0.000001 { wrong.push(" $n/$how:${std.json.encode(last)}") }
+                    } else if now.len() != old.len() || std.json.encode(last) != std.json.encode(old[old.len() - 1].frame) {
+                        wrong.push(" $n/$how:${std.json.encode(last)}")
+                    }
+                    let v = s.doc.bodies[0].solid.volume()
+                    if how == 0 { volume = v } else if absf(v - volume) > 0.001 { wrong.push(" $n/$how:$v not $volume") }
+                }
+            }
+        }
+        geo_link_close(move l)
+        assert wrong == ""
     }
 }
 
@@ -936,6 +1044,7 @@ test "w3 open sketch: a sketch that does not fit its document or has impossible 
             ShellW3Odd { n: 10, old: "\"edit_part\":1", new: "\"edit_part\":2" },
             ShellW3Odd { n: 10, old: "\"stage\":2", new: "\"stage\":3" },
             ShellW3Odd { n: 14, old: "\"edit_part\":1000000", new: "\"edit_part\":1" },
+            ShellW3Odd { n: 14, old: "\"parts\":[{", new: "\"parts\":[],\"x_parts\":[{" },
             ShellW3Odd { n: 15, old: "\"edit_part\":2", new: "\"edit_part\":1" },
             ShellW3Odd { n: 15, old: "\"stage\":3", new: "\"stage\":2" },
             ShellW3Odd { n: 2, old: "\"plane\":2,", new: "\"plane\":1," },
@@ -973,6 +1082,14 @@ test "w3 open sketch: a sketch that does not fit its document or has impossible 
             if why != "" { wrong.push(" ${odd[i].n} ${odd[i].new}: $why") }
         }
         assert wrong == ""
+        // The path of a Sweep that has none in this document.
+        let raw = shell_w3_file(10)?
+        let at = shell_w3_part(raw)
+        let whole = shell_w3_swap(raw[0..at].to_vec(), "\"parts\":[{", "\"x_parts\":[{")
+        for x in raw[at..raw.len()].to_vec() { whole.push(x) }
+        let bare = shell_w3_from(whole)?
+        assert bare.ses.doc.d.features.len() == 1 && bare.ses.doc.d.features[0].parts is .None
+        assert !bare.ses.sketching && bare.ses.toast == "Recovered unsaved work. The open sketch could not be brought back"
         // Each of the three planes for a path fits.
         for side in 0..3u64 {
             let s = shell_new(shell_w3_case(5))
