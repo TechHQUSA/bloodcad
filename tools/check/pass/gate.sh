@@ -7,10 +7,10 @@
 # 1.10 times the turn of today's window.
 # Exit code: 0 PASS, 1 FAIL, 2 not measured.
 # Nothing else may work on the machine. Before each run the script waits until the load of the last minute is under
-# LOAD (6), for at most WAIT seconds (1800). It prints that load beside each number. The load does not show a job
-# that began a moment ago. So IDLE percent (75) of the processors must also have nothing to do, directly before and
-# directly after a run. If not, the number does not count, and the run is made again. (On an M4 the desktop alone
-# leaves 79 to 88 percent idle, and one build or one ray tracer less than 60.)
+# LOAD (6), for at most WAIT seconds (1800). The load does not show a job that began a moment ago. So IDLE percent (75)
+# of the processors must also have nothing to do. (On an M4 the desktop alone leaves 79 to 88 percent idle, and one
+# build or one ray tracer less than 60.) Both must hold directly after the run too. If not, other work disturbed it:
+# the number does not count, and the run is made again. Load and idle time stand beside each number.
 # After the lines that count, --bench goes on with photo mode. That would only heat the machine for the next run, so
 # the script stops it there.
 # BIN is the program (out/bloodcad_next), OUT the folder of the picture and the output (out/gate), RUNS the runs (3).
@@ -29,9 +29,12 @@ load() { sysctl -n vm.loadavg | awk '{ print $2 }'; }
 # The percent of all processors that did nothing in the last second.
 idle() { iostat -n 0 -w 1 -c 2 | awk 'END { print int($3) }'; }
 
-# Waits for a quiet machine. NOW is the load then. STOP is the time when the waiting for this run ends.
+# Is the machine quiet? $1 is the load, $2 the idle percent.
+quiet() { awk -v load="$1" -v most="$LOAD" -v rest="$2" -v least="$IDLE" 'BEGIN { exit !(load < most && rest >= least) }'; }
+
+# Waits for a quiet machine. NOW and REST are its load and idle percent. STOP is the time when the waiting ends.
 calm() {
-    while NOW=$(load) REST=$(idle); ! awk -v a="$NOW" -v b="$LOAD" 'BEGIN { exit !(a < b) }' || [ "$REST" -lt "$IDLE" ]; do
+    while NOW=$(load) REST=$(idle); ! quiet "$NOW" "$REST"; do
         [ "$(date +%s)" -lt "$STOP" ] || { echo "gate: not quiet in $WAIT s: the load is $NOW, and $REST % of the processors are idle" >&2; exit 2; }
         sleep 5
     done
@@ -72,9 +75,10 @@ one() {
         echo "gate: $cores $size: exit $code, turn '$turn', view '$seen' and not $view. See $log" >&2
         exit 2
     fi
-    after=$(idle)
-    line="$cores cores, window $size, view $view: turn $turn ms (load $NOW, after it $(load); idle $REST %, after it $after %)"
-    if [ "$after" -lt "$IDLE" ]; then
+    rest=$(idle)
+    end=$(load)
+    line="$cores cores, window $size, view $view: turn $turn ms (load $NOW, after it $end; idle $REST %, after it $rest %)"
+    if ! quiet "$end" "$rest"; then
         echo "$line: DISTURBED, does not count"
         return 1
     fi
