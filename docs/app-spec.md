@@ -44,7 +44,7 @@ Left 210 pt, right 290 pt, top bar 44 pt, status 26 pt. Dark theme. Minimum wind
 | Left click | pick / place, by tool |
 | Left drag (more than 4 pt) in Select, or starting on empty space in any tool | orbit |
 | Shift + left drag | pan |
-| Two-finger scroll (`precise`) | orbit. With Shift: pan. With Cmd, Opt or Ctrl: zoom |
+| Two-finger scroll (`precise`) | orbit. With Shift: pan. With Cmd, Opt or Ctrl: zoom. The model goes with the fingers, as with a drag; up is larger |
 | Mouse wheel (not `precise`) | zoom at the cursor |
 | `F` fit, `1` front, `3` right, `7` top, `0` iso, `5` ortho on/off, `+` (with or without Shift) `-` zoom | views |
 | `Esc` cancel the tool (in a sketch: see Sketch mode), `Enter` accept, `Delete`/`Backspace` delete | |

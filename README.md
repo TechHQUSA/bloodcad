@@ -40,7 +40,7 @@ rebuilds. A size can be a number or a formula with named values, for example `wa
 |---|---|
 | Click | select, or place with the open tool. Shift+click adds. Double-click selects the body |
 | Drag | orbit. Shift+drag pans |
-| Two-finger scroll | orbit. With Shift: pan. With Cmd, Opt or Ctrl: zoom |
+| Two-finger scroll | orbit: the model goes with your fingers. With Shift: pan. With Cmd, Opt or Ctrl: zoom, up is larger |
 | Mouse wheel | zoom at the cursor |
 
 ### Keys
