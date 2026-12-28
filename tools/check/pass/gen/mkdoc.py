@@ -56,7 +56,7 @@ def table():
 T = json.loads(P.read(os.path.join(OUT, "totals.json")))
 assert T["commands"] > 150 and T["pictures"], "make a full run with --shots first"
 assert "TRAP" not in T["kinds"], "the program stopped in the last full run, and this document says that it does not"
-assert not {"CANCEL", "UNDO", "REDO", "NOT THE SAME"} & set(T["kinds"]), "Cancel, Undo or Redo gave another state in the last full run, and this document says that they do not"
+OTHER = flist.other_state(P.read(os.path.join(OUT, "findings.txt")), T["kinds"])
 
 pieces, blocks, lines = {}, {}, []
 for name in sorted(os.listdir(os.path.join(HERE, ".."))):
@@ -154,7 +154,7 @@ say nothing.
 What works in all {T['scenarios']} runs:
 
 - There is no trap, and every body that a step makes is closed.
-- Cancel, Undo and Redo bring back the exact state.
+- Cancel, Undo and Redo bring back the exact state{", except in the runs of " + ", ".join(f"F{i}" for i in OTHER) if OTHER else ""}.
 - Save and Open give the same document. STL, 3MF, STEP, IGES and BREP files come back with the same volume (within 0.05 %).
 - All drawing tools work, also on a face in Front, Right, Top and Iso. Each of the 13 constraints works; two of them on one
   side can go wrong ({k('con-collapse')}).

@@ -1,6 +1,7 @@
 """The faults of the program: one entry for each row of the table in docs/click-through.md, worst first.
 mkfaults.py makes tools/check/pass/faults.txt from it and mkdoc.py makes the document: change a fault here, not there.
 The number of a fault is its place in this list. A fault that is fixed keeps its entry until all of them are fixed."""
+import re
 
 # What a finding of a normal run can be, when it is no fault: kind, commands, reason, part (see the head of pass.py).
 RIGHT = [
@@ -775,6 +776,25 @@ f("ref-steps", "Major", "Reference on a body that a step changed",
 
 NUM = {x["key"]: i + 1 for i, x in enumerate(F)}
 assert len(NUM) == len(F)
+
+STATES = ("CANCEL", "UNDO", "REDO", "NOT THE SAME")
+
+
+def other_state(findings, kinds, num=NUM):
+    """The faults of this list that explain why Cancel, Undo or Redo gave another state in a run. `findings` is the text
+    of findings.txt and `kinds` the counts of the same run. It stops when no fault explains one of them, or only a fault
+    that the scripts of that run did not find any more."""
+    there = {int(n) for n in re.findall(r"^FAULT +faults (\d+) ", findings, re.M)}
+    found = re.findall(rf"^({'|'.join(STATES)}) +(.+)\n.*\n(?: +<- (.+)\n)?", findings, re.M)
+    assert len(found) == sum(kinds.get(k, 0) for k in STATES), "findings.txt and totals.json are not from the same run"
+    out = set()
+    for kind, what, why in found:
+        ours = {n for key, n in num.items() if f"F{n} {key}" in why.split(", ") and (not there or n in there)}
+        assert ours or why.startswith("right: "), f"{kind} {what}\nCancel, Undo or Redo gave another state, and no open fault of the list explains it"
+        out |= ours
+    return sorted(out)
+
+
 # {key} in a text is the number of that fault.
 for x in F:
     for k in ("happens", "should", "cause", "fix"):
