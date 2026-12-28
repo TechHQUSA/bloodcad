@@ -344,7 +344,7 @@ f("thin-face", "Minor", "Select and Tilt face: a click on a narrow face",
   "len(L[-1].sel) == 1 and L[-1].sel[0].kind == 'face' and near(L[-1].sel[0].normal.y, -1)",
   more=[("then Push/Pull", "10,set:Height:5,113,114,at:-:0:-15:2.5,22,look", "L[-1].tool == 22 and L[-1].live == 0 and L[-1].toast == ''", "L[-1].tool == 22 and L[-1].live != 0"),
         ("Tilt face", "10,set:Height:5,113,114,158,at:-:0:-15:2.5,look", "L[-1].tool == 158 and L[-1].live == 0 and L[-1].toast == ''", "L[-1].tool == 158 and L[-1].live != 0"),
-        ("8 mm", "10,set:Height:8,113,114,at:-:0:-15:4,look", "L[-1].sel[0].kind == 'edge'")],
+        ("8 mm", "10,set:Height:8,113,114,at:-:0:-15:4,look", "L[-1].sel[0].kind == 'edge'", "L[-1].sel[0].kind == 'face' and near(L[-1].sel[0].normal.y, -1)")],
   explains=["WANT | 1 | thin plate"])
 
 f("tips", "Minor", "Top bar in the macOS window: no tips",
