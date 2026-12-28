@@ -33,7 +33,8 @@ pub const DOC_HEAVY_HINT: str = "Import it with a larger tolerance (up to 2 mm).
 /// `cut` has the number of left out faces per solid (no entry means 0). `tol` is the tolerance of the
 /// meshes when it is not the default. `who` has, for a solid that `join_all` made from several parts that are
 /// not closed, the names of those parts for a message (no entry or "" means one part). `group` is the name of the
-/// assembly that the solids are the parts of, or "".
+/// assembly that the solids are the parts of, or "". The first `main` notes are about the whole file: parts that are
+/// joined, that are left out, or that stand without their placement.
 pub struct DocMeshes {
     pub names: Vec<str>
     pub solids: Vec<Solid>
@@ -43,6 +44,7 @@ pub struct DocMeshes {
     pub tol: Option<f64>
     pub who: Vec<str> = []
     pub group: str = ""
+    pub main: u64 = 0
 }
 
 /// What an import did. `err` is "" or why the document is as it was. `ids` are the new bodies.
@@ -249,16 +251,20 @@ priv fn doc_mesh_model(model: BrlModel, stem: str, tol: Option<f64>, work: u64) 
         if at < DOC_TOL_MAX { t.push(". $DOC_HEAVY_HINT") }
         out.notes.push(move t)
     }
-    if out.tol.is_some() && tol.is_none() { out.notes.push("Imported at a coarser tolerance of ${doc_tol_text(at)} mm") }
+    for i in 0..model.main { out.notes.push(got.skipped[i].clone()) }
     if got.far == 1 { out.notes.push("1 part of the assembly is farther than 1 km from the origin: it stands without its placement") }
     if got.far > 1 { out.notes.push("${got.far} parts of the assembly are farther than 1 km from the origin: they stand without their placement") }
-    for i in 0..got.skipped.len() { out.notes.push(got.skipped[i].clone()) }
+    out.main = out.notes.len()
+    if out.tol.is_some() && tol.is_none() { out.notes.push("Imported at a coarser tolerance of ${doc_tol_text(at)} mm") }
+    for i in model.main..got.skipped.len() { out.notes.push(got.skipped[i].clone()) }
     out.cut = doc_cut_faces(model, got)
     out.names = doc_body_names(model, got, stem)
     out.solids = std.mem.replace(mut got.solids, [])
     if out.solids.len() == 0 {
         let t = "That file has no shape that can be read"
-        if got.skipped.len() > 0 { t.push(": ${got.skipped[0]}") }
+        // A note on a shape says why, and a note on the whole file does not.
+        let why = if model.main < got.skipped.len() { model.main } else { 0 }
+        if got.skipped.len() > 0 { t.push(": ${got.skipped[why]}") }
         fail DocError { msg: t }
     }
     if model.places.len() > 0 && out.solids.len() > 1 { out.group = if model.name == "" { stem.clone() } else { model.name.clone() } }
@@ -325,7 +331,7 @@ priv fn doc_name_list(names: [str]) -> str {
 }
 
 /// Joins the solids of a file with many bodies: the closed ones become one solid and the others
-/// another one, so an open part does not turn the closed ones into a reference body. A note says so;
+/// another one, so an open part does not turn the closed ones into a reference body. The first note says so;
 /// `word` is what it calls the bodies. A joined body has the name of its first part, or of the assembly.
 pub fn DocMeshes.join_all(mut m: DocMeshes, word: str) {
     let shut = Solid.new()
@@ -366,7 +372,8 @@ pub fn DocMeshes.join_all(mut m: DocMeshes, word: str) {
         m.cut.push(left_out)
         m.who.push(if open_names.len() > 1 { doc_name_list(open_names) } else { "" })
     }
-    m.notes.push("The file has $count $word: ${if both { "the closed ones are now one body and the open ones are another" } else { "they are now one body" }}")
+    m.notes.insert(0, "The file has $count $word: ${if both { "the closed ones are now one body and the open ones are another" } else { "they are now one body" }}") ?? ()
+    m.main += 1
 }
 
 /// The most bytes in the name of a group. `set_body_group` takes no longer one.
@@ -404,7 +411,8 @@ priv fn doc_free_steps(doc: Doc) -> u64 {
 /// Adds one Import step per body, where the file has it, and replays. `how` is `DOC_IN_*`. One undo
 /// takes all back. When a body cannot come in, nothing changes and `err` says why. The parts of an assembly are a group.
 /// The bodies are joined when they need more than half of the steps that the project has left: the user needs steps
-/// too, also to delete the bodies again.
+/// too, also to delete the bodies again. The window shows only the first note, so those that change more for the user
+/// come first: on the whole file, then on bodies that are for reference, then on single shapes.
 pub fn Doc.import_meshes(mut doc: Doc, move m: DocMeshes, how: u8) -> DocImported {
     let mesh = move m
     let full: u64 = 0
@@ -415,10 +423,9 @@ pub fn Doc.import_meshes(mut doc: Doc, move m: DocMeshes, how: u8) -> DocImporte
         mesh.join_all(word)
     } else if full > 1 && full > free / 2 {
         mesh.join_all(word)
-        let last = mesh.notes.len() - 1
-        mesh.notes[last].push(", because the project has no room for so many steps (at most $DOC_MAX_STEPS)")
+        mesh.notes[0].push(", because the project has no room for so many steps (at most $DOC_MAX_STEPS)")
     }
-    let out = DocImported { err: "", ids: [], notes: mesh.notes.clone() }
+    let out = DocImported { err: "", ids: [], notes: [] }
     let solids: Vec<Solid> = []
     let names: Vec<str> = []
     let cut: Vec<u64> = []
@@ -439,6 +446,7 @@ pub fn Doc.import_meshes(mut doc: Doc, move m: DocMeshes, how: u8) -> DocImporte
         return out
     }
     let open: Vec<bool> = []
+    let refs: Vec<str> = []
     for i in 0..solids.len() {
         // A body can be closed without a face (a hollow of one face): it is not the body of the file.
         let o = cut[i] > 0 || !solids[i].is_closed()
@@ -449,7 +457,7 @@ pub fn Doc.import_meshes(mut doc: Doc, move m: DocMeshes, how: u8) -> DocImporte
                 out.err = "${who[i]} are not closed. Import them as a reference body."
                 return out
             }
-            out.notes.push("${who[i]} are not closed: together they are a reference body")
+            refs.push("${who[i]} are not closed: together they are a reference body")
             open.push(true)
             continue
         }
@@ -457,7 +465,7 @@ pub fn Doc.import_meshes(mut doc: Doc, move m: DocMeshes, how: u8) -> DocImporte
             out.err = "${names[i]} $what. Import it as a reference body."
             return out
         }
-        if o { out.notes.push("${names[i]} $what: it is a reference body") }
+        if o { refs.push("${names[i]} $what: it is a reference body") }
         open.push(o)
     }
     let was_dirty = doc.dirty
@@ -486,9 +494,14 @@ pub fn Doc.import_meshes(mut doc: Doc, move m: DocMeshes, how: u8) -> DocImporte
         doc.last_id = was_last
         while doc.assets.len() > had { let _ = doc.assets.pop() catch { std.NotFound { .. } => break } }
         out.ids.clear()
-    } else if out.ids.len() > 1 && doc.bodies.len() > DOC_MAX_STEP_BODIES {
+        return out
+    }
+    for i in 0..mesh.main { out.notes.push(mesh.notes[i].clone()) }
+    if out.ids.len() > 1 && doc.bodies.len() > DOC_MAX_STEP_BODIES {
         out.notes.push("The project has ${doc.bodies.len()} bodies now: Sew, Align and Fill take at most $DOC_MAX_STEP_BODIES of them in one step")
     }
+    for i in 0..refs.len() { out.notes.push(refs[i].clone()) }
+    for i in mesh.main..mesh.notes.len() { out.notes.push(mesh.notes[i].clone()) }
     out
 }
 
@@ -709,6 +722,44 @@ test "import tolerance: parts of an assembly that have no room are left out and 
     assert r.err == "" && doc.bodies.len() == 5 && r.notes.len() == 1
 }
 
+test "import: the notes on the whole file come before the notes on its shapes" {
+    // A ball and a face without an outline, ten times. The second one reaches over the limit of 1 km.
+    let m = doc_in_ball()
+    m.surfs.push(brl_surf_frame(BRL_PLANE, zero3(), V3.axis(0), V3.axis(1), V3.axis(2), 0.0, 0.0))
+    m.points.push(zero3())
+    m.points.push(v3(1.0, 0.0, 0.0))
+    let bad = doc_in_flat(mut m, 0, 2)
+    m.faces[bad].surf = 1
+    m.bodies[0].shells[0].push(bad)
+    brl_skip(mut m, "a curve is not read")
+    brl_say_first(mut m, ["2 parts have no placement"])
+    let left = BRL_MAX_WORK
+    let one = brl_mesh_in(m, 0.08, mut left)?
+    for i in 0..10u64 { m.places.push(BrlPlace { body: 0, m: M4.translate(v3(if i == 1 { 999990.0 } else { i.to_f64() * 40.0 }, 0.0, 0.0)), name: "Ball" }) }
+    // Room for the ball and three copies, at the coarser tolerance.
+    let got = doc_mesh_model(m, "set", .None, BRL_MAX_WORK - left + one.solids[0].ntri() * 40 * 4)?
+    assert got.solids.len() == 4
+    let main: Vec<str> = [
+        "6 parts of the assembly are left out: the model is too large with all its parts. $DOC_HEAVY_HINT",
+        "2 parts have no placement",
+        "1 part of the assembly is farther than 1 km from the origin: it stands without its placement",
+    ]
+    let rest: Vec<str> = ["Imported at a coarser tolerance of 0.08 mm", "a curve is not read", "face 2 is left out: it has no outline"]
+    assert std.text.join(got.notes, " | ") == "${std.text.join(main, " | ")} | ${std.text.join(rest, " | ")}"
+    // A project with room for 7 steps joins them, and says that before all the others.
+    let doc = Doc.new()
+    for _ in 0..DOC_MAX_STEPS - 7 {
+        let f = feat_new(FK_BOX)
+        f.off = true
+        let _ = doc.add(move f)
+    }
+    let r = doc.import_meshes(move got, DOC_IN_AUTO)
+    assert r.err == "" && r.ids.len() == 1
+    let joined = "The file has 4 parts: they are now one body, because the project has no room for so many steps (at most 5000)"
+    let open = "Ball 1, Ball 2, Ball 3 and Ball 4 are not closed: together they are a reference body"
+    assert std.text.join(r.notes, " | ") == "$joined | ${std.text.join(main, " | ")} | $open | ${std.text.join(rest, " | ")}"
+}
+
 test "import tolerance: only the messages a larger tolerance cures count as heavy" {
     assert doc_mesh_heavy("the model needs more than 5,000,000 triangles at the tolerance of 0.02 mm: raise the tolerance")
     assert !doc_mesh_heavy("This file needs too much work to read: its curves have too many points or too many edges")
@@ -783,9 +834,10 @@ test "import: a body with a face of more than 60,000 points is a reference body"
     let r = doc.import_meshes(move got, DOC_IN_AUTO)
     assert r.err == "" && doc.bodies[0].reference && !doc.bodies[1].reference
     assert r.notes.len() == 2
-    assert r.notes[0] == "face 2 is left out: its outline has more than 60,000 points"
-    assert r.notes[1] == "part 1 is not a solid, because 1 face is left out: it is a reference body"
-    // A file with that face only.
+    assert r.notes[0] == "part 1 is not a solid, because 1 face is left out: it is a reference body"
+    assert r.notes[1] == "face 2 is left out: its outline has more than 60,000 points"
+    // A file with that face only. A note on the whole file does not say why it has no shape.
+    brl_say_first(mut m, ["1 part has no placement"])
     m.bodies.truncate(1)
     m.bodies[0].shells[0] = [long]
     let none = doc_mesh_model(m, "part", .None, BRL_MAX_WORK) catch { DocError { msg } => DocMeshes { names: [msg], solids: [], exact: true, notes: [], cut: [], tol: .None } }
@@ -897,6 +949,14 @@ test "import: more bodies than one step can name give a note" {
     let b = doc.import_meshes(doc_in_set(100, "Lamp"), DOC_IN_AUTO)
     assert b.err == "" && b.ids.len() == 100
     assert b.notes.len() == 1 && b.notes[0] == "The project has 1100 bodies now: Sew, Align and Fill take at most 1024 of them in one step"
+    // Before the notes on single bodies and shapes, and after what the file lost.
+    let last = doc_in_row(3, [1u64])
+    last.notes = ["2 parts have no placement", "a curve is not read"]
+    last.main = 1
+    let c = doc.import_meshes(move last, DOC_IN_AUTO)
+    assert c.err == "" && c.ids.len() == 3 && c.notes.len() == 4
+    assert c.notes[0] == "2 parts have no placement" && c.notes[1].starts_with("The project has 1103 bodies now: ")
+    assert c.notes[2] == "Part 2 is an open surface: it is a reference body" && c.notes[3] == "a curve is not read"
 }
 
 test "import: the parts of an assembly stay bodies up to a limit of their own" {
