@@ -16,13 +16,15 @@ BIN=${1:-$ROOT/out/bloodcad_next}
 OUT=${2:-$ROOT/site/img}
 WORK=${3:-$ROOT/out/launch}
 mkdir -p "$OUT" "$WORK/home"
+# Public pictures use a neutral theme (owner, 2026-12-27): the Blood theme looks like the Blood project's own brand.
+THEME=${THEME:-Slate}
 export HOME="$WORK/home"
 
 # shot NAME ARGS...   a picture of the window, 2880 x 1800 pixels. Without --headless-daemon a real window opens.
 shot() {
     name=$1
     shift
-    "$BIN" --shot "$WORK/$name.png" --trace "$WORK/$name.jsonl" --mac --size 1440x900 --headless-daemon "$@"
+    "$BIN" --shot "$WORK/$name.png" --trace "$WORK/$name.jsonl" --mac --size 1440x900 --headless-daemon --theme "$THEME" "$@"
 }
 
 # small NAME FROM WIDTH HEIGHT X Y OUT_WIDTH OUT_HEIGHT [QUALITY]   cuts a part out of FROM.png, writes NAME.jpg
