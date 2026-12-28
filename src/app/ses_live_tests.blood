@@ -2199,6 +2199,189 @@ test "live: Esc of the replay that another material starts takes the material ba
     }
 }
 
+/// What takes an edit back.
+priv const SES_LV_BACK: [str; 9] = [
+    "Undo", "Redo", "Cancel of a new step", "Cancel of an old step", "Cancel of Duplicate", "a step that does not work"
+    "the same below a newer step", "a step that cannot go to its new place", "Cancel after the sketch of the step"
+]
+
+/// A project like its file, with a box that is 30 wide with PLA and 70 wide with ABS, and then grows by 10. An edit, then
+/// another printer and material (`pick`: 0 none, 1 others, 2 others and then the old ones), then way `way` takes the edit
+/// back. The text says what is wrong.
+priv fn ses_lv_choice(way: u64, away: bool, pick: u64) -> str {
+    let doc = Doc.new()
+    let b = feat_new(FK_BOX)
+    b.x[0] = "shrink * 10000"
+    let one = doc.push(move b)
+    let grow = feat_new(FK_OFFSET)
+    grow.body = one
+    grow.x[0] = "10"
+    let _ = doc.push(move grow)
+    let last = feat_new(if way == 8 { FK_REVOLVE } else { FK_SHELL })
+    last.body = one
+    if way == 8 {
+        last.op = FOP_CUT
+        let _ = last.sketch.add(sk_rect(v2(5.0, 0.0 - 20.0), v2(15.0, 20.0)))
+    } else {
+        // Too thick for the box that has not grown.
+        last.x[0] = "12"
+    }
+    let id = doc.push(move last)
+    let s = ses_lv_new()
+    s.open_doc(move doc, "/work/lid.bloodcad")
+    if !ses_lv_good(s) { return "the project does not work" }
+    s.doc.geo.away = away
+    s.doc.regen()
+    let was = std.json.encode(s.doc.d.features)
+    // The edit.
+    if way < 2 {
+        s.command(CMD_SPHERE)
+        s.command(CMD_ACCEPT)
+        if way == 1 {
+            was = std.json.encode(s.doc.d.features)
+            s.command(CMD_UNDO)
+        }
+        s.doc.dirty = false
+    } else if way == 2 {
+        s.command(CMD_SPHERE)
+    } else if way == 3 {
+        s.click_step(id)
+    } else if way == 4 {
+        s.sel = [ses_sel_body(one)]
+        s.command(CMD_DUPLICATE)
+    } else if way < 7 {
+        s.sel = [ses_sel_body(one)]
+        s.command(CMD_SHELL)
+        if !ses_lv_set(mut s, "Wall", "40") { return "no wall" }
+        if way == 6 {
+            s.command(CMD_SPHERE)
+            s.command(CMD_ACCEPT)
+        } else if away {
+            s.command(CMD_SELECT)
+        }
+    } else if way == 7 {
+        if s.move_step(id, 1) != away { return "the step moved" }
+    } else {
+        s.click_step(id)
+        s.command(CMD_EDIT_SKETCH)
+        // Across the axis, where Revolve cannot work, so the edit goes on in the sketch.
+        s.sk.sk.shapes[0].a = v2(0.0 - 50.0, 0.0 - 20.0)
+        s.command(CMD_SK_FINISH)
+        s.command(CMD_EDIT_SKETCH)
+        if !s.sketching || !s.sk.held.on { return "no sketch" }
+    }
+    // The choice.
+    if pick > 0 {
+        s.set_printer("Voron 2.4 350")
+        s.set_material("ABS")
+    }
+    if pick == 2 {
+        s.set_material("PLA")
+        s.set_printer("Generic 220")
+    }
+    // What takes the edit back.
+    if way < 2 {
+        s.command(if way == 0 { CMD_UNDO } else { CMD_REDO })
+    } else if way == 3 {
+        if !ses_lv_set(mut s, "Wall", "11") { return "no wall" }
+        if away { ses_lv_results(mut s) }
+        s.command(CMD_CANCEL)
+    } else if way == 2 || way == 4 || way == 8 {
+        if away { ses_lv_results(mut s) }
+        s.command(CMD_CANCEL)
+        if way == 8 { s.command(CMD_CANCEL) }
+    } else if way == 5 && !away {
+        s.command(CMD_SELECT)
+    }
+    if away {
+        ses_lv_results(mut s)
+        ses_lv_results(mut s)
+    }
+    let out = ""
+    if s.live.on || s.sketching || s.doc.geo.waiting || !ses_lv_good(s) { out.push(" not at its end") }
+    if way != 6 && std.json.encode(s.doc.d.features) != was { out.push(" other steps") }
+    if way == 6 && s.doc.d.features.len() != 4 { out.push(" ${s.doc.d.features.len()} steps") }
+    let other = pick == 1
+    if s.doc.d.printer != (if other { "Voron 2.4 350" } else { "Generic 220" }) { out.push(" printer ${s.doc.d.printer}") }
+    if s.doc.d.material != (if other { "ABS" } else { "PLA" }) { out.push(" material ${s.doc.d.material}") }
+    let wide = ses_lv_size(s, 0).x
+    if absf(wide - if other { 90.0 } else { 50.0 }) > 0.000001 { out.push(" $wide wide") }
+    // The file has the old choice. Undo and Redo are changes themselves, and so is a step that goes away below another.
+    // The old step was changed after the choice.
+    if s.doc.dirty != (other || way < 2 || way == 6 || (way == 3 && pick == 2)) { out.push(if s.doc.dirty { " not saved" } else { " saved" }) }
+    out
+}
+
+test "live: the printer and the material are no step: they stay when an edit goes back" {
+    let good = true
+    for way in 0..SES_LV_BACK.len() {
+        for away in [false, true] {
+            // Without the geometry process a step that does not work goes back at once.
+            if !away && (way == 6 || way == 7) { continue }
+            for pick in 0..3u64 {
+                let why = ses_lv_choice(way, away, pick)
+                if why == "" { continue }
+                good = false
+                let _ = dbg("${SES_LV_BACK[way]}, away $away, pick $pick:$why")
+            }
+        }
+    }
+    assert good
+}
+
+test "live: Esc of the replay that another material starts, with a tool open: the tool goes without its step too" {
+    let good = true
+    let what: Vec<str> = [
+        "a new step", "an old step that was changed", "an old step", "Duplicate", "Duplicate with a step from after the choice"
+        "a tool that waits for a click", "a step from after the choice"
+    ]
+    for way in 0..what.len() {
+        let s = ses_lv_shrinks(true, true)
+        s.command(CMD_ACCEPT)
+        s.command(CMD_SPHERE)
+        s.command(CMD_ACCEPT)
+        s.command(CMD_UNDO)
+        s.doc.dirty = false
+        let was = ses_lv_history(s)
+        s.sel = if way == 3 || way == 4 { [ses_sel_body(s.doc.bodies[0].id)] } else { [] }
+        if way == 0 { s.command(CMD_CONE) }
+        if way == 1 || way == 2 { s.click_step(s.doc.d.features[1].id) }
+        if way == 1 {
+            assert ses_lv_set(mut s, "Wall", "3")
+            ses_lv_results(mut s)
+        }
+        if way == 3 || way == 4 { s.command(CMD_DUPLICATE) }
+        if way == 4 {
+            s.command(CMD_ROTATE)
+            s.type_char('9')
+            ses_lv_results(mut s)
+        }
+        if way == 5 { s.command(CMD_HOLE) }
+        assert (s.tool == CMD_SELECT) == (way == 6) && (s.live.step != 0) == (way < 5) && !s.doc.geo.waiting
+        s.set_material("ABS")
+        if way == 4 {
+            // The turn stays in a step of its own.
+            let points = s.doc.undo_stack.len()
+            s.command(CMD_SCALE)
+            s.command(CMD_AXIS_X)
+            assert s.live.copied is .Some(_) && s.doc.undo_stack.len() == points + 1
+        }
+        if way == 6 { s.command(CMD_CONE) }
+        assert s.doc.geo.waiting
+        s.command(CMD_CANCEL)
+        let out = ""
+        if s.live.on || s.doc.geo.waiting { out.push(" not at its end") }
+        if s.doc.d.material != "PLA" { out.push(" material ${s.doc.d.material}") }
+        if ses_lv_history(s) != was { out.push(" ${s.doc.d.features.len()} steps, ${s.doc.undo_stack.len()} to undo, ${s.doc.redo_stack.len()} to redo") }
+        if s.doc.dirty { out.push(" not saved") }
+        if out != "" {
+            good = false
+            let _ = dbg("${what[way]}:$out")
+        }
+    }
+    assert good
+}
+
 test "live: Esc of a replay gives the redo list back" {
     for more in 0..3u64 {
         let s = ses_lv_pair()
