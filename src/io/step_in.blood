@@ -930,9 +930,20 @@ priv fn stpi_unit(data: [u8], f: StpiFile, id: u64, depth: u64) -> f64 fails { I
 @derive(Copy)
 priv struct StpiMade { first: u64, n: u64 }
 
-/// One use of a part: node `to` stands at `m` in the part that uses it. `lost`: the file does not say where.
+/// A part stands where the file has it.
+priv const STPI_PLACED: u8 = 0u8
+/// It does not: the file does not say where, or that cannot be read.
+priv const STPI_LOST: u8 = 1u8
+/// It does not: the limit on the work of a reader came first.
+priv const STPI_SPENT: u8 = 2u8
+
+/// One use of a part: node `to` stands at `m` in the part that uses it. `why` is one of the three above.
 @derive(Copy)
-priv struct StpiPut { to: u64, m: M4, lost: bool }
+priv struct StpiPut { to: u64, m: M4, why: u8 }
+
+/// The failure of a reader whose work is at its limit.
+@derive(Copy)
+priv struct StpiWorkSpent {}
 
 /// A part: a product definition, or a representation that no product has.
 priv struct StpiNode {
@@ -1155,7 +1166,7 @@ priv fn stpi_square(f: StpiFile, v: StpiVal, spare: V3, a: V3, b: V3) -> V3 fail
 }
 
 /// A CARTESIAN_TRANSFORMATION_OPERATOR_3D as a matrix. It can turn, move, mirror and scale.
-priv fn stpi_operator(f: StpiFile, id: u64, unit: f64, mut left: BrlBudget) -> M4 fails { IoError } {
+priv fn stpi_operator(f: StpiFile, id: u64, unit: f64, mut left: BrlBudget) -> M4 fails { IoError, StpiWorkSpent } {
     let last = stpi_part(f, id, STPI_OPERATOR_3D)
     if last.code != STPI_OPERATOR_3D { fail stpi_bad("a transformation has a type that is not read") }
     // As one entity: (names, axis 1, axis 2, origin, scale, axis 3). In parts, axis 3 has a part of its own.
@@ -1167,7 +1178,7 @@ priv fn stpi_operator(f: StpiFile, id: u64, unit: f64, mut left: BrlBudget) -> M
     let at = NONE
     for i in 0..p.n {
         // What a value names can be in 64 parts: about 100 ns.
-        left.spend(STPI_LOOK)?
+        left.spend(STPI_LOOK) catch { IoError { .. } => fail StpiWorkSpent {} }
         if stpi_arg(f, p, i).k == STPI_REF && stpi_kind(f, stpi_arg(f, p, i).a) == STPI_POINT {
             at = i
             break
@@ -1189,7 +1200,7 @@ priv fn stpi_operator(f: StpiFile, id: u64, unit: f64, mut left: BrlBudget) -> M
 priv fn stpi_is_operator(f: StpiFile, id: u64) -> bool { stpi_part(f, id, STPI_OPERATOR_3D).code == STPI_OPERATOR_3D }
 
 /// Axes or an operator as a matrix.
-priv fn stpi_place(f: StpiFile, id: u64, unit: f64, mut left: BrlBudget) -> M4 fails { IoError } {
+priv fn stpi_place(f: StpiFile, id: u64, unit: f64, mut left: BrlBudget) -> M4 fails { IoError, StpiWorkSpent } {
     if stpi_is_operator(f, id) { stpi_operator(f, id, unit, mut left)? } else { stpi_frame(f, id, unit)? }
 }
 
@@ -1323,7 +1334,7 @@ priv fn StpiTree.has_axes(t: StpiTree, f: StpiFile, rep: u64, axes: u64) -> bool
 }
 
 /// The matrix of a relation: it takes the points of `r.a` to their place in `r.b`.
-priv fn StpiTree.moved(t: StpiTree, f: StpiFile, r: StpiRel, mut left: BrlBudget) -> M4 fails { IoError } {
+priv fn StpiTree.moved(t: StpiTree, f: StpiFile, r: StpiRel, mut left: BrlBudget) -> M4 fails { IoError, StpiWorkSpent } {
     if r.a == NONE { fail stpi_bad("a relation has no representations") }
     if !r.moved { return M4.identity() }
     let ka = t.unit(t.at.lookup(r.a) ?? NONE)
@@ -1348,7 +1359,7 @@ priv fn StpiTree.moved(t: StpiTree, f: StpiFile, r: StpiRel, mut left: BrlBudget
 }
 
 /// The place of node `part` in node `whole` by the relation `id` of their use.
-priv fn StpiTree.use_place(t: StpiTree, f: StpiFile, id: u64, whole: u64, part: u64, mut left: BrlBudget) -> M4 fails { IoError } {
+priv fn StpiTree.use_place(t: StpiTree, f: StpiFile, id: u64, whole: u64, part: u64, mut left: BrlBudget) -> M4 fails { IoError, StpiWorkSpent } {
     let r = stpi_relation(f, id)
     let m = t.moved(f, r, mut left)?
     let a = t.at.lookup(r.a) ?? NONE
@@ -1369,7 +1380,7 @@ priv fn stpi_mapped(f: StpiFile, id: u64) -> StpiMapped {
     StpiMapped { a: if a.k == STPI_REF { a.a } else { NONE }, target: if b.k == STPI_REF { b.a } else { NONE } }
 }
 
-priv fn StpiTree.link_place(t: StpiTree, f: StpiFile, l: StpiLink, mut left: BrlBudget) -> M4 fails { IoError } {
+priv fn StpiTree.link_place(t: StpiTree, f: StpiFile, l: StpiLink, mut left: BrlBudget) -> M4 fails { IoError, StpiWorkSpent } {
     if stpi_kind(f, l.id) != STPI_MAPPED {
         let m = t.moved(f, stpi_relation(f, l.id), mut left)?
         return if l.back { brpi_inv(m)? } else { m }
@@ -1451,8 +1462,11 @@ priv fn stpi_tree(data: [u8], f: StpiFile, made: Map<u64, StpiMade>, scale: f64,
         let l = t.links[k]
         let key = stpi_pair(l.from, l.to)
         if own.contains(key) { continue }
-        let kid = StpiPut { to: l.to, m: M4.identity(), lost: true }
-        if (try t.link_place(f, l, mut left)) is .Ok(m) { kid = StpiPut { to: l.to, m, lost: false } }
+        let none = StpiPut { to: l.to, m: M4.identity(), why: STPI_LOST }
+        let kid = (StpiPut { to: l.to, m: t.link_place(f, l, mut left)?, why: STPI_PLACED }) catch {
+            IoError { .. } => none,
+            StpiWorkSpent { .. } => StpiPut { why: STPI_SPENT, ..none },
+        }
         t.nodes[l.from].kids.push(kid)
         spare.insert(key, (spare.lookup(key) ?? 0) + 1)
     }
@@ -1470,9 +1484,13 @@ priv fn stpi_tree(data: [u8], f: StpiFile, made: Map<u64, StpiMade>, scale: f64,
             continue
         }
         let key = stpi_pair(whole, part)
-        let kid = StpiPut { to: part, m: M4.identity(), lost: true }
+        let none = StpiPut { to: part, m: M4.identity(), why: STPI_LOST }
+        let kid = none
         if places.lookup(u) is .Some(rel) {
-            if (try t.use_place(f, rel, whole, part, mut left)) is .Ok(m) { kid = StpiPut { to: part, m, lost: false } }
+            kid = (StpiPut { to: part, m: t.use_place(f, rel, whole, part, mut left)?, why: STPI_PLACED }) catch {
+                IoError { .. } => none,
+                StpiWorkSpent { .. } => StpiPut { why: STPI_SPENT, ..none },
+            }
         } else if (spare.lookup(key) ?? 0) > 0 {
             spare.insert(key, (spare.lookup(key) ?? 1) - 1)
             continue
@@ -1488,15 +1506,17 @@ priv fn stpi_tree(data: [u8], f: StpiFile, made: Map<u64, StpiMade>, scale: f64,
     t
 }
 
-/// The places of the bodies. `there` says which bodies of the file have one. `lost` bodies stand without a place, `cut`
-/// uses of parts are left out, and `empty` parts have a shape that is not read, or are not in the file. `full`: there
-/// are more parts than the limits allow, and the others are left out.
-priv struct StpiPlaced { places: Vec<BrlPlace>, there: Vec<bool>, name: str, lost: u64, cut: u64, empty: u64, full: bool }
+/// The places of the bodies. `there` says which bodies of the file have one. `lost` and `spent` bodies stand without a
+/// place (see `STPI_LOST` and `STPI_SPENT`), `cut` uses of parts are left out, and `empty` parts have a shape that is not
+/// read, or are not in the file. `full`: there are more parts than the limits allow, and the others are left out.
+priv struct StpiPlaced { places: Vec<BrlPlace>, there: Vec<bool>, name: str, lost: u64, spent: u64, cut: u64, empty: u64, full: bool }
 
 /// Says how many bodies stand without a place, how many parts are missing, and how many parts of `t` have no unit.
-priv fn stpi_say(mut notes: Vec<str>, t: StpiTree, lost: u64, empty: u64) {
+priv fn stpi_say(mut notes: Vec<str>, t: StpiTree, lost: u64, spent: u64, empty: u64) {
     if lost == 1 { notes.push("1 part of the assembly stands without its placement: the file does not give it, or it cannot be read") }
     if lost > 1 { notes.push("$lost parts of the assembly stand without their placement: the file does not give it, or it cannot be read") }
+    if spent == 1 { notes.push("1 part of the assembly stands without its placement: the file needs too much work to read") }
+    if spent > 1 { notes.push("$spent parts of the assembly stand without their placement: the file needs too much work to read") }
     if empty > 0 { notes.push("parts of the assembly without a shape that can be read: $empty") }
     let odd: u64 = 0
     for k in 0..t.nodes.len() { if t.nodes[k].unit < 0.0 { odd += 1 } }
@@ -1504,15 +1524,17 @@ priv fn stpi_say(mut notes: Vec<str>, t: StpiTree, lost: u64, empty: u64) {
     if odd > 1 { notes.push("$odd parts of the assembly have a length unit that cannot be read: they come in with the unit of the file") }
 }
 
-/// Puts body `b` of the file at `m`. `lost`: this is not where the file has it.
-priv fn stpi_put(mut out: StpiPlaced, b: u64, m: M4, name: str, lost: bool) {
+/// Puts body `b` of the file at `m`. `why` says if this is where the file has it.
+priv fn stpi_put(mut out: StpiPlaced, b: u64, m: M4, name: str, why: u8) {
     out.places.push(BrlPlace { body: b, m, name: name.clone() })
     out.there[b] = true
-    if lost { out.lost += 1 }
+    if why == STPI_LOST { out.lost += 1 }
+    if why == STPI_SPENT { out.spent += 1 }
 }
 
-/// Puts the parts of node `i`, which stands at `m`, and all below it, until there is no more room.
-priv fn stpi_walk(mut left: BrlBudget, mut t: StpiTree, made: Map<u64, StpiMade>, mut out: StpiPlaced, i: u64, m: M4, lost: bool, over: str, depth: u64) {
+/// Puts the parts of node `i`, which stands at `m`, and all below it, until there is no more room. A part below one
+/// without its place has none either, for the same reason.
+priv fn stpi_walk(mut left: BrlBudget, mut t: StpiTree, made: Map<u64, StpiMade>, mut out: StpiPlaced, i: u64, m: M4, why: u8, over: str, depth: u64) {
     if !left.step() { out.full = true }
     if out.full { return }
     if t.nodes[i].busy || depth >= STPI_MAX_LEVELS {
@@ -1533,7 +1555,7 @@ priv fn stpi_walk(mut left: BrlBudget, mut t: StpiTree, made: Map<u64, StpiMade>
                 out.full = true
                 return
             }
-            stpi_put(mut out, b, if fits { at } else { M4.identity() }, name, lost || !fits)
+            stpi_put(mut out, b, if fits { at } else { M4.identity() }, name, if why == STPI_PLACED && !fits { STPI_LOST } else { why })
         }
     }
     t.nodes[i].busy = true
@@ -1542,7 +1564,8 @@ priv fn stpi_walk(mut left: BrlBudget, mut t: StpiTree, made: Map<u64, StpiMade>
         let kid = t.nodes[i].kids[k]
         let next = m.mul(kid.m)
         let good = stpi_good(next, t.scale)
-        stpi_walk(mut left, mut t, made, mut out, kid.to, if good { next } else { m }, lost || kid.lost || !good, name, depth + 1)
+        let own = if kid.why == STPI_PLACED && !good { STPI_LOST } else { kid.why }
+        stpi_walk(mut left, mut t, made, mut out, kid.to, if good { next } else { m }, if why == STPI_PLACED { own } else { why }, name, depth + 1)
     }
     t.nodes[i].busy = false
 }
@@ -1574,11 +1597,11 @@ priv fn stpi_assemble(data: [u8], f: StpiFile, mut cx: StpiCtx, made: Map<u64, S
             let id = f.ents[i].id
             if stpi_last(f, i) && !has.contains(id) { lost += (made.lookup(id) ?? StpiMade { first: 0, n: 0 }).n }
         }
-        stpi_say(mut notes, t, lost, t.gone)
+        stpi_say(mut notes, t, lost, 0, t.gone)
         brl_say_first(mut cx.m, notes)
         return
     }
-    let out = StpiPlaced { places: [], there: Vec.filled<bool>(cx.m.bodies.len(), false), name: "", lost: 0, cut: 0, empty: t.gone, full: false }
+    let out = StpiPlaced { places: [], there: Vec.filled<bool>(cx.m.bodies.len(), false), name: "", lost: 0, spent: 0, cut: 0, empty: t.gone, full: false }
     let tops: u64 = 0
     // First the parts that no other part of the file uses, then what they do not reach: a ring of parts, or a level
     // too deep.
@@ -1588,15 +1611,15 @@ priv fn stpi_assemble(data: [u8], f: StpiFile, mut cx: StpiCtx, made: Map<u64, S
             if round == 0 && t.nodes[k].used && !t.nodes[k].stray { continue }
             if round == 1 && t.nodes[k].seen { continue }
             if out.full { break }
-            let lost = round == 1 || t.nodes[k].stray
-            stpi_walk(mut down, mut t, made, mut out, k, M4.identity(), lost, "", 0)
+            let why = if round == 1 || t.nodes[k].stray { STPI_LOST } else { STPI_PLACED }
+            stpi_walk(mut down, mut t, made, mut out, k, M4.identity(), why, "", 0)
             tops += 1
             out.name = if tops == 1 { t.nodes[k].name.clone() } else { "" }
         }
     }
     // Bodies that no part has, or that the walk did not reach: each of them comes in once.
     let first = out.places.len()
-    for b in 0..cx.m.bodies.len() { if !out.there[b] { stpi_put(mut out, b, M4.identity(), "", !out.full) } }
+    for b in 0..cx.m.bodies.len() { if !out.there[b] { stpi_put(mut out, b, M4.identity(), "", if out.full { STPI_PLACED } else { STPI_LOST }) } }
     if out.full && first == 0 {
         notes.push(STPI_TOO_LARGE.clone())
     } else if out.full {
@@ -1604,7 +1627,7 @@ priv fn stpi_assemble(data: [u8], f: StpiFile, mut cx: StpiCtx, made: Map<u64, S
         let rest = out.places.len() - first
         if rest > 0 { notes.push("shapes of the other parts that come in once, without their placement: $rest") }
     }
-    stpi_say(mut notes, t, out.lost, out.empty)
+    stpi_say(mut notes, t, out.lost, out.spent, out.empty)
     if out.cut > 0 { notes.push("the assembly contains itself or has more than $STPI_MAX_LEVELS levels: uses of parts left out: ${out.cut}") }
     brl_say_first(mut cx.m, notes)
     cx.m.places = std.mem.replace(mut out.places, [])
