@@ -127,3 +127,20 @@ State: "open" unless a branch is named.
 - In `doc_meet_tests.blood` and `doc_w4_tests.blood` the "older body" comes from today's code in old mode, not from the older program. The proof against the older program is `--exact-check --old` and the random comparisons.
 - No test shows that an old step's edit, recovered unchanged, keeps no mark.
 - No test changes `nozzle` through a printer with another nozzle.
+
+## After the last merge of batch 2 (main `00bbd7a`, 2026-12-28)
+
+51 of 63 faults of `docs/click-through.md` are closed. Open: F26, F27, F45, F46, F47, F58, F59, F62 (layout, with Quiet), F44 and F61 (size labels in a sketch, with Quiet), F11 (small win), F23 (one element per button, Quiet stage 1).
+
+Fixed by the last merge, from the lists above: the New body jump on a face of a placed body (`0da86db`); a sketch on a face that an update moves (`4f9b152`); the sketch of an existing step during an update (test in `2ace3ff`); Cancel in the update box beside a held edit (`d930e2b`). The speed check ran on a quiet machine: 0 failed.
+
+Minor points of the last review, open:
+- Recover brings back a pocket or a Loft guide that was deleted on purpose (`ses_sketch.blood:1309-1312`, `ses_kept_state`): return `.None` when `k.pockets || k.stage == SES_STAGE_GUIDE`.
+- Recover of a sketch whose shapes were all deleted brings the last shapes back, and the message only says "Recovered unsaved work" (`shell_files.blood:300`).
+- A click on the bed with an opened old step drops the whole placement of its body, rotation included (`ses_live.blood:443-452`). Cancel and Undo restore it.
+- A sketch whose face is gone or not flat jumps to the plane from its opening without a word (`ses_sketch.blood:271-273`).
+- `shell_w3_lies` checks only the normal distance and the z axis; `0da86db` has no test for Cylinder, Cone, Sphere, Ring, Threaded rod.
+- Reverted fix `6e37e35` (a body at the first place when another tool starts while the model updates): take it again as its own item, with the checks on the present main.
+- A new Box on a face of a placed block, while an update waits after Undo of a Place: the undone place comes back as a Move step.
+- Add section on a Loft whose last section came with an update that Esc stops: leaving the empty sketch can lose that section (read only).
+- `docs/click-through.md` is not regenerated (`mkdoc.py` needs a run with `--shots`).
