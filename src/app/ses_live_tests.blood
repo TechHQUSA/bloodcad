@@ -1364,6 +1364,7 @@ priv fn ses_lv_results(mut s: Session) {
     s.doc.regen()
     geo_take_base(mut s)
     geo_after(mut s)
+    ses_sync(mut s)
 }
 
 /// Shell on two boxes in the geometry process, with a wall that is too thick for the smaller one.
@@ -1924,6 +1925,34 @@ test "live: a late result leaves no gap in a full undo list when a plain command
     }
 }
 
+test "live: tools one after the other on a full undo list keep only the old states that can still come back" {
+    let s = ses_lv_box()
+    ses_lv_fill(mut s)
+    // Each tool keeps the step of the one before it.
+    for k in 0..50u64 { s.command(if k % 2 == 0 { CMD_PLANE_XY } else { CMD_PLANE_XZ }) }
+    assert s.live.on && s.doc.d.features.len() == 51 && s.doc.undo_stack.len() == 100
+    assert s.gave.list.len() <= 2
+    // Esc takes the last one back, with the state that the list gave up for it.
+    let was = std.json.encode(s.doc.d)
+    let list = ses_lv_states(s)
+    s.command(CMD_SPHERE)
+    assert s.doc.d.features.len() == 52 && ses_lv_states(s) != list
+    s.command(CMD_CANCEL)
+    assert std.json.encode(s.doc.d) == was && ses_lv_states(s) == list
+
+    // While the geometry process works, Esc can take all of them back. More than a full list cannot come back.
+    let t = ses_lv_pair()
+    ses_lv_fill(mut t)
+    let first = std.json.encode(t.doc.d)
+    t.doc.geo.away = true
+    t.doc.regen()
+    t.command(CMD_SHELL)
+    for k in 0..110u64 { t.command(if k % 2 == 0 { CMD_PLANE_XY } else { CMD_PLANE_XZ }) }
+    assert t.doc.geo.waiting && t.doc.undo_stack.len() == 100 && t.gave.list.len() == 100
+    t.command(CMD_CANCEL)
+    assert std.json.encode(t.doc.d) == first && t.doc.undo_stack.len() <= 100
+}
+
 // ---------------- F12: a movement in line with the eye ----------------
 
 /// Drags the arrow of the open tool by `dx`, `dy` points, in four moves.
@@ -2143,6 +2172,39 @@ test "live: a sketch does not turn the view back when the person turned it" {
     assert !s.sketching && ses_lv_same_turn(s.cam, iso)
 }
 
+test "live: a sketch does not turn the view back when the person turned it away and to the same view again" {
+    // The view keys, a drag, two fingers on the trackpad, and only the key of the view that the sketch has already.
+    for way in 0..4u64 {
+        let s = ses_lv_new()
+        s.command(CMD_VIEW_FRONT)
+        s.command(CMD_LOFT)
+        let top = s.cam
+        assert ses_lv_straight(s)
+        if way == 0 { s.command(CMD_VIEW_ISO) }
+        if way == 1 {
+            s.command(CMD_SK_PICK)
+            s.pointer_down(300.0, 200.0, SesMods.none(), 1)
+            s.pointer_move(360.0, 240.0)
+            s.pointer_up(360.0, 240.0)
+        }
+        if way == 2 { s.wheel(450.0, 300.0, 12.0, 30.0, true, SesMods.none()) }
+        if way < 3 { assert !ses_lv_same_turn(s.cam, top) }
+        s.command(CMD_VIEW_TOP)
+        assert ses_lv_same_turn(s.cam, top)
+        ses_lv_leave_sketch(mut s)
+        assert !s.sketching && ses_lv_same_turn(s.cam, top)
+    }
+}
+
+test "live: a project that opens while a sketch is open has its own view" {
+    let s = ses_lv_new()
+    s.command(CMD_VIEW_FRONT)
+    s.command(CMD_LOFT)
+    assert ses_lv_straight(s)
+    s.open_doc(ses_lv_box().doc.clone(), "")
+    assert !s.sketching && ses_lv_same_turn(s.cam, Camera.default())
+}
+
 test "live: in a view along the sketch plane a drag says so and turns the view, then it draws" {
     for flat in [false, true] {
         for cmd in [CMD_SK_RECT, CMD_SK_CIRCLE, CMD_SK_LINE] {
@@ -2283,8 +2345,15 @@ test "live: Undo with an open step still takes the step back, and Redo brings it
     assert s.live.on && s.live.step == 0 && s.doc.bodies[0].is_placed()
     s.command(CMD_UNDO)
     assert !s.live.on && !s.doc.bodies[0].is_placed() && s.doc.bodies.len() == 2
-    // A step that was only opened: Undo takes back what was done last.
-    s.click_step(s.doc.d.features[0].id)
+    // A step that was only opened: Redo with nothing to redo leaves it open, and Undo takes back what was done last.
+    s.command(CMD_REDO)
+    assert s.doc.bodies[0].is_placed() && s.doc.redo_stack.len() == 0
+    let box = s.doc.d.features[0].id
+    s.click_step(box)
+    s.command(CMD_REDO)
+    assert s.toast == "Nothing to redo" && s.live.on && s.live.step == box
+    s.command(CMD_UNDO)
+    assert !s.live.on && !s.doc.bodies[0].is_placed() && s.doc.bodies.len() == 2
     s.command(CMD_UNDO)
     assert s.doc.bodies.len() == 1
 }
@@ -2562,6 +2631,8 @@ priv fn ses_lv_too_round(away: bool) -> Session {
     s.doc.dirty = false
     ses_lv_click(mut s, v3(0.0, 0.0 - 15.0, 20.0), false, 1)
     s.doc.geo.away = away
+    // The model as it is now is the one that Esc goes back to.
+    s.doc.regen()
     s.command(CMD_FILLET)
     if !ses_lv_set(mut s, "Radius", "50") { let _ = dbg("no radius") }
     s
@@ -2628,6 +2699,80 @@ test "live: Save before the result is known: the project is not saved any more w
     ses_lv_save(mut u)
     ses_lv_results(mut u)
     assert u.doc.d.features.len() == 2 && !u.doc.dirty && ses_lv_good(u)
+}
+
+test "live: Save before the result is known, then Esc: the file still has the step, so the project is not saved" {
+    // The step alone, a tool that was opened after the Save, and a step that was kept after the Save.
+    for more in 0..3u64 {
+        let s = ses_lv_too_round(true)
+        ses_lv_save(mut s)
+        assert s.doc.geo.waiting && s.doc.d.features.len() == 2 && !s.doc.dirty
+        for k in 0..more { s.command(if k == 0 { CMD_SPHERE } else { CMD_CONE }) }
+        assert s.live.on == (more > 0) && s.doc.d.features.len() == 2 + more
+        s.command(CMD_CANCEL)
+        assert !s.doc.geo.waiting && s.doc.d.features.len() == 1 && s.doc.dirty
+        assert s.toast == "Stopped. The saved file still has the step: save again"
+        // Saved again, the file is like the model. The next step that is stopped was never in it.
+        ses_lv_save(mut s)
+        assert !s.doc.dirty
+        ses_lv_click(mut s, v3(0.0, 0.0 - 15.0, 20.0), false, 1)
+        s.command(CMD_FILLET)
+        s.command(CMD_CANCEL)
+        assert s.doc.d.features.len() == 1 && s.toast == "Stopped. The model is as it was before"
+    }
+    // Without a Save nothing is said about the file.
+    let t = ses_lv_too_round(true)
+    t.command(CMD_CANCEL)
+    assert t.doc.d.features.len() == 1 && t.toast == "Stopped. The model is as it was before"
+}
+
+test "live: Save before the result of a changed step or of an Undo is known, then Esc: the file still has the change" {
+    for undo in [false, true] {
+        let s = ses_lv_too_round(false)
+        assert ses_lv_set(mut s, "Radius", "2")
+        s.command(CMD_ACCEPT)
+        let good = std.json.encode(s.doc.d)
+        assert ses_lv_good(s) && s.doc.d.features.len() == 2
+        s.doc.geo.away = true
+        s.doc.regen()
+        if undo {
+            ses_lv_forget(mut s, 0)
+            s.command(CMD_UNDO)
+        } else {
+            s.click_step(s.doc.d.features[1].id)
+            assert ses_lv_set(mut s, "Radius", "3")
+        }
+        ses_lv_save(mut s)
+        assert s.doc.geo.waiting && !s.doc.dirty && std.json.encode(s.doc.d) != good
+        s.command(CMD_CANCEL)
+        assert std.json.encode(s.doc.d) == good && s.doc.dirty
+        assert s.toast == "Stopped. The saved file still has the change: save again"
+    }
+}
+
+test "live: Save before the result is known: a step that is stopped after that result was never in the file" {
+    let s = ses_lv_too_round(true)
+    assert ses_lv_set(mut s, "Radius", "2")
+    ses_lv_save(mut s)
+    ses_lv_results(mut s)
+    assert s.doc.d.features.len() == 2 && !s.doc.dirty && ses_lv_good(s)
+    s.sel = [ses_sel_body(s.doc.bodies[0].id)]
+    s.command(CMD_SHELL)
+    assert s.doc.geo.waiting && s.doc.d.features.len() == 3
+    s.command(CMD_CANCEL)
+    assert s.doc.d.features.len() == 2 && s.toast == "Stopped. The model is as it was before"
+}
+
+test "live: Save before the program puts a new body beside the others: the project is not saved any more" {
+    let s = ses_lv_too_round(true)
+    assert ses_lv_set(mut s, "Radius", "2")
+    s.command(CMD_SPHERE)
+    ses_lv_save(mut s)
+    let was = std.json.encode(s.doc.d)
+    assert s.doc.geo.waiting && !s.doc.dirty && s.geo.right != 0
+    ses_lv_results(mut s)
+    // The file has the sphere at its first place.
+    assert std.json.encode(s.doc.d) != was && s.doc.dirty
 }
 
 // ---------------- a tool that waits, and the list of bodies ----------------
