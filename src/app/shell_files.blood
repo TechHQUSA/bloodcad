@@ -50,19 +50,24 @@ pub const SHELL_JOURNAL_QUIET_NS: u64 = 250_000_000
 /// How many windows can keep a journal at the same time.
 const SHELL_JOURNAL_SLOTS: u64 = 40
 
+/// This file in a journal folder says that its work was opened, but did not come back whole. See `shell_offer_later`.
+const SHELL_JOURNAL_KEPT: str = "kept.txt"
+
 /// The folders of the journals, and the locks that keep other windows out of them.
 pub struct ShellJournals {
     /// The folder this window writes to.
     pub mine: str
     /// A folder with the work of a window that did not close well. "" = none.
     pub left: str
+    /// The same, with `SHELL_JOURNAL_KEPT` in it: it is offered after all others.
+    pub kept: str
     pub locks: Vec<std.sys.Fs.Lock>
 }
 
 /// Finds a free journal folder in `dir`, and one that a crashed window left. A folder whose window still
 /// runs is locked, so its work is never offered or overwritten.
 pub fn shell_journals(dir: str) -> ShellJournals needs { std.sys.Fs } {
-    let out = ShellJournals { mine: "", left: "", locks: [] }
+    let out = ShellJournals { mine: "", left: "", kept: "", locks: [] }
     if dir.is_empty() { return out }
     std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return out }
     for n in 1..SHELL_JOURNAL_SLOTS + 1 {
@@ -79,8 +84,15 @@ pub fn shell_journals(dir: str) -> ShellJournals needs { std.sys.Fs } {
             shell_journal_clear(at)
             has = false
         }
-        if has && out.left.is_empty() { out.left = at.clone() }
-        if !has && out.mine.is_empty() { out.mine = at.clone() }
+        if has && (std.sys.Fs.exists("$at/$SHELL_JOURNAL_KEPT") ?? false) {
+            if out.kept.is_empty() { out.kept = at.clone() }
+        } else if has && out.left.is_empty() {
+            out.left = at.clone()
+        }
+        if !has && out.mine.is_empty() {
+            shell_recovery_delete("$at/$SHELL_JOURNAL_KEPT")
+            out.mine = at.clone()
+        }
         out.locks.push(move lock)
     }
     out
@@ -88,7 +100,7 @@ pub fn shell_journals(dir: str) -> ShellJournals needs { std.sys.Fs } {
 
 /// Gives the folders back when the window closes.
 pub fn shell_journals_close(move j: ShellJournals) needs { std.sys.Fs } {
-    let ShellJournals { mine: _, left: _, locks } = move j
+    let ShellJournals { mine: _, left: _, kept: _, locks } = move j
     for lock in move locks { std.sys.Fs.Lock.release(move lock) }
 }
 
@@ -96,6 +108,7 @@ pub fn shell_journal_clear(dir: str) needs { std.sys.Fs } {
     if dir.is_empty() { return }
     doc_journal_clear(dir)
     shell_recovery_delete("$dir/path.txt")
+    shell_recovery_delete("$dir/$SHELL_JOURNAL_KEPT")
 }
 
 /// Writes the journal in this thread.
@@ -273,10 +286,14 @@ pub fn shell_journal_recover(mut s: Shell) needs { std.sys.Fs } {
             if !s.j_failed && !s.jdir.is_empty() { shell_offer_done(s, from) }
         } else {
             // The old journal stays: it is the only other copy of what is lost.
+            if !s.j_failed && !s.jdir.is_empty() { shell_offer_later(s, from) }
             s.ses.say("Recovered unsaved work. ${lost[0]}${if lost.len() > 1 { " (and ${lost.len() - 1} more)" } else { "" }}")
         }
     } catch {
-        DocError { msg } => s.ses.say("Could not recover unsaved work: $msg")
+        DocError { msg } => {
+            shell_offer_later(s, from)
+            s.ses.say("Could not recover unsaved work: $msg")
+        }
     }
 }
 
