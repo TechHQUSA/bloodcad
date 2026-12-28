@@ -1686,6 +1686,7 @@ priv fn ses_lv_fill(mut s: Session) {
         s.doc.checkpoint()
         let _ = s.doc.set_param("n", "$k")
     }
+    ses_sync(mut s)
 }
 
 priv fn ses_lv_oldest(s: Session) -> str { "${s.doc.undo_stack.len()} states from ${s.doc.undo_stack[0].params[0].expr}" }
@@ -1717,7 +1718,7 @@ test "live: Esc gives back the old states that a full undo list lost to the tool
             for id in ids { s.sel.push(ses_sel_body(id)) }
             s.command(cmd)
             assert cmd != CMD_PLACE || ses_lv_set(mut s, "Move X", "5")
-            assert s.live.checkpointed && s.doc.undo_stack.len() == 100
+            assert s.live.checkpointed && s.doc.undo_stack.len() == 101
             s.command(CMD_CANCEL)
             assert std.json.encode(s.doc.d) == was && ses_lv_states(s) == list && !s.doc.dirty
         }
@@ -1920,7 +1921,7 @@ test "live: Esc that stops the geometry process gives back the old states of a f
             s.command(if k == 0 { CMD_SPHERE } else { CMD_CONE })
             s.command(CMD_ACCEPT)
         }
-        assert s.doc.geo.waiting && s.doc.undo_stack.len() == 100 && ses_lv_states(s) != list
+        assert s.doc.geo.waiting && s.doc.undo_stack.len() == 101 + more
         s.command(CMD_CANCEL)
         assert !s.doc.geo.waiting && std.json.encode(s.doc.d) == was && ses_lv_good(s)
         assert ses_lv_states(s) == list
@@ -1960,52 +1961,202 @@ test "live: a step that cannot go to its new place gives back the old state of a
 }
 
 test "live: a late result leaves no gap in a full undo list when a plain command came in between" {
-    let s = ses_lv_pair()
-    ses_lv_fill(mut s)
-    s.doc.geo.away = true
-    s.command(CMD_SHELL)
-    assert ses_lv_set(mut s, "Wall", "6") && s.doc.geo.waiting
-    s.command(CMD_SPHERE)
-    s.command(CMD_ACCEPT)
-    s.toggle_body_hidden(s.doc.bodies[0].id)
-    assert s.doc.geo.waiting && s.doc.undo_stack.len() == 100
-    ses_lv_results(mut s)
-    assert s.toast.contains("(Box 2)") && ses_lv_good(s)
-    // Each filled state counts one further than the one before it. The last ones have the last value.
-    let n: f64 = 0.0
-    for k in 0..s.doc.undo_stack.len() {
-        let x = std.num.parse_f64(s.doc.undo_stack[k].params[0].expr) ?? 0.0
-        assert k == 0 || x == n + 1.0 || x == 119.0
-        n = x
+    let ends: Vec<str> = []
+    for shell in [false, true] {
+        let s = ses_lv_pair()
+        ses_lv_fill(mut s)
+        s.doc.geo.away = true
+        if shell {
+            s.command(CMD_SHELL)
+            assert ses_lv_set(mut s, "Wall", "6") && s.doc.geo.waiting
+        }
+        s.command(CMD_SPHERE)
+        s.command(CMD_ACCEPT)
+        s.toggle_body_hidden(s.doc.bodies[0].id)
+        if shell {
+            assert s.doc.geo.waiting && s.doc.undo_stack.len() == 103
+            ses_lv_results(mut s)
+            assert s.toast.contains("(Box 2)")
+        }
+        assert ses_lv_good(s)
+        // Each filled state counts one further than the one before it. The last ones have the last value.
+        let n: f64 = 0.0
+        for k in 0..s.doc.undo_stack.len() {
+            let x = std.num.parse_f64(s.doc.undo_stack[k].params[0].expr) ?? 0.0
+            assert k == 0 || x == n + 1.0 || x == 119.0
+            n = x
+        }
+        ends.push(ses_lv_oldest(s))
     }
+    // The step that was taken back cost no old state.
+    assert ends[1] == ends[0]
 }
 
-test "live: tools one after the other on a full undo list keep only the old states that can still come back" {
+test "live: a full undo list is longer than 100 only as long as an edit can be taken back" {
     let s = ses_lv_box()
     ses_lv_fill(mut s)
     // Each tool keeps the step of the one before it.
     for k in 0..50u64 { s.command(if k % 2 == 0 { CMD_PLANE_XY } else { CMD_PLANE_XZ }) }
-    assert s.live.on && s.doc.d.features.len() == 51 && s.doc.undo_stack.len() == 100
-    assert s.gave.list.len() <= 2
+    assert s.live.on && s.doc.d.features.len() == 51 && s.doc.undo_stack.len() == 101
+    s.command(CMD_ACCEPT)
+    assert s.doc.undo_stack.len() == 100
     // Esc takes the last one back, with the state that the list gave up for it.
-    let was = std.json.encode(s.doc.d)
-    let list = ses_lv_states(s)
+    let was = ses_lv_history(s)
     s.command(CMD_SPHERE)
-    assert s.doc.d.features.len() == 52 && ses_lv_states(s) != list
+    assert s.doc.d.features.len() == 52 && ses_lv_history(s) != was
     s.command(CMD_CANCEL)
-    assert std.json.encode(s.doc.d) == was && ses_lv_states(s) == list
-
-    // While the geometry process works, Esc can take all of them back. More than a full list cannot come back.
+    assert ses_lv_history(s) == was
+    // The results end it for the steps that waited.
     let t = ses_lv_pair()
     ses_lv_fill(mut t)
-    let first = std.json.encode(t.doc.d)
     t.doc.geo.away = true
-    t.doc.regen()
     t.command(CMD_SHELL)
-    for k in 0..110u64 { t.command(if k % 2 == 0 { CMD_PLANE_XY } else { CMD_PLANE_XZ }) }
-    assert t.doc.geo.waiting && t.doc.undo_stack.len() == 100 && t.gave.list.len() == 100
-    t.command(CMD_CANCEL)
-    assert std.json.encode(t.doc.d) == first && t.doc.undo_stack.len() <= 100
+    for k in 0..5u64 { t.toggle_body_hidden(t.doc.bodies[k % 2].id) }
+    assert t.doc.geo.waiting && t.doc.undo_stack.len() == 106
+    ses_lv_results(mut t)
+    assert ses_lv_good(t) && !t.live.on && t.doc.undo_stack.len() == 100
+}
+
+/// All that Undo and Redo can bring: the undo list, the document and the redo list, as numbers made from the states.
+priv fn ses_lv_history(s: Session) -> str {
+    let out = "${s.doc.undo_stack.len()}:"
+    for d in s.doc.undo_stack { out.push(" ${doc_hash(0, std.json.encode(d))}") }
+    out.push(" now ${doc_hash(0, std.json.encode(s.doc.d))} redo")
+    for d in s.doc.redo_stack { out.push(" ${doc_hash(0, std.json.encode(d))}") }
+    out
+}
+
+test "live: Esc gives the whole undo list back, however much was done during the replay" {
+    // Tools one after the other, and commands that need no replay.
+    for plain in [false, true] {
+        for n in [1u64, 3, 110] {
+            let s = ses_lv_pair()
+            ses_lv_fill(mut s)
+            s.doc.geo.away = true
+            s.doc.regen()
+            let was = ses_lv_history(s)
+            s.command(CMD_SHELL)
+            for k in 0..n {
+                if plain {
+                    s.toggle_body_hidden(s.doc.bodies[k % 2].id)
+                } else {
+                    s.command(if k % 2 == 0 { CMD_PLANE_XY } else { CMD_PLANE_XZ })
+                }
+            }
+            assert s.doc.geo.waiting && s.doc.undo_stack.len() == 101 + n
+            s.command(CMD_CANCEL)
+            assert !s.doc.geo.waiting && ses_lv_history(s) == was && ses_lv_good(s)
+        }
+    }
+}
+
+test "live: Esc of a replay keeps what was done before it without a replay" {
+    for more in 0..3u64 {
+        let s = ses_lv_pair()
+        s.doc.geo.away = true
+        s.doc.regen()
+        s.rename_body(s.doc.bodies[0].id, "Lid")
+        s.toggle_body_hidden(s.doc.bodies[1].id)
+        s.toggle_body_hidden(s.doc.bodies[1].id)
+        s.rename_body(s.doc.bodies[1].id, "Foot")
+        let was = ses_lv_history(s)
+        s.command(CMD_SHELL)
+        for k in 0..more { s.command(if k == 0 { CMD_SPHERE } else { CMD_CONE }) }
+        assert s.doc.geo.waiting
+        s.command(CMD_CANCEL)
+        assert ses_lv_history(s) == was && s.doc.bodies[0].name == "Lid" && s.doc.bodies[1].name == "Foot"
+    }
+}
+
+test "live: Esc of a replay gives the redo list back" {
+    for more in 0..3u64 {
+        let s = ses_lv_pair()
+        ses_lv_fill(mut s)
+        s.doc.geo.away = true
+        s.doc.regen()
+        for _ in 0..3u64 { s.command(CMD_UNDO) }
+        let was = ses_lv_history(s)
+        assert s.doc.redo_stack.len() == 3
+        s.sel = [ses_sel_body(s.doc.bodies[0].id), ses_sel_body(s.doc.bodies[1].id)]
+        s.command(CMD_SHELL)
+        for k in 0..more { s.command(if k == 0 { CMD_SPHERE } else { CMD_CONE }) }
+        assert s.doc.geo.waiting
+        s.command(CMD_CANCEL)
+        assert ses_lv_history(s) == was
+    }
+}
+
+test "live: Esc after an Undo or a Redo that waits, also with new steps after it" {
+    // Three steps that the window cannot run itself.
+    let doc = Doc.new()
+    let b = feat_new(FK_BOX)
+    for k in 0..3u64 { b.x[k] = "10" }
+    let id = doc.push(move b)
+    for k in 0..3u64 {
+        let f = feat_new(FK_OFFSET)
+        f.body = id
+        f.x[0] = "${k + 1}"
+        let _ = doc.push(move f)
+    }
+    for redo in [false, true] {
+        for steps in 1..4u64 {
+            for more in 0..4u64 {
+                let s = ses_lv_new()
+                s.open_doc(doc.clone(), "")
+                s.doc.undo_stack = doc.undo_stack.clone()
+                if redo { for _ in 0..3u64 { s.command(CMD_UNDO) } }
+                s.doc.geo.away = true
+                s.doc.regen()
+                let was = ses_lv_history(s)
+                ses_lv_forget(mut s, 0)
+                for _ in 0..steps { s.command(if redo { CMD_REDO } else { CMD_UNDO }) }
+                assert s.doc.geo.waiting
+                // The last of them steps back once more.
+                for k in 0..more { s.command(if k == 2 { CMD_UNDO } else if k == 0 { CMD_SPHERE } else { CMD_CONE }) }
+                assert s.doc.geo.waiting
+                s.command(CMD_CANCEL)
+                assert !s.doc.geo.waiting && ses_lv_history(s) == was
+            }
+        }
+    }
+}
+
+test "live: Esc with an open tool keeps an undo point when the state before the tool cannot show at once" {
+    // A box and a step that the window cannot run itself, then two steps that were undone.
+    for undone in 0..3u64 {
+        let s = ses_lv_box()
+        let grow = feat_new(FK_OFFSET)
+        grow.body = s.doc.bodies[0].id
+        grow.x[0] = "1"
+        let _ = s.doc.push(move grow)
+        for _ in 0..2u64 { let _ = ses_lv_add(mut s, FK_BOX, ["5", "5", "5"], v3(60.0, 0.0, 0.0)) }
+        for _ in 0..undone { s.command(CMD_UNDO) }
+        s.doc.geo.away = true
+        s.doc.regen()
+        let was = std.json.encode(s.doc.d)
+        let steps = s.doc.d.features.len()
+        let depth = s.doc.undo_stack.len()
+        s.sel = [ses_sel_body(s.doc.bodies[0].id)]
+        s.command(CMD_SHELL)
+        ses_lv_results(mut s)
+        assert s.live.on && ses_lv_good(s) && s.doc.undo_stack.len() == depth + 1
+        // The cache has only the result of the open tool.
+        ses_lv_forget(mut s, 0)
+        assert ses_lv_set(mut s, "Wall", "3") && s.doc.geo.waiting
+        s.command(CMD_CANCEL)
+        // The last complete model has the open tool in it. One Undo takes that back.
+        assert !s.doc.geo.waiting && s.doc.d.features.len() == steps + 1 && s.doc.undo_stack.len() == depth + 1 && s.doc.redo_stack.len() == 0
+        s.command(CMD_UNDO)
+        assert std.json.encode(s.doc.d) == was && s.doc.undo_stack.len() == depth
+    }
+}
+
+test "live: Lay flat that finds no better way up costs no state of a full undo list" {
+    let s = ses_lv_pair()
+    ses_lv_fill(mut s)
+    let was = ses_lv_history(s)
+    s.command(CMD_ORIENT)
+    assert s.toast.contains("Could not find a better way up") && ses_lv_history(s) == was
 }
 
 // ---------------- F12: a movement in line with the eye ----------------
@@ -2828,6 +2979,142 @@ test "live: Save before the program puts a new body beside the others: the proje
     ses_lv_results(mut s)
     // The file has the sphere at its first place.
     assert std.json.encode(s.doc.d) != was && s.doc.dirty
+}
+
+test "live: Save before the result is known, then Esc in the replay that this result starts: the project is like the file" {
+    for drop in [false, true] {
+        let s = ses_lv_pair()
+        s.path = "/work/lid.bloodcad"
+        s.doc.geo.away = true
+        s.doc.regen()
+        if drop {
+            // The Shell does not work and goes away. The step after it must then run again.
+            s.command(CMD_SHELL)
+            assert ses_lv_set(mut s, "Wall", "6")
+            s.sel = [ses_sel_body(s.doc.bodies[0].id)]
+            s.command(CMD_OFFSET)
+        } else {
+            // The bin goes beside the boxes when its size is known.
+            s.sel.clear()
+            s.command(CMD_GF_BIN)
+            assert s.geo.right != 0
+        }
+        ses_lv_save(mut s)
+        let file = std.json.encode(s.doc.d)
+        assert s.doc.geo.waiting && !s.doc.dirty
+        ses_lv_results(mut s)
+        assert s.doc.geo.waiting && s.doc.dirty && std.json.encode(s.doc.d) != file
+        s.command(CMD_CANCEL)
+        assert std.json.encode(s.doc.d) == file && !s.doc.dirty && s.toast == "Stopped. The model is as it was before"
+    }
+}
+
+test "live: Esc of several steps leaves a saved project saved, and one that was not saved not saved" {
+    for dirty in [false, true] {
+        for more in 0..3u64 {
+            let s = ses_lv_pair()
+            s.doc.geo.away = true
+            s.doc.regen()
+            // As the window does for a project that it recovered.
+            s.doc.dirty = dirty
+            let was = std.json.encode(s.doc.d)
+            s.command(CMD_SHELL)
+            for k in 0..more { s.command(if k == 0 { CMD_SPHERE } else { CMD_CONE }) }
+            assert s.doc.geo.waiting && s.doc.dirty
+            s.command(CMD_CANCEL)
+            assert std.json.encode(s.doc.d) == was && s.doc.dirty == dirty && s.toast == "Stopped. The model is as it was before"
+        }
+    }
+}
+
+test "live: Save of a project that still loads, then Esc: a step that goes off is a change to the file" {
+    // Esc without a slow step, with one, and with one that was added before the Save.
+    for way in 0..3u64 {
+        let doc = Doc.new()
+        let b = feat_new(FK_BOX)
+        for k in 0..3u64 { b.x[k] = "20" }
+        let id = doc.push(move b)
+        let grow = feat_new(FK_OFFSET)
+        grow.body = id
+        let _ = doc.push(move grow)
+        doc.cache = Map.new()
+        doc.cache_tris = 0
+        let s = ses_lv_new()
+        s.doc.geo.away = true
+        s.open_doc(move doc, "/work/lid.bloodcad")
+        assert s.doc.geo.waiting && !s.doc.geo.have_good && !s.doc.dirty
+        if way == 2 { s.command(CMD_GF_BIN) }
+        ses_lv_save(mut s)
+        let file = std.json.encode(s.doc.d)
+        assert s.doc.geo.waiting && !s.doc.dirty
+        if way > 0 { s.geo.step = s.doc.d.features[way].id }
+        s.command(CMD_CANCEL)
+        if way == 0 {
+            assert std.json.encode(s.doc.d) == file && !s.doc.dirty && s.toast.starts_with("Stopped. The model is not complete")
+        } else {
+            assert s.doc.d.features[way].off && s.doc.dirty && s.toast.contains("is off for now")
+        }
+    }
+}
+
+test "live: Save while the sketch of a changed step is open and empty, then Esc: the file still has the change" {
+    // The step waits for its result, or it does not work.
+    for away in [true, false] {
+        let s = ses_lv_new()
+        s.path = "/work/bin.bloodcad"
+        s.command(CMD_GF_BIN)
+        s.command(CMD_ACCEPT)
+        // A wall with a value that is gone.
+        if !away { s.doc.d.features[0].x[3] = "gone" }
+        s.doc.geo.away = away
+        s.doc.regen()
+        s.doc.dirty = false
+        let was = std.json.encode(s.doc.d)
+        s.click_step(s.doc.d.features[0].id)
+        assert ses_lv_set(mut s, "Floor", "3") && s.doc.geo.waiting == away
+        s.command(CMD_GF_POCKETS)
+        assert s.sketching && s.sk.held.on
+        ses_lv_save(mut s)
+        assert s.sketching && !s.doc.dirty && std.json.encode(s.doc.d) != was
+        // The sketch closes, then the step goes back.
+        for _ in 0..4u64 { if s.sketching { s.command(CMD_CANCEL) } }
+        assert !s.sketching && s.live.on && s.doc.geo.waiting == away
+        s.command(CMD_CANCEL)
+        assert std.json.encode(s.doc.d) == was && s.doc.dirty
+        assert !away || s.toast == "Stopped. The saved file still has the change: save again"
+    }
+}
+
+test "live: Save in the empty sketch of a step that does not work, then Esc in the replay after it: saved when like the file" {
+    // The state from before the edit is there at once, or it left the cache: then the edit stays, and the file has it.
+    for lost in [false, true] {
+        let s = ses_lv_box()
+        s.path = "/work/lid.bloodcad"
+        s.command(CMD_GF_BIN)
+        s.command(CMD_ACCEPT)
+        s.doc.geo.away = true
+        s.doc.regen()
+        let was = std.json.encode(s.doc.d)
+        s.click_step(s.doc.d.features[1].id)
+        assert ses_lv_choose(mut s, "Result", "Intersect")
+        ses_lv_results(mut s)
+        assert !s.doc.geo.waiting && s.live.on && s.doc.errors[1] != ""
+        s.command(CMD_GF_POCKETS)
+        assert s.sketching && s.sk.held.on
+        ses_lv_save(mut s)
+        let file = std.json.encode(s.doc.d)
+        assert s.sketching && !s.doc.dirty && !s.doc.geo.waiting && file != was
+        s.sk.sk.shapes.push(sk_circle(v2(0.0, 0.0), 5.0))
+        if lost {
+            s.doc.cache = Map.new()
+            s.doc.cache_tris = 0
+        }
+        s.command(CMD_SK_FINISH)
+        assert !s.sketching && s.live.on && s.doc.geo.waiting
+        s.command(CMD_CANCEL)
+        assert std.json.encode(s.doc.d) == (if lost { file.clone() } else { was.clone() }) && s.doc.dirty == !lost
+        assert s.toast == "Stopped. The model is as it was before"
+    }
 }
 
 // ---------------- a tool that waits, and the list of bodies ----------------
