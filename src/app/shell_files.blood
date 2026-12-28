@@ -38,7 +38,7 @@ pub fn shell_thumb(mut s: Session) -> Vec<u8> {
 pub fn shell_write_project(mut s: Session, path: str) needs { std.sys.Fs } fails { DocError } {
     let png = shell_thumb(mut s)
     let bytes = doc_save_bytes_thumb(s.doc, png)?
-    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => fail DocError { msg: "Could not write $path" } }
+    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => fail DocError { msg: "${shell_base_name(path)} cannot be written. Use Save as with another folder" } }
 }
 
 // ---------------- the crash journal ----------------
@@ -89,45 +89,49 @@ pub fn shell_journals_close(move j: ShellJournals) needs { std.sys.Fs } {
 
 pub fn shell_journal_clear(dir: str) needs { std.sys.Fs } {
     if dir.is_empty() { return }
-    if doc_journal_exists(dir) { doc_journal_clear(dir) }
+    doc_journal_clear(dir)
     shell_recovery_delete("$dir/path.txt")
 }
 
-/// Writes the document and the path of its project file.
+/// Writes the journal in this thread.
 pub fn shell_journal_write(mut s: Shell) needs { std.sys.Fs } {
     if s.jdir.is_empty() { return }
-    try {
-        doc_journal_write(s.ses.doc, s.jdir)?
-        std.sys.Fs.write("${s.jdir}/path.txt", std.bytes.of_str(s.ses.path))?
-        s.j_failed = false
-    } catch {
-        // One message, not one for each change.
-        DocError { msg } => {
-            if !s.j_failed { s.ses.say(msg) }
-            s.j_failed = true
-        }
-        std.sys.IoError { .. } => {
-            if !s.j_failed { s.ses.say("Could not write the recovery file") }
-            s.j_failed = true
-        }
-    }
+    let why = shell_writer_run(shell_journal_job(s))
+    shell_journal_wrote(mut s, why)
+}
+
+/// A write ended: `why` is "" or the reason why it failed. One message, not one for each change.
+priv fn shell_journal_wrote(mut s: Shell, why: str) {
+    if why != "" && !s.j_failed { s.ses.say(why) }
+    s.j_failed = why != ""
 }
 
 /// Call it in every turn of the loop. Writes the journal when there is a change and the hand rests.
 /// True when it wrote.
 pub fn shell_journal_tick(mut s: Shell, now_ns: u64) -> bool needs { std.sys.Fs } {
+    shell_journal_stale(mut s)
     if !shell_journal_due(mut s, now_ns) { return false }
     shell_journal_write(mut s)
     true
 }
 
-/// True once when the journal must be written now.
+/// Takes the journal away when nothing is unsaved any more, for example after the open sketch was thrown away. Call it
+/// only while no thread writes. The meshes stay until the window closes: they can be large, and the next journal needs
+/// them again.
+priv fn shell_journal_stale(mut s: Shell) needs { std.sys.Fs } {
+    if s.j_key == "" || s.ses.unsaved() { return }
+    s.j_key = ""
+    shell_recovery_delete("${s.jdir}/doc.json")
+    shell_recovery_delete("${s.jdir}/path.txt")
+}
+
+/// True once when the journal must be written now: the document or the work in the open sketch changed.
 pub fn shell_journal_due(mut s: Shell, now_ns: u64) -> bool {
-    if s.jdir.is_empty() || !s.ses.doc.dirty {
+    if s.jdir.is_empty() || !s.ses.unsaved() {
         s.j_due = false
         return false
     }
-    let key = "${s.ses.doc.rev}/${s.ses.doc.undo_stack.len()}/${s.ses.doc.redo_stack.len()}"
+    let key = "${s.ses.doc.rev}/${s.ses.doc.undo_stack.len()}/${s.ses.doc.redo_stack.len()}/${ses_sketch_key(s.ses)}"
     if key != s.j_key {
         s.j_key = move key
         s.j_at = now_ns
@@ -143,10 +147,17 @@ pub linear struct ShellWriter { pub job: Option<std.sys.Thread<str>> }
 
 pub fn shell_writer_new() -> ShellWriter { ShellWriter { job: .None } }
 
-pub struct ShellWriterJob { pub journal: DocJournalJob, pub path: str }
+/// All that a write needs: the document, the path of its project file, and the open sketch when it has work.
+pub struct ShellWriterJob { pub journal: DocJournalJob, pub path: str, pub sketch: Option<SesKept> }
+
+priv fn shell_journal_job(s: Shell) -> ShellWriterJob needs { std.sys.Fs } {
+    ShellWriterJob { journal: doc_journal_snap(s.ses.doc, s.jdir), path: s.ses.path.clone(), sketch: ses_sketch_kept(s.ses) }
+}
 
 /// Writes a job. "" when it worked, else the message.
-pub fn shell_writer_run(job: ShellWriterJob) -> str needs { std.sys.Fs } {
+pub fn shell_writer_run(move j: ShellWriterJob) -> str needs { std.sys.Fs } {
+    let job = move j
+    if job.sketch is .Some(k) { job.journal.sketch = std.json.encode(k) }
     try {
         doc_journal_put_all(job.journal)?
         std.sys.Fs.write("${job.journal.dir}/path.txt", std.bytes.of_str(job.path))?
@@ -168,8 +179,7 @@ pub fn shell_writer_end(mut w: ShellWriter, mut s: Shell, wait: bool) -> bool {
         return false
     }
     let why = std.sys.Thread.join(move t)
-    if why != "" && !s.j_failed { s.ses.say(why) }
-    s.j_failed = why != ""
+    shell_journal_wrote(mut s, why)
     why == ""
 }
 
@@ -181,10 +191,10 @@ pub fn shell_writer_close(move w: ShellWriter) {
 /// Starts a write when one is due and none runs. When no thread can start, the window writes.
 pub fn shell_writer_tick(mut w: ShellWriter, mut s: Shell, now_ns: u64) needs { std.sys.Fs, std.sys.Threads } {
     if w.job is .Some(_) { return }
+    shell_journal_stale(mut s)
     if !shell_journal_due(mut s, now_ns) { return }
-    let job = ShellWriterJob { journal: doc_journal_snap(s.ses.doc, s.jdir), path: s.ses.path.clone() }
-    let got = std.sys.Thread.spawn(move job, std.sys.Thread.Options { name: .Some("journal") }) { move j =>
-        shell_writer_run(j)
+    let got = std.sys.Thread.spawn(shell_journal_job(s), std.sys.Thread.Options { name: .Some("journal") }) { move j =>
+        shell_writer_run(move j)
     }
     match move got {
         .Ok(t) => {
@@ -193,6 +203,11 @@ pub fn shell_writer_tick(mut w: ShellWriter, mut s: Shell, now_ns: u64) needs { 
         }
         .Err(_) => shell_journal_write(mut s)
     }
+}
+
+/// The window closes. There is no way to ask "save?" then, so unsaved work is kept for the next start.
+pub fn shell_leave(mut s: Shell, recovery: str) needs { std.sys.Fs } {
+    if s.ses.unsaved() { shell_journal_write(mut s) } else { shell_forget(mut s, recovery) }
 }
 
 /// The work is saved or thrown away: no copy of it stays.
@@ -225,8 +240,8 @@ pub fn shell_journal_problem(dir: str) -> str needs { std.sys.Fs } {
 /// The project file the journal in `dir` belongs to, "" when it was never saved.
 pub fn shell_journal_path(dir: str) -> str needs { std.sys.Fs } { shell_small_text("$dir/path.txt") }
 
-/// Opens the work that a crashed window left. The journal goes away only after its content is in the
-/// journal of this window. A mesh that is lost is named.
+/// Opens the work that a crashed or closed window left, and the sketch that was open in it. The journal goes away only
+/// after its content is in the journal of this window. What is lost is named: a mesh, or the sketch.
 pub fn shell_journal_recover(mut s: Shell) needs { std.sys.Fs } {
     let from = s.offer.clone()
     s.offer = ""
@@ -236,17 +251,20 @@ pub fn shell_journal_recover(mut s: Shell) needs { std.sys.Fs } {
         let odd = shell_journal_problem(from)
         if odd != "" { fail DocError { msg: move odd } }
         // The session runs the replay.
-        let doc = doc_journal_open(from, mut lost)?
+        let sketch = ""
+        let doc = doc_journal_open(from, mut lost, mut sketch)?
         let path = shell_journal_path(from)
         s.ses.open_doc(move doc, path)
         s.ses.doc.dirty = true
+        if sketch != "" && !ses_sketch_back(mut s.ses, sketch) { lost.push("The open sketch could not be brought back") }
+        if lost.len() > 0 { s.ses.doc.dirty = true }
         s.j_failed = false
         shell_journal_write(mut s)
         if lost.len() == 0 {
             s.ses.say("Recovered unsaved work")
             if !s.j_failed && !s.jdir.is_empty() { shell_offer_done(s, from) }
         } else {
-            // The old journal stays: its mesh files are the only other copy.
+            // The old journal stays: it is the only other copy of what is lost.
             s.ses.say("Recovered unsaved work. ${lost[0]}${if lost.len() > 1 { " (and ${lost.len() - 1} more)" } else { "" }}")
         }
     } catch {

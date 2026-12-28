@@ -237,7 +237,7 @@ pub fn ses_sketch_leave(mut s: Session) {
 
 /// Finish sketch: on to Extrude (or Revolve).
 pub fn ses_sketch_finish(mut s: Session, revolve: bool) {
-    if !s.sketching { return }
+    if !s.sketching || ses_sketch_waits(mut s) { return }
     if ses_is_point_tool(s.sk.tool) && s.sk.pts.len() >= 2 {
         // A path with three or more points closes itself.
         if s.sk.tool == CMD_SK_LINE && s.sk.pts.len() >= 3 && !ses_wants_open(s) { ses_close_path(mut s) } else { ses_end_path(mut s) }
@@ -333,25 +333,26 @@ priv fn ses_open_finish(mut s: Session) {
         return
     }
     let shown = s.sk.frame
+    let first = if s.sk.loft.len() > 0 { s.sk.loft[0].frame } else { Frame.world() }
     let sk = s.sk.sk.clone()
     let held = std.mem.replace(mut s.sk.held, ses_held_none())
     ses_sketch_leave(mut s)
     if s.doc.index_of(edit) is .Some(i) {
-        let at = ses_step_place(s, i)
+        // The plane goes back into the space of the step without a look at its body: that can have another place, or
+        // not be there yet. An old part keeps its plane, and a new guide stands to the first section as it was shown.
         let next: Vec<FeatPart> = []
         let done = false
-        let one = FeatPart { frame: ses_frame_into(at, shown), sketch: move sk }
         if s.doc.d.features[i].parts is .Some(ps) {
             for k in 0..ps.len() {
                 if k + 1 != part {
                     next.push(ps[k].clone())
                 } else {
                     done = true
-                    if !drop { next.push(one.clone()) }
+                    if !drop { next.push(FeatPart { frame: ps[k].frame, sketch: sk.clone() }) }
                 }
             }
         }
-        if !done && !drop { next.push(move one) }
+        if !done && !drop { next.push(FeatPart { frame: doc_frame_in(s.doc.d.features[i].frame, ses_frame_into(first, shown)), sketch: move sk }) }
         let edited = ses_held_begin(mut s, move held)
         s.doc.d.features[i].parts = .Some(move next)
         s.doc.regen()
@@ -962,6 +963,7 @@ pub fn ses_sketch_title(s: Session) -> str {
 pub fn ses_sketch_hint(s: Session) -> str {
     let t = s.sk.tool
     if s.sk.op == CMD_SK_CORNER { return "Click the corners to round, set the radius, then press OK" }
+    if s.sk.op == CMD_SK_MIRROR { return "Choose the mirror line, then press OK" }
     if s.sk.op != 0 { return "Set the sizes, then press OK" }
     if ses_con_at_id(s.sk.sk, s.sk.con) is .Some(c) {
         return if ses_con_has_value(c.kind) { "Type a size and press Enter. Delete removes it" } else { "Delete removes this constraint" }
@@ -1014,7 +1016,7 @@ pub fn ses_sketch_fields(s: Session) -> Vec<SesField> {
     }
     if s.sk.tool == CMD_SK_PICK {
         if s.sk.sk.index_of(s.sk.pick) is .Some(i) {
-            if s.sk.sk.shapes[i].kind == SK_TEXT { out.push(SesField { label: "Text", value: sk_text_of(s.sk.sk.shapes[i]), suffix: "", error: "" }) }
+            if s.sk.sk.shapes[i].kind == SK_TEXT { out.push(SesField { label: "Text", value: sk_text_of(s.sk.sk.shapes[i]), suffix: "", error: ses_text_missing(sk_text_of(s.sk.sk.shapes[i])) }) }
             let dims = sk_dims(s.sk.sk.shapes[i])
             for k in 0..dims.len() {
                 let label = dims[k].label.clone()
@@ -1038,6 +1040,14 @@ pub fn ses_sketch_fields(s: Session) -> Vec<SesField> {
 }
 
 priv fn ses_loft_has_height(s: Session) -> bool { s.sk.lofting && s.sk.loft.len() > 0 }
+
+/// What to type instead of a size that a shape cannot have.
+priv fn ses_size_told(label: str, x: f64) -> str {
+    if label == "Sides" { return "Type a whole number from 3 to 64" }
+    if label == "Tension" { return "Type a tension from 0.2 to 3" }
+    if x <= 0.000002 && label != "Angle" { return "The ${shell_lower(label)} must be more than 0. Type a larger one" }
+    "This shape cannot take that ${shell_lower(label)}. Type another one"
+}
 
 pub fn ses_sketch_set_field(mut s: Session, at_field: u64, text: str) {
     let i = at_field
@@ -1090,7 +1100,7 @@ pub fn ses_sketch_set_field(mut s: Session, at_field: u64, text: str) {
             if i >= dims.len() || absf(dims[i].value - x) < 0.00001 { return }
             let sh = s.sk.sk.shapes[at].clone()
             if !sk_set_dim(mut sh, i, x) || absf(sk_dims(sh)[i].value - dims[i].value) < 0.00001 {
-                s.say("That size does not work")
+                s.say(ses_size_told(dims[i].label, x))
                 return
             }
             let before = s.sk.sk.clone()
@@ -1100,7 +1110,9 @@ pub fn ses_sketch_set_field(mut s: Session, at_field: u64, text: str) {
             if ses_try_change(mut s, move next, skr_none()) && absf(sk_dims(s.sk.sk.shapes[at])[i].value - dims[i].value) >= 0.00001 {
                 ses_sketch_mark_from(mut s, move before)
             } else {
+                // What the solver said was about the refused sketch.
                 s.sk.sk = move before
+                let _ = ses_solve(mut s, skr_none())
                 s.say("The constraints of the sketch do not allow this size")
             }
         }
@@ -1130,4 +1142,166 @@ pub fn ses_sketch_set_field(mut s: Session, at_field: u64, text: str) {
         s.sk.chord = x
     }
     s.view_dirty = true
+}
+
+// ---------------- the open sketch in the recovery journal ----------------
+
+/// The open sketch as the journal keeps it. What a step can hold is in `step`: the drawing, its plane, the face and
+/// the body it is on, and as `parts` the sections or the profile that were drawn before it. So the checks of a
+/// project file are good for it. The rest is as in `SesSketchState`. (The tool's own sizes, the selection, the
+/// undo list and `held` are not kept.)
+@derive(std.Json)
+pub struct SesKept {
+    pub step: Feature
+    pub home: Frame
+    pub tool: u64
+    pub pts: Vec<V2>
+    pub marks: Vec<V2>
+    pub revolve: bool
+    pub pockets: bool
+    pub stage: u8
+    pub side: u64
+    pub edit_step: u64
+    pub edit_part: u64
+    /// The sketch of `edit_step` was changed.
+    pub changed: bool
+    pub lofting: bool
+    pub brought: bool
+    pub loft_step: u64
+    pub loft_body: u64
+    pub up_from: Frame
+    pub up: f64
+    /// The document around it was as saved.
+    pub clean: bool
+}
+
+/// True when the open sketch holds something that a closing window would lose: work, or a line of two or more points
+/// that is not finished.
+pub fn ses_sketch_unsaved(s: Session) -> bool {
+    s.sketching && (ses_sketch_has_work(s) || (ses_is_point_tool(s.sk.tool) && s.sk.pts.len() > 1))
+}
+
+priv fn ses_kept_step(k: SesSketchState) -> Feature {
+    let f = feat_new(FK_EXTRUDE)
+    f.sketch = k.sk.clone()
+    f.frame = k.frame
+    f.body = k.body
+    if k.plane != 0 { f.plane = .Some(k.plane) }
+    if k.has_face { f.faces.push(k.face) }
+    f.parts = .Some(k.loft.clone())
+    f
+}
+
+/// The open sketch for the journal, `.None` when nothing in it could be lost.
+pub fn ses_sketch_kept(s: Session) -> Option<SesKept> {
+    if !ses_sketch_unsaved(s) { return .None }
+    .Some(SesKept {
+        step: ses_kept_step(s.sk), home: s.sk.home, tool: s.sk.tool, pts: s.sk.pts.clone(), marks: s.sk.marks.clone()
+        revolve: s.sk.revolve, pockets: s.sk.pockets, stage: s.sk.stage, side: s.sk.side
+        edit_step: s.sk.edit_step, edit_part: s.sk.edit_part, changed: s.sk.edit_step != 0 && s.sk.undo.len() > 0
+        lofting: s.sk.lofting, brought: s.sk.brought, loft_step: s.sk.loft_step, loft_body: s.sk.loft_body
+        up_from: s.sk.up_from, up: s.sk.up, clean: !s.doc.dirty
+    })
+}
+
+/// A number that is another one after each change of what the journal keeps of the sketch. 0 = nothing to keep.
+pub fn ses_sketch_key(s: Session) -> u64 {
+    if !ses_sketch_unsaved(s) { return 0 }
+    let h = doc_mix(doc_mix(doc_feat_hash(ses_kept_step(s.sk)), s.sk.edit_step), s.sk.edit_part)
+    doc_mix(doc_mix(h, s.sk.loft_step), if ses_is_point_tool(s.sk.tool) { s.sk.pts.len() } else { 0u64 })
+}
+
+/// Opens the sketch of a journal again, after its document. False, and no sketch is open, when `text` is damaged or
+/// does not belong to this document.
+pub fn ses_sketch_back(mut s: Session, text: str) -> bool {
+    let k: SesKept = std.json.decode(text) catch { std.json.Bad { .. } => return false }
+    if !ses_kept_fits(s.doc, k) { return false }
+    s.sk = ses_sketch_none()
+    s.sk.sk = k.step.sketch.clone()
+    s.sk.frame = k.step.frame
+    s.sk.home = k.home
+    s.sk.body = k.step.body
+    s.sk.plane = k.step.plane ?? 0
+    if k.step.faces.len() > 0 {
+        s.sk.has_face = true
+        s.sk.face = k.step.faces[0]
+    }
+    if k.step.parts is .Some(ps) { s.sk.loft = ps.clone() }
+    s.sk.marks = k.marks.clone()
+    s.sk.revolve = k.revolve
+    s.sk.pockets = k.pockets
+    s.sk.stage = k.stage
+    s.sk.side = k.side
+    s.sk.edit_step = k.edit_step
+    s.sk.edit_part = k.edit_part
+    s.sk.lofting = k.lofting
+    s.sk.brought = k.brought
+    s.sk.loft_step = k.loft_step
+    s.sk.loft_body = k.loft_body
+    s.sk.up_from = k.up_from
+    s.sk.up = k.up
+    // Undo gives the sketch that the step has.
+    if k.changed && s.doc.index_of(k.edit_step) is .Some(i) { s.sk.undo.push(ses_sketch_of(s.doc.d.features[i], k.edit_part)) }
+    let _ = ses_solve(mut s, skr_none())
+    s.sk.tool = if ses_is_sketch_tool(k.tool) { k.tool } else { CMD_SK_PICK }
+    if ses_is_point_tool(k.tool) { s.sk.pts = k.pts.clone() }
+    ses_sketch_enter(mut s)
+    s.doc.dirty = !k.clean
+    ses_sync(mut s)
+    true
+}
+
+/// True, with a message, when the path of a Sweep ends before the body that the Sweep joins is there: after a recovery
+/// the sketch comes first, and the model can need a while. Each way out of a sketch that looks for a body asks this.
+pub fn ses_sketch_waits(mut s: Session) -> bool {
+    let need = if s.sk.stage == SES_STAGE_PATH { s.sk.loft_body } else { 0u64 }
+    if !s.doc.geo.waiting || need == 0 || ses_find_body(s.doc.bodies, need) is .Some(_) { return false }
+    s.say("The model is still updating. Finish the sketch when it is there")
+    true
+}
+
+/// Sketch `part` of a step: 0 is its own, k its part k - 1. Past the end there is none yet.
+priv fn ses_sketch_of(f: Feature, part: u64) -> Sketch {
+    if part == 0 { return f.sketch.clone() }
+    if f.parts is .Some(ps) && part <= ps.len() { return ps[part - 1].sketch.clone() }
+    Sketch.new()
+}
+
+/// The kind of step `id`, 0 when there is no such step.
+priv fn ses_kept_kind(doc: Doc, id: u64) -> u64 { if doc.index_of(id) is .Some(i) { doc.d.features[i].kind } else { 0u64 } }
+
+priv fn ses_kept_near(pts: [V2]) -> bool {
+    for p in pts { if !(absf(p.x) <= DOC_REACH && absf(p.y) <= DOC_REACH) { return false } }
+    true
+}
+
+/// True when the kept sketch is sound and belongs to the document.
+priv fn ses_kept_fits(doc: Doc, k: SesKept) -> bool {
+    // As strict as with a step of a project file.
+    let one = Doc.new()
+    one.d.features.push(k.step.clone())
+    doc_check_data(mut one.d) catch { DocError { .. } => return false }
+    if !doc_in_reach(k.step) || !doc_frame_near(k.home) || !doc_frame_near(k.up_from) || !(absf(k.up) <= DOC_REACH) { return false }
+    if !ses_kept_near(k.pts) || !ses_kept_near(k.marks) { return false }
+    let before = if k.step.parts is .Some(ps) { ps.len() } else { 0u64 }
+    if k.step.plane is .Some(id) { if ses_kept_kind(doc, id) != FK_PLANE { return false } }
+    if k.lofting && (k.stage != SES_STAGE_NONE || k.edit_step != 0) { return false }
+    if k.loft_step != 0 && !(k.lofting && before > 0 && ses_kept_kind(doc, k.loft_step) == FK_LOFT) { return false }
+    if k.edit_step == 0 {
+        // A path needs its profile. Pockets and a guide belong to a step.
+        if k.pockets { return false }
+        return k.stage == SES_STAGE_NONE || k.stage == SES_STAGE_PROFILE || (k.stage == SES_STAGE_PATH && before > 0 && k.side <= 2)
+    }
+    let .Some(i) = doc.index_of(k.edit_step) else { return false }
+    let kind = doc.d.features[i].kind
+    let parts = if doc.d.features[i].parts is .Some(ps) { ps.len() } else { 0u64 }
+    if k.stage == SES_STAGE_GUIDE {
+        // The guide that the Loft has, or a new one after its sections. It is drawn with the sections on the screen.
+        let had = ses_guide_of(doc.d.features[i])
+        return kind == FK_LOFT && before > 0 && (if had > 0 { k.edit_part == had } else { k.edit_part > parts })
+    }
+    if k.stage == SES_STAGE_PATH { return kind == FK_SWEEP && k.edit_part == 1 && parts > 0 }
+    if k.stage != SES_STAGE_NONE || k.edit_part != 0 { return false }
+    if k.pockets { return kind == FK_GF_BIN }
+    kind == FK_EXTRUDE || kind == FK_REVOLVE || kind == FK_SWEEP
 }

@@ -10,6 +10,14 @@ RIGHT = [
     "SAME PLACE | 166 | Align puts two equal boxes in one place | / another tool:",
     "OFF SCREEN | 42 | a bolt of 1 m does not fit the view | 1 m long",
     r"CUT | 100,101,102,103,105,187 | the long file name of the test | '1\d\d_",
+    "SILENT | 1 | Select is on already in a new document, and the hint says where to start | / empty: nothing changes and nothing is said",
+    "SILENT | 113 | Enter has nothing to keep: a second Enter after a step must not bring a message, and no OK button shows | / empty: nothing changes and nothing is said",
+    "SILENT | 114 | Esc has nothing to close: a person presses it more than once to be sure | / empty: nothing changes and nothing is said",
+    "SILENT | 127 | a new document is in the Iso view already, and its button is lit | / empty: nothing changes and nothing is said",
+    "SILENT | 183 | only the box of a slow model has the button, so a person cannot press it here | / empty: nothing changes and nothing is said",
+    "SILENT | 193 | only a row of the recent projects starts it, so a person cannot press it here | / empty: nothing changes and nothing is said",
+    "SILENT | 194 | only the question about unsaved work has the button, so a person cannot press it here | / empty: nothing changes and nothing is said",
+    "SILENT | 195 | only the question about unsaved work has the button, so a person cannot press it here | / empty: nothing changes and nothing is said",
     "WANT | 46 | a question for the owner: must the selected face go to the bed? | with a face",
 ]
 
@@ -499,7 +507,7 @@ f("silent", "Minor", "Commands that do nothing and say nothing",
   "Add a message at each of these returns",
   [117, 132, 70, 71, 72, 209, 212, 200], "L[1].toast == ''",
   "said(1, -1) != ''",
-  more=[(n, s, "L[-1].toast == ''", "said(-1) != ''") for n, s in (("Show edges", "10,113,132"), ("Lock X", "10,113,70"), ("Lock Y", "10,113,71"), ("Lock Z", "10,113,72"), ("Delete a constraint", LINES + ",209"), ("Round corner", SK + ",212"))]
+  more=[(n, s, "L[-1].toast == ''", "said(-1) != ''") for n, s in (("Show edges", "10,113,132"), ("Lock X", "10,113,70"), ("Lock Y", "10,113,71"), ("Lock Z", "10,113,72"), ("Delete a constraint", LINES + ",209"), ("Round corner", SK + ",212"), ("Lock X, a step from the list", "10,113,31,set:Move X:5,113,114,e:1,70"), ("Lock X, Move waits for a body", TWO + ",31,70"))]
   + [("Open line", SK + ",200,at:-:-10:-10:0,113", "L[-1].toast == '' and L[-2].sketch.clicked == 1 and L[-1].sketch.clicked == 1 and L[-1].sketch.shapes == 0", "said(-1) != ''")])
 
 f("move-first", "Minor", "Move, Turn, Scale, Place with nothing selected and two bodies",
@@ -515,11 +523,11 @@ f("move-first", "Minor", "Move, Turn, Scale, Place with nothing selected and two
 f("texts", "Minor", "Messages that do not say what to do",
   "10,113,180,27,look",
   "\"This is a reference body. A step cannot change it.\", \"Needs a step that was deleted\", \"This tool cannot use what was selected.\", \"That size does not work\", \"The size is too large for this edge\", \"Could not open: Could not read ...\". An import error has the whole path (up to 154 characters) and does not say \"Use Open\" for a project. Export says \"there is no visible body\" while a reference body shows, and \"the outline of all bodies, from above has no lines\" for an empty bed. Bake of one step says \"1 steps became one\".",
-  "Each message names the next action, for example \"Set Use as to Solid first\". An import error has the file name once.",
+  "Each message names the next action, for example \"Press Cancel, double-click it and press Reference\". An import error has the file name once.",
   "`src/doc/doc.blood:1875, 2051`, `src/app/ses_steps.blood:128`, `src/app/ses_make.blood:371`, `src/app/ses_sketch.blood:969`, `src/app/shell.blood:2457`, `src/app/ses_export.blood:77, 86`, `src/app/ses_place.blood:353`",
   "Write these texts again with the next action",
-  [31, 32, 33, 101, 102, 103, 104, 23, 112, 157, 202, 179, 105, 106, 107, 187, 188, 189, 190, 191, 192], "'reference body' in L[4].doc.steps[1].error and 'Use as' not in said(4)",
-  "'Use as' in said(4)",
+  [31, 32, 33, 101, 102, 103, 104, 23, 112, 157, 202, 179, 105, 106, 107, 187, 188, 189, 190, 191, 192], "'reference body' in L[4].doc.steps[1].error and not tells(said(4))",
+  "'double-click' in said(4) and 'press Reference' in said(4)",
   more=[("deleted step", FACE + ",26,113,e:0,112", "any('Needs a step that was deleted' in s.error and not tells(s.error) for s in L[-1].doc.steps)", "any(tells(s.error) for s in L[-1].doc.steps)"),
         ("not for this tool", "10,113,114,at:-:0:-15:20,155", "'cannot use what was selected' in said(-1) and not tells(said(-1))", "tells(said(-1))"),
         ("size", SK + ",202,at:-:0:0:0,set:Height:0", "'size does not work' in said(-1) and not tells(said(-1))", "tells(said(-1))"),
@@ -527,6 +535,8 @@ f("texts", "Minor", "Messages that do not say what to do",
         ("open", "reply:open:{in}/nothing.bloodcad,do:101", "L[-1].toast.startswith('Could not open: Could not read')", "tells(said(-1)) and said(-1).count('Could not') < 2"),
         ("save", "10,113,reply:save:{out}/no/such/folder/a.bloodcad,do:102", "L[-1].toast.startswith('Could not save: Could not write')", "tells(said(-1)) and said(-1).count('Could not') < 2"),
         ("import of a project", "reply:open:{in}/part.bloodcad,do:104", "'is not a .stl' in L[-1].toast and 'Open' not in L[-1].toast", "'Open' in said(-1) and said(-1).count('part.bloodcad') == 1 and '/' not in said(-1)"),
+        ("import of a text file", "reply:open:{in}/notes.txt,do:104", "'/' in said(-1)", "tells(said(-1)) and '/' not in said(-1)"),
+        ("export of a hidden body", "10,113,116,do:105", "'there is no visible body' in said(-1)", "tells(said(-1))"),
         ("export of a reference", "10,113,180,do:105", "L[-1].doc.bodies[0].shown and 'there is no visible body' in L[-1].toast and not tells(said(-1))", "tells(said(-1))"),
         ("flat export of an empty bed", "do:191", "'has no lines' in L[-1].toast and not tells(said(-1))", "tells(said(-1))"),
         ("bake of one step", "10,113,179", "'1 steps became one' in L[-1].toast", "said(-1) != '' and '1 steps' not in said(-1)")],
@@ -673,7 +683,7 @@ f("photo-modes", "Minor", "Next photo studio, Next photo finish, Printed look wi
   "Give the message of Save photo",
   [143, 145, 144], "not L[-1].modes.photo and L[3].toast != '' and 'Photo mode' not in L[3].toast",
   "L[3].modes.photo or 'Photo mode' in said(3)",
-  more=[("finish", "10,113,145,look", "not L[-1].modes.photo and L[3].toast != '' and 'Photo mode' not in L[3].toast"), ("printed", "10,113,144,look", "not L[-1].modes.photo and L[3].toast != '' and 'Photo mode' not in L[3].toast")])
+  more=[("finish", "10,113,145,look", "not L[-1].modes.photo and L[3].toast != '' and 'Photo mode' not in L[3].toast"), ("quality", "10,113,146,look", "not L[-1].modes.photo and L[3].toast != '' and 'Photo mode' not in L[3].toast"), ("printed", "10,113,144,look", "not L[-1].modes.photo and L[3].toast != '' and 'Photo mode' not in L[3].toast")])
 
 f("plus-key", "Minor", "The key + without Shift (number block, some keyboards)",
   "10,113,key:+",
