@@ -51,7 +51,7 @@ Left 210 pt, right 290 pt, top bar 44 pt, status 26 pt. Dark theme. Minimum wind
 | `Cmd+Z`, `Shift+Cmd+Z` undo, redo. `Cmd+S` save, `Cmd+O` open, `Cmd+N` new, `Cmd+E` export STL | |
 | `Space` or `Cmd+K` | command palette (shell) |
 | `G` move, `R` turn, `S` scale; then `X` `Y` `Z` lock an axis; digits type an exact value | on the selected body |
-| Digits while the button holds the arrow of a tool, an edge or a face | the exact size: the mouse no longer changes it, until `Backspace` has emptied it. `Enter` and `Esc` end the drag |
+| Digits while the button holds the arrow of a tool, an edge or a face | the exact size: the mouse no longer changes it, until `Backspace` has emptied it. Then the size is that of the mouse again at once, also when the mouse does not move. `Enter` and `Esc` end the drag |
 | A drag of an arrow, a face or a locked axis that points at the eye | up on the screen is out |
 | `Up` and `Down` in a number field, or after digits typed in the view | one step more or less: 1 mm, 1 degree, 1 of a count, 0.1 of a factor. `Shift`: 10 times that, `Option`: a tenth of it (a count: 1). The number stops at the limits of the field. See Shell duties |
 | `K` sketch, `B` box, `C` cylinder, `E` extrude, `P` push/pull, `H` hole, `V` select | tools |
