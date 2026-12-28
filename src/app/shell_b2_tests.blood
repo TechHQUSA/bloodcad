@@ -333,6 +333,23 @@ test "b2 F28: an empty document without a file has nothing to save" {
     }
 }
 
+/// A block, and an Extrude that is a part of it.
+priv fn shell_b2_two() -> Doc {
+    let doc = Doc.new()
+    let id: u64 = 0
+    for n in 0..2u64 {
+        let f = feat_new(FK_EXTRUDE)
+        let _ = f.sketch.add(sk_rect(v2(0.0, 0.0), v2(if n == 0 { 40.0 } else { 10.0 }, 20.0)))
+        f.x[0] = if n == 0 { "20" } else { "30" }
+        f.body = id
+        f.op = if n == 0 { FOP_NEW } else { FOP_ADD }
+        let made = doc.push(move f)
+        if n == 0 { id = made }
+    }
+    assert doc.error_count() == 0 && doc.bodies.len() == 1
+    doc
+}
+
 test "b2 F28: a document whose steps were deleted or undone is work while Undo or Redo can bring them back" {
     provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
         for (way, back) in [("e:0,$CMD_DELETE", CMD_UNDO), ("$CMD_UNDO", CMD_REDO)] {
@@ -393,6 +410,94 @@ test "b2 F28: the copy of a document whose steps are all gone holds the last wor
             assert way != 2 || d.features[0].kind == FK_CYLINDER
             assert b.ses.path == (if way == 5 { "/work/lid.bloodcad" } else { "" }) && b.ses.sketching == (way == 6)
         }
+    }
+}
+
+test "b2 F28: the copy never goes back past an edit, however many steps an older state had" {
+    provide { std.sys.MemFs } {
+        for way in 0..5u64 {
+            let home = "/edit$way"
+            let s = shell_new(Session.new())
+            s.jdir = "$home/journal-1"
+            if way < 2 {
+                // One of three boxes was deleted. Then another one got a new width.
+                for _ in 0..3u64 { let _ = s.ses.doc.push(feat_new(FK_BOX)) }
+                s.ses.delete_step(s.ses.doc.d.features[0].id)
+                s.ses.click_step(s.ses.doc.d.features[0].id)
+                s.ses.set_field(0, "33")
+                s.ses.command(CMD_ACCEPT)
+                assert s.ses.doc.d.features[0].x[0] == "33"
+            } else if way == 2 {
+                // Two steps became one: Bake.
+                s = shell_new(ses_w3_open(shell_b2_two()))
+                s.jdir = "$home/journal-1"
+                let id = s.ses.doc.d.features[0].id
+                assert s.ses.doc.bake(id).err == "" && s.ses.doc.d.features.len() == 1
+            } else {
+                // A named value got another size, and a box was placed.
+                assert s.ses.set_param("wall", "2.5") && s.ses.set_param("gap", "1") && s.ses.set_param("wall", "3.5")
+                if way == 4 {
+                    let id = s.ses.doc.push(feat_new(FK_BOX))
+                    s.ses.doc.checkpoint()
+                    assert s.ses.doc.try_place(id, shell_w3_spot(1)) == ""
+                }
+            }
+            let steps = std.json.encode(s.ses.doc.d.features)
+            let values = std.json.encode(s.ses.doc.d.params)
+            // Then all goes, one after the other: from the first one, or from the last one.
+            while s.ses.doc.d.features.len() > 0 {
+                let k = if way == 1 { s.ses.doc.d.features.len() - 1 } else { 0u64 }
+                s.ses.delete_step(s.ses.doc.d.features[k].id)
+            }
+            while s.ses.doc.d.params.len() > 0 {
+                let name = s.ses.doc.d.params[0].name.clone()
+                s.ses.remove_param(name)
+            }
+            assert doc_is_blank(s.ses.doc.d) && s.ses.unsaved()
+            shell_leave(mut s, "")
+            let b = shell_w3_start("$home/journal-1", "$home/journal-2", false)
+            assert std.json.encode(b.ses.doc.d.features) == steps && std.json.encode(b.ses.doc.d.params) == values
+            assert b.ses.doc.error_count() == 0 && b.ses.doc.bodies.len() == b.ses.doc.d.features.len()
+            assert way != 4 || shell_w3_same(b.ses.doc.bodies[0].place, shell_w3_spot(1))
+        }
+    }
+}
+
+test "b2 F28: the copy holds the last work also when all steps went while the model updates" {
+    provide { std.sys.Host } {
+        let l = geo_link_new("", [], "")
+        let w = geo_work_new()
+        provide { std.sys.MemFs } {
+            for way in 0..3u64 {
+                let s = shell_new(Session.new())
+                s.jdir = "/j/a"
+                s.ses.doc.geo.away = true
+                assert s.ses.set_param("h", "20")
+                let f = feat_new(FK_EXTRUDE)
+                let _ = f.sketch.add(sk_rect(v2(0.0, 0.0), v2(40.0, 20.0)))
+                f.x[0] = "h"
+                let id = s.ses.doc.push(move f)
+                assert id != 0
+                shell_w3_answer(mut l, mut w, mut s.ses)
+                assert !s.ses.doc.geo.waiting && s.ses.set_param("h", "33") && s.ses.doc.geo.waiting
+                if way == 0 {
+                    for _ in 0..3u64 { s.ses.command(CMD_UNDO) }
+                } else {
+                    // With 2 the change of the value is undone and done again before.
+                    if way == 2 { for cmd in [CMD_UNDO, CMD_REDO] { s.ses.command(cmd) } }
+                    s.ses.delete_step(id)
+                    s.ses.remove_param("h")
+                }
+                // Nothing waits in an empty document, so its lists are what the person sees.
+                assert doc_is_blank(s.ses.doc.d) && !s.ses.doc.geo.waiting && s.ses.unsaved()
+                shell_leave(mut s, "")
+                let b = shell_w3_start("/j/a", "/j/b", false)
+                assert b.ses.doc.d.features.len() == 1 && b.ses.doc.d.params.len() == 1 && b.ses.doc.d.params[0].expr == "33"
+                assert b.ses.doc.error_count() == 0 && absf(b.ses.doc.bodies[0].solid.bbox().hi.z - 33.0) < 0.000001
+                shell_journal_clear("/j/b")
+            }
+        }
+        geo_link_close(move l)
     }
 }
 

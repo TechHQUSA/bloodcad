@@ -228,7 +228,7 @@ nowhere else, and it does not change the project file format.
   named value holds nothing, also with another printer or material: no question, no copy, no offer.
 - **All steps were deleted or undone** in a document without a file: it is work while Undo or Redo can bring a step or a named value back.
   New and Open ask. The copy has no undo list, so it holds the last work: the newest state that holds something. Steps that were deleted one
-  after the other come back together.
+  after the other come back together. The copy never goes back past an edit: a step that was deleted before the last edit stays away.
 - **Write:** 250 ms after the last change, on a thread, and never while the button is held. The window writes it once more when it closes,
   because there is no question then. Save, New and a discarded sketch take the journal away.
 - **Recover** opens the document and then the sketch, with its plane, its tool and the points of a line that was not finished. Not kept: the
