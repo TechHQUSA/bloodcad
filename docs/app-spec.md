@@ -194,8 +194,9 @@ Quality, the flag Printed look, and the buttons Save photo and Back to model. `E
 - The grain is measured on the picture itself (`src/render/rt_noise.blood`): the passes fall into two halves, and the two halves differ
   only by their grain. The meter reads after every second pass, from pass 8 on, and takes the third worst tile of 16 x 16 pixels in every
   block of 3 x 3 tiles. On a Retina screen the limit is 1.2 times as high, because the pixels are smaller.
-- The passes run on all threads. A new picture goes to the window at most eight times a second. When a picture costs much, the next one waits
-  16 times as long as that cost, but not longer than two seconds. The preview, the first whole pass and the last picture always come at once.
+- The passes run on all threads, in steps of about 30 ms. Between two steps the window handles its events. A new picture goes to the window at
+  most eight times a second. When a picture costs much, the next one waits 16 times as long as that cost, but not longer than two seconds. The
+  preview, the first whole pass and the last picture always come at once.
 - The chip at the top of the view says "Photo preview", then "Photo pass 84 of 256", then "Photo done at pass 146 (clean)" or
   "Photo done at pass 256 (limit)". In Photo mode it does not say the time of the last replay.
 - A change of the view, the model, the colours, the studio, the finish or the printed look starts the picture again. A change of the quality

@@ -76,8 +76,8 @@ pub struct SesFx {
     pub film_key: str
     /// When the next picture may go to the window.
     pub next_show_ns: u64
-    /// Time one row of the film takes, ns (0 = not known yet).
-    pub row_ns: f64
+    /// Time that each row of the film took in the last pass, ns. Before the first pass: a guess from the preview.
+    pub row_cost: Vec<f32>
     /// Time spent on the film since it started, and the rows that made.
     pub trace_ns: u64
     pub trace_rows: u64
@@ -96,7 +96,7 @@ pub fn ses_fx_new() -> SesFx {
         photo: false, studio: 0, finish: 1, quality: 1, exact: 0, printed: false,
         scene: rt_scene_new(rt_look_default()), scene_key: "", scene_bodies: [],
         pre: rt_film(0, 0), pre_rgba: [], film: rt_film(0, 0), meter: rtn_meter(rt_film(0, 0)), film_key: "", next_show_ns: 0,
-        row_ns: 0.0, trace_ns: 0, trace_rows: 0, meter_ns: 0, show_ns: 0, shows: 0, build_ns: 0,
+        row_cost: [], trace_ns: 0, trace_rows: 0, meter_ns: 0, show_ns: 0, shows: 0, build_ns: 0,
     }
 }
 
@@ -483,6 +483,26 @@ pub fn ses_photo_note(s: Session) -> str {
     "Photo pass $n of ${ses_photo_quality(s).passes}"
 }
 
+/// How many rows of a film of `h` rows, from row `y0` on, fit in `left` ns. Each row counts with the time in `cost`
+/// (`SesFx.row_cost`). A row with the model takes 9 to 18 times as long as one with the backdrop alone (scenes of the
+/// bench), so the time of the last slice says nothing about the next one. At least 16 rows: the threads need work.
+pub fn ses_photo_rows(cost: [f32], h: u64, y0: u64, left: f64) -> u64 {
+    let sum: f64 = 0.0
+    let y = y0
+    while y < h {
+        if y < cost.len() { sum += cost[y].to_f64() }
+        if y >= y0 + 16 && (y >= cost.len() || sum > left) { break }
+        y += 1
+    }
+    y - y0
+}
+
+/// Keeps what a slice of `rows` rows from row `y0` took.
+pub fn ses_photo_took(mut cost: Vec<f32>, y0: u64, rows: u64, ns: f64) {
+    let each = (ns / maxf(rows.to_f64(), 1.0)).to_f32()
+    for y in y0..y0 + rows { if y < cost.len() { cost[y] = each } }
+}
+
 pub fn ses_photo_step(mut s: Session, budget_ns: u64) -> bool needs { std.tasks.Tasks } {
     if !s.fx.photo { return false }
     ses_meshes(mut s)
@@ -531,32 +551,36 @@ pub fn ses_photo_step(mut s: Session, budget_ns: u64) -> bool needs { std.tasks.
     let worked = false
     let first = s.fx.film.passes == 0
     if s.fx.pre.passes == 0 {
+        let r0 = std.perf.now_ns()
         rt_pass(s.fx.scene, cam, mut s.fx.pre)
+        // A row of the film has three times the pixels, and the rows with the model take longer than the mean row.
+        let each = ses_since(r0).to_f64() / maxf(s.fx.pre.h.to_f64(), 1.0) * 6.0
+        s.fx.row_cost = Vec.filled<f32>(s.fx.film.h, each.to_f32())
         rt_show_rows(s.fx.pre, mut s.fx.pre_rgba, 0, s.fx.pre.h)
         fresh = true
     } else {
         while ses_photo_end(s) == "" {
             let r0 = std.perf.now_ns()
             let left = if t0 + budget > r0 { (t0 + budget - r0).to_f64() } else { 0.0 }
-            let rows = if s.fx.row_ns > 0.0 { clampf(left / s.fx.row_ns, 16.0, 4096.0).to_u64() } else { 16u64 }
             // Never past the end of the pass in work: after each pass the picture can be done.
-            let rest = if s.fx.film.next_row < s.fx.film.h { s.fx.film.h - s.fx.film.next_row } else { s.fx.film.h }
-            if rows > rest { rows = rest }
+            let y0 = if s.fx.film.next_row < s.fx.film.h { s.fx.film.next_row } else { 0u64 }
+            let rows = ses_photo_rows(s.fx.row_cost, s.fx.film.h, y0, left)
             if rows == 0 { break }
             rt_rows(s.fx.scene, cam, mut s.fx.film, rows)
             let r1 = std.perf.now_ns()
             let took = if r1 > r0 { r1 - r0 } else { 0u64 }
-            s.fx.row_ns = maxf(took.to_f64() / rows.to_f64(), 1.0)
+            ses_photo_took(mut s.fx.row_cost, y0, rows, took.to_f64())
             s.fx.trace_ns += took
             s.fx.trace_rows += rows
             worked = true
             let r2 = r1
-            if rows == rest {
+            if y0 + rows == s.fx.film.h {
                 rtn_feed(mut s.fx.meter, s.fx.film)
                 r2 = std.perf.now_ns()
                 s.fx.meter_ns += if r2 > r1 { r2 - r1 } else { 0u64 }
             }
-            if r2 >= t0 + budget { break }
+            // The first whole pass goes to the window at once, so the step ends here.
+            if r2 >= t0 + budget || (first && s.fx.film.passes > 0) { break }
         }
     }
     let now = std.perf.now_ns()
