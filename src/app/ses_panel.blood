@@ -681,22 +681,25 @@ test "panel: Flip direction of a Revolve is there for a part of a turn, and show
 }
 
 test "panel: an old Revolve that goes round the other axis turns as a new step does" {
-    for red in [false, true] {
+    // A shape from 2 to 6 along the red axis and from 3 to 9 along the green one, on the top of a box of 40 x 30 x 20.
+    // `red` is the axis of the old step. The press takes the other one: where the quarter turn is then, its volume, and
+    // a point in the middle of it.
+    for (red, lo, hi, quarter, mid) in [
+        (false, v3(2.0, 0.0, 20.0), v3(6.0, 9.0, 29.0), 72.0 * PI, v3(4.0, 4.2, 24.2)),
+        (true, v3(0.0, 3.0, 20.0), v3(6.0, 9.0, 26.0), 48.0 * PI, v3(2.8, 6.0, 22.8)),
+    ] {
         for op in [FOP_NEW, FOP_CUT] {
             let doc = Doc.new()
             let box = doc.push(feat_new(FK_BOX))
-            // The same step twice: as it was saved before "Flip direction", and as it is made today round the other axis.
-            for old in [true, false] {
-                let f = feat_new(FK_REVOLVE)
-                let _ = f.sketch.add(sk_rect(v2(2.0, 3.0), v2(6.0, 9.0)))
-                f.frame.o = v3(0.0, 0.0, 20.0)
-                f.x[0] = "90"
-                f.op = op
-                f.body = if op == FOP_NEW { 0u64 } else { box }
-                f.flag = if old { [red] } else { [!red, false] }
-                f.off = !old
-                let _ = doc.push(move f)
-            }
+            let f = feat_new(FK_REVOLVE)
+            let _ = f.sketch.add(sk_rect(v2(2.0, 3.0), v2(6.0, 9.0)))
+            f.frame.o = v3(0.0, 0.0, 20.0)
+            f.x[0] = "90"
+            f.op = op
+            f.body = if op == FOP_NEW { 0u64 } else { box }
+            // One option: it was saved before "Flip direction".
+            f.flag = [red]
+            let _ = doc.push(move f)
             let s = Session.new()
             s.set_viewport(900.0, 600.0, 1.0)
             s.open_doc(move doc, "")
@@ -706,13 +709,14 @@ test "panel: an old Revolve that goes round the other axis turns as a new step d
             assert ses_flags_text(s) == "Around the red axis:${!red}, Flip direction:false"
             s.command(CMD_ACCEPT)
             let got = s.doc.bodies[s.doc.bodies.len() - 1].solid.clone()
-            s.doc.d.features[1].off = true
-            s.doc.d.features[2].off = false
-            s.doc.regen()
-            let want = s.doc.bodies[s.doc.bodies.len() - 1].solid.clone()
-            assert got.volume() == want.volume() && got.bbox().lo.dist(want.bbox().lo) + got.bbox().hi.dist(want.bbox().hi) == 0.0
-            // Up from the plane, and into the material for a cut.
-            if op == FOP_NEW { assert got.bbox().lo.z == 20.0 && got.bbox().hi.z > 21.0 } else { assert got.volume() < 24000.0 - 1.0 }
+            if op == FOP_NEW {
+                // Up from the plane.
+                assert got.bbox().lo.dist(lo) < 0.000001 && got.bbox().hi.dist(hi) < 0.000001
+                assert absf(got.volume() - quarter) < 1.0 && got.contains_point(mid)
+            } else {
+                // Into the material: the box without the same quarter, but below the plane.
+                assert absf(got.volume() - (24000.0 - quarter)) < 1.0 && !got.contains_point(v3(mid.x, mid.y, 40.0 - mid.z))
+            }
         }
     }
 }
@@ -749,6 +753,49 @@ test "panel: an old Revolve that was a full turn turns as a new step does when i
             s.set_field(0, "80")
             assert s.doc.d.features[0].flag == [red] && s.doc.error_count() == 0
             assert if red { absf(s.doc.bodies[0].solid.bbox().lo.z) < 0.000001 } else { absf(s.doc.bodies[0].solid.bbox().hi.z) < 0.000001 }
+        }
+    }
+}
+
+test "panel: Undo gives an old full turn its options and its body back, and Redo takes the new ones again" {
+    for red in [false, true] {
+        let far: f64 = if red { 15.0 } else { 10.0 }
+        // The angle is a number in the panel, or it is a named value.
+        for named in [false, true] {
+            let f = feat_new(FK_REVOLVE)
+            let _ = f.sketch.add(sk_rect(v2(5.0, 5.0), v2(10.0, 15.0)))
+            f.x[0] = if named { "turn" } else { "360" }
+            f.flag = [red]
+            let doc = Doc.new()
+            if named { assert doc.set_param("turn", "360") }
+            let _ = doc.push(move f)
+            let s = Session.new()
+            s.set_viewport(900.0, 600.0, 1.0)
+            s.open_doc(move doc, "")
+            let was = s.doc.bodies[0].solid.clone()
+            if named {
+                assert s.set_param("turn", "90")
+            } else {
+                s.click_step(1)
+                s.set_field(0, "90")
+                s.command(CMD_ACCEPT)
+            }
+            for cmd in [CMD_UNDO, CMD_REDO, CMD_UNDO] {
+                // A quarter that goes up from the bed.
+                if cmd == CMD_UNDO {
+                    assert s.doc.d.features[0].flag == [red, false]
+                    assert absf(s.doc.bodies[0].solid.bbox().lo.z) < 0.000001 && absf(s.doc.bodies[0].solid.bbox().hi.z - far) < 0.000001
+                }
+                s.command(cmd)
+                if cmd == CMD_REDO { continue }
+                // The whole ring, as far below the bed as above it.
+                assert s.doc.d.features[0].flag == [red] && s.doc.error_count() == 0
+                let now = s.doc.bodies[0].solid.clone()
+                assert absf(now.bbox().lo.z + far) < 0.1 && absf(now.bbox().hi.z - far) < 0.1
+                assert absf(now.volume() - (if red { PI * (225.0 - 25.0) * 5.0 } else { PI * (100.0 - 25.0) * 10.0 })) < 20.0
+                assert now.pos.len() == was.pos.len()
+                for k in 0..was.pos.len() { assert now.pos[k].dist(was.pos[k]) == 0.0 }
+            }
         }
     }
 }
