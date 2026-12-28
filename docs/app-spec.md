@@ -204,6 +204,8 @@ Quality, the flag Printed look, and the buttons Save photo and Back to model. `E
   (no field = Normal).
 - `--shot out.png --photo N` makes a picture of exactly N passes. The grain and the quality do not count there, so the same command gives
   the same photo each time. Its chip says "Photo N passes", and the panel has no Quality row.
+- `--photo-bench FOLDER --scene demo|bin|rod|ball` says how long Photo mode needs for its picture and where the time goes. It opens no
+  window. The options that compare two versions of the tracer are in the header of `src/app/photo_bench.blood`.
 
 ## Shell duties
 
