@@ -5,6 +5,8 @@
 /// adds to the selection, and the step starts as soon as there is enough.
 namespace bw
 
+priv const SES_NO_SPACE: str = "There is no closed space behind this point"
+
 pub fn ses_is_make(kind: u64) -> bool {
     kind == FK_TAPER || kind == FK_UNFOLD || kind == FK_MAGNET_BODY || (kind >= FK_MOVE_FACE && kind <= FK_MOVE_HOLE) || (kind >= FK_SEPARATE && kind <= FK_ALIGN)
 }
@@ -127,8 +129,21 @@ priv fn ses_tilt_feature(s: Session, at: SesFaceAt) -> Option<Feature> {
     .None
 }
 
+/// True when Fill at `p`, a point in body `k` and in no other one, gives only a copy of that body: no
+/// other body takes a part out of it.
+priv fn ses_fill_copies(parts: [Solid], k: u64, p: V3) -> bool {
+    let box = parts[k].bbox()
+    let near = false
+    for i in 0..parts.len() { if i != k && parts[i].bbox().overlaps(box) { near = true } }
+    if !near { return true }
+    let whole = shp_fill([parts[k].clone()], p) catch { ShpError { .. } => return false }
+    let cell = shp_fill(parts, p) catch { ShpError { .. } => return false }
+    let v = whole.volume()
+    absf(v - cell.volume()) <= maxf(0.001, v * 0.000001)
+}
+
 /// The space at which Fill works for a click along a ray: a closed hollow first, else a part that
-/// bodies share, else the inside of one body.
+/// bodies share, else what other bodies leave of the inside of one body.
 priv fn ses_fill_point(s: Session, x: f64, y: f64) -> Option<V3> {
     let (ro, rd) = s.cam.ray(x, y, s.vw, s.vh)
     let ts: Vec<f64> = []
@@ -152,13 +167,20 @@ priv fn ses_fill_point(s: Session, x: f64, y: f64) -> Option<V3> {
         if i + 1 >= ts.len() || ts[i + 1] - ts[i] < 0.01 { continue }
         let p = ro.madd(rd, (ts[i] + ts[i + 1]) * 0.5)
         let n: u64 = 0
-        for k in 0..parts.len() { if parts[k].contains_point(p) { n += 1 } }
+        let at: u64 = 0
+        for k in 0..parts.len() {
+            if parts[k].contains_point(p) {
+                n += 1
+                at = k
+            }
+        }
         let r: u64 = if n == 0 { 0 } else if n > 1 { 1 } else { 2 }
         if r >= rank { continue }
         if n == 0 {
             let cell = shp_fill(parts, p) catch { ShpError { .. } => Solid.new() }
             if cell.is_empty() { continue }
         }
+        if n == 1 && ses_fill_copies(parts, at, p) { continue }
         rank = r
         best = .Some(p)
     }
@@ -202,23 +224,27 @@ priv fn ses_magnet_in_pocket(s: Session, faces: Vec<SesFaceAt>) -> Option<Featur
     .None
 }
 
+/// Kinds that change whole bodies: one step for each selected body.
+priv fn ses_wants_bodies(kind: u64) -> bool { kind == FK_TAPER || kind == FK_SEPARATE || kind == FK_PATCH }
+
+/// The step of such a kind for body `id`. Taper goes along the first flat face of the body that is selected.
+priv fn ses_make_whole(s: Session, kind: u64, id: u64) -> Feature {
+    let f = feat_new(kind)
+    f.body = id
+    if kind != FK_TAPER { return f }
+    let faces = ses_faces_at(s)
+    for i in 0..faces.len() {
+        if f.faces.len() > 0 || faces[i].r.body != id || s.live.base[faces[i].bi].solid.faces[faces[i].face].kind != PLANE { continue }
+        f.faces.push(faces[i].r)
+        f.frame = ses_face_frame(s.live.base[faces[i].bi].solid, faces[i].face)
+    }
+    f
+}
+
 /// The step the selection makes, or None when something is missing.
 priv fn ses_make_feature(s: Session, kind: u64) -> Option<Feature> {
     let faces = ses_faces_at(s)
     let f = feat_new(kind)
-    if kind == FK_TAPER || kind == FK_SEPARATE || kind == FK_PATCH {
-        let id = ses_target(s)
-        if id == 0 { return .None }
-        f.body = id
-        if kind == FK_TAPER {
-            for i in 0..faces.len() {
-                if f.faces.len() > 0 || faces[i].r.body != id || s.live.base[faces[i].bi].solid.faces[faces[i].face].kind != PLANE { continue }
-                f.faces.push(faces[i].r)
-                f.frame = ses_face_frame(s.live.base[faces[i].bi].solid, faces[i].face)
-            }
-        }
-        return .Some(move f)
-    }
     if kind == FK_FILL {
         // The middle of the selected bodies, when there is something to fill.
         let ids = ses_selected_bodies(s)
@@ -231,7 +257,10 @@ priv fn ses_make_feature(s: Session, kind: u64) -> Option<Feature> {
             if !s.live.base[i].hidden && !s.live.base[i].reference { parts.push(s.live.base[i].placed()) }
         }
         let cell = shp_fill(parts, box.center()) catch { ShpError { .. } => Solid.new() }
-        return if cell.is_empty() { .None } else { .Some(move g) }
+        if cell.is_empty() { return .None }
+        let inside: Vec<u64> = []
+        for k in 0..parts.len() { if parts[k].contains_point(box.center()) { inside.push(k) } }
+        return if inside.len() == 1 && ses_fill_copies(parts, inside[0], box.center()) { .None } else { .Some(move g) }
     }
     if kind == FK_SEW || kind == FK_ALIGN {
         let ids = ses_selected_bodies(s)
@@ -353,9 +382,15 @@ pub fn ses_make_start(mut s: Session, cmd: u64) {
 
 /// Makes the step when the selection is enough for it. `clicked` tells the person what is missing.
 priv fn ses_make_try(mut s: Session, kind: u64, clicked: bool) {
-    let made = ses_make_feature(s, kind)
-    if made is .Some(f) {
-        let _ = ses_add_step(mut s, f.clone())
+    let fs: Vec<Feature> = []
+    if ses_wants_bodies(kind) {
+        let ids = ses_targets(s)
+        for id in ids { fs.push(ses_make_whole(s, kind, id)) }
+    } else if ses_make_feature(s, kind) is .Some(f) {
+        fs.push(f.clone())
+    }
+    if fs.len() > 0 {
+        let _ = ses_add_steps(mut s, move fs)
         return
     }
     // What was selected does not fit this tool: start clean.
@@ -387,7 +422,7 @@ pub fn ses_make_click(mut s: Session, x: f64, y: f64) {
             let f = ses_fill_feature(s, p)
             let _ = ses_add_step(mut s, move f)
         } else {
-            s.say("There is no closed space behind this point")
+            s.say(SES_NO_SPACE)
         }
         return
     }
@@ -398,7 +433,10 @@ pub fn ses_make_click(mut s: Session, x: f64, y: f64) {
     } else {
         ses_sel_none()
     }
-    if hit.kind == SES_NOTHING { return }
+    if hit.kind == SES_NOTHING {
+        ses_say_missed(mut s)
+        return
+    }
     for i in 0..s.sel.len() {
         if ses_same(s.live.base, s.live.base_meshes, s.sel[i], hit) {
             let _ = s.sel.remove(i) ?? hit
@@ -449,6 +487,8 @@ priv fn ses_make_change(mut s: Session, i: u64, kind: u64, x: f64, y: f64) {
             s.doc.d.features[i].frame = Frame { o: p, ..Frame.world() }
             s.doc.regen()
             s.view_dirty = true
+        } else {
+            s.say(SES_NO_SPACE)
         }
         return
     }
@@ -489,10 +529,14 @@ priv fn ses_make_change(mut s: Session, i: u64, kind: u64, x: f64, y: f64) {
             return
         }
         if kind == FK_TAPER {
-            if b.id != s.doc.d.features[i].body || b.solid.faces[hit.face].kind != PLANE { return }
+            let at = ses_step_for(s, i, b.id)
+            if b.id != s.doc.d.features[at].body || b.solid.faces[hit.face].kind != PLANE {
+                ses_say_missed(mut s)
+                return
+            }
             ses_touch(mut s)
-            s.doc.d.features[i].faces = [r]
-            s.doc.d.features[i].frame = ses_face_frame(b.solid, hit.face)
+            s.doc.d.features[at].faces = [r]
+            s.doc.d.features[at].frame = ses_face_frame(b.solid, hit.face)
             s.doc.regen()
             s.view_dirty = true
             return
@@ -514,7 +558,30 @@ priv fn ses_make_change(mut s: Session, i: u64, kind: u64, x: f64, y: f64) {
         } else {
             s.say(ses_make_hint(s, kind, true))
         }
+    } else {
+        ses_say_missed(mut s)
     }
+}
+
+/// After a click that hit nothing the open tool can use: says what to click. A tool that waits says its
+/// hint, a tool with its step open says what changes the step.
+pub fn ses_say_missed(mut s: Session) {
+    let kind = ses_kind_of_tool(s.live.tool)
+    if ses_step_index(s) is .Some(i) { kind = s.doc.d.features[i].kind }
+    let text = if s.live.step == 0 {
+        ses_live_hint(s)
+    } else if kind == FK_FILLET || kind == FK_CHAMFER {
+        "Click an edge"
+    } else if kind == FK_SEW {
+        "Click a body"
+    } else if kind == FK_SHELL || ses_wants_many(kind) {
+        "Click a face"
+    } else if ses_is_make(kind) && kind != FK_TAPER {
+        ses_make_hint(s, kind, true)
+    } else {
+        "Click a flat face"
+    }
+    s.say(text)
 }
 
 /// What to do next in one of these tools.

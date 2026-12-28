@@ -62,10 +62,10 @@ pub fn doc_names_limit(f: Feature) -> str {
 
 /// The ids a step reads: `body`, `tool`, the bodies of `faces` and `edges`, `bodies`, and the
 /// Plane or Axis step in `plane`, the Curve step a Sweep follows and the Curve steps a bridge joins.
-/// No id is listed twice.
+/// No id is listed twice. A shape with its own body only keeps `body` for a later change of its Result.
 pub fn doc_graph_reads(f: Feature) -> Vec<u64> {
     let out = DocIds { out: [], seen: Map.new() }
-    doc_graph_add(mut out, f.body)
+    if !feat_makes_shape(f.kind) || f.op != FOP_NEW { doc_graph_add(mut out, f.body) }
     doc_graph_add(mut out, f.tool)
     for i in 0..f.faces.len() { doc_graph_add(mut out, f.faces[i].body) }
     for i in 0..f.edges.len() { doc_graph_add(mut out, f.edges[i].body) }
@@ -264,4 +264,231 @@ pub fn doc_curve_make(f: Feature, v: [f64], place: Frame, ends: [BrlCurve]) -> B
 pub fn Doc.curve_of(doc: Doc, id: u64) -> Option<BrlCurve> {
     for i in 0..doc.curves.len() { if doc.curves[i].id == id { return .Some(doc.curves[i].curve.clone()) } }
     .None
+}
+
+// ---- what counts as read ----
+
+/// A working step of a kind that makes a shape, at x = 100 or, with `z`, around the middle of a face at that height.
+priv fn doc_graph_t_shape(mut doc: Doc, kind: u64, x: f64, z: f64) -> Feature {
+    let f = feat_new(kind)
+    f.frame.o = v3(x, 0.0, z)
+    if kind == FK_EXTRUDE || kind == FK_REVOLVE || kind == FK_SWEEP || kind == FK_LOFT { let _ = f.sketch.add(sk_rect(v2(4.0, 4.0), v2(10.0, 10.0))) }
+    if kind == FK_LOFT {
+        let top = Sketch.new()
+        let _ = top.add(sk_rect(v2(4.0, 4.0), v2(8.0, 8.0)))
+        f.parts = .Some([FeatPart { frame: Frame { o: v3(x, 0.0, z + 60.0), ..Frame.world() }, sketch: move top }])
+    }
+    if kind == FK_SWEEP {
+        // The path goes up from the middle of the profile.
+        let path = Sketch.new()
+        let _ = path.add(sk_open_path([v2(7.0, 0.0), v2(7.0, 60.0)]))
+        f.parts = .Some([FeatPart { frame: Frame { o: v3(x, 7.0, z), x: V3.axis(0), y: V3.axis(2), z: V3.axis(1).neg() }, sketch: move path }])
+    }
+    if kind == FK_IMPORT { f.text = doc.add_asset("part", prim_box(zero3(), v3(5.0, 6.0, 7.0))) }
+    f
+}
+
+/// The kinds that make a shape.
+priv fn doc_graph_t_kinds() -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in 1..100u64 { if feat_makes_shape(k) && !doc_graph_reads_all(k) { out.push(k) } }
+    out
+}
+
+/// What step `id` gives: its error, and the mesh of the body it makes.
+priv fn doc_graph_t_got(doc: Doc, id: u64) -> str {
+    let why = doc.errors[doc.index_of(id) ?? 0].clone()
+    if doc.body_index(id) is .Some(b) { return "$why ${doc_solid_stamp(doc.bodies[b].solid)}" }
+    why
+}
+
+/// Changes one size of step `a` and returns how many other steps the replay runs.
+priv fn doc_graph_t_ran(mut doc: Doc, a: u64, slot: u64, to: str) -> u64 {
+    doc.regen()
+    doc.d.features[doc.index_of(a) ?? 0].x[slot] = to.clone()
+    doc.regen()
+    doc.regen_ran - 1
+}
+
+/// The top face of the first box (its face 5).
+priv fn doc_graph_t_top(doc: Doc, a: u64) -> FRef {
+    let b = doc.body_index(a) ?? 0
+    doc_face_ref(doc.bodies[b], doc.bodies[b].solid.faces_tagged(a, 5)[0], v3(0.0, 0.0, 20.0))
+}
+
+priv fn doc_graph_t_low(doc: Doc, id: u64) -> f64 { doc.bodies[doc.body_index(id) ?? 0].solid.bbox().lo.z }
+
+test "graph: a step counts the body it changes, its faces, edges, plane and path. A shape with its own body does not count the body it remembers" {
+    for k in 1..100u64 {
+        if doc_graph_reads_all(k) { continue }
+        for op in [FOP_NEW, FOP_ADD, FOP_CUT, FOP_COMMON] {
+            let f = feat_new(k)
+            f.op = op
+            f.body = 7
+            assert doc_has(doc_graph_reads(f), 7) == !(feat_makes_shape(k) && op == FOP_NEW)
+            f.tool = 8
+            f.faces.push(FRef { body: 9, feat: 1, local: 1, p: zero3(), n: zero3() })
+            f.edges.push(ERef { body: 10, fa: 1, la: 1, fb: 1, lb: 2, p: zero3() })
+            f.bodies = .Some([11])
+            f.plane = .Some(12)
+            f.path = .Some(13)
+            let rs = doc_graph_reads(f)
+            for id in [8u64, 9u64, 10u64, 11u64, 12u64] { assert doc_has(rs, id) }
+            assert doc_has(rs, 13) == (k == FK_SWEEP)
+            // The same body through a face counts, whatever the Result is.
+            f.faces[0] = FRef { body: 7, ..f.faces[0] }
+            assert doc_has(doc_graph_reads(f), 7)
+        }
+    }
+}
+
+test "graph: a shape with its own body is the same, whatever body it remembers" {
+    let kinds = doc_graph_t_kinds()
+    assert kinds.len() == 15
+    for k in kinds {
+        for on_face in [false, true] {
+            let doc = Doc.new()
+            let a = doc.push(feat_new(FK_BOX))
+            let f = doc_graph_t_shape(mut doc, k, if on_face { 0.0 } else { 100.0 }, if on_face { 20.0 } else { 0.0 })
+            if on_face { f.faces.push(doc_graph_t_top(doc, a)) }
+            let id = doc.push(move f)
+            assert doc.error_count() == 0 && doc.bodies.len() == 2
+            let i = doc.index_of(id) ?? 0
+            // Each switch of the step alone, too.
+            for w in 0..(doc.d.features[i].flag.len() + 1) {
+                if w > 0 { doc.d.features[i].flag[w - 1] = !doc.d.features[i].flag[w - 1] }
+                doc.d.features[i].body = 0
+                doc.regen()
+                let want = doc_graph_t_got(doc, id)
+                // The box, and a body that is gone: a step that reads it would fail.
+                for b in [a, 999u64] {
+                    doc.d.features[i].body = b
+                    doc.regen()
+                    assert doc_graph_t_got(doc, id) == want
+                }
+                if w > 0 { doc.d.features[i].flag[w - 1] = !doc.d.features[i].flag[w - 1] }
+            }
+        }
+    }
+}
+
+test "graph: the same holds with text, a constraint, a pocket and a baked mesh" {
+    for way in 0..4u64 {
+        let doc = Doc.new()
+        let a = doc.push(feat_new(FK_BOX))
+        let f = doc_graph_t_shape(mut doc, if way == 2 { FK_GF_BIN } else if way == 3 { FK_BOX } else { FK_EXTRUDE }, 0.0, 20.0)
+        if way == 0 { let _ = f.sketch.add(sk_text(v2(12.0, 0.0), 5.0, 0.0, "HL")) }
+        if way == 1 {
+            let r = f.sketch.shapes[0].id
+            let _ = f.sketch.add_con(SKC_FIX, f.sketch.ref_of(r, SKR_POINT, 0), skr_none(), "")
+            assert f.sketch.add_con(SKC_DISTANCE, f.sketch.ref_of(r, SKR_POINT, 0), f.sketch.ref_of(r, SKR_POINT, 1), "9") != 0
+        }
+        if way == 2 { let _ = f.sketch.add(sk_rect(v2(0.0 - 5.0, 0.0 - 5.0), v2(5.0, 5.0))) }
+        f.faces.push(doc_graph_t_top(doc, a))
+        let id = doc.push(move f)
+        assert doc.error_count() == 0
+        if way == 3 { assert doc.bake(id).err == "" && doc.assets[0].baked }
+        let i = doc.index_of(id) ?? 0
+        let want = doc_graph_t_got(doc, id)
+        for b in [a, 999u64] {
+            doc.d.features[i].body = b
+            doc.regen()
+            assert doc.d.features[i].op == FOP_NEW && doc_graph_t_got(doc, id) == want
+        }
+    }
+}
+
+test "graph: a change of a body runs the shapes that depend on it" {
+    for k in doc_graph_t_kinds() {
+        // On its top face.
+        let doc = Doc.new()
+        let a = doc.push(feat_new(FK_BOX))
+        let f = doc_graph_t_shape(mut doc, k, 0.0, 20.0)
+        f.faces.push(doc_graph_t_top(doc, a))
+        f.body = a
+        let id = doc.push(move f)
+        let low = doc_graph_t_low(doc, id)
+        let was = doc_graph_t_got(doc, id)
+        assert doc_graph_t_ran(mut doc, a, 2, "33") == 1 && doc_graph_t_got(doc, id) != was
+        // The path of a sweep stays where it was drawn, all other shapes go up as a whole.
+        if k != FK_SWEEP { assert absf(doc_graph_t_low(doc, id) - low - 13.0) < 0.000001 }
+        // On a plane step that is on that face.
+        let up = Doc.new()
+        let ua = up.push(feat_new(FK_BOX))
+        let p = feat_new(FK_PLANE)
+        p.faces.push(doc_graph_t_top(up, ua))
+        p.frame.o = v3(0.0, 0.0, 20.0)
+        p.x[0] = "5"
+        let pid = up.push(move p)
+        let g = doc_graph_t_shape(mut up, k, 0.0, 0.0)
+        g.plane = .Some(pid)
+        g.body = ua
+        let gid = up.push(move g)
+        assert up.error_count() == 0
+        let glow = doc_graph_t_low(up, gid)
+        let gwas = doc_graph_t_got(up, gid)
+        assert doc_graph_t_ran(mut up, ua, 2, "33") == 1 && doc_graph_t_got(up, gid) != gwas
+        if k != FK_SWEEP { assert absf(doc_graph_t_low(up, gid) - glow - 13.0) < 0.000001 }
+        // Added to it, cut from it, or the common part.
+        for op in [FOP_ADD, FOP_CUT, FOP_COMMON] {
+            let c = Doc.new()
+            let ca = c.push(feat_new(FK_BOX))
+            let h = doc_graph_t_shape(mut c, k, 100.0, 0.0)
+            h.body = ca
+            h.op = op
+            let _ = c.push(move h)
+            assert doc_graph_t_ran(mut c, ca, 2, "33") == 1
+        }
+    }
+}
+
+test "graph: a change of a body runs the shapes on an axis along its edge and along a curve on its face" {
+    let doc = Doc.new()
+    let a = doc.push(feat_new(FK_BOX))
+    let x = feat_new(FK_AXIS)
+    x.edges.push(ERef { body: a, fa: a, la: 1, fb: a, lb: 5, p: v3(20.0, 0.0, 20.0) })
+    let xid = doc.push(move x)
+    let c = feat_new(FK_CYLINDER)
+    c.plane = .Some(xid)
+    c.body = a
+    let cid = doc.push(move c)
+    assert doc.error_count() == 0
+    let hi = doc.bodies[1].solid.bbox().hi.x
+    assert doc_graph_t_ran(mut doc, a, 0, "50") == 1
+    assert doc.bodies[1].id == cid && absf(doc.bodies[1].solid.bbox().hi.x - hi - 5.0) < 0.000001
+    // A 3D curve on a plane on the face. Two sweeps with their own bodies follow it: one starts at a fixed place, one on the plane.
+    let up = Doc.new()
+    let ua = up.push(feat_new(FK_BOX))
+    let p = feat_new(FK_PLANE)
+    p.faces.push(doc_graph_t_top(up, ua))
+    p.frame.o = v3(0.0, 0.0, 20.0)
+    let pid = up.push(move p)
+    let v = feat_new(FK_CURVE)
+    v.plane = .Some(pid)
+    v.pts3 = .Some([zero3(), v3(0.0, 0.0, 30.0)])
+    let vid = up.push(move v)
+    let s = feat_new(FK_SWEEP)
+    s.path = .Some(vid)
+    s.body = ua
+    s.frame.o = v3(0.0, 0.0, 20.0)
+    let _ = s.sketch.add(sk_rect(v2(0.0 - 2.0, 0.0 - 2.0), v2(2.0, 2.0)))
+    let _ = up.push(s.clone())
+    s.plane = .Some(pid)
+    s.frame = Frame.world()
+    let sid = up.push(move s)
+    assert up.error_count() == 0 && absf(doc_graph_t_low(up, sid) - 20.0) < 0.000001
+    assert doc_graph_t_ran(mut up, ua, 2, "33") == 2 && absf(doc_graph_t_low(up, sid) - 33.0) < 0.000001
+}
+
+test "graph: a change of a body does not run a shape with its own body that only remembers it" {
+    for k in doc_graph_t_kinds() {
+        let doc = Doc.new()
+        let a = doc.push(feat_new(FK_BOX))
+        let f = doc_graph_t_shape(mut doc, k, 100.0, 0.0)
+        f.body = a
+        let id = doc.push(move f)
+        let was = doc_graph_t_got(doc, id)
+        assert doc_graph_t_ran(mut doc, a, 2, "33") == 0
+        assert doc.error_count() == 0 && doc_graph_t_got(doc, id) == was
+    }
 }

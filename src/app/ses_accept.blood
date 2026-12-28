@@ -17,6 +17,8 @@ pub struct SesCheck {
     /// The redo history from before the change.
     pub redo: Vec<DocData>
     pub was_dirty: bool
+    /// The next check is for another body of the same edit: they are kept or taken back together.
+    pub more: bool
 }
 
 /// An edit that goes on after the tool closed for a while: what Cancel needs.
@@ -50,11 +52,17 @@ pub fn ses_step_problem(doc: Doc, id: u64) -> str {
 /// Why the open step cannot be kept. A step that was opened and not changed has nothing to refuse.
 priv fn ses_live_problem(s: Session) -> str {
     if !s.live.on || !s.live.checkpointed || s.live.step == 0 || s.doc.geo.waiting { return "" }
-    for k in 0..s.live.many.len() {
-        let why = ses_step_problem(s.doc, s.live.many[k])
-        if why != "" { return why }
+    for id in s.live.many {
+        let why = ses_step_problem(s.doc, id)
+        if why != "" { return ses_problem_of(s, id, why) }
     }
     ses_step_problem(s.doc, s.live.step)
+}
+
+/// The problem of one step of a tool on several bodies: it says which body.
+priv fn ses_problem_of(s: Session, id: u64, why: str) -> str {
+    if s.doc.index_of(id) is .Some(i) { return "$why (${ses_body_name(s, s.doc.d.features[i].body)})" }
+    why.clone()
 }
 
 priv fn ses_run_pending(mut s: Session) {
@@ -109,10 +117,10 @@ pub fn ses_accept(mut s: Session) {
             let n = s.doc.undo_stack.len()
             let ids = s.live.many.clone()
             if ids.len() == 0 { ids.push(s.live.step) }
-            for id in ids {
+            for k in 0..ids.len() {
                 let old: Option<Feature> = .None
-                if n > 0 { old = ses_feature_in(s.doc.undo_stack[n - 1], id) }
-                s.geo.checks.push(SesCheck { id, old, redo: s.live.redo_keep.clone(), was_dirty: s.live.was_dirty })
+                if n > 0 { old = ses_feature_in(s.doc.undo_stack[n - 1], ids[k]) }
+                s.geo.checks.push(SesCheck { id: ids[k], old, redo: s.live.redo_keep.clone(), was_dirty: s.live.was_dirty, more: k + 1 < ids.len() })
             }
         } else {
             let why = ses_live_problem(s)
@@ -129,6 +137,14 @@ pub fn ses_accept(mut s: Session) {
 priv fn ses_live_name(s: Session) -> str {
     if ses_step_index(s) is .Some(i) { return ses_step_title(s, i) }
     "The step"
+}
+
+/// True, with a message, when `cmd` is the button of the tool whose step is open: the tool stays as it
+/// is. Only another tool accepts the open one.
+pub fn ses_still_open(mut s: Session, cmd: u64) -> bool {
+    if !s.live.on || s.live.step == 0 || s.live.by != cmd { return false }
+    s.say("${ses_live_name(s)} is still open. Press OK first")
+    true
 }
 
 /// True when the open step does not work but holds a drawing: a new tool must not throw that away.
@@ -211,20 +227,20 @@ priv fn ses_check_fix(mut d: DocData, c: SesCheck) {
     }
 }
 
-/// Takes a step back that does not work, also when other steps were added after it.
-priv fn ses_check_drop(mut s: Session, c: SesCheck) {
+/// Takes back the steps of one edit, one of which does not work, also when other steps were added after it.
+priv fn ses_check_drop(mut s: Session, edit: [SesCheck]) {
     let n = s.doc.undo_stack.len()
     let at = NONE
-    for k in 0..n { if ses_check_before(s.doc.undo_stack[k], c) { at = k } }
+    for k in 0..n { if ses_check_before(s.doc.undo_stack[k], edit[0]) { at = k } }
     if at != NONE && at + 1 == n && !(s.live.on && s.live.checkpointed) {
         let _ = s.doc.undo()
-        s.doc.redo_stack = c.redo.clone()
-        s.doc.dirty = c.was_dirty
+        s.doc.redo_stack = edit[0].redo.clone()
+        s.doc.dirty = edit[0].was_dirty
     } else {
         let from = if at == NONE { 0u64 } else { at + 1 }
         for k in from..n {
             let d = s.doc.undo_stack[k].clone()
-            ses_check_fix(mut d, c)
+            for j in 0..edit.len() { ses_check_fix(mut d, edit[j]) }
             s.doc.undo_stack[k] = move d
         }
         // The undo point after the change is now the same as the one before it.
@@ -232,7 +248,7 @@ priv fn ses_check_drop(mut s: Session, c: SesCheck) {
             let _ = s.doc.undo_stack.remove(at + 1) ?? s.doc.d.clone()
             s.doc.geo.moves -= 1
         }
-        ses_check_fix(mut s.doc.d, c)
+        for j in 0..edit.len() { ses_check_fix(mut s.doc.d, edit[j]) }
         s.doc.regen()
     }
     if s.live.on {
@@ -246,30 +262,50 @@ priv fn ses_check_drop(mut s: Session, c: SesCheck) {
 /// Looks at the steps that were left early, now that their results are there.
 pub fn ses_checks_run(mut s: Session) {
     let list = std.mem.replace(mut s.geo.checks, [])
-    for k in 0..list.len() {
-        if s.doc.geo.waiting {
-            s.geo.checks.push(list[k].clone())
-            continue
-        }
-        // The step is open again: its own OK decides.
+    let next: u64 = 0
+    while next < list.len() {
+        // From `at` to `next`: the steps of one edit, one for each of its bodies.
+        let at = next
+        next += 1
+        while next < list.len() && list[next - 1].more { next += 1 }
+        // A step is open again: its own OK decides.
         // It is looked at again when that tool closes.
-        if (s.live.on && s.live.step == list[k].id) || (s.sketching && s.sk.edit_step == list[k].id) {
-            s.geo.checks.push(list[k].clone())
+        let later = s.doc.geo.waiting
+        for k in at..next {
+            if (s.live.on && s.live.step == list[k].id) || (s.sketching && s.sk.edit_step == list[k].id) { later = true }
+        }
+        if later {
+            for k in at..next { s.geo.checks.push(list[k].clone()) }
             continue
         }
-        let why = ses_step_problem(s.doc, list[k].id)
+        let why = ""
+        for k in at..next {
+            why = ses_step_problem(s.doc, list[k].id)
+            if why == "" { continue }
+            if next > at + 1 { why = ses_problem_of(s, list[k].id, why) }
+            break
+        }
         if why == "" { continue }
         let name = "The step"
-        if s.doc.index_of(list[k].id) is .Some(i) { name = ses_step_title(s, i) }
-        ses_check_drop(mut s, list[k])
+        if s.doc.index_of(list[at].id) is .Some(i) { name = ses_step_title(s, i) }
+        ses_check_drop(mut s, list[at..next])
         s.say("$name was not kept. $why.")
     }
 }
 
-/// After Redo: a step that came back must work, like any other.
+/// True when body `id` has a placement in the saved state `d`.
+priv fn ses_placed_in(d: DocData, id: u64) -> bool {
+    for i in 0..d.props.len() { if d.props[i].id == id && d.props[i].place is .Some(_) { return true } }
+    false
+}
+
+/// After Redo: a step that came back must work, like any other. The steps of one redo are one edit.
 pub fn ses_check_redone(mut s: Session) {
     let n = s.doc.undo_stack.len()
     if n == 0 { return }
+    let edit: Vec<SesCheck> = []
+    // Bodies whose placement became a step. Without that step the body would jump, so it stays.
+    let home: Vec<u64> = []
     for i in 0..s.doc.d.features.len() {
         let f = s.doc.d.features[i].clone()
         let old = ses_feature_in(s.doc.undo_stack[n - 1], f.id)
@@ -278,8 +314,15 @@ pub fn ses_check_redone(mut s: Session) {
             f.off = o.off
             f.name = o.name.clone()
             if std.json.encode(f) == std.json.encode(o) { continue }
+        } else if f.kind == FK_MOVE && !home.contains(f.body) && ses_placed_in(s.doc.undo_stack[n - 1], f.body) && !ses_placed_in(s.doc.d, f.body) {
+            home.push(f.body)
+            continue
         }
-        s.geo.checks.push(SesCheck { id: f.id, old, redo: [], was_dirty: true })
+        edit.push(SesCheck { id: f.id, old, redo: [], was_dirty: true, more: false })
+    }
+    for k in 0..edit.len() {
+        edit[k].more = k + 1 < edit.len()
+        s.geo.checks.push(edit[k].clone())
     }
     if !s.doc.geo.waiting { ses_checks_run(mut s) }
 }

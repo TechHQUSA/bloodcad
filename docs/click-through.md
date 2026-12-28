@@ -63,8 +63,8 @@ A script changes files only in the folder of its trace and below, whatever way i
 
 To change a row of the table, change `tools/check/pass/gen/flist.py`. Then run `mkfaults.py` and `mkdoc.py` of that folder.
 
-Today 2222 of 2382 runs have no finding, and 25 were skipped: they press the button of a command that has none on the screen.
-The other 135 have 163 findings. 137 of them come from a fault of the table. 26 are no fault: a copy that starts on its body
+Today 2248 of 2382 runs have no finding, and 25 were skipped: they press the button of a command that has none on the screen.
+The other 109 have 130 findings. 101 of them come from a fault of the table. 29 are no fault: a copy that starts on its body
 while Move is open, a second press of Extrude or Revolve that keeps the tool, a bolt of 1 m that does not fit the view,
 the long file names of the test, one question for the owner (below).
 

@@ -238,6 +238,10 @@ pub fn feat_slots(kind: u64) -> Vec<DocSlotDef> {
             doc_slot("Turn Z", "0", DOC_SLOT_DEG, 0.0 - 3600.0, 3600.0),
             doc_slot("Scale", "1", DOC_SLOT_NUM, 0.001, 1000.0),
             doc_angle("Turn about axis", "0", 0.0 - 3600.0, 3600.0),
+            // Along one axis, on top of Scale. A step from an older project does not have them: then they are 1.
+            doc_slot("Scale X", "1", DOC_SLOT_NUM, 0.001, 1000.0),
+            doc_slot("Scale Y", "1", DOC_SLOT_NUM, 0.001, 1000.0),
+            doc_slot("Scale Z", "1", DOC_SLOT_NUM, 0.001, 1000.0),
         ]
     }
     if kind == FK_PATTERN { return [doc_count("Count", "3", 200.0), doc_any("Step X", "20"), doc_any("Step Y", "0"), doc_any("Step Z", "0")] }
@@ -923,6 +927,13 @@ pub fn doc_frame(f: Feature, bodies: [Body]) -> Frame {
     doc_place(Feature { frame: doc_square_frame(f.frame), ..f.clone() }, bodies)
 }
 
+/// True when a simple shape (Box to Ring) on a face goes into the material: Cut and Intersect with the
+/// stored frame turned against the face. A project from before this stores it along the face and stays.
+priv fn doc_goes_in(f: Feature) -> bool {
+    if f.kind > FK_TORUS || f.faces.len() == 0 || (f.op != FOP_CUT && f.op != FOP_COMMON) { return false }
+    f.frame.z.dot(f.faces[0].n) < 0.0
+}
+
 priv fn doc_place(f: Feature, bodies: [Body]) -> Frame {
     if f.faces.len() == 0 { return f.frame }
     let r = f.faces[0]
@@ -931,7 +942,7 @@ priv fn doc_place(f: Feature, bodies: [Body]) -> Frame {
         if doc_find_face(bodies[i].solid, r) is .Some(fi) {
             let face = bodies[i].solid.faces[fi]
             if face.kind != PLANE { return f.frame }
-            let n = face.n
+            let n = if doc_goes_in(f) { face.n.neg() } else { face.n }
             let o = f.frame.o.madd(n, 0.0 - f.frame.o.sub(face.o).dot(n))
             let x = f.frame.x.madd(n, 0.0 - f.frame.x.dot(n))
             let xx = if x.len() < 0.001 { n.any_perp() } else { x.norm() }
@@ -1405,6 +1416,23 @@ priv fn doc_exec(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], env: 
     doc_exec_kind(f, v, bodies, assets, mut step)?
 }
 
+/// After a scale that differs from axis to axis. `old` are the faces from before `m`. A round wall stays
+/// round only when it grew the same in both directions across its axis, else it becomes a free face.
+priv fn doc_round_faces(mut s: Solid, old: [Face], m: M4) {
+    for i in 0..s.faces.len() {
+        if old[i].kind != CYL { continue }
+        let n = s.faces[i].n
+        let u = old[i].n.any_perp()
+        let a = m.dir(u)
+        let b = m.dir(old[i].n.cross(u))
+        a = a.madd(n, 0.0 - a.dot(n))
+        b = b.madd(n, 0.0 - b.dot(n))
+        let k = a.len()
+        let round = absf(k - b.len()) <= 0.000000001 * k && absf(a.dot(b)) <= 0.000000001 * k * k
+        s.faces[i] = if round { Face { r: old[i].r * k, ..s.faces[i] } } else { Face { kind: FREE, ..s.faces[i] } }
+    }
+}
+
 /// Runs a step whose sketches are solved and whose numbers are in reach.
 priv fn doc_exec_kind(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], mut step: DocStep) fails { DocError } {
     let k = f.kind
@@ -1420,7 +1448,9 @@ priv fn doc_exec_kind(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], 
     }
     if k == FK_SPHERE {
         let fr = doc_frame(f, bodies)
-        doc_apply_shape(f, bodies, prim_sphere(fr.at(0.0, 0.0, v[0] * 0.5), v[0] * 0.5), mut step)?
+        // Into a face goes half a ball: a whole one would only touch the face from below.
+        let up = if doc_goes_in(f) { 0.0 } else { v[0] * 0.5 }
+        doc_apply_shape(f, bodies, prim_sphere(fr.at(0.0, 0.0, up), v[0] * 0.5), mut step)?
         return
     }
     if k == FK_CONE {
@@ -1431,7 +1461,8 @@ priv fn doc_exec_kind(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], 
     if k == FK_TORUS {
         if v[1] >= v[0] { fail DocError { msg: "The tube must be thinner than the ring" } }
         let fr = doc_frame(f, bodies)
-        let up = Frame { o: fr.at(0.0, 0.0, v[1] * 0.5), ..fr }
+        // Into a face goes half the tube: a round groove.
+        let up = Frame { o: fr.at(0.0, 0.0, if doc_goes_in(f) { 0.0 } else { v[1] * 0.5 }), ..fr }
         doc_apply_shape(f, bodies, prim_torus(up, v[0] * 0.5, v[1] * 0.5), mut step)?
         return
     }
@@ -1536,7 +1567,7 @@ priv fn doc_exec_kind(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], 
         let ix = doc_body_at(bodies, f.body)?
         let s = bodies[ix].solid.clone()
         let pivot = s.bbox().center()
-        let m = M4.scale_about(pivot, v3(v[6], v[6], v[6]))
+        let m = M4.scale_about(pivot, v3(v[6] * v[8], v[6] * v[9], v[6] * v[10]))
         m = M4.rotate_about(pivot, V3.axis(0), deg(v[3])).mul(m)
         m = M4.rotate_about(pivot, V3.axis(1), deg(v[4])).mul(m)
         m = M4.rotate_about(pivot, V3.axis(2), deg(v[5])).mul(m)
@@ -1546,7 +1577,9 @@ priv fn doc_exec_kind(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], 
             if f.plane.is_none() { fail DocError { msg: "Choose an axis to turn about" } }
             m = M4.rotate_about(f.frame.o, f.frame.z, deg(v[7])).mul(m)
         }
+        let old = s.faces.clone()
         s.transform(m)
+        if v[8] != 1.0 || v[9] != 1.0 || v[10] != 1.0 { doc_round_faces(mut s, old, m) }
         step.set.push(DocSet { id: f.body, solid: move s })
         return
     }
