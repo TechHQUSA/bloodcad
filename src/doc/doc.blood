@@ -979,9 +979,10 @@ pub fn doc_apply_shape(f: Feature, bodies: [Body], move shape: Solid, mut step: 
 /// The closed shapes of a sketch as a step builds them. `meets[i]` lists the outlines of `profs[i]` that meet: they do not
 /// make a closed body in one piece, so the step makes the parts of `meet_split`, and `DocWay.join` takes all others out
 /// of the first. `old`: the way from before outlines could meet, all in one piece. `met`: the two ways can give different bodies.
-/// `clear`: a closed body of the old way is right. `touch`: the first two outlines that only touch. `full`: the search did not
-/// come to its end.
-pub struct DocWay { pub sk: Sketch, pub profs: Vec<Profile>, pub meets: Vec<Vec<Meet>>, pub old: bool, pub met: bool, pub clear: bool, pub touch: str, pub full: bool }
+/// `clear`: a closed body of the old way is right. `words[i]`: the first two outlines of `profs[i]` that meet, and where.
+/// `note`: what the person must know of the first two that only touch, or that run into each other in a draft.
+/// `full`: the search did not come to its end.
+pub struct DocWay { pub sk: Sketch, pub profs: Vec<Profile>, pub meets: Vec<Vec<Meet>>, pub words: Vec<str>, pub old: bool, pub met: bool, pub clear: bool, pub note: str, pub full: bool }
 
 /// Why a sketch is refused when the search for outlines that meet is at the end of its budget.
 pub fn doc_meet_full() -> DocError { DocError { msg: "The sketch has too many lines to find holes that touch. Use fewer shapes in one sketch" } }
@@ -990,17 +991,43 @@ pub fn DocWay.of(sk: Sketch, old: bool) -> DocWay {
     let left = MEET_MAX_WORK
     let differ = false
     let profs = doc_no_twins(sk_profiles_by(sk, old, mut differ, mut left))
-    let w = DocWay { sk: sk.clone(), profs: [], meets: [], old, met: differ, clear: !differ, touch: "", full: false }
+    let w = DocWay { sk: sk.clone(), profs: [], meets: [], words: [], old, met: differ, clear: !differ, note: "", full: false }
     for i in 0..profs.len() {
         w.meets.push(if old { [] } else { meet_loops(profs[i], mut left) })
+        w.words.push(if w.meets[i].len() > 0 { sk_meet_words(sk, profs[i], w.meets[i][0]) } else { "" })
         for m in w.meets[i] {
             w.met = true
-            if m.cross { w.clear = false } else if w.touch == "" { w.touch = sk_meet_words(sk, profs[i], m) }
+            if m.cross { w.clear = false } else if w.note == "" { w.note = "${sk_meet_words(sk, profs[i], m)}: the wall has no thickness there" }
         }
     }
     w.full = left == 0 && !old
     w.profs = move profs
     w
+}
+
+/// With a draft a hole gets wider and the outline narrower: outlines that are apart in the sketch can meet at the other end,
+/// `h` away from it. In one piece that is no body, or one with a wrong volume.
+priv fn DocWay.widen(mut w: DocWay, h: f64, draft: f64) {
+    let left = MEET_MAX_WORK
+    for i in 0..w.profs.len() {
+        if w.profs[i].loops.len() < 2 { continue }
+        let .Some(far) = shp_draft_end(w.profs[i], h, draft) else { continue }
+        let n = w.profs[i].loops.len()
+        let known: Map<u64, bool> = Map.new()
+        for m in w.meets[i] { known.insert(m.a * n + m.b, true) }
+        for m in meet_loops(far, mut left) {
+            // Outlines that touch in the sketch are not in one piece at the other end.
+            w.met = true
+            w.clear = false
+            if known.contains(m.a * n + m.b) { continue }
+            w.meets[i].push(m)
+            if w.words[i] != "" { continue }
+            let (a, b) = (sk_edge_words(w.sk, w.profs[i].loops[m.a].edges[0].id), sk_edge_words(w.sk, w.profs[i].loops[m.b].edges[0].id))
+            w.words[i] = "The draft makes $b and $a run into each other"
+            if w.note == "" { w.note = w.words[i].clone() }
+        }
+    }
+    if left == 0 { w.full = true }
 }
 
 /// What a new step makes of a sketch that has another body in an older project. `was` is the older way.
@@ -1013,7 +1040,7 @@ priv fn DocWay.news(w: DocWay, was: DocWay) -> str {
             let id = w.profs[i].loops[l].edges[0].id
             if !holes.contains(id) { return "${sk_edge_words(w.sk, id)} is not cut out, but a new step does it. Change the sketch to cut it out" }
         }
-        if more == "" && w.meets[i].len() > 0 { more = "${sk_meet_words(w.sk, w.profs[i], w.meets[i][0])}: a" }
+        if more == "" && w.words[i] != "" { more = "${w.words[i]}: a" }
     }
     "${if more == "" { "A" } else { more }} new step makes another body here. Change the sketch to get it"
 }
@@ -1021,7 +1048,7 @@ priv fn DocWay.news(w: DocWay, was: DocWay) -> str {
 /// The solid of profile `i` from the solids of its parts.
 pub fn DocWay.join(w: DocWay, i: u64, bits: [Solid], mut left: u64) -> Solid fails { DocError } {
     let why = "The holes of the sketch do not make a closed body. Move one of them"
-    if w.meets[i].len() > 0 { why = "${sk_meet_words(w.sk, w.profs[i], w.meets[i][0])}. Move one of them" }
+    if w.words[i] != "" { why = "${w.words[i]}. Move one of them" }
     let s = bits[0].clone()
     for k in 1..bits.len() { s = doc_csg_in(s, bits[k], CSG_SUBTRACT, mut left) catch { DocError { .. } => fail DocError { msg: why } } }
     if !w.old && w.profs[i].loops.len() > 1 && !s.is_empty() && !s.is_closed() { fail DocError { msg: why } }
@@ -1038,6 +1065,10 @@ pub fn doc_way_solid(f: Feature, v: [f64], bodies: [Body], way: DocWay) -> Solid
 /// solid in one piece: then it is taken. A sketch from before `SK_RULE` keeps every closed solid of the old way.
 pub fn doc_sketch_solid(f: Feature, v: [f64], bodies: [Body], mut step: DocStep) -> Solid fails { DocError } {
     let way = DocWay.of(f.sketch, false)
+    if f.kind == FK_EXTRUDE && v.len() > 1 && absf(v[1]) > 0.000000001 {
+        let (z0, z1) = doc_extrude_span(f, v, bodies)?
+        way.widen(maxf(absf(z0), absf(z1)), v[1])
+    }
     if !way.met && !way.full {
         let s = doc_way_solid(f, v, bodies, way)?
         if doc_has_text(f.sketch) { doc_split_bent(mut s) }
@@ -1047,8 +1078,7 @@ pub fn doc_sketch_solid(f: Feature, v: [f64], bodies: [Body], mut step: DocStep)
     let old = doc_way_solid(f, v, bodies, was) catch { DocError { .. } => Solid.new() }
     let closed = old.is_closed()
     let kept = closed && f.sketch.rule is .None
-    // With a draft, holes that touch in the sketch plane overlap away from it.
-    let sure = closed && way.clear && !(f.kind == FK_EXTRUDE && v.len() > 1 && absf(v[1]) > 0.000000001)
+    let sure = closed && way.clear
     let s = old.clone()
     let why = if way.full { doc_meet_full().msg } else { "" }
     if why == "" && (!sure || way.profs.len() > 1) {
@@ -1065,7 +1095,8 @@ pub fn doc_sketch_solid(f: Feature, v: [f64], bodies: [Body], mut step: DocStep)
     }
     let same = closed && absf(old.volume() - s.volume()) <= s.area() * 0.000001
     if kept && !same { step.note = way.news(was) }
-    if step.note == "" && way.touch != "" && (same || s.problem() != "") { step.note = "${way.touch}: the wall has no thickness there" }
+    // An outline that only touches the border from inside can leave a good body: then there is nothing to say.
+    if step.note == "" && (same || s.problem() != "" || way.note.starts_with("The draft")) { step.note = way.note.clone() }
     if same || kept { s = move old }
     if doc_has_text(f.sketch) { doc_split_bent(mut s) }
     s
@@ -1085,29 +1116,26 @@ priv fn doc_extrude_part(p: Profile, fr: Frame, z0: f64, z1: f64, draft: f64, mu
     shp_extrude_draft(p, fr, za, zb, draft) catch { ShpError { msg } => fail DocError { msg } }
 }
 
+/// From where to where an Extrude goes along its axis. The sketch plane is at 0.
+priv fn doc_extrude_span(f: Feature, v: [f64], bodies: [Body]) -> (f64, f64) fails { DocError } {
+    let d = v[0]
+    let cut = doc_cuts(f)
+    if f.flag_on(2) && f.op != FOP_NEW {
+        let ix = doc_body_at(bodies, f.body)?
+        d = bodies[ix].solid.bbox().diag() + 1.0
+    }
+    if f.flag_on(0) { return if cut { (0.0 - d, d) } else { (0.0 - d * 0.5, d * 0.5) } }
+    // A cut goes into the material, which is behind the sketch plane.
+    if cut != f.flag_on(1) { (0.0 - d, 0.0) } else { (0.0, d) }
+}
+
 priv fn doc_extrude(f: Feature, v: [f64], bodies: [Body], max: u64, way: DocWay) -> Solid fails { DocError } {
     if way.profs.len() == 0 { fail DocError { msg: "The sketch has no closed shape to extrude" } }
     // At most four triangles per point (sides and caps), and a draft to both sides makes two parts.
     if doc_profile_points(way.profs) * 8 > max { fail doc_too_big(max) }
     let fr = doc_frame(f, bodies)
-    let d = v[0]
     let draft = if v.len() > 1 { v[1] } else { 0.0 }
-    let cut = doc_cuts(f)
-    let z0 = 0.0
-    let z1 = d
-    if f.flag_on(2) && f.op != FOP_NEW {
-        let ix = doc_body_at(bodies, f.body)?
-        d = bodies[ix].solid.bbox().diag() + 1.0
-        z1 = d
-    }
-    if f.flag_on(0) {
-        z0 = if cut { 0.0 - d } else { 0.0 - d * 0.5 }
-        z1 = if cut { d } else { d * 0.5 }
-    } else if cut != f.flag_on(1) {
-        // A cut goes into the material, which is behind the sketch plane.
-        z0 = 0.0 - d
-        z1 = 0.0
-    }
+    let (z0, z1) = doc_extrude_span(f, v, bodies)?
     let out = Solid.new()
     let left = CSG_WORK_STEP
     // Parts whose boxes are apart cannot touch: they join without a boolean (hundreds of holes or pegs).
