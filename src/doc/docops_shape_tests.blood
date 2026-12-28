@@ -1144,3 +1144,311 @@ test "dsh a pocket that comes out shallower than asked leaves a note" {
     doc.regen()
     assert doc.notes[0].starts_with("The pockets are 15.65 mm deep, not 18 mm") && doc.notes[0].contains("height units")
 }
+
+/// The square around (x, y) with sides of twice `half`.
+priv fn dsh_test_square(x: f64, y: f64, half: f64) -> SkShape { sk_rect(v2(x - half, y - half), v2(x + half, y + half)) }
+
+/// A sketch with these shapes on the level `z`.
+priv fn dsh_test_level(z: f64, shapes: [SkShape]) -> FeatPart {
+    let sk = Sketch.new()
+    for i in 0..shapes.len() { let _ = sk.add(shapes[i].clone()) }
+    FeatPart { frame: Frame { o: v3(0.0, 0.0, z), ..Frame.world() }, sketch: move sk }
+}
+
+/// A Loft step through these sketches.
+priv fn dsh_test_loft(parts: [FeatPart]) -> Feature {
+    let l = feat_new(FK_LOFT)
+    l.sketch = parts[0].sketch.clone()
+    l.frame = parts[0].frame
+    let more: Vec<FeatPart> = []
+    for i in 1..parts.len() { more.push(parts[i].clone()) }
+    l.parts = .Some(move more)
+    l
+}
+
+/// The error of a document that has only this Loft.
+priv fn dsh_test_loft_err(parts: [FeatPart]) -> str {
+    let doc = Doc.new()
+    let id = doc.push(dsh_test_loft(parts))
+    dsh_test_err(doc, id)
+}
+
+/// The body of a document that has only this Loft. An empty solid when the step fails.
+priv fn dsh_test_loft_body(parts: [FeatPart]) -> Solid {
+    let doc = Doc.new()
+    let id = doc.push(dsh_test_loft(parts))
+    dsh_test_solid(doc, id)
+}
+
+test "dsh loft keeps the hole of its sections" {
+    let low = dsh_test_level(0.0, [dsh_test_square(0.0, 0.0, 20.0), dsh_test_square(0.0, 0.0, 10.0)])
+    let high = dsh_test_level(20.0, [dsh_test_square(0.0, 0.0, 15.0), dsh_test_square(0.0, 0.0, 7.0)])
+    let doc = Doc.new()
+    let id = doc.push(dsh_test_loft([low.clone(), high.clone()]))
+    assert dsh_test_err(doc, id) == ""
+    let s = dsh_test_solid(doc, id)
+    assert s.is_closed()
+    // The frustum of 40 and 30 mm less the frustum of 20 and 14 mm.
+    assert dsh_test_near(s.volume(), 20.0 / 3.0 * (1600.0 + 900.0 + 1200.0) - 20.0 / 3.0 * (400.0 + 196.0 + 280.0), 0.000001)
+    for z in [0.1f64, 10.0f64, 19.9f64] {
+        assert !s.contains_point(v3(0.3, 0.2, z)) && !s.contains_point(v3(6.5, 6.5, z)) && s.contains_point(v3(12.0, 0.5, z))
+    }
+    // The ends keep the numbers 0 and 1, and a side of the hole has the number of its line.
+    assert s.faces_tagged(id, 0).len() == 1 && s.faces_tagged(id, 1).len() == 1
+    assert s.faces_tagged(id, sk_edge_id(1, 0)).len() == 1 && s.faces_tagged(id, sk_edge_id(2, 0)).len() == 1
+    // It cuts as it adds: the core of the hole stays in a box.
+    let box = feat_new(FK_BOX)
+    box.x = ["60", "60", "20"]
+    let cut = dsh_test_loft([low.clone(), high.clone()])
+    let d2 = Doc.new()
+    cut.op = FOP_CUT
+    cut.body = d2.push(move box)
+    let cid = d2.push(move cut)
+    assert dsh_test_err(d2, cid) == ""
+    assert dsh_test_near(d2.bodies[0].solid.volume(), 72000.0 - s.volume(), 0.0001)
+    assert d2.bodies[0].solid.contains_point(v3(0.3, 0.2, 10.0))
+    // The same outline drawn twice is one outline, as for Extrude.
+    let twin = dsh_test_level(0.0, [dsh_test_square(0.0, 0.0, 20.0), dsh_test_square(0.0, 0.0, 20.0)])
+    let one = dsh_test_level(20.0, [dsh_test_square(0.0, 0.0, 15.0)])
+    assert dsh_test_near(dsh_test_loft_body([twin.clone(), one.clone()]).volume(), 20.0 / 3.0 * 3700.0, 0.000001)
+}
+
+/// The Loft through these rows: a row is one outline or one hole, with its shape in each section.
+/// The second section is drawn in the opposite order, the outline last.
+priv fn dsh_test_rows(rows: [Vec<SkShape>], frames: [Frame]) -> Vec<FeatPart> {
+    let out: Vec<FeatPart> = []
+    for i in 0..rows[0].len() {
+        let sk = Sketch.new()
+        for k in 0..rows.len() { let _ = sk.add(rows[if i == 1 { rows.len() - 1 - k } else { k }][i].clone()) }
+        out.push(FeatPart { frame: frames[i], sketch: move sk })
+    }
+    out
+}
+
+/// "" when the Loft through these rows is the loft of the outline alone, less the loft of each hole alone.
+priv fn dsh_test_holes(rows: [Vec<SkShape>], frames: [Frame]) -> str {
+    let parts = dsh_test_rows(rows, frames)
+    let err = dsh_test_loft_err(parts)
+    if err != "" { return err }
+    let s = dsh_test_loft_body(parts)
+    if !s.is_closed() { return "not closed" }
+    let want: f64 = 0.0
+    for k in 0..rows.len() {
+        let alone = dsh_test_loft_body(dsh_test_rows([rows[k].clone()], frames))
+        if alone.is_empty() { return "row $k makes no body" }
+        // The middle of a bent hole can be beside it.
+        let mid = alone.centroid()
+        if k > 0 && alone.contains_point(mid) && s.contains_point(mid) { return "hole $k is full" }
+        want = if k == 0 { alone.volume() } else { want - alone.volume() }
+    }
+    if absf(s.volume() - want) < 0.0001 { "" } else { "volume ${s.volume()}, not $want" }
+}
+
+test "dsh loft: round, tilted, off the middle, through three sections and with several holes" {
+    let sets: Vec<Vec<Vec<SkShape>>> = [
+        // Square to circle, with a round hole near a corner.
+        [[dsh_test_square(0.0, 0.0, 20.0), sk_circle(v2(0.0, 0.0), 15.0)], [sk_circle(v2(11.0, 9.0), 4.0), sk_circle(v2(6.0, 5.0), 3.0)]],
+        // A square hole that becomes round.
+        [[sk_rrect(v2(0.0 - 25.0, 0.0 - 15.0), v2(25.0, 15.0), 4.0), sk_circle(v2(0.0, 0.0), 16.0)], [dsh_test_square(0.0 - 8.0, 0.0, 6.0), sk_circle(v2(0.0 - 5.0, 0.0), 5.0)]],
+        // Four holes in a plate that gets half as large. The nearest place in mm is another hole for some of them.
+        [
+            [dsh_test_square(0.0, 0.0, 30.0), dsh_test_square(0.0, 0.0, 15.0)],
+            [sk_circle(v2(24.0, 0.0), 4.0), sk_circle(v2(12.0, 0.0), 2.0)],
+            [sk_circle(v2(12.0, 0.0), 4.0), sk_circle(v2(6.0, 0.0), 2.0)],
+            [sk_circle(v2(0.0, 0.0), 4.0), sk_circle(v2(0.0, 0.0), 2.0)],
+            [sk_circle(v2(0.0 - 20.0, 20.0), 5.0), sk_circle(v2(0.0 - 10.0, 10.0), 2.5)],
+        ],
+        // Three sections: the skin bends through them.
+        [
+            [dsh_test_square(0.0, 0.0, 20.0), sk_circle(v2(0.0, 0.0), 12.0), sk_polygon(v2(0.0, 0.0), 22.0, 6, 0.0)],
+            [sk_circle(v2(4.0, 0.0), 8.0), sk_circle(v2(2.0, 0.0), 5.0), sk_circle(v2(0.0, 0.0), 9.0)],
+        ],
+    ]
+    let tilt = Frame { o: v3(3.0, 0.0, 30.0), x: v3(0.96, 0.0, 0.0 - 0.28), y: V3.axis(1), z: v3(0.28, 0.0, 0.96) }
+    for n in 0..sets.len() {
+        for second in [Frame { o: v3(0.0, 0.0, 30.0), ..Frame.world() }, tilt] {
+            let frames = [Frame.world(), second, Frame { o: v3(0.0, 0.0, 60.0), ..Frame.world() }]
+            let what = "set $n tilt ${second.x.z}"
+            assert "$what: ${dsh_test_holes(sets[n], frames)}" == "$what: "
+        }
+    }
+}
+
+/// A rectangle of twice `x` by twice `y` around the middle.
+priv fn dsh_test_plate(x: f64, y: f64) -> SkShape { sk_rect(v2(0.0 - x, 0.0 - y), v2(x, y)) }
+
+test "dsh loft: the holes go round a bend with their section, in whatever order they are drawn" {
+    let back = V3.axis(1).neg()
+    // Seen from the front (XZ) and from the right (YZ), and the bed with its X or its Z the other way.
+    let front = Frame { o: v3(0.0, 0.0 - 40.0, 30.0), x: V3.axis(0), y: V3.axis(2), z: back }
+    let right = Frame { o: v3(40.0, 0.0, 30.0), x: V3.axis(1), y: V3.axis(2), z: V3.axis(0) }
+    let turned = Frame { o: v3(0.0, 0.0, 30.0), x: V3.axis(1), y: V3.axis(0).neg(), z: V3.axis(2) }
+    let under = Frame { o: v3(0.0, 0.0, 30.0), x: V3.axis(0), y: back, z: V3.axis(2).neg() }
+    // The first section is on the bed, with one hole at +Y and one at -Y, or one at +X and one at -X. Then the second
+    // section, and where the two holes come out there. Each moves 3 mm sideways, so that the nearest place in the
+    // world is that of the other hole.
+    for (what, y, frame, one, two) in [
+        ("up and to the front", true, front, v2(0.0 - 1.0, 6.0), v2(2.0, 0.0 - 6.0)),
+        ("up and to the back", true, Frame { o: v3(0.0, 40.0, 30.0), ..front }, v2(0.0 - 1.0, 0.0 - 6.0), v2(2.0, 6.0)),
+        ("up and to the right", false, right, v2(0.0 - 1.0, 0.0 - 8.0), v2(2.0, 8.0)),
+        ("up and to the left", false, Frame { o: v3(0.0 - 40.0, 0.0, 30.0), ..right }, v2(0.0 - 1.0, 8.0), v2(2.0, 0.0 - 8.0)),
+        ("straight, a turned frame", false, turned, v2(0.0 - 1.0, 0.0 - 8.0), v2(2.0, 8.0)),
+        ("straight, a frame from below", true, under, v2(0.0 - 1.0, 0.0 - 6.0), v2(2.0, 6.0)),
+    ] {
+        let (a, b) = if y { (v2(2.0, 6.0), v2(0.0 - 1.0, 0.0 - 6.0)) } else { (v2(8.0, 2.0), v2(0.0 - 8.0, 0.0 - 1.0)) }
+        let rows: Vec<Vec<SkShape>> = [
+            [dsh_test_plate(15.0, 12.0), if y { dsh_test_plate(15.0, 12.0) } else { dsh_test_plate(12.0, 15.0) }],
+            [sk_circle(a, 3.0), sk_circle(one, 2.5)],
+            [sk_circle(b, 1.5), sk_circle(two, 2.0)],
+        ]
+        assert "$what: ${dsh_test_holes(rows, [Frame.world(), frame])}" == "$what: "
+    }
+    // A pipe bend: up, to the front and down again.
+    let down = Frame { o: v3(0.0, 0.0 - 80.0, 0.0), ..Frame.world() }
+    let bend: Vec<Vec<SkShape>> = [
+        [dsh_test_plate(15.0, 12.0), dsh_test_plate(15.0, 12.0), dsh_test_plate(15.0, 12.0)],
+        [sk_circle(v2(2.0, 6.0), 3.0), sk_circle(v2(0.0 - 1.0, 6.0), 2.5), sk_circle(v2(2.0, 0.0 - 6.0), 3.0)],
+        [sk_circle(v2(0.0 - 1.0, 0.0 - 6.0), 1.5), sk_circle(v2(2.0, 0.0 - 6.0), 2.0), sk_circle(v2(0.0 - 1.0, 6.0), 1.5)],
+    ]
+    assert dsh_test_holes(bend, [Frame.world(), front, down]) == ""
+}
+
+/// `doc.json` of a Loft as the program wrote it before "Keep the holes": `flag` is empty. Two sections, 20 mm apart:
+/// squares of 40 and 30 mm with a square hole of 20 and 14 mm. With `beside` there is no hole: the first section has
+/// a square of 20 mm, which goes on in the second one, and a square of 15 mm next to it.
+priv fn dsh_test_old_loft(beside: bool) -> str {
+    let holes = """
+    {"format":2,"features":[{"id":1,"kind":13,"name":"Loft 1","off":false,"op":0,"body":0,"tool":0,
+    "frame":{"o":{"x":0.0,"y":0.0,"z":0.0},"x":{"x":1.0,"y":0.0,"z":0.0},"y":{"x":0.0,"y":1.0,"z":0.0},"z":{"x":0.0,
+    "y":0.0,"z":1.0}},"sketch":{"shapes":[{"id":1,"kind":0,"a":{"x":-20.0,"y":-20.0},"b":{"x":20.0,"y":20.0},
+    "r":0.0,"n":0,"rot":0.0,"pts":[],"bulge":null,"open":null,"text":null,"w":null,"knots":null,"ends":null},
+    {"id":2,"kind":0,"a":{"x":-10.0,"y":-10.0},"b":{"x":10.0,"y":10.0},"r":0.0,"n":0,"rot":0.0,"pts":[],
+    "bulge":null,"open":null,"text":null,"w":null,"knots":null,"ends":null}],"next_id":3,"cons":null},"x":[],
+    "flag":[],"faces":[],"edges":[],"text":"","parts":[{"frame":{"o":{"x":0.0,"y":0.0,"z":20.0},"x":{"x":1.0,
+    "y":0.0,"z":0.0},"y":{"x":0.0,"y":1.0,"z":0.0},"z":{"x":0.0,"y":0.0,"z":1.0}},"sketch":{"shapes":[{"id":1,
+    "kind":0,"a":{"x":-15.0,"y":-15.0},"b":{"x":15.0,"y":15.0},"r":0.0,"n":0,"rot":0.0,"pts":[],"bulge":null,
+    "open":null,"text":null,"w":null,"knots":null,"ends":null},{"id":2,"kind":0,"a":{"x":-7.0,"y":-7.0},
+    "b":{"x":7.0,"y":7.0},"r":0.0,"n":0,"rot":0.0,"pts":[],"bulge":null,"open":null,"text":null,"w":null,
+    "knots":null,"ends":null}],"next_id":3,"cons":null}}],"plane":null,"bodies":null,"tol":null,"pts3":null,
+    "knots":null,"ends":null,"path":null}],"params":[],"props":[],"next_id":2,"cursor":1,"printer":"Generic 220",
+    "material":"PLA","refs":null}
+    """
+    let pair = """
+    {"format":2,"features":[{"id":1,"kind":13,"name":"Loft 1","off":false,"op":0,"body":0,"tool":0,
+    "frame":{"o":{"x":0.0,"y":0.0,"z":0.0},"x":{"x":1.0,"y":0.0,"z":0.0},"y":{"x":0.0,"y":1.0,"z":0.0},"z":{"x":0.0,
+    "y":0.0,"z":1.0}},"sketch":{"shapes":[{"id":1,"kind":0,"a":{"x":-20.0,"y":-20.0},"b":{"x":0.0,"y":0.0},"r":0.0,
+    "n":0,"rot":0.0,"pts":[],"bulge":null,"open":null,"text":null,"w":null,"knots":null,"ends":null},{"id":2,
+    "kind":0,"a":{"x":5.0,"y":5.0},"b":{"x":20.0,"y":20.0},"r":0.0,"n":0,"rot":0.0,"pts":[],"bulge":null,
+    "open":null,"text":null,"w":null,"knots":null,"ends":null}],"next_id":3,"cons":null},"x":[],"flag":[],
+    "faces":[],"edges":[],"text":"","parts":[{"frame":{"o":{"x":0.0,"y":0.0,"z":20.0},"x":{"x":1.0,"y":0.0,"z":0.0},
+    "y":{"x":0.0,"y":1.0,"z":0.0},"z":{"x":0.0,"y":0.0,"z":1.0}},"sketch":{"shapes":[{"id":1,"kind":0,
+    "a":{"x":-15.0,"y":-15.0},"b":{"x":5.0,"y":5.0},"r":0.0,"n":0,"rot":0.0,"pts":[],"bulge":null,"open":null,
+    "text":null,"w":null,"knots":null,"ends":null}],"next_id":2,"cons":null}}],"plane":null,"bodies":null,
+    "tol":null,"pts3":null,"knots":null,"ends":null,"path":null}],"params":[],"props":[],"next_id":2,"cursor":1,
+    "printer":"Generic 220","material":"PLA","refs":null}
+    """
+    if beside { pair } else { holes }
+}
+
+/// The project with this `doc.json`.
+priv fn dsh_test_project(text: str) -> Doc fails { DocError } {
+    let a = zip.Archive.new()
+    a.put("doc.json", std.bytes.of_str(text), .Deflated) catch { _ => fail DocError { msg: "zip" } }
+    doc_load_bytes(a.to_bytes())?
+}
+
+test "dsh loft: a step from an old file keeps its body, and stays an old step when it is saved" {
+    // What the old program made of them: the loft of the first closed shape of each section, without the hole.
+    let wants: Vec<f64> = [20.0 / 3.0 * (1600.0 + 900.0 + 1200.0), 8000.0]
+    for k in 0..2u64 {
+        let doc = dsh_test_project(dsh_test_old_loft(k == 1))?
+        assert doc.error_count() == 0 && doc.bodies.len() == 1
+        let s = doc.bodies[0].solid.clone()
+        assert s.problem() == "" && dsh_test_near(s.volume(), wants[k], 0.000001)
+        let again = doc_load_bytes(doc_save_bytes(doc)?)?
+        assert again.error_count() == 0 && again.d.features[0].flag.len() == 0
+        assert again.bodies[0].solid.pos.len() == s.pos.len()
+        for i in 0..s.pos.len() { assert again.bodies[0].solid.pos[i].dist(s.pos[i]) == 0.0 }
+    }
+    // Sections that a new step refuses. They cannot be changed after the step is made, so an old step still takes them.
+    let ring = dsh_test_level(0.0, [dsh_test_square(0.0, 0.0, 20.0), dsh_test_square(0.0, 0.0, 10.0)])
+    let plain = dsh_test_level(20.0, [dsh_test_square(0.0, 0.0, 15.0)])
+    let high = dsh_test_level(20.0, [dsh_test_square(0.0, 0.0, 15.0), dsh_test_square(0.0, 0.0, 7.0)])
+    let pair = dsh_test_level(20.0, [dsh_test_square(0.0, 0.0, 15.0), dsh_test_square(40.0, 0.0, 15.0)])
+    let up = Frame { o: zero3(), x: V3.axis(0), y: V3.axis(2), z: V3.axis(1).neg() }
+    let guide = dsh_test_part(up, sk_spline([v2(20.0, 0.0), v2(22.0, 10.0), v2(15.0, 20.0)], false))
+    let low2 = dsh_test_level(0.0, [dsh_test_square(0.0, 0.0, 20.0), sk_circle(v2(0.0 - 8.0, 0.0), 6.0), sk_circle(v2(8.0, 0.0), 6.0)])
+    let high2 = dsh_test_level(20.0, [dsh_test_square(0.0, 0.0, 20.0), sk_circle(v2(0.0, 0.0 - 8.0), 6.0), sk_circle(v2(0.0, 8.0), 6.0)])
+    let cases: Vec<Vec<FeatPart>> = [[ring.clone(), plain], [ring.clone(), pair], [ring.clone(), guide, high], [low2, high2]]
+    for i in 0..cases.len() {
+        assert dsh_test_loft_err(cases[i]) != ""
+        let old = dsh_test_loft(cases[i])
+        old.flag = []
+        let doc = Doc.new()
+        let id = doc.push(move old)
+        assert dsh_test_err(doc, id) == ""
+        // The same as the loft of the first shapes alone.
+        let bare = cases[i].clone()
+        for k in 0..bare.len() { while bare[k].sketch.shapes.len() > 1 { let _ = bare[k].sketch.shapes.pop()? } }
+        assert dsh_test_solid(doc, id).volume() == dsh_test_loft_body(bare).volume()
+        // Switched off, a step of today leaves out the holes too, but it says no to a second shape.
+        let off = dsh_test_loft(cases[i])
+        off.flag = [false]
+        let d2 = Doc.new()
+        let id2 = d2.push(move off)
+        assert dsh_test_err(d2, id2) == if i == 1 { "Sketch 2 has 2 shapes. Keep one closed shape" } else { "" }
+        assert i == 1 || dsh_test_solid(d2, id2).volume() == dsh_test_solid(doc, id).volume()
+    }
+}
+
+test "dsh loft says what a section needs" {
+    let hole = dsh_test_level(0.0, [dsh_test_square(0.0, 0.0, 20.0), dsh_test_square(0.0, 0.0, 10.0)])
+    let plain = dsh_test_level(20.0, [dsh_test_square(0.0, 0.0, 15.0)])
+    let pair = dsh_test_level(20.0, [dsh_test_square(0.0 - 10.0, 0.0, 5.0), dsh_test_square(10.0, 0.0, 5.0)])
+    let island = dsh_test_level(20.0, [dsh_test_square(0.0, 0.0, 15.0), dsh_test_square(0.0, 0.0, 10.0), dsh_test_square(0.0, 0.0, 5.0)])
+    // A second shape beside the first one, in either section, and a shape inside a hole.
+    assert dsh_test_loft_err([hole.clone(), pair.clone()]) == "Sketch 2 has 2 shapes. Keep one closed shape"
+    let low = pair.clone()
+    low.frame.o.z = 0.0
+    assert dsh_test_loft_err([low, plain.clone()]) == "Sketch 1 has 2 shapes. Keep one closed shape"
+    assert dsh_test_loft_err([hole.clone(), island.clone()]) == "Sketch 2 has 2 shapes. Keep one closed shape"
+    // A hole in one section only.
+    assert dsh_test_loft_err([hole.clone(), plain.clone()]) == "Sketch 1 and 2 need the same number of holes"
+    let solid = dsh_test_level(0.0, [dsh_test_square(0.0, 0.0, 20.0)])
+    let high = dsh_test_level(20.0, [dsh_test_square(0.0, 0.0, 15.0), dsh_test_square(0.0, 0.0, 7.0)])
+    assert dsh_test_loft_err([solid.clone(), high.clone()]) == "Sketch 1 and 2 need the same number of holes"
+    // A guide moves each ring about its own middle, so a hole would not follow the outline.
+    let up = Frame { o: zero3(), x: V3.axis(0), y: V3.axis(2), z: V3.axis(1).neg() }
+    let guide = dsh_test_part(up, sk_spline([v2(20.0, 0.0), v2(22.0, 10.0), v2(15.0, 20.0)], false))
+    assert dsh_test_loft_err([solid.clone(), guide.clone(), plain.clone()]) == ""
+    assert dsh_test_loft_err([hole.clone(), guide.clone(), high.clone()]) == "A loft with holes takes no guide. Remove it"
+    // The sketches count with the guide between them.
+    assert dsh_test_loft_err([hole.clone(), guide.clone(), plain.clone()]) == "Sketch 1 and 3 need the same number of holes"
+    // Two holes that turn past each other meet halfway.
+    let a = dsh_test_level(0.0, [dsh_test_square(0.0, 0.0, 20.0), sk_circle(v2(0.0 - 8.0, 0.0), 6.0), sk_circle(v2(8.0, 0.0), 6.0)])
+    let b = dsh_test_level(20.0, [dsh_test_square(0.0, 0.0, 20.0), sk_circle(v2(0.0, 0.0 - 8.0), 6.0), sk_circle(v2(0.0, 8.0), 6.0)])
+    assert dsh_test_loft_err([a.clone(), b.clone()]) == "A hole meets a side or a hole. Make it smaller"
+    // The skin through 40, 20, 20 and 40 mm is 17.5 mm wide halfway: a hole of 19 mm comes out of its sides there.
+    let waist: Vec<FeatPart> = []
+    let half: Vec<f64> = [20.0, 10.0, 10.0, 20.0]
+    for i in 0..half.len() { waist.push(dsh_test_level(i.to_f64() * 20.0, [dsh_test_square(0.0, 0.0, half[i]), sk_circle(v2(0.0, 0.0), 9.5)])) }
+    assert dsh_test_loft_err(waist) == "A hole meets a side or a hole. Make it smaller"
+    for i in 0..half.len() { waist[i].sketch.shapes[1].r = 8.5 }
+    assert dsh_test_loft_err(waist) == ""
+}
+
+test "dsh loft: a corner that the boolean moves a little does not count as a hole that meets a side" {
+    // The volume of this one is 0.00006 mm3 off the sum, and its hole is 16 mm away from every side.
+    let low = dsh_test_level(0.0, [
+        sk_rrect(v2(0.0 - 25.345626707607224, 0.0 - 20.276501366085782), v2(25.345626707607224, 20.276501366085782), 3.286577483752926),
+        sk_circle(v2(0.351631294005413, 0.0), 3.0169469748526496),
+    ])
+    low.frame.o = v3(0.0 - 2.376957183267783, 3.358007233985549, 0.0)
+    let high = dsh_test_level(0.0, [
+        sk_rect(v2(0.0 - 29.08400347699493, 0.0 - 23.267202781595945), v2(29.08400347699493, 23.267202781595945)),
+        sk_circle(v2(0.034946107915233, 0.0), 2.4897819623713096),
+    ])
+    high.frame = Frame { o: v3(0.0 - 3.3743554544770484, 0.0 - 3.9321025314412124, 25.09708520135044), x: v3(0.984206471931407, 0.0, 0.0 - 0.17702435032597225), y: V3.axis(1), z: v3(0.17702435032597225, 0.0, 0.984206471931407) }
+    assert dsh_test_loft_err([low.clone(), high.clone()]) == ""
+    assert dsh_test_loft_body([low.clone(), high.clone()]).is_closed()
+}

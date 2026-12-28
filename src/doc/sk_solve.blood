@@ -10,11 +10,16 @@ pub const SKS_MAX_UNKNOWNS: u64 = 400
 pub const SKS_MAX_ROUNDS: u64 = 150
 /// A constraint holds when its error is below this (mm, or radians for an angle).
 pub const SKS_TOL: f64 = 0.000001
+/// A side or a radius below this is gone (mm).
+priv const SKS_GONE: f64 = 0.01
+/// A constraint with an error up to this at the start of a solve held before it (mm).
+priv const SKS_HELD: f64 = 0.001
 
 /// `ok`: every constraint holds and the sketch has the solved shapes. When `ok` is false the
-/// sketch is as it was and `failed` has the ids of the constraints that do not hold or cannot be
-/// read. `free` is the count of degrees of freedom left (the numbers of all shapes minus the
-/// rank of the constraints). `worst` is the largest error.
+/// sketch is as it was and `failed` has the ids of the constraints that do not hold, cannot be
+/// read or would shrink a side or a circle to nothing. `free` is the count of degrees of freedom
+/// left (the numbers of all shapes minus the rank of the constraints). `worst` is the largest
+/// error, or the size that would be lost.
 pub struct SksReport { pub ok: bool, pub free: u64, pub worst: f64, pub failed: Vec<u64> }
 
 @derive(Copy)
@@ -134,6 +139,8 @@ priv fn sks_arc(sh: SkShape, k: u64) -> Option<SkcArc> {
     if (sh.open ?? false) && k + 1 >= n { return .None }
     skc_bulge_arc(sh.pts[k], sh.pts[(k + 1) % n], skc_bulge(sh, k))
 }
+
+priv fn sks_same(a: SkRef, b: SkRef) -> bool { a.shape == b.shape && a.kind == b.kind && a.index == b.index }
 
 /// The point a reference names: a corner (`SKR_POINT`) or a centre (`SKR_CENTRE`).
 pub fn sks_point(s: Sketch, r: SkRef) -> Option<V2> {
@@ -594,6 +601,143 @@ priv fn sks_cost(r: [f64]) -> f64 {
     if sks_finite(c) { c } else { 1000000000000000000000000.0 }
 }
 
+// ---- parts that vanish ----
+//
+// A side of no length is level and upright at once, and a circle of no size goes through its own middle: the
+// equations hold, but the constraints do not agree. So a part that a solve shrinks to nothing is a conflict.
+// Three things may do it, because the person asked for it: a named value (a hole of radius 0, a notch of
+// depth 0), numbers that let two round corners meet, so that nothing is left of the line between them, and
+// Coincident on two neighbouring points (see `sks_joined`).
+
+/// What a solve has to put right: a named value that changed since the sketch was solved last, a number, or
+/// a constraint without a value (a new one, or one that a drag upset).
+priv const SKS_BY_NAME: u8 = 0u8
+priv const SKS_BY_NUMBER: u8 = 1u8
+priv const SKS_BY_HAND: u8 = 2u8
+
+/// Reads it from the errors `r` at the start of the solve.
+priv fn sks_cause(w: SksWork, r: [f64]) -> u8 {
+    let cause = SKS_BY_NAME
+    for k in 0..w.cons.len() {
+        let off = false
+        for i in w.row0[k]..w.row0[k + 1] { if !(absf(r[i]) <= SKS_HELD) { off = true } }
+        if !off { continue }
+        if !sks_needs_value(w.cons[k].kind) { return SKS_BY_HAND }
+        if sks_value(w.cons[k].value, Env.new()) is .Some(_) { cause = SKS_BY_NUMBER }
+    }
+    cause
+}
+
+/// A part that vanished and the size it had. `part` is the number of a side, or `NONE` for a radius.
+@derive(Copy)
+priv struct SksLost { shape: u64, part: u64, size: f64 }
+
+/// The size of side `part`, or the radius for `NONE`. Nothing when the shape has no such part.
+priv fn sks_size(sh: SkShape, part: u64) -> Option<f64> {
+    if part == NONE { return if sh.kind == SK_CIRCLE || sh.kind == SK_POLYGON || sh.kind == SK_SLOT { .Some(sh.r) } else { .None } }
+    // The sides of a polygon follow from its radius.
+    let n = if sh.kind == SK_POLYGON { 0u64 } else { sks_points(sh) }
+    if n < 2 || part >= n || (part + 1 == n && (sh.kind == SK_SLOT || sk_is_open(sh))) { return .None }
+    let .Some(a) = sks_corner(sh, part) else { return .None }
+    let .Some(b) = sks_corner(sh, (part + 1) % n) else { return .None }
+    .Some(a.dist(b))
+}
+
+/// True when Coincident joins the two ends of side `part` of shape `i`: a path loses a corner there, and a curve gets
+/// a kink. Both ends of a line on one point of another shape are a conflict all the same. The points of a curve have
+/// no line between them, and the window joins only points of different shapes, so for a curve that is a kink too.
+/// It is never true when nothing is left of the shape.
+priv fn sks_joined(s: Sketch, i: u64, part: u64) -> bool {
+    let kind = s.shapes[i].kind
+    let curve = kind == SK_SPLINE || kind == SK_CURVE
+    if part == NONE || (kind != SK_PATH && !curve) { return false }
+    let n = sks_points(s.shapes[i])
+    let left = false
+    for k in 0..n { if (sks_size(s.shapes[i], k) ?? 0.0) >= SKS_GONE { left = true } }
+    if !left { return false }
+    // All points that Coincident puts on the first end of the side, also by way of others.
+    let met: Vec<SkRef> = [skr(i + 1, SKR_POINT, part)]
+    let cs = sk_cons(s)
+    let at: u64 = 0
+    while at < met.len() {
+        for c in 0..cs.len() {
+            if cs[c].kind != SKC_COINCIDENT { continue }
+            for (from, to) in [(cs[c].a, cs[c].b), (cs[c].b, cs[c].a)] {
+                if !sks_same(from, met[at]) || sks_point(s, to) is .None || (to.shape != i + 1 && !curve) { continue }
+                let there = false
+                for m in met { if sks_same(m, to) { there = true } }
+                if !there { met.push(to) }
+            }
+        }
+        at += 1
+    }
+    let end = skr(i + 1, SKR_POINT, (part + 1) % n)
+    for m in met { if sks_same(m, end) { return true } }
+    false
+}
+
+/// The sides and radii that have a size in `from` and none in `s`, without the sides that Coincident closes.
+priv fn sks_lost(from: [SkShape], s: Sketch) -> Vec<SksLost> {
+    let out: Vec<SksLost> = []
+    for i in 0..s.shapes.len() {
+        for k in 0..(sks_points(s.shapes[i]) + 1) {
+            let part = if k == 0 { NONE } else { k - 1 }
+            let was = sks_size(from[i], part) ?? 0.0
+            let now = sks_size(s.shapes[i], part) ?? was
+            if was >= SKS_GONE && now < SKS_GONE && !sks_joined(s, i, part) { out.push(SksLost { shape: i, part, size: was }) }
+        }
+    }
+    out
+}
+
+/// The ids of the constraints on the parts that vanished.
+priv fn sks_blame(s: Sketch, lost: [SksLost], cons: [SkCon]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in 0..cons.len() {
+        let hit = false
+        for l in lost {
+            let n = sks_points(s.shapes[l.shape])
+            for r in [cons[c].a, cons[c].b] {
+                if r.shape != l.shape + 1 { continue }
+                // A shape with a radius is one part. Else it is the side, its arc or one of its two ends.
+                if sks_size(s.shapes[l.shape], NONE) is .Some(_) || r.index == l.part || (r.kind == SKR_POINT && r.index == (l.part + 1) % n) { hit = true }
+            }
+        }
+        if hit { out.push(cons[c].id) }
+    }
+    out
+}
+
+/// The shapes `from` with the constraints of `s` and one more for each part that vanished: it keeps its size.
+/// `values`: false leaves out the constraints that have a value.
+priv fn sks_keep(from: [SkShape], s: Sketch, lost: [SksLost], values: bool) -> Sketch {
+    let out = Sketch { shapes: [], next_id: s.next_id, cons: .None }
+    for i in 0..from.len() { out.shapes.push(from[i].clone()) }
+    let cs: Vec<SkCon> = []
+    let all = sk_cons(s)
+    for c in 0..all.len() { if values || !sks_needs_value(all[c].kind) { cs.push(all[c].clone()) } }
+    out.cons = .Some(move cs)
+    for l in lost {
+        let _ = if l.part == NONE { out.add_con(SKC_RADIUS, skr(l.shape + 1, SKR_RADIUS, 0), skr_none(), "${l.size}") } else { out.add_con(SKC_DISTANCE, skr(l.shape + 1, SKR_SIDE, l.part), skr_none(), "${l.size}") }
+    }
+    out
+}
+
+/// True when round corners meet: each part that vanished is a line with an arc next to it, and the
+/// constraints without a value leave it its size, so numbers or a drag took it away.
+priv fn sks_full_round(from: [SkShape], s: Sketch, lost: [SksLost], env: Env) -> bool {
+    for l in lost {
+        let n = sks_points(s.shapes[l.shape])
+        if s.shapes[l.shape].kind != SK_PATH || l.part == NONE || skc_bulge(s.shapes[l.shape], l.part) != 0.0 { return false }
+        let open = sk_is_open(s.shapes[l.shape])
+        let before = (!open || l.part > 0) && skc_bulge(s.shapes[l.shape], (l.part + n - 1) % n) != 0.0
+        let after = (!open || l.part + 2 < n) && skc_bulge(s.shapes[l.shape], (l.part + 1) % n) != 0.0
+        if !before && !after { return false }
+    }
+    let kept = sks_keep(from, s, lost, false)
+    sks_solve_from(mut kept, env, skr_none(), SKS_KEEP).ok
+}
+
 /// All free numbers of all shapes.
 priv fn sks_total(s: Sketch) -> u64 {
     let n: u64 = 0
@@ -606,11 +750,23 @@ priv fn sks_total(s: Sketch) -> u64 {
     n
 }
 
+/// What a solve does with a part that vanishes. `SKS_KEEP`: it is a conflict. `SKS_NEAR`: the same, but round corners
+/// may meet. `SKS_LOOK`: it also looks for another place, where the part keeps its size.
+priv const SKS_KEEP: u8 = 0u8
+priv const SKS_NEAR: u8 = 1u8
+priv const SKS_LOOK: u8 = 2u8
+
 /// Moves the shapes so that every constraint of the sketch holds. `held` names a point that stays
 /// where it is (the point the user drags), or is `skr_none()`. `env` gives the values of the names
 /// in constraint values (an angle is in degrees). Only the shapes that a constraint names are
 /// moved, and they move as little as the constraints allow.
-pub fn sks_solve(mut s: Sketch, env: Env, held: SkRef) -> SksReport {
+pub fn sks_solve(mut s: Sketch, env: Env, held: SkRef) -> SksReport { sks_solve_from(mut s, env, held, SKS_LOOK) }
+
+/// The solve after a drag whose point cannot stay at the cursor: the point goes to the nearest place. When a part
+/// vanishes there it is a conflict, and the drag stops. Another place would take the point away from the cursor.
+pub fn sks_solve_drag(mut s: Sketch, env: Env) -> SksReport { sks_solve_from(mut s, env, skr_none(), SKS_NEAR) }
+
+priv fn sks_solve_from(mut s: Sketch, env: Env, held: SkRef, look: u8) -> SksReport {
     let cons = sk_cons(s)
     let total = sks_total(s)
     let report = SksReport { ok: false, free: total, worst: 0.0, failed: [] }
@@ -665,6 +821,7 @@ pub fn sks_solve(mut s: Sketch, env: Env, held: SkRef) -> SksReport {
     }
     let saved = s.shapes.clone()
     let r = sks_all_errors(s, work)
+    let cause = sks_cause(work, r)
     let cost = sks_cost(r)
     let lambda: f64 = 0.001
     let round: u64 = 0
@@ -743,6 +900,21 @@ pub fn sks_solve(mut s: Sketch, env: Env, held: SkRef) -> SksReport {
         if !sks_finite(sks_read(s.shapes[v.shape], v.slot)) { sound = false }
     }
     report.ok = sound && report.worst <= SKS_TOL
+    if report.ok && cause != SKS_BY_NAME {
+        let lost = sks_lost(saved, s)
+        if lost.len() > 0 && !(look != SKS_KEEP && sks_full_round(saved, s, lost, env)) {
+            // The shortest way can go through nothing by chance: a corner that moves halfway to a point can meet
+            // the corner across. Then there is another place, where the part keeps its size.
+            let other = sks_keep(saved, s, lost, true)
+            if look == SKS_LOOK && cause == SKS_BY_HAND && held.shape == 0 && sks_solve_from(mut other, env, held, SKS_KEEP).ok {
+                s.shapes = other.shapes.clone()
+            } else {
+                report.ok = false
+                report.failed = sks_blame(s, lost, work.cons)
+                for l in lost { report.worst = maxf(report.worst, l.size) }
+            }
+        }
+    }
     if report.ok && n > 0 && con_rows > 0 {
         let jac = sks_jacobian(mut s, work, r, true)
         let part: Vec<f64> = Vec.with_capacity<f64>(con_rows * n)
@@ -753,7 +925,7 @@ pub fn sks_solve(mut s: Sketch, env: Env, held: SkRef) -> SksReport {
     if !report.ok {
         s.shapes = move saved
         if report.failed.len() == 0 {
-            // The held point is what cannot be kept: name every constraint of its shape.
+            // The held point is what cannot be kept, or no constraint is on the part that vanished: name them all.
             for k in 0..work.cons.len() { report.failed.push(work.cons[k].id) }
         }
     }

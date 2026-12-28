@@ -201,6 +201,13 @@ priv fn ses_slot_shown(f: Feature, k: u64) -> bool {
     true
 }
 
+/// False for a switch that does nothing now: a full turn has no direction, and a Loft can have no hole to keep.
+/// Only the last switch of a step can be left out, because `ses_toggle_flag` counts the switches that the panel shows.
+priv fn ses_flag_shown(s: Session, i: u64, k: u64) -> bool {
+    if s.doc.d.features[i].kind == FK_LOFT { return dsh_loft_holes(doc_solved(s.doc.d.features[i], s.doc.env) catch { DocError { .. } => return false }) }
+    !(s.doc.d.features[i].kind == FK_REVOLVE && k == 1 && doc_full_turn(ses_slot_value(s, i, 0)))
+}
+
 /// The label of a size or an option in the panel: a short form of the labels that the panel would cut.
 pub fn ses_label(text: str) -> str {
     let long: Vec<str> = ["Cavity depth (0 = full)", "Pitch (0 = standard)", "Sealed (pause the print to put the magnet in)"]
@@ -256,6 +263,7 @@ pub fn ses_panel(s: Session) -> SesPanel {
         p.title = ses_sketch_title(s)
         p.hint = ses_sketch_hint(s)
         p.error = ses_conflict_text(s)
+        if p.error == "" && s.sk.lofting && doc_profiles(s.sk.sk).len() > 1 { p.error = "A section takes one closed shape" }
         if s.sk.op != 0 {
             p.buttons.push(ses_button(CMD_ACCEPT, "OK", true))
             p.buttons.push(ses_button(CMD_CANCEL, "Cancel", false))
@@ -286,8 +294,8 @@ pub fn ses_panel(s: Session) -> SesPanel {
             if s.geo.accept { p.hint = "The model is still updating. The step is kept as soon as it works. Esc stops it." }
             let defs = feat_flags(kind)
             for k in 0..defs.len() {
-                if !sesc_flags_shown(s.doc.d.features[i]) { break }
-                p.flags.push(SesFlag { label: ses_label(defs[k].label), on: s.doc.d.features[i].flag_on(k) })
+                if !sesc_flags_shown(s.doc.d.features[i]) || !ses_flag_shown(s, i, k) { break }
+                p.flags.push(SesFlag { label: ses_label(defs[k].label), on: s.doc.d.features[i].flag_shown(k) })
             }
             p.buttons.push(ses_button(CMD_ACCEPT, "OK", true))
             p.buttons.push(ses_button(CMD_CANCEL, "Cancel", false))
@@ -310,7 +318,11 @@ pub fn ses_panel(s: Session) -> SesPanel {
             }
             if kind == FK_CURVE { sesc_buttons(mut p, !sesc_is_bridge(s.doc.d.features[i]), s.curves.comb) }
             if kind == FK_GF_BIN {
-                p.buttons.push(ses_button(CMD_GF_POCKETS, if s.doc.d.features[i].sketch.is_empty() { "Draw pockets" } else { "Edit pockets" }, false))
+                let draw = if s.doc.d.features[i].sketch.is_empty() { "Draw pockets" } else { "Edit pockets" }
+                p.buttons.push(ses_button(CMD_GF_POCKETS, draw, false))
+                // Without a pocket the switch changes nothing.
+                let idle = s.doc.d.features[i].flag_on(3) && doc_profiles(s.doc.d.features[i].sketch).len() == 0
+                if idle && !s.geo.accept { p.hint = "Finger scoops need a pocket. Press $draw" }
             }
             if kind == FK_MOVE {
                 p.buttons.push(ses_button(CMD_AXIS_X, "Lock X", false))
@@ -329,6 +341,23 @@ pub fn ses_panel(s: Session) -> SesPanel {
         ses_more(s, mut p)
     }
     p
+}
+
+/// The hint for a section of a loft that has a shape. Every section needs as many holes as the first one, and
+/// a section cannot be changed after its step is made: the person must see it here.
+pub fn ses_section_hint(s: Session) -> str {
+    let now = doc_profiles(s.sk.sk)
+    if now.len() > 1 { return "Pick the other shape and press Delete" }
+    if now.len() == 1 && s.sk.loft.len() > 0 {
+        let first = doc_profiles(ses_solved(s.sk.loft[0].sketch, s.doc.env))
+        if first.len() == 1 && first[0].loops.len() != now[0].loops.len() {
+            let want = first[0].loops.len() - 1
+            let holes = if want == 0 { "no hole" } else if want == 1 { "1 hole" } else { "$want holes" }
+            let todo = if want == 0 { "Keep none" } else if now[0].loops.len() - 1 < want { "Draw $want" } else { "Keep $want" }
+            return "Section 1 has $holes. $todo here too, then press Finish sketch"
+        }
+    }
+    "Draw a shape inside it to make a hole, or press Finish sketch"
 }
 
 pub fn ses_live_hint(s: Session) -> str {
@@ -406,6 +435,7 @@ pub fn ses_set_slot(mut s: Session, k: u64, text: str) {
         s.live.errs[k] = ""
         ses_touch(mut s)
         sesc_before_change(mut s, i, k)
+        s.doc.d.features[i].free_turn(s.doc.env)
         // A typed Move value must not be overwritten by the next mouse movement.
         if s.live.grab != 0 && s.typed == "" { s.live.follow = false }
         while s.doc.d.features[i].x.len() < defs.len() {
@@ -455,8 +485,10 @@ pub fn ses_toggle_flag(mut s: Session, i: u64) {
         if i >= defs.len() || !sesc_flags_shown(s.doc.d.features[at]) { return }
         ses_touch(mut s)
         sesc_before_change(mut s, at, 0)
+        // An older step gets the newer switches: the pressed one starts as it shows, the others as in a new step.
         while s.doc.d.features[at].flag.len() < defs.len() {
-            let d = defs[s.doc.d.features[at].flag.len()].def
+            let k = s.doc.d.features[at].flag.len()
+            let d = if k == i { s.doc.d.features[at].flag_shown(k) } else { defs[k].def }
             s.doc.d.features[at].flag.push(d)
         }
         s.doc.d.features[at].flag[i] = !s.doc.d.features[at].flag[i]
@@ -610,4 +642,228 @@ test "panel: no label is longer than the panel shows" {
         let flags = feat_flags(kind)
         for i in 0..flags.len() { assert ses_label(flags[i].label).len() <= 34 }
     }
+}
+
+/// The switches of the panel as "label:on", with a comma between them.
+priv fn ses_flags_text(s: Session) -> str {
+    let p = ses_panel(s)
+    let out: Vec<str> = []
+    for i in 0..p.flags.len() { out.push("${p.flags[i].label}:${p.flags[i].on}") }
+    std.text.join(out, ", ")
+}
+
+test "panel: Flip direction of a Revolve is there for a part of a turn, and shows how an old step turns" {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    let doc = Doc.new()
+    for old in [false, true] {
+        let f = feat_new(FK_REVOLVE)
+        let _ = f.sketch.add(sk_rect(v2(0.0 - 20.0, 10.0), v2(0.0 - 10.0, 20.0)))
+        f.x[0] = "90"
+        // A step from before "Flip direction" has one option.
+        if old { f.flag = [false] }
+        let _ = doc.push(move f)
+    }
+    s.open_doc(move doc, "")
+    s.click_step(1)
+    assert ses_flags_text(s) == "Around the red axis:false, Flip direction:false"
+    s.toggle_flag(1)
+    assert ses_flags_text(s) == "Around the red axis:false, Flip direction:true"
+    assert absf(s.doc.bodies[0].solid.bbox().lo.z + 20.0) < 0.000001
+    s.set_field(0, "-90")
+    assert ses_panel(s).fields[0].error == "" && absf(s.doc.bodies[0].solid.bbox().hi.z - 20.0) < 0.000001
+    // A full turn has no direction: a switch would do nothing.
+    s.set_field(0, "360")
+    assert ses_flags_text(s) == "Around the red axis:false"
+    s.set_field(0, "0")
+    assert ses_panel(s).error == "The angle is 0. Type another angle"
+    s.command(CMD_CANCEL)
+    // The old step goes down from the bed on the right of the axis, and the switch says so.
+    s.click_step(2)
+    assert ses_flags_text(s) == "Around the red axis:false, Flip direction:true"
+    assert s.doc.bodies[1].solid.bbox().hi.dist(v3(20.0, 20.0, 0.0)) < 0.000001
+    // The first press on it takes the rule of today: up, from the drawn shape.
+    s.toggle_flag(1)
+    assert ses_flags_text(s) == "Around the red axis:false, Flip direction:false"
+    assert s.doc.bodies[1].solid.bbox().lo.dist(v3(0.0 - 20.0, 10.0, 0.0)) < 0.000001
+}
+
+test "panel: an old Revolve that goes round the other axis turns as a new step does" {
+    for red in [false, true] {
+        for op in [FOP_NEW, FOP_CUT] {
+            let doc = Doc.new()
+            let box = doc.push(feat_new(FK_BOX))
+            // The same step twice: as it was saved before "Flip direction", and as it is made today round the other axis.
+            for old in [true, false] {
+                let f = feat_new(FK_REVOLVE)
+                let _ = f.sketch.add(sk_rect(v2(2.0, 3.0), v2(6.0, 9.0)))
+                f.frame.o = v3(0.0, 0.0, 20.0)
+                f.x[0] = "90"
+                f.op = op
+                f.body = if op == FOP_NEW { 0u64 } else { box }
+                f.flag = if old { [red] } else { [!red, false] }
+                f.off = !old
+                let _ = doc.push(move f)
+            }
+            let s = Session.new()
+            s.set_viewport(900.0, 600.0, 1.0)
+            s.open_doc(move doc, "")
+            s.click_step(2)
+            s.toggle_flag(0)
+            assert s.doc.d.features[1].flag == [!red, false] && s.doc.error_count() == 0
+            assert ses_flags_text(s) == "Around the red axis:${!red}, Flip direction:false"
+            s.command(CMD_ACCEPT)
+            let got = s.doc.bodies[s.doc.bodies.len() - 1].solid.clone()
+            s.doc.d.features[1].off = true
+            s.doc.d.features[2].off = false
+            s.doc.regen()
+            let want = s.doc.bodies[s.doc.bodies.len() - 1].solid.clone()
+            assert got.volume() == want.volume() && got.bbox().lo.dist(want.bbox().lo) + got.bbox().hi.dist(want.bbox().hi) == 0.0
+            // Up from the plane, and into the material for a cut.
+            if op == FOP_NEW { assert got.bbox().lo.z == 20.0 && got.bbox().hi.z > 21.0 } else { assert got.volume() < 24000.0 - 1.0 }
+        }
+    }
+}
+
+test "panel: an old Revolve that was a full turn turns as a new step does when it gets another angle" {
+    let square = Sketch.new()
+    let _ = square.add(sk_rect(v2(5.0, 5.0), v2(10.0, 15.0)))
+    for red in [false, true] {
+        let far: f64 = if red { 15.0 } else { 10.0 }
+        // A step that was saved as a full turn, and one that was saved as a part: 360 makes that one a full turn too.
+        for part in [false, true] {
+            let f = feat_new(FK_REVOLVE)
+            f.sketch = square.clone()
+            f.x[0] = if part { "90" } else { "360" }
+            f.flag = [red]
+            let doc = Doc.new()
+            let _ = doc.push(move f)
+            let s = Session.new()
+            s.set_viewport(900.0, 600.0, 1.0)
+            s.open_doc(move doc, "")
+            s.click_step(1)
+            s.set_field(0, "360")
+            assert absf(s.doc.bodies[0].solid.bbox().lo.z + far) < 0.1 && absf(s.doc.bodies[0].solid.bbox().hi.z - far) < 0.1
+            s.set_field(0, "90")
+            assert s.doc.d.features[0].flag == [red, false] && ses_flags_text(s) == "Around the red axis:$red, Flip direction:false"
+            // Up from the bed.
+            assert absf(s.doc.bodies[0].solid.bbox().lo.z) < 0.000001 && absf(s.doc.bodies[0].solid.bbox().hi.z - far) < 0.000001
+            // Cancel gives the old step back.
+            s.command(CMD_CANCEL)
+            assert s.doc.d.features[0].flag == [red]
+            if !part { continue }
+            // From one part of a turn to another, an old step goes on as it was: about the green axis it goes down.
+            s.click_step(1)
+            s.set_field(0, "80")
+            assert s.doc.d.features[0].flag == [red] && s.doc.error_count() == 0
+            assert if red { absf(s.doc.bodies[0].solid.bbox().lo.z) < 0.000001 } else { absf(s.doc.bodies[0].solid.bbox().hi.z) < 0.000001 }
+        }
+    }
+}
+
+test "panel: a section of a loft takes one outline, and the holes of the first section" {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    s.command(CMD_LOFT)
+    assert s.sketching && s.sk.lofting && ses_panel(s).hint.contains("one closed shape")
+    let _ = s.sk.sk.add(sk_rect(v2(0.0 - 20.0, 0.0 - 20.0), v2(20.0, 20.0)))
+    let hole = "Draw a shape inside it to make a hole, or press Finish sketch"
+    assert ses_panel(s).hint == hole && ses_panel(s).error == ""
+    // A second shape beside the first one.
+    let side = s.sk.sk.add(sk_rect(v2(30.0, 0.0), v2(40.0, 10.0)))
+    assert ses_panel(s).error == "A section takes one closed shape" && ses_panel(s).hint == "Pick the other shape and press Delete"
+    s.sk.sk.remove(side)
+    let _ = s.sk.sk.add(sk_circle(v2(0.0, 0.0), 5.0))
+    assert ses_panel(s).hint == hole && ses_panel(s).error == ""
+    s.command(CMD_SK_FINISH)
+    // The second section: the outline alone is not enough.
+    assert s.sketching && s.sk.loft.len() == 1
+    let _ = s.sk.sk.add(sk_rect(v2(0.0 - 15.0, 0.0 - 15.0), v2(15.0, 15.0)))
+    assert ses_panel(s).hint == "Section 1 has 1 hole. Draw 1 here too, then press Finish sketch" && ses_panel(s).error == ""
+    let _ = s.sk.sk.add(sk_circle(v2(0.0, 0.0), 4.0))
+    assert ses_panel(s).hint == hole
+    let _ = s.sk.sk.add(sk_circle(v2(9.0, 9.0), 2.0))
+    assert ses_panel(s).hint == "Section 1 has 1 hole. Keep 1 here too, then press Finish sketch"
+    let _ = s.sk.sk.shapes.pop()?
+    s.command(CMD_SK_FINISH)
+    assert !s.sketching && s.doc.error_count() == 0
+    let s2 = s.doc.bodies[0].solid.clone()
+    assert s2.is_closed() && !s2.contains_point(v3(0.1, 0.2, 10.0)) && s2.contains_point(v3(12.0, 0.2, 10.0))
+    assert ses_flags_text(s) == "Keep the holes:true"
+    // Another sketch still says what it said.
+    s.command(CMD_ACCEPT)
+    s.command(CMD_SKETCH)
+    let _ = s.sk.sk.add(sk_rect(v2(0.0, 0.0), v2(5.0, 5.0)))
+    let _ = s.sk.sk.add(sk_rect(v2(10.0, 0.0), v2(15.0, 5.0)))
+    assert ses_panel(s).error == ""
+}
+
+priv fn ses_test_square(half: f64) -> SkShape { sk_rect(v2(0.0 - half, 0.0 - half), v2(half, half)) }
+
+test "panel: an old Loft keeps its holes from the press on Keep the holes" {
+    let doc = Doc.new()
+    // A Loft from before "Keep the holes" has no option. The second one has a second shape in a section.
+    for beside in [false, true] {
+        let f = feat_new(FK_LOFT)
+        f.flag = []
+        for half in [20.0f64, 10.0f64] { let _ = f.sketch.add(ses_test_square(half)) }
+        if beside { let _ = f.sketch.add(sk_circle(v2(40.0, 0.0), 5.0)) }
+        let up = Sketch.new()
+        for half in [15.0f64, 7.0f64] { let _ = up.add(ses_test_square(half)) }
+        f.parts = .Some([FeatPart { frame: Frame { o: v3(0.0, 0.0, 20.0), ..Frame.world() }, sketch: move up }])
+        let _ = doc.push(move f)
+    }
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    s.open_doc(move doc, "")
+    let solid: f64 = 20.0 / 3.0 * 3700.0
+    let hollow: f64 = solid - 20.0 / 3.0 * 876.0
+    s.click_step(1)
+    assert ses_flags_text(s) == "Keep the holes:false" && absf(s.doc.bodies[0].solid.volume() - solid) < 0.000001
+    s.toggle_flag(0)
+    assert ses_flags_text(s) == "Keep the holes:true" && s.doc.error_count() == 0
+    assert absf(s.doc.bodies[0].solid.volume() - hollow) < 0.000001
+    s.toggle_flag(0)
+    assert ses_flags_text(s) == "Keep the holes:false" && absf(s.doc.bodies[0].solid.volume() - solid) < 0.000001
+    // Cancel gives the old step back, and OK without a press keeps it.
+    s.command(CMD_CANCEL)
+    assert s.doc.d.features[0].flag.len() == 0
+    s.click_step(1)
+    s.command(CMD_LOFT_ADD)
+    for half in [12.0f64, 5.0f64] { let _ = s.sk.sk.add(ses_test_square(half)) }
+    s.command(CMD_SK_FINISH)
+    assert s.doc.d.features[0].flag.len() == 0 && s.doc.error_count() == 0 && ses_flags_text(s) == "Keep the holes:false"
+    assert absf(s.doc.bodies[0].solid.bbox().hi.z - 40.0) < 0.000001 && s.doc.bodies[0].solid.contains_point(v3(0.1, 0.2, 30.0))
+    s.command(CMD_ACCEPT)
+    // A step with a second shape would stop working, and nothing can take the shape away: no switch.
+    s.click_step(2)
+    assert ses_flags_text(s) == "" && absf(s.doc.bodies[1].solid.volume() - solid) < 0.000001
+}
+
+test "panel: Finger scoops of a bin without a pocket say what they need" {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    let doc = Doc.new()
+    let _ = doc.push(feat_new(FK_GF_BIN))
+    s.open_doc(move doc, "")
+    s.click_step(1)
+    assert ses_flags_text(s).contains("Finger scoops:false") && !ses_panel(s).hint.contains("pocket.")
+    let plain = s.doc.bodies[0].solid.volume()
+    s.toggle_flag(3)
+    assert ses_panel(s).hint == "Finger scoops need a pocket. Press Draw pockets"
+    assert s.doc.bodies[0].solid.volume() == plain && s.doc.error_count() == 0
+    // A line alone is no pocket.
+    let seg: Vec<V2> = [v2(0.0, 0.0), v2(10.0, 0.0)]
+    s.command(CMD_GF_POCKETS)
+    let _ = s.sk.sk.add(sk_open_path(seg))
+    s.command(CMD_SK_FINISH)
+    assert ses_panel(s).hint == "Finger scoops need a pocket. Press Edit pockets"
+    // With a pocket the switch works, and the usual hint is back.
+    s.command(CMD_GF_POCKETS)
+    let _ = s.sk.sk.add(sk_rect(v2(0.0 - 10.0, 0.0 - 8.0), v2(10.0, 8.0)))
+    s.command(CMD_SK_FINISH)
+    let scooped = s.doc.bodies[0].solid.volume()
+    assert s.doc.error_count() == 0 && !ses_panel(s).hint.contains("pocket.")
+    s.toggle_flag(3)
+    assert s.doc.bodies[0].solid.volume() > scooped + 1.0 && !ses_panel(s).hint.contains("pocket.")
 }
