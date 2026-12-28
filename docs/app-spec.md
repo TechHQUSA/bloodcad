@@ -96,6 +96,8 @@ If the last regen took more than 60 ms, drags update a cheap ghost (lines) and r
 Until the kernel `ops` module is merged, the steps Round, Chamfer, Shell, Push/Pull, Hole, Grow/Shrink, Mirror,
 patterns, Split and Threaded hole fail with "This step is not available yet". The tools must still create them correctly.
 
+A build from before the fixes F8 and F20 (`docs/click-through.md`) ignores Scale X, Y and Z of a Move step and the new direction of a Cut or Intersect primitive on a face; `DOC_FORMAT` stays 2, because no older build is in public use.
+
 ## Selection, hover, readout
 
 Select tool: hover tints the face under the cursor; an edge within 6 px wins over the face. Click selects one;
