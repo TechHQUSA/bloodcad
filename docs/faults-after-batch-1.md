@@ -42,3 +42,44 @@ They go into fix batch 2 or later. "Proven" means a test, trace or script showed
 ## Owner decisions still open
 - Two corners of one path joined through another shape are now a conflict; the old program built a body.
 - Which theme the program starts with (Blood today).
+
+## Reported during batch 2 (2026-12-28)
+
+State: "open" unless a branch is named.
+
+### Wrong body or wrong place
+- Sweep on an open Extrude before the model is there stands in the wrong plane (`ses_sweep.blood:46`). In work: files branch, item 8a.
+- Sweep on a face of a placed body stands in the air (`ses_sweep.blood:96`, `ses_place.blood:104`). In work: item 8b.
+- A path or guide opened before the model shows at the first place (`ses_sketch.blood:209`). In work: item 8c.
+- An outline drawn exactly twice fills its holes (12000 for 11218.583 mm³).
+- About 4 % of right Lofts with holes carry a zero-area fold from the boolean ("edge used twice").
+- Finish sketch does not stop at two shapes in a Loft section.
+
+### Undo and saved state
+- Esc with an open edit during a replay, when the cache lost the state before the edit: the edit can stay without an undo point (`geo_cancel`, `geo_doc.blood:148`). Read in the code only; no test.
+- A plain command such as Hide, between a waiting step and its late failure, costs one undo state at a full list.
+- `ses_con_add` adds an undo step at the constraint limit (`ses_con.blood`).
+- Undo with a half-drawn line drops its points and also takes back the last shape (read only).
+- After Recover the sketch undo list is gone (by design since `04a45cd`: only what is drawn after the recovery can be undone).
+
+### Tools that say nothing
+- With an open sketch, the check mark of a step and the history marker do nothing and say nothing.
+- A copy from Duplicate that stays on its original gets no "changes nothing" message.
+- Another command (not OK) keeps the last good value of a field with an error without a word.
+- Lock X/Y/Z on a reopened Move step only gives a message; option: the lock starts the move.
+- "Use as" is missing for a reference body made from a Box.
+
+### Window
+- F23: a press from assistive tools on the text inside a button does nothing (macOS finds the text element; `pkg/ui/mac/a11y_mac.m:277`, `authority/picking.blood:87`). Planned: one element per button in Quiet stage 1.
+- "Saved photo: PATH" is cut when the path is long.
+- With "More tools for this" open, Tab to the next field loses the focus (read only).
+- "Drop to bed" and "Lay flat" step names can repeat.
+- `ses_make.blood:404`: a full stop is missing.
+- F25 limit: a face under 2 points wide still gives the edge (accepted).
+- F29 limit: a plane in front of a face is taken only at its outline.
+
+### Checks and documents
+- `docs/click-through.md` is not regenerated; line 113 (F34) still names "Move face".
+- `docs/app-spec.md` lacks the tools-branch behaviours (view turn, axis message, Undo/Redo with an open tool, OK with a field error, "changes nothing", joined Save message, list click, hidden body); the rule near line 101 (an edge within 6 px wins) is not what the code does.
+- `AGENTS.md` kernel map has no row for `src/kernel/meet.blood`, `shell_trace.blood`, `tools/check/pass`.
+- The speed check fails on five replay lines when the machine load is high; one run on a quiet machine is owed.
