@@ -136,6 +136,7 @@ out/bloodcad_next --exact-check out/xc     # speed and curves against the baseli
 | `src/render/font.blood` | `Canvas.text2`, `Canvas.label2`, `font_width` |
 | `src/app/session.blood`, `ses_*.blood` | `Session`: tools as live steps, selection, sketch mode, picking, viewport drawing (see `docs/app-spec.md`) |
 | `src/app/ses_curve.blood` | `sesc_*`: the curve tools in the window: 3D curve and 3D bridge, sketch curve and bridge, control polygon, comb, Raise degree, Rebuild, the path of a sweep |
+| `src/app/btn.blood`, `btn_log.blood` | `btn_at`, `btn_drag_at`, `btn_wide`, `btn_id`: a button with one named node. A new button uses `btn_at`: a row with `on_click` is two nodes for an assistive tool. `btn_nodes`: the list that such a tool reads; `BLOODCAD_LOG_A11Y=1` prints what it sends |
 | `src/app/shell_old.blood` | the first start after the rename: takes the settings from `~/.bendwright` and offers its unsaved work; only reads that folder |
 | `src/app/shell.blood` | the window: panels, hotkeys, dialogs, main loop, `--shot` screenshots (`app_run`) |
 | `src/cli/cli.blood` | `cli_run(args)`, `cli_exec(args, mut out)`: the command line |

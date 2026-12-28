@@ -257,6 +257,26 @@ v.scroll("tl", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
 `tint` = `ui.IconTint.Color { color: t.text }`. `on_click` goes **inside** the container here.
 Row id: `...child("left").child("tl").child("row").index(ix)`.
 
+**A button of BloodCAD is a `btn_at`** (`src/app/btn.blood`) [ran: tests with a surface]. A row with `on_click`
+and a text is two nodes for an assistive tool: a button and a text with the same name. A press on the text runs
+nothing. `btn_at` is a stack: at the back `v.button_box("hit", name, .Fill, .Fill, st, msg)`, in front a row with
+`v.decorative()` that draws the picture. What `button_box` does, and what `btn_at` does about it:
+
+1. It paints its label. So `st` has a clear text colour (also `hover_color` and `pressed_color`), a font of 1 point
+   and no padding.
+2. The label still takes room: no font below 6 points is measured, so 29 characters give 94 points where 45 are
+   there. The width of the button must not be `.Hug`. `btn_wide` measures the word that shows.
+3. It paints a background of its own when the style has none. So `st` gets a clear one then.
+4. On a row that drags, `v.on_input(grab)` stands directly after `v.describe(..)`, before the picture. The pointer
+   then sends only what `grab` returns, and an assistive tool only `msg`.
+5. `ui.DISABLED` makes a node that takes no press and is never hovered, so it can have no tip. `btn_at` says why the
+   button cannot run in the value of the node (`Btn.why`), and the message shows it.
+6. The package draws letters a little bolder or thinner after the background of the nodes **around** them. The face
+   of a `btn_at` is beside its picture. This shows only for dark letters on a bright face in a dark theme (the main
+   button of a dialog in Plasma: 1 of 40 cases in the test).
+
+The node under the pointer is `btn_id(parent, key, ix)`, not the row of the picture.
+
 `ui.kit` widgets [source; only the marked ones ran]:
 
 - `accordion`, `accordion_section`: collapsible sections

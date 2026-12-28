@@ -1,0 +1,198 @@
+/// What an assistive tool (VoiceOver, Voice Control, a script of the system) reads of the window, and what it sends.
+///
+/// The system reads a list of nodes, each with a name and a place. It sends a press back with the id of the node it
+/// found. `btn_nodes` is that list: the tests and the script action `say:` read it.
+///
+/// Fault F23: such a press does nothing in the window. With `BLOODCAD_LOG_A11Y=1` the window prints on the error
+/// stream what comes in, so that a press shows where it gets lost:
+///   `a11y: the log is on`                                          once, at the start
+///   `a11y: press on button "Front view" (id 7f3a..): a message`    it came in, and the node has a message
+///   `a11y: press on text "Right" (id 91c0..): NO message`          it came in for a node that does nothing
+///   `a11y: press on id 05ee.., which is not in the list (212 nodes)`
+///   `a11y: ran cmd 113`     or     `a11y: ran no command`          what the window did with it
+/// No line for a press: the press did not come in. (A row of a list or a menu that opens is no command.)
+namespace bw
+
+/// One node of the list.
+pub struct BtnNode {
+    pub id: ui.Id
+    pub parent: ui.Id
+    /// `ui.engine.Role.raw()`.
+    pub role: u8
+    pub name: str
+    pub value: str
+    pub flags: u8
+    /// A press on it sends a message.
+    pub runs: bool
+    /// In points of the window.
+    pub at: ui.Rect
+}
+
+/// The list of the last frame, in the order of the window.
+pub fn btn_nodes(w: ui.Scene<ShellMsg>) -> Vec<BtnNode> {
+    let raw: Vec<ui.engine.A11yNode> = []
+    let gone: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = w.a11y.pack_full(mut raw, mut gone, mut bytes)
+    let out: Vec<BtnNode> = []
+    for i in 0..raw.len() {
+        let n = raw[i]
+        // The place counts from the parent, which stands before its children.
+        let x: f32 = n.x
+        let y: f32 = n.y
+        for k in 0..out.len() {
+            let p = out.len() - 1 - k
+            if out[p].id.bits != n.parent { continue }
+            x += out[p].at.x
+            y += out[p].at.y
+            break
+        }
+        let id = ui.Id { bits: n.id }
+        out.push(BtnNode {
+            id, parent: ui.Id { bits: n.parent }, role: n.role, flags: n.flags, runs: btn_runs(w, id)
+            name: btn_span(bytes, n.label_at, n.label_len), value: btn_span(bytes, n.value_at, n.value_len)
+            at: ui.Rect.new(x, y, n.w, n.h)
+        })
+    }
+    out
+}
+
+priv fn btn_span(bytes: Vec<u8>, at: u32, len: u32) -> str {
+    let lo = at.to_u64()
+    let hi = lo + len.to_u64()
+    if hi > bytes.len() { "" } else { std.text.from_utf8_lossy(bytes.view_of()[lo..hi]) }
+}
+
+/// True when a press by an assistive tool on node `id` sends a message.
+fn btn_runs(w: ui.Scene<ShellMsg>, id: ui.Id) -> bool {
+    if w.control(id) is .None { return false }
+    let .Some(at) = w.slab.v.decl.find(id) else { return false }
+    at.to_u64() < w.slab.v.decl.msg.len() && w.slab.v.decl.msg[at.to_u64()] is .Some(_)
+}
+
+// ---- the log -----------------------------------------------------------------
+
+/// An id as 16 digits.
+priv fn btn_hex(id: ui.Id) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for k in 0..16u64 {
+        let d = (id.bits >> (60 - k * 4)) & 15
+        out.push(digits[d..d + 1])
+    }
+    out
+}
+
+priv fn btn_role(role: u8) -> str {
+    if role == ui.engine.Role.Button.raw() { "button" } else if role == ui.engine.Role.Label.raw() { "text" } else { "node of kind $role" }
+}
+
+/// The line for one event of an assistive tool. `nodes` is the list that was on the screen when it came.
+pub fn btn_log_line(ev: ui.engine.HostEvent, nodes: Vec<BtnNode>) -> str {
+    let act = if ev.mods == ui.engine.A11Y_ACT_PRESS { "press" } else if ev.mods == ui.engine.A11Y_ACT_FOCUS { "focus" } else if ev.mods == ui.engine.A11Y_ACT_VOICE { "cursor" } else { "action ${ev.mods}" }
+    let id = ui.engine.a11y_event_id(ev)
+    for i in 0..nodes.len() {
+        if nodes[i].id != id { continue }
+        return "a11y: $act on ${btn_role(nodes[i].role)} \"${nodes[i].name}\" (id ${btn_hex(id)}): ${if nodes[i].runs { "a message" } else { "NO message" }}"
+    }
+    "a11y: $act on id ${btn_hex(id)}, which is not in the list (${nodes.len()} nodes)"
+}
+
+/// The commands that the window noted in this turn. `before` is the length of its log before the events.
+pub fn btn_log_ran(before: u64, log: Vec<str>) -> str {
+    // The window empties a long log.
+    let from = if before <= log.len() { before } else { 0u64 }
+    let out = ""
+    for i in from..log.len() {
+        if !out.is_empty() { out.push(", ") }
+        out.push(log[i])
+    }
+    if out.is_empty() { "a11y: ran no command" } else { "a11y: ran $out" }
+}
+
+/// True when the window prints the events of assistive tools.
+pub fn btn_log_on() -> bool needs { std.sys.Env } { (std.sys.Env.var("BLOODCAD_LOG_A11Y") ?? "") == "1" }
+
+/// One wait of the window's loop for events (`Window.poll_inputs_with`), with the log. `lines` gets what assistive
+/// tools sent in it and what the window did then. False = the window closes.
+pub fn btn_log_poll(wait: u64, mut ev: buf<ui.engine.HostEvent>, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut s: Shell, mut lines: Vec<str>) -> bool needs { ui.WindowHost } {
+    // The poll does not say how many events it put in the buffer: the old ones must go first.
+    for i in 0..std.buf.len(ev) { std.buf.set(mut ev, i, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }) }
+    let nodes = btn_nodes(w)
+    let before = s.log.len()
+    let open = {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, std.buf.len(ev))
+        sh.poll_inputs_with(wait, mut into, mut w, mut s, ui.OutlineText {}, shell_draw, shell_on)
+    }
+    lines.clear()
+    for i in 0..std.buf.len(ev) {
+        let one = std.buf.get(ev, i)
+        if one.kind == ui.engine.EV_A11Y_ACTION { lines.push(btn_log_line(one, nodes)) }
+    }
+    if lines.len() > 0 { lines.push(btn_log_ran(before, s.log)) }
+    open
+}
+
+// ---- tests -------------------------------------------------------------------
+
+/// The lines of the log after `mods` on node `id`: the event goes the way of the live window, from the queue of the
+/// host through the wait of the loop.
+priv fn btn_t_log(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut ev: buf<ui.engine.HostEvent>, mods: u32, id: ui.Id) -> Vec<str> needs { ui.WindowHost } {
+    assert sh.post_event(ui.engine.EV_A11Y_ACTION, mods, (id.bits & 0xFFFFFFFF).to_u32().to_i32(), (id.bits >> 32).to_u32().to_i32())
+    let lines: Vec<str> = []
+    assert btn_log_poll(0, mut ev, mut w, mut sh, mut s, mut lines)
+    lines
+}
+
+test "log: a press by an assistive tool says which node it is for and what ran" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.open(1280.0, 800.0, "BloodCAD log test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+        defer sh.close()
+        assert sh.is_open()
+        let w = ui.Scene.open<ShellMsg>(2048, 1280.0, 800.0)
+        let s = shell_new(Session.new())
+        s.chrome_left = 66.0
+        shell_sync(mut s)
+        for _ in 0..3u64 {
+            w.invalidate()
+            let kind = w.step_host_with(s, mut sh, shell_draw)
+            let _ = sh.present_offscreen(mut w, kind, false)
+        }
+        let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        let nodes = btn_nodes(w)
+        let button = ui.Id.none()
+        let text = ui.Id.none()
+        for i in 0..nodes.len() {
+            if nodes[i].name != "Right" { continue }
+            if nodes[i].runs { button = nodes[i].id } else { text = nodes[i].id }
+        }
+        assert !button.is_none() && !text.is_none()
+        assert btn_t_log(mut s, mut w, mut sh, mut ev, ui.engine.A11Y_ACT_PRESS, button) == ["a11y: press on button \"Right\" (id ${btn_hex(button)}): a message", "a11y: ran cmd $CMD_VIEW_RIGHT"]
+        assert s.last_cmd == CMD_VIEW_RIGHT
+        // Front has one node, and no text beside it.
+        let front = shell_top_id(CMD_VIEW_FRONT, true)
+        assert btn_t_log(mut s, mut w, mut sh, mut ev, ui.engine.A11Y_ACT_PRESS, front) == ["a11y: press on button \"Front view\" (id ${btn_hex(front)}): a message", "a11y: ran cmd $CMD_VIEW_FRONT"]
+        assert s.last_cmd == CMD_VIEW_FRONT
+        // The text in the button: this is what fault F23 looks like when the tool finds the text.
+        s.last_cmd = 0
+        assert btn_t_log(mut s, mut w, mut sh, mut ev, ui.engine.A11Y_ACT_PRESS, text) == ["a11y: press on text \"Right\" (id ${btn_hex(text)}): NO message", "a11y: ran no command"]
+        assert s.last_cmd == 0
+        let far = ui.Id { bits: 0x0123456789ABCDEF }
+        assert btn_t_log(mut s, mut w, mut sh, mut ev, ui.engine.A11Y_ACT_PRESS, far) == ["a11y: press on id 0123456789abcdef, which is not in the list (${btn_nodes(w).len()} nodes)", "a11y: ran no command"]
+        assert btn_t_log(mut s, mut w, mut sh, mut ev, ui.engine.A11Y_ACT_FOCUS, button)[0].starts_with("a11y: focus on button \"Right\"")
+        // A turn without such an event says nothing, also when the turn before it had one.
+        let lines: Vec<str> = ["old"]
+        assert btn_log_poll(0, mut ev, mut w, mut sh, mut s, mut lines)
+        assert lines.len() == 0
+        assert sh.post_event(ui.engine.EV_MOVE, 0u32, 8000, 8000)
+        assert btn_log_poll(0, mut ev, mut w, mut sh, mut s, mut lines)
+        assert lines.len() == 0
+    }
+}
+
+test "log: the commands of a turn, also when the window emptied its log in between" {
+    assert btn_log_ran(0, []) == "a11y: ran no command"
+    assert btn_log_ran(2, ["a", "b"]) == "a11y: ran no command"
+    assert btn_log_ran(1, ["a", "cmd 121", "cmd 122"]) == "a11y: ran cmd 121, cmd 122"
+    assert btn_log_ran(200, ["cmd 121"]) == "a11y: ran cmd 121"
+}

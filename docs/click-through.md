@@ -13,19 +13,19 @@ say nothing.
 
 | State | Commands |
 |---|---|
-| pass | 36 |
+| pass | 37 |
 | FAULT, the worst one a Blocker | 7 |
 | FAULT, the worst one Major | 63 |
 | FAULT, the worst one Minor | 52 |
 | not reachable without a window | 2 |
-| all | 160 |
+| all | 161 |
 
 34 of the 122 FAULT rows have only a fault that many tools share (F9, F10, F38, F41, F42). Five fixes clear them.
 
-What works in all 2382 runs:
+What works in all 2480 runs:
 
 - There is no trap, and every body that a step makes is closed.
-- Cancel, Undo and Redo bring back the exact state. The one exception is Cancel after Duplicate (F16).
+- Cancel, Undo and Redo bring back the exact state.
 - Save and Open give the same document. STL, 3MF, STEP, IGES and BREP files come back with the same volume (within 0.05 %).
 - All drawing tools work, also on a face in Front, Right, Top and Iso. Each of the 13 constraints works; two of them on one
   side can go wrong (F4).
@@ -63,16 +63,31 @@ A script changes files only in the folder of its trace and below, whatever way i
 
 To change a row of the table, change `tools/check/pass/gen/flist.py`. Then run `mkfaults.py` and `mkdoc.py` of that folder.
 
-Today 2248 of 2382 runs have no finding, and 25 were skipped: they press the button of a command that has none on the screen.
-The other 109 have 130 findings. 101 of them come from a fault of the table. 29 are no fault: a copy that starts on its body
-while Move is open, a second press of Extrude or Revolve that keeps the tool, a bolt of 1 m that does not fit the view,
-the long file names of the test, one question for the owner (below).
+Today 2409 of 2480 runs have no finding, and 26 were skipped: they press the button of a command that has none on the screen.
+The other 45 have 48 findings. 7 of them come from a fault of the table. 41 are no fault
+(the lines `right` of `faults.txt`):
+
+- a second press of Extrude or Revolve keeps the tool
+- the copy starts on the body and Move is open
+- Align puts two equal boxes in one place
+- a bolt of 1 m does not fit the view
+- the long file name of the test
+- Select is on already in a new document, and the hint says where to start
+- Enter has nothing to keep: a second Enter after a step must not bring a message, and no OK button shows
+- Esc has nothing to close: a person presses it more than once to be sure
+- a new document shows the whole bed already, as Fit does
+- a new document is in the Iso view already, and its button is lit
+- only the box of a slow model has the button, so a person cannot press it here
+- only a row of the recent projects starts it, so a person cannot press it here
+- only the question about unsaved work has the button, so a person cannot press it here
+- only the question about unsaved work has the button, so a person cannot press it here
+- a question for the owner: must the selected face go to the bed?
 
 ## Faults found
 
 The worst fault is first. Only F63 stands at the end: it was found when the numbers were in use. "Steps" is the script
 for `--trace FILE --mac --run "STEPS"`; the head of `src/app/shell_trace.blood` explains the actions. A script that saves
-a file needs a FILE in `out/pass`. All 267 scripts that prove a fault are in `tools/check/pass/faults.txt`, under the same
+a file needs a FILE in `out/pass`. All 272 scripts that prove a fault are in `tools/check/pass/faults.txt`, under the same
 number. "Seen" says where: in the live window, in the trace, or in a picture (`--shot`).
 
 | # | Weight | Where | Steps | What happens | What should happen | Cause | Fix | Seen |
@@ -104,20 +119,20 @@ number. "Seen" says where: in the live window, in the trace, or in a picture (`-
 | F25 | Minor | Select and Tilt face: a click on a narrow face | `10,set:Height:5,113,114,at:-:0:-15:2.5,look` | A click in the middle of the side of a 5 mm plate takes an edge, never the face, and Push/Pull then asks for a face again. In a new window it is so for each face of less than about 8 mm (11 mm in the smallest window). Tilt does nothing. It works after a zoom, or when Push/Pull, Hole or Sketch starts first. | The click takes the face that is under the pointer. The app spec (line 101) gives an edge 6 px. | `src/app/ses_core.blood:201` (`ses_pick_any`): an edge within 9 pt wins, so a face under 18 pt on the screen has no free point. Tilt: `src/app/ses_make.blood:394-395` | Limit the distance to a quarter of the width that the face has on the screen | trace |
 | F26 | Minor | Top bar in the macOS window: no tips | `10,113,hover:100,look` | No button of the top bar shows a tip. New, Open, Save, Import, Undo, Redo, Fit and the two zoom buttons are symbols only, so nothing names them. In the plain layout the tips show. | "New (Cmd+N)" shows under the button. | `src/app/shell.blood:918` (`shell_top_id`) names `root/top/b`, but on macOS the row is in `topc` (`:1124-1142`), so `shell_hover_tip` (`:2241-2281`) finds no button | Use the id with `topc` when `s.chrome_left > 0` | trace |
 | F27 | Minor | The hint in the view is cut | `10,113,at:-:0:0:20,182,look` | At 1280 wide 85 characters fit. Six hints are longer: Unfold (128), Open line and Spline (123), Loft guide (104), a selected edge (92), Photo mode (88). At 1000 wide 38 fit, so most hints are cut. The status line there cuts the long hints too, and the end of the size of a body with a long name. | Each hint is whole, on two lines when it must be. | `src/app/ses_scene.blood:500-509` (`ses_hud`) cuts the hint to one line (`ses_cut`); the status line: `src/app/shell.blood:1862, 1873` (`shell_draw_status`) | Break the hint into two lines and keep each hint under 76 characters: two lines of 38 in the smallest window. `sht_hint_room` (`src/app/shell_trace.blood`) has the same sum for the trace: change it too | trace |
-| F28 | Minor | "Unsaved work found" for an empty document | `10,113,110,look` | Undo of the only step, or another printer or material in Print check, marks an empty document as changed. A copy is written, and the next start asks about it. | No question when the document has no step and no file. | `src/app/shell_files.blood:125-139` (`shell_journal_due`) asks only for `doc.dirty`, and so does the end of the loop (`src/app/shell.blood:3080`); `src/app/shell_old.blood:75-83` (`shell_offer_left`) offers every copy | Write no copy, and offer none, for a document without a step and without a file | live, trace |
+| F28 | Minor | "Unsaved work found" for an empty document | `131,tap:PLA,tap:ABS,look` | Another printer or material in Print check marks an empty document as changed. A copy is written, and the next start asks about it. | No question when the document has no step, no named value and no file, and Undo and Redo bring none back. (Steps that were deleted or undone are work: the question comes, and the copy holds them.) | `src/app/shell_files.blood:125-139` (`shell_journal_due`) asks only for `doc.dirty`, and so does the end of the loop (`src/app/shell.blood:3080`); `src/app/shell_old.blood:75-83` (`shell_offer_left`) offers every copy | Write no copy, and offer none, for a document without a step and without a file | live, trace |
 | F29 | Minor | Sketch on a plane: a click near an edge of a body | `10,113,at:-:0:0:20,167,113,114,2,at:-:0:0:30,look` | The sketch opens on the bed, not on the plane at z 30. Nothing is said. | It opens on the plane that is under the pointer. | `src/app/ses_planes.blood:110-118` (`ses_pick_shown`): an edge within 9 pt comes first, and `src/app/ses_sketch.blood:177-196` (`ses_sketch_pick_plane`) then finds no plane | Leave edges out when Sketch asks for a plane | trace |
 | F30 | Minor | Sketch: a click exactly on an outer edge | `10,113,114,2,at:-:0:15:20,look` | The sketch opens on the hidden back face. | It opens on a face that is in sight. | `src/app/ses_core.blood:116-135` (`ses_pick_face`) takes the first triangle that the ray meets, also one that looks away | Leave out faces that look away from the eye | trace |
 | F31 | Minor | The command list (Cmd+K): an exact name | `10,113,key:k:c,type:Magnet,key:enter` | Another command runs: "Magnet" starts Magnet pocket, "Undo" starts Undo placement, "Circle" starts Circle pattern. | The command with exactly that name comes first. | `src/app/shell.blood:893-900` (`shell_matches`) keeps the order of the command table | Put an exact title first, then the titles that start with the text | trace |
 | F32 | Minor | OK while a field shows an error | `10,set:Width:1e9,look,113` | The field says "Too large". OK closes the panel and keeps the last good size (40 mm). Nothing is said. | OK leaves the panel open and points at the field. | `src/app/ses_accept.blood:86-102` (`ses_ok`) does not look at the text errors in `s.live.errs` (`src/app/ses_panel.blood:369-401`, `ses_set_slot`) | Refuse OK while a field has an error | trace |
 | F33 | Minor | Text in a sketch: letters outside of ASCII | `2,at:-:-45:-45:0,202,at:-:0:0:0,set:Text:été,look` | A letter that the font does not have becomes a "?" in the part. Nothing is said. | A message under the field: "The font has no é". | `src/doc/sk_text.blood:303-307` (`skt_code`) gives the code of "?" for every other letter | Say in the panel which letters are missing | trace |
-| F34 | Minor | OK for a step that changes nothing | `10,113,at:-:0:0:20,160,look,113` | The step is kept without a message: Remove feature on a plain face, Split outside of the body, Mirror of a body in the middle, a counterbore smaller than its hole, Move face on a round wall, Row pattern with Count 1. Lay flat says "Turned for printing" for a body that lies flat already, and for a reference body, where its step has an error. Ungroup without a group makes an undo point. Merge faces with one face closes. | A message says that nothing changed. | `src/app/ses_accept.blood:86-102` (`ses_ok`) does not compare the bodies before and after | At OK compare the bodies with those before the step and say "This step changes nothing" | trace |
+| F34 | Minor | OK for a step that changes nothing | `10,113,at:-:0:0:20,160,look,113` | The step is kept without a message: Remove feature on a plain face, Split outside of the body, Mirror of a body in the middle, a counterbore smaller than its hole, Row pattern with Count 1. Lay flat says "Turned for printing" for a body that lies flat already, and for a reference body, where its step has an error. Ungroup without a group makes an undo point. Merge faces with one face closes. | A message says that nothing changed. | `src/app/ses_accept.blood:86-102` (`ses_ok`) does not compare the bodies before and after | At OK compare the bodies with those before the step and say "This step changes nothing" | trace |
 | F35 | Minor | Fields for a whole number: Count, Cells | `10,113,35,set:Count:2.5,look` | The field keeps 2.5 and the program uses 3. | The field shows the number that is used, or refuses 2.5. | `src/app/ses_panel.blood:390` (`ses_set_slot`) rounds only for its range test and keeps the typed text | Write the rounded number back into the field | trace |
 | F36 | Minor | Save while the open step has an error | `10,113,114,at:-:0:-15:20,23,set:Radius:50,reply:save:out/pass/files/err.bloodcad,do:102,look` | The step with the error is dropped. The only message is "Saved err.bloodcad". | The message also names the step that was dropped. | `src/app/ses_cmds.blood:285-289` (`ses_ask`) closes the step, and the message of Save covers its message | Join both messages | trace |
 | F37 | Minor | Undo and Redo with a tool open | `10,113,110,11,111,look` | Redo says "Nothing to redo", but it closes Cylinder and keeps its step. Undo in a tool that waits for a click also takes back the last finished step. | Redo leaves the tool as it is. Undo first closes the tool that waits. | `src/app/ses_cmds.blood:263-276` (`ses_undo_redo`) closes the tool before it looks for something to do | Look first; when there is nothing to redo leave the tool open | trace |
 | F38 | Minor | A tool that waits for a face or an edge: a click beside it | `10,113,114,26,at:-:-60:-60:0,look` | Nothing happens and nothing is said. It is so in 17 tools, from Push/Pull, Hole and Round edge to Unfold. Fill space gives a message. | "Click a flat face" or "Click an edge", as the hint has it. | `src/app/ses_make.blood:401` (`ses_make_click`) returns without a word, and the other tools do the same | Say the hint as a message when the click hits nothing | trace |
 | F39 | Minor | Commands that do nothing and say nothing | `117,look` | Show all with nothing hidden, Show edges, Lock X/Y/Z without a tool, Delete a constraint with none selected, Round corner with nothing drawn, Enter after one point of an Open line. | A short message, as Hide and Undo give. | `src/app/ses_cmds.blood:309-312` (`ses_show_all`), `src/app/ses_grab.blood:304-305` (`ses_lock_axis`), `src/app/ses_con.blood:452` (`ses_con_remove`): each returns without a word | Add a message at each of these returns | trace |
 | F40 | Minor | Move, Turn, Scale, Place with nothing selected and two bodies | `10,113,10,at:-:60:0:0,113,114,31,at:-:0:0:20,look` | "Click a body first". But no tool is open: the click then only selects a face. | The click takes the body and the tool goes on. | `src/app/ses_grab.blood:130-136` (`ses_start_grab`) and `src/app/ses_place.blood:188` say the text and end the tool | Keep the tool open and wait for the click, as Hole does | trace |
-| F41 | Minor | Messages that do not say what to do | `10,113,180,27,look` | "This is a reference body. A step cannot change it.", "Needs a step that was deleted", "This tool cannot use what was selected.", "That size does not work", "The size is too large for this edge", "Could not open: Could not read ...". An import error has the whole path (up to 154 characters) and does not say "Use Open" for a project. Export says "there is no visible body" while a reference body shows, and "the outline of all bodies, from above has no lines" for an empty bed. Bake of one step says "1 steps became one". | Each message names the next action, for example "Set Use as to Solid first". An import error has the file name once. | `src/doc/doc.blood:1875, 2051`, `src/app/ses_steps.blood:128`, `src/app/ses_make.blood:371`, `src/app/ses_sketch.blood:969`, `src/app/shell.blood:2457`, `src/app/ses_export.blood:77, 86`, `src/app/ses_place.blood:353` | Write these texts again with the next action | trace |
+| F41 | Minor | Messages that do not say what to do | `10,113,180,27,look` | "This is a reference body. A step cannot change it.", "Needs a step that was deleted", "This tool cannot use what was selected.", "That size does not work", "The size is too large for this edge", "Could not open: Could not read ...". An import error has the whole path (up to 154 characters) and does not say "Use Open" for a project. Export says "there is no visible body" while a reference body shows, and "the outline of all bodies, from above has no lines" for an empty bed. Bake of one step says "1 steps became one". | Each message names the next action, for example "Press Cancel, double-click it and press Reference". An import error has the file name once. | `src/doc/doc.blood:1875, 2051`, `src/app/ses_steps.blood:128`, `src/app/ses_make.blood:371`, `src/app/ses_sketch.blood:969`, `src/app/shell.blood:2457`, `src/app/ses_export.blood:77, 86`, `src/app/ses_place.blood:353` | Write these texts again with the next action | trace |
 | F42 | Minor | Constraints: the message for a wrong selection | `2,at:-:-45:-45:0,200,at:-:-30:-20:0,at:-:10:-14:0,113,at:-:-30:10:0,at:-:4:24:0,113,66,at:-:-10:-17:0,224` | "Parallel does not fit what is selected. Pick points, lines or circles first (Shift+click adds)". It does not say that Parallel takes two lines. The same text shows when the constraint is there already. | "Parallel takes two lines", and "This line is horizontal already". | `src/app/ses_con.blood:426` (`ses_con_add`): one text for all kinds | One text for each kind, and one for a constraint that is there | trace |
 | F43 | Minor | Hints and titles of another tool | `10,113,at:-:0:0:20,153,look` | Magnet pocket and Threaded hole say "Click to move the hole. Pick a screw size in the panel". Mirror in a sketch says "Set the sizes" but has none. Turn and Scale open a panel with the title "Move" and make a step "Move 1". | Each tool has its own words. | `src/app/ses_panel.blood:342-343` (`ses_live_hint`) has one text for the three hole tools; `src/app/ses_sketch.blood:841`; Turn and Scale use the step of Move | Give Magnet pocket, Threaded hole and Mirror their own hint, and name the step after the command | trace |
 | F44 | Minor | Sketch: the size labels in the view | `2,at:-:-45:-45:0,60,pull:-:-20:-15:0:20:15:0,61,pull:-:0:0:0:5:0:0,look` | The label hides a small shape while it is drawn. Labels of shapes with one centre lie on each other: a plate with a hole reads "4⌀10 0". | The label stands beside the shape, and two labels do not touch. | `src/app/ses_overlay.blood:389-402` (`ses_draw_sketch`): each label stands in the middle of its shape | Put the label at the lower edge of the shape, and move it when it meets another one | picture |
@@ -160,8 +175,8 @@ These are choices, not faults:
 
 | | Live pass | Trace pass |
 |---|---|---|
-| Commands | 40 of 160 | 158 of 160 |
-| How | real clicks and keys. Each click was a drag of 1 pt, because the window ignores presses of assistive tools (F23) | 2382 scripts, 139 pictures, all looked at |
+| Commands | 40 of 161 | 159 of 161 |
+| How | real clicks and keys. Each click was a drag of 1 pt, because the window ignores presses of assistive tools (F23) | 2480 scripts, 142 pictures. Each full run makes the pictures again; only those of the first pass were looked at |
 | Window | one window in its first size | 1280 x 800, 1000 x 640, and the layout without the macOS buttons |
 | Files | through the real file panels | the answer of the file panel is in the script; the files are real |
 
@@ -169,11 +184,11 @@ Each tool ran from the state that it needs: panel, drag in the view, OK, Undo, R
 another tool after it, with a second press, by its button, its key and its name in the list. 71 commands take a click or a
 drag in the view. They also ran in Front, Right, Top and Iso, each in perspective and flat.
 
-**399 of the 693 extra scripts (the `--` lines of the group files) have only the generic checks.** 15 of the 399 also compare two
+**385 of the 784 extra scripts (the `--` lines of the group files) have only the generic checks.** 14 of the 385 also compare two
 states. The generic checks look for a trap, an open body, two bodies in one place, a body outside the view, a cut text, a
 wrong light on a button, a step with an error, a press that does nothing and says nothing, and an Undo that is not exact.
 They do not know what the tool must make: a wrong size or a wrong place in one of these scripts is not seen. The other
-294 extra scripts, and the main script of all but 6 commands, check the result too (volume, place, count, message).
+399 extra scripts, and the main script of all but 6 commands, check the result too (volume, place, count, message).
 
 The smallest window (1000 x 640) has the same faults. Its cut hints (F27) and narrow faces (F25) are worse.
 
@@ -200,54 +215,54 @@ F15, F23, F27, F32, F45, F46, F48, F51, F59, F62.
 | Group | Command | Key | State | Note |
 |---|---|---|---|---|
 | Edit | Select | V | FAULT | Minor F25. 32 runs, 8 views |
-| Add | Sketch | K | FAULT | Blocker F1; Major F11 F14; Minor F29 F30. 24 runs, 8 views. live: starts the sketch mode on the bed |
-| Add | Box | B | FAULT | Major F7 F8 F10 F13. 31 runs, 8 views. live: button and key B |
+| Add | Sketch | K | FAULT | Blocker F1; Major F11 F14; Minor F29 F30. 25 runs, 8 views. live: starts the sketch mode on the bed |
+| Add | Box | B | FAULT | Major F7 F8 F10 F13. 34 runs, 8 views. live: button and key B |
 | Add | Cylinder | C | FAULT | Major F7 F8 F10 F13. 20 runs, 8 views. live: works, key C |
 | Add | Sphere |  | FAULT | Major F7 F8 F10 F13. 18 runs, 8 views. live: makes the body |
 | Add | Cone |  | FAULT | Major F7 F8 F10 F13. 18 runs, 8 views. live: makes the body |
 | Add | Ring |  | FAULT | Major F7 F8 F10 F13. 17 runs, 8 views. live: makes the body |
-| Change | Extrude | E | FAULT | Major F12. 27 runs, 8 views. live: works |
+| Change | Extrude | E | FAULT | Major F12. 28 runs, 8 views. live: works |
 | Change | Revolve |  | FAULT | Blocker F3; Major F19. 23 runs, 8 views |
-| Change | Push/Pull | P | FAULT | Major F12; Minor F38. 26 runs, 8 views |
-| Change | Round edge |  | FAULT | Major F10; Minor F38 F41. 28 runs, 8 views. live: by a drag of an edge; stops at the largest radius with a message |
+| Change | Push/Pull | P | FAULT | Major F12; Minor F38. 27 runs, 8 views |
+| Change | Round edge |  | FAULT | Major F10; Minor F38 F41. 29 runs, 8 views. live: by a drag of an edge; stops at the largest radius with a message |
 | Change | Chamfer |  | FAULT | Major F10; Minor F38. 21 runs, 8 views |
-| Change | Shell |  | FAULT | Major F9 F10. 23 runs, 8 views. live: works |
+| Change | Shell |  | FAULT | Major F9 F10. 24 runs, 8 views. live: works |
 | Change | Hole | H | FAULT | Major F10; Minor F34 F38 F47. 28 runs, 8 views |
 | Change | Move | G | FAULT | Major F12; Minor F40 F41. 28 runs, 8 views |
 | Change | Turn | R | FAULT | Minor F40 F41 F43. 22 runs, 8 views |
 | Change | Scale | S | FAULT | Major F20; Minor F40 F41 F43. 22 runs, 8 views |
 | Change | Mirror |  | FAULT | Major F9 F10; Minor F34. 22 runs, 8 views. live: panel only, then Cancel |
-| Change | Row pattern |  | FAULT | Major F9 F10; Minor F34 F35. 23 runs, 8 views. live: works |
-| Change | Circle pattern |  | FAULT | Major F9 F10; Minor F35. 22 runs, 8 views. live: works |
-| Change | Combine |  | FAULT | Major F9. 27 runs, 8 views |
-| Change | Split |  | FAULT | Major F9 F10; Minor F34. 22 runs, 8 views |
-| Change | Grow/Shrink |  | FAULT | Major F9 F10. 21 runs, 8 views. live: panel only, then Cancel |
-| Change | Duplicate | Cmd+D | FAULT | Major F9 F10 F16. 22 runs, 8 views |
+| Change | Row pattern |  | FAULT | Major F9 F10; Minor F34 F35. 24 runs, 8 views. live: works |
+| Change | Circle pattern |  | FAULT | Major F9 F10; Minor F35. 25 runs, 8 views. live: works |
+| Change | Combine |  | FAULT | Major F9. 29 runs, 8 views |
+| Change | Split |  | FAULT | Major F9 F10; Minor F34. 23 runs, 8 views |
+| Change | Grow/Shrink |  | FAULT | Major F9 F10. 22 runs, 8 views. live: panel only, then Cancel |
+| Change | Duplicate | Cmd+D | FAULT | Major F9 F10 F16. 24 runs, 8 views |
 | Change | Delete | Delete | FAULT | Minor F41. 14 runs |
-| Maker | Gridfinity bin |  | FAULT | Major F10 F13; Minor F35 F53. 27 runs, 8 views. live: works |
-| Maker | Gridfinity baseplate |  | FAULT | Major F10 F13; Minor F35. 20 runs, 8 views. live: stands beside the bin |
-| Maker | Bolt |  | FAULT | Major F10 F13; Minor F47. 22 runs, 8 views. live: works |
-| Maker | Nut |  | FAULT | Major F10 F13; Minor F47. 19 runs, 8 views. live: works |
+| Maker | Gridfinity bin |  | FAULT | Major F10 F13; Minor F35 F53. 28 runs, 8 views. live: works |
+| Maker | Gridfinity baseplate |  | FAULT | Major F10 F13; Minor F35. 21 runs, 8 views. live: stands beside the bin |
+| Maker | Bolt |  | FAULT | Major F10 F13; Minor F47. 24 runs, 8 views. live: works |
+| Maker | Nut |  | FAULT | Major F10 F13; Minor F47. 21 runs, 8 views. live: works |
 | Maker | Threaded hole |  | FAULT | Major F10; Minor F38 F43 F47. 23 runs, 8 views |
-| Maker | Threaded rod |  | FAULT | Major F10 F13. 20 runs, 8 views |
+| Maker | Threaded rod |  | FAULT | Major F10 F13. 23 runs, 8 views |
 | Maker | Magnet pocket |  | FAULT | Major F10; Minor F38 F43. 23 runs, 8 views |
 | Maker | Magnet |  | FAULT | Major F10; Minor F31 F38. 18 runs, 8 views |
-| Add | Loft |  | FAULT | Blocker F2; Major F14; Minor F60. 23 runs, 8 views |
-| Add | Sweep |  | FAULT | Major F14. 20 runs, 8 views |
+| Add | Loft |  | FAULT | Blocker F2; Major F14; Minor F60. 25 runs, 8 views |
+| Add | Sweep |  | FAULT | Major F14. 23 runs, 8 views |
 | Change | Unfold sheet |  | FAULT | Major F10; Minor F38. 19 runs, 8 views |
 | Change | Loft guide |  | FAULT | Major F14. 19 runs, 8 views |
 | Sketch | Edit sweep path |  | pass | 7 runs |
-| Sketch | Open line |  | FAULT | Minor F39. 18 runs, 8 views |
-| Sketch | Text |  | FAULT | Minor F33 F41 F61. 21 runs, 8 views |
-| Sketch | Arc |  | pass | 18 runs, 8 views |
-| Sketch | Round corner |  | FAULT | Minor F39. 21 runs, 8 views |
-| Sketch | Airfoil |  | pass | 18 runs, 8 views |
+| Sketch | Open line |  | FAULT | Minor F39. 19 runs, 8 views |
+| Sketch | Text |  | FAULT | Minor F33 F41 F61. 22 runs, 8 views |
+| Sketch | Arc |  | pass | 19 runs, 8 views |
+| Sketch | Round corner |  | FAULT | Minor F39. 24 runs, 8 views |
+| Sketch | Airfoil |  | pass | 19 runs, 8 views |
 | Sketch | Airfoil file (.dat) into the sketch |  | FAULT | Minor F50. 11 runs |
-| Sketch | Trim |  | pass | 19 runs, 8 views |
-| Sketch | Offset |  | pass | 11 runs |
-| Sketch | Mirror shapes |  | FAULT | Minor F43. 10 runs |
-| Sketch | Row of shapes |  | pass | 9 runs |
-| Sketch | Circle of shapes |  | pass | 9 runs |
+| Sketch | Trim |  | pass | 20 runs, 8 views |
+| Sketch | Offset |  | pass | 12 runs |
+| Sketch | Mirror shapes |  | FAULT | Minor F43. 11 runs |
+| Sketch | Row of shapes |  | pass | 10 runs |
+| Sketch | Circle of shapes |  | pass | 10 runs |
 | Sketch | SVG or DXF into the sketch |  | FAULT | Minor F50. 12 runs |
 | Sketch | Coincident constraint |  | FAULT | Minor F42. 11 runs |
 | Sketch | Horizontal constraint |  | FAULT | Blocker F4; Minor F42. 9 runs |
@@ -262,9 +277,9 @@ F15, F23, F27, F32, F45, F46, F48, F51, F59, F62.
 | Sketch | Tangent constraint |  | FAULT | Minor F42. 8 runs |
 | Sketch | Midpoint constraint |  | FAULT | Minor F42. 8 runs |
 | Sketch | Concentric constraint |  | FAULT | Minor F42. 8 runs |
-| Sketch | Spline |  | pass | 17 runs, 8 views |
-| Sketch | Curve |  | pass | 17 runs, 8 views |
-| Sketch | Bridge |  | pass | 18 runs, 8 views |
+| Sketch | Spline |  | pass | 18 runs, 8 views |
+| Sketch | Curve |  | pass | 18 runs, 8 views |
+| Sketch | Bridge |  | pass | 19 runs, 8 views |
 | Add | 3D curve |  | pass | 22 runs, 8 views. live: Iso draws; Front refuses with a message; a drag in Front lifts the point |
 | Add | 3D bridge |  | pass | 19 runs, 8 views. live: closes its own curve |
 | View | Curvature comb |  | pass | 8 runs |
@@ -274,7 +289,7 @@ F15, F23, F27, F32, F45, F46, F48, F51, F59, F62.
 | Add | Front plane (XZ) |  | FAULT | Major F10 F12. 16 runs, 8 views |
 | Add | Side plane (YZ) |  | FAULT | Major F10 F12. 16 runs, 8 views |
 | Change | Taper |  | FAULT | Major F9 F10. 21 runs, 8 views |
-| Change | Move face |  | FAULT | Major F10 F12; Minor F34 F38. 20 runs, 8 views |
+| Change | Move face |  | FAULT | Major F10 F12; Minor F38. 20 runs, 8 views |
 | Change | Scale face |  | FAULT | Major F10; Minor F38. 20 runs, 8 views |
 | Change | Resize hole or boss |  | FAULT | Major F10; Minor F38 F41. 23 runs, 8 views |
 | Change | Tilt face |  | FAULT | Major F10; Minor F25 F38. 20 runs, 8 views |
@@ -291,22 +306,22 @@ F15, F23, F27, F32, F45, F46, F48, F51, F59, F62.
 | Body | Group bodies |  | pass | 11 runs |
 | Body | Ungroup |  | FAULT | Minor F34. 8 runs |
 | Body | Bake (freeze steps) |  | FAULT | Major F9; Minor F41. 10 runs |
-| Body | Reference body on/off |  | FAULT | Major F63; Minor F49. 11 runs |
+| Body | Reference body on/off |  | FAULT | Major F63; Minor F49. 16 runs |
 | Maker | Drop to bed |  | FAULT | Major F9. 9 runs |
 | Maker | Lay flat for printing |  | FAULT | Major F9; Minor F34. 10 runs |
-| Sketch | Rectangle |  | FAULT | Minor F44. 27 runs, 8 views. live: works |
-| Sketch | Circle |  | FAULT | Minor F31 F44. 18 runs, 8 views |
-| Sketch | Polygon |  | FAULT | Minor F44. 19 runs, 8 views |
-| Sketch | Slot |  | FAULT | Minor F44. 17 runs, 8 views |
-| Sketch | Rounded rectangle |  | FAULT | Minor F44. 17 runs, 8 views |
-| Sketch | Line path |  | FAULT | Major F18. 22 runs, 8 views |
+| Sketch | Rectangle |  | FAULT | Minor F44. 33 runs, 8 views. live: works |
+| Sketch | Circle |  | FAULT | Minor F31 F44. 19 runs, 8 views |
+| Sketch | Polygon |  | FAULT | Minor F44. 20 runs, 8 views |
+| Sketch | Slot |  | FAULT | Minor F44. 18 runs, 8 views |
+| Sketch | Rounded rectangle |  | FAULT | Minor F44. 18 runs, 8 views |
+| Sketch | Line path |  | FAULT | Major F18. 23 runs, 8 views |
 | Sketch | Pick |  | pass | 20 runs, 8 views |
 | Sketch | Finish sketch |  | pass | 9 runs. live: goes on to Extrude |
 | Sketch | Edit sketch |  | FAULT | Blocker F1; Major F11. 9 runs |
 | Edit | Lock X axis | X | FAULT | Major F20; Minor F39. 11 runs |
 | Edit | Lock Y axis | Y | FAULT | Major F20; Minor F39. 9 runs |
 | Edit | Lock Z axis | Z | FAULT | Major F20; Minor F39. 10 runs |
-| File | New | Cmd+N | FAULT | Major F6; Minor F26 F56 F57. 25 runs. live: asks "Save changes?" on the second press (F6) |
+| File | New | Cmd+N | FAULT | Major F6; Minor F26 F56 F57. 29 runs. live: asks "Save changes?" on the second press (F6) |
 | File | Open... | Cmd+O | FAULT | Major F6; Minor F24 F26 F41 F56. 21 runs. live: a file round trip works; other file types are grey; F6 seen one time |
 | File | Save | Cmd+S | FAULT | Major F5; Minor F26 F36 F41. 19 runs. live: a file round trip works; the name has the ending two times (F5); the title shows a star after a change |
 | File | Save as... | Shift+Cmd+S | FAULT | Major F5; Minor F41. 10 runs |
@@ -326,7 +341,7 @@ F15, F23, F27, F32, F45, F46, F48, F51, F59, F62.
 | Edit | Undo | Cmd+Z | FAULT | Minor F26 F31 F37. 13 runs. live: works |
 | Edit | Redo | Shift+Cmd+Z | FAULT | Minor F26 F37. 10 runs. live: works |
 | Edit | OK | Enter | pass | 11 runs. live: works |
-| Edit | Cancel | Esc | FAULT | Blocker F1. 11 runs. live: works |
+| Edit | Cancel | Esc | FAULT | Blocker F1. 12 runs. live: works |
 | View | Hide selected |  | pass | 11 runs |
 | View | Show all |  | FAULT | Minor F39. 7 runs |
 | View | Fit all | F | FAULT | Minor F24 F26 F57. 20 runs. live: key F (F24) |
@@ -345,9 +360,10 @@ F15, F23, F27, F32, F45, F46, F48, F51, F59, F62.
 | View | Snap to grid |  | pass | 9 runs |
 | Look | Next theme | Shift+T | pass | 12 runs. live: Shift+T |
 | Look | Photo mode (ray traced) | Shift+P | pass | 20 runs. live: works |
-| Look | Save photo | Shift+Cmd+P | FAULT | Major F22. 9 runs |
+| Look | Save photo | Shift+Cmd+P | FAULT | Major F22. 11 runs |
 | Look | Next photo studio | Shift+L | FAULT | Minor F54. 10 runs |
 | Look | Next photo finish | Shift+F | FAULT | Minor F54. 10 runs |
+| Look | Next photo quality | Shift+Q | pass | 12 runs |
 | Look | Printed look (layer lines) |  | FAULT | Minor F54. 9 runs |
 | Add | One more section (panel of Loft) |  | pass | Runs inside the scripts of Loft |
 | Maker | Draw pockets (panel of Gridfinity bin) |  | FAULT | Minor F53. 8 runs |
@@ -355,7 +371,7 @@ F15, F23, F27, F32, F45, F46, F48, F51, F59, F62.
 | Sketch | Leave out the constraints that do not agree (panel) |  | pass | 6 runs |
 | Sketch | Raise degree (panel of a curve) |  | pass | 7 runs |
 | Sketch | Rebuild (panel of a curve) |  | pass | 7 runs |
-| File | Recover (at the start) |  | FAULT | Minor F24 F28. 12 runs. live: brings the work back |
+| File | Recover (at the start) |  | FAULT | Minor F24 F28. 28 runs. live: brings the work back |
 | File | Discard the recovery (at the start) |  | pass | 6 runs |
 | File | Open a recent project (menu of Open) |  | not reachable without a window | This mode has no home folder, so the list is empty. |
 | Edit | Keep waiting (long step) |  | not reachable without a window | The geometry runs inside the process in this mode, so nobody waits. The live window has a worker process. |
