@@ -13,6 +13,7 @@ RIGHT = [
     "SILENT | 1 | Select is on already in a new document, and the hint says where to start | / empty: nothing changes and nothing is said",
     "SILENT | 113 | Enter has nothing to keep: a second Enter after a step must not bring a message, and no OK button shows | / empty: nothing changes and nothing is said",
     "SILENT | 114 | Esc has nothing to close: a person presses it more than once to be sure | / empty: nothing changes and nothing is said",
+    "SILENT | 120 | a new document shows the whole bed already, as Fit does | / empty: nothing changes and nothing is said",
     "SILENT | 127 | a new document is in the Iso view already, and its button is lit | / empty: nothing changes and nothing is said",
     "SILENT | 183 | only the box of a slow model has the button, so a person cannot press it here | / empty: nothing changes and nothing is said",
     "SILENT | 193 | only a row of the recent projects starts it, so a person cannot press it here | / empty: nothing changes and nothing is said",
@@ -380,15 +381,15 @@ f("hint-long", "Minor", "The hint in the view is cut",
   explains=[r"CUT | * |  at \d+ 62[01], "])
 
 f("no-steps", "Minor", "\"Unsaved work found\" for an empty document",
-  "10,113,110,look",
-  "Undo of the only step, or another printer or material in Print check, marks an empty document as changed. A copy is written, and the next start asks about it.",
-  "No question when the document has no step and no file.",
+  "131,tap:PLA,tap:ABS,look",
+  "Another printer or material in Print check marks an empty document as changed. A copy is written, and the next start asks about it.",
+  "No question when the document has no step, no named value and no file, and Undo and Redo bring none back. (Steps that were deleted or undone are work: the question comes, and the copy holds them.)",
   "`src/app/shell_files.blood:125-139` (`shell_journal_due`) asks only for `doc.dirty`, and so does the end of the loop (`src/app/shell.blood:3080`); `src/app/shell_old.blood:75-83` (`shell_offer_left`) offers every copy",
   "Write no copy, and offer none, for a document without a step and without a file",
   [194], "L[-1].copy and len(L[-1].doc.steps) == 0",
   "not L[-1].copy",
   src="live, trace",
-  more=[("another material", "131,tap:PLA,tap:ABS,look", "L[-1].copy and len(L[-1].doc.steps) == 0")])
+  more=[("another printer", "131,tap:Generic 220,tap:Creality K1,look", "L[-1].copy and len(L[-1].doc.steps) == 0")])
 
 f("plane-near-edge", "Minor", "Sketch on a plane: a click near an edge of a body",
   FACE + ",167,113,114,2,at:-:0:0:30,look",

@@ -50,19 +50,24 @@ pub const SHELL_JOURNAL_QUIET_NS: u64 = 250_000_000
 /// How many windows can keep a journal at the same time.
 const SHELL_JOURNAL_SLOTS: u64 = 40
 
+/// This file in a journal folder says that its work was opened, but did not come back whole. See `shell_offer_later`.
+const SHELL_JOURNAL_KEPT: str = "kept.txt"
+
 /// The folders of the journals, and the locks that keep other windows out of them.
 pub struct ShellJournals {
     /// The folder this window writes to.
     pub mine: str
     /// A folder with the work of a window that did not close well. "" = none.
     pub left: str
+    /// The same, with `SHELL_JOURNAL_KEPT` in it: it is offered after all others.
+    pub kept: str
     pub locks: Vec<std.sys.Fs.Lock>
 }
 
 /// Finds a free journal folder in `dir`, and one that a crashed window left. A folder whose window still
 /// runs is locked, so its work is never offered or overwritten.
 pub fn shell_journals(dir: str) -> ShellJournals needs { std.sys.Fs } {
-    let out = ShellJournals { mine: "", left: "", locks: [] }
+    let out = ShellJournals { mine: "", left: "", kept: "", locks: [] }
     if dir.is_empty() { return out }
     std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return out }
     for n in 1..SHELL_JOURNAL_SLOTS + 1 {
@@ -74,8 +79,20 @@ pub fn shell_journals(dir: str) -> ShellJournals needs { std.sys.Fs } {
         let .Some(lock) = move got else { continue }
         // Another window can have closed between the look and the lock.
         let has = doc_journal_exists(at)
-        if has && out.left.is_empty() { out.left = at.clone() }
-        if !has && out.mine.is_empty() { out.mine = at.clone() }
+        if has && shell_journal_blank(at) {
+            // An older version kept an empty document too.
+            shell_journal_clear(at)
+            has = false
+        }
+        if has && (std.sys.Fs.exists("$at/$SHELL_JOURNAL_KEPT") ?? false) {
+            if out.kept.is_empty() { out.kept = at.clone() }
+        } else if has && out.left.is_empty() {
+            out.left = at.clone()
+        }
+        if !has && out.mine.is_empty() {
+            shell_recovery_delete("$at/$SHELL_JOURNAL_KEPT")
+            out.mine = at.clone()
+        }
         out.locks.push(move lock)
     }
     out
@@ -83,7 +100,7 @@ pub fn shell_journals(dir: str) -> ShellJournals needs { std.sys.Fs } {
 
 /// Gives the folders back when the window closes.
 pub fn shell_journals_close(move j: ShellJournals) needs { std.sys.Fs } {
-    let ShellJournals { mine: _, left: _, locks } = move j
+    let ShellJournals { mine: _, left: _, kept: _, locks } = move j
     for lock in move locks { std.sys.Fs.Lock.release(move lock) }
 }
 
@@ -91,6 +108,7 @@ pub fn shell_journal_clear(dir: str) needs { std.sys.Fs } {
     if dir.is_empty() { return }
     doc_journal_clear(dir)
     shell_recovery_delete("$dir/path.txt")
+    shell_recovery_delete("$dir/$SHELL_JOURNAL_KEPT")
 }
 
 /// Writes the journal in this thread.
@@ -131,7 +149,7 @@ pub fn shell_journal_due(mut s: Shell, now_ns: u64) -> bool {
         s.j_due = false
         return false
     }
-    let key = "${s.ses.doc.rev}/${s.ses.doc.undo_stack.len()}/${s.ses.doc.redo_stack.len()}/${ses_sketch_key(s.ses)}"
+    let key = "${s.ses.doc.rev}/${s.ses.doc.undo_stack.len()}/${s.ses.doc.redo_stack.len()}/${ses_sketch_key(mut s.ses)}"
     if key != s.j_key {
         s.j_key = move key
         s.j_at = now_ns
@@ -150,18 +168,24 @@ pub fn shell_writer_new() -> ShellWriter { ShellWriter { job: .None } }
 /// All that a write needs: the document, the path of its project file, and the open sketch when it has work.
 pub struct ShellWriterJob { pub journal: DocJournalJob, pub path: str, pub sketch: Option<SesKept> }
 
+/// The journal has no undo list. So it holds the last work of a document without a file whose steps were all deleted or
+/// undone, and not the empty document.
 priv fn shell_journal_job(s: Shell) -> ShellWriterJob needs { std.sys.Fs } {
-    ShellWriterJob { journal: doc_journal_snap(s.ses.doc, s.jdir), path: s.ses.path.clone(), sketch: ses_sketch_kept(s.ses) }
+    let sketch = ses_sketch_kept(s.ses)
+    let empty = s.ses.path == "" && sketch is .None && doc_is_blank(s.ses.doc.d)
+    let d = if empty && doc_last_work(s.ses.doc) is .Some(k) { doc_state_at(s.ses.doc, k) } else { s.ses.doc.d.clone() }
+    ShellWriterJob { journal: doc_journal_snap_of(s.ses.doc, move d, s.jdir), path: s.ses.path.clone(), sketch }
 }
 
-/// Writes a job. "" when it worked, else the message.
+/// Writes a job. "" when it worked, else the message. The path belongs to the document, so it is written also when the
+/// sketch stays out.
 pub fn shell_writer_run(move j: ShellWriterJob) -> str needs { std.sys.Fs } {
     let job = move j
     if job.sketch is .Some(k) { job.journal.sketch = std.json.encode(k) }
     try {
-        doc_journal_put_all(job.journal)?
+        let out = doc_journal_put_most(job.journal)?
         std.sys.Fs.write("${job.journal.dir}/path.txt", std.bytes.of_str(job.path))?
-        ""
+        out
     } catch {
         DocError { msg } => msg
         std.sys.IoError { .. } => "Could not write the recovery file"
@@ -237,6 +261,9 @@ pub fn shell_journal_problem(dir: str) -> str needs { std.sys.Fs } {
     ""
 }
 
+/// True when the journal in `dir` holds nothing to bring back. See `Session.unsaved`.
+fn shell_journal_blank(dir: str) -> bool needs { std.sys.Fs } { doc_journal_blank(dir) && shell_journal_path(dir) == "" }
+
 /// The project file the journal in `dir` belongs to, "" when it was never saved.
 pub fn shell_journal_path(dir: str) -> str needs { std.sys.Fs } { shell_small_text("$dir/path.txt") }
 
@@ -260,15 +287,22 @@ pub fn shell_journal_recover(mut s: Shell) needs { std.sys.Fs } {
         if lost.len() > 0 { s.ses.doc.dirty = true }
         s.j_failed = false
         shell_journal_write(mut s)
-        if lost.len() == 0 {
-            s.ses.say("Recovered unsaved work")
-            if !s.j_failed && !s.jdir.is_empty() { shell_offer_done(s, from) }
-        } else {
-            // The old journal stays: it is the only other copy of what is lost.
-            s.ses.say("Recovered unsaved work. ${lost[0]}${if lost.len() > 1 { " (and ${lost.len() - 1} more)" } else { "" }}")
+        let note = ""
+        if lost.len() > 0 { note.push(". ${lost[0]}") }
+        if lost.len() > 1 { note.push(" (and ${lost.len() - 1} more)") }
+        if s.j_failed {
+            // The reason that the write gave.
+            note.push(". ${s.ses.toast}")
+        } else if !s.jdir.is_empty() {
+            // After a loss the old journal stays: it is the only other copy of what is lost.
+            if lost.len() == 0 { shell_offer_done(s, from) } else { shell_offer_later(s, from) }
         }
+        s.ses.say("Recovered unsaved work$note")
     } catch {
-        DocError { msg } => s.ses.say("Could not recover unsaved work: $msg")
+        DocError { msg } => {
+            shell_offer_later(s, from)
+            s.ses.say("Could not recover unsaved work: $msg")
+        }
     }
 }
 
@@ -412,6 +446,7 @@ pub fn shell_draw_recent(s: Shell, mut v: ui.View<ShellMsg>) {
 /// Asks what to do with the work that a crashed window left. Nothing is lost without a click on Discard.
 pub fn shell_draw_offer(s: Shell, mut v: ui.View<ShellMsg>) {
     shell_dialog(mut v, "offer", !s.offer.is_empty(), "Unsaved work found", s.ses.theme, ShellMsg.Offer { choice: SHELL_CONFIRM_CANCEL }) { mut v =>
+        v.key(ui.KeyIn.Enter, ui.Mods {}, ShellMsg.Offer { choice: SHELL_CONFIRM_SAVE })
         let what = if s.offer_path.is_empty() { "your work from last time. It was never saved as a project." } else { "changes to ${shell_base_name(s.offer_path)} from last time that are not saved." }
         shell_text(mut v, "why", "BloodCAD kept $what", 13.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.dim))
         v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>

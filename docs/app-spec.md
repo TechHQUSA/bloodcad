@@ -46,8 +46,8 @@ Left 210 pt, right 290 pt, top bar 44 pt, status 26 pt. Dark theme. Minimum wind
 | Shift + left drag | pan |
 | Two-finger scroll (`precise`) | orbit. With Shift: pan. With Cmd, Opt or Ctrl: zoom |
 | Mouse wheel (not `precise`) | zoom at the cursor |
-| `F` fit, `1` front, `3` right, `7` top, `0` iso, `5` ortho on/off, `+` `-` zoom | views |
-| `Esc` cancel the tool, `Enter` accept, `Delete`/`Backspace` delete | |
+| `F` fit, `1` front, `3` right, `7` top, `0` iso, `5` ortho on/off, `+` (with or without Shift) `-` zoom | views |
+| `Esc` cancel the tool (in a sketch: see Sketch mode), `Enter` accept, `Delete`/`Backspace` delete | |
 | `Cmd+Z`, `Shift+Cmd+Z` undo, redo. `Cmd+S` save, `Cmd+O` open, `Cmd+N` new, `Cmd+E` export STL | |
 | `Space` or `Cmd+K` | command palette (shell) |
 | `G` move, `R` turn, `S` scale; then `X` `Y` `Z` lock an axis; digits type an exact value | on the selected body |
@@ -61,6 +61,9 @@ Modifiers arrive only on `pointer_down` and `wheel`; the session latches them fo
 Starting a tool that makes a step: `doc.checkpoint()`, `doc.add(step)`, `doc.regen()`. The step is real at once, so
 the preview is the real result. The panel shows the step's fields (`feat_slots`), options (`feat_flags`), and for
 shape steps the choice **New body / Add / Cut / Intersect** (`op`). Each change: write the slot, `doc.regen()`.
+Another Result does not move a shape that stands free, also when its body or the body it joins was placed. A step on a
+face of a placed body that becomes a body of its own stays on that face, where it shows (`ses_stand`). But a body that it
+was before the edit goes back to its own place. A click puts a shape where the click is, also when a body was placed.
 `CMD_ACCEPT` keeps it. `CMD_CANCEL` does `doc.undo()` and drops the redo entry. Starting another tool accepts the current one.
 Clicking a step in the list opens the same panel on that step (one checkpoint for the whole edit; Cancel restores).
 If the last regen took more than 60 ms, drags update a cheap ghost (lines) and regen on release.
@@ -75,7 +78,8 @@ If the last regen took more than 60 ms, drags update a cheap ghost (lines) and r
 | Curve, Bridge (in a sketch) | The same two tools in the sketch plane, for `SK_CURVE` and `SK_BRIDGE`. The old tool through points is now called Spline. A bridge has no points of its own to drag; its copies and mirrors join the copied shapes. | (in the sketch) |
 | Raise degree, Rebuild | Buttons in the panel of a curve. Raise degree keeps the shape. Rebuild makes a new curve with the degree and spans of the two fields. A bridge has neither. Raise degree is refused when a constraint holds an inner point. | (same step) |
 | Show comb | Button and command: lines out of the curve that is being edited, as long as the curve bends. | |
-| Sweep along a 3D curve | Panel row **Path**: "Draw it here" or the name of a 3D curve. The profile must be at an end of the curve. | `FK_SWEEP` with `path` |
+| Sweep | The profile is the selected flat face, the sketch of the open Extrude or Revolve, or a new sketch. Then the path is drawn in a plane through the middle of the profile. On a face of a body the shape joins that body, and the body keeps its place. When the sketch of the Extrude stands on a construction plane or a face, and the model before the Extrude is not there yet, the Extrude stays open: "The model is still updating. Press Sweep again in a moment". When that plane or body is gone: "The plane of this sketch is not there. Turn its step on first". | `FK_SWEEP` |
+| Sweep along a 3D curve | Panel row **Path**: "Draw it here" or the name of a 3D curve. The profile must be at an end of the curve. On a body that was placed the choice waits while the model is updating: "The model is still updating. Finish the sketch when it is there". | `FK_SWEEP` with `path` |
 | Push/Pull | Needs one flat face (selected, or the next click). Drag along the normal, or type. | `FK_PUSHPULL` |
 | Round edge, Chamfer | Uses the selected edges; more clicks add or remove edges while the tool is open. | `FK_FILLET`, `FK_CHAMFER` |
 | Shell | Selected faces become openings; more clicks toggle faces. | `FK_SHELL` |
@@ -108,6 +112,45 @@ face "Flat face, 40 x 30 mm, 1200 mm2" or "Round face, diameter 8 mm"; edge "Edg
 body "Body Lid: 40 x 30 x 20 mm, 24.0 cm3, about 30 g PLA"; two parallel flat faces or two edges "Distance 12.5 mm"; two faces at an angle "Angle 90 deg".
 Nothing selected: the size of everything.
 
+## Sketch mode: leave, undo, keep
+
+An open sketch is not in the undo list of the document, and not in the project file. It holds work (`ses_sketch_has_work`) when it is
+new and has a shape, when Undo or Redo can change it, when a section or a profile was drawn before it, or when its shapes went out of
+its step with an update that was stopped. So a sketch whose shapes were all deleted or undone holds work, and an old sketch whose change
+was undone too.
+
+`Esc` takes back one thing at each press, in this order:
+
+1. The update that runs ("Working on ..."), as Cancel in its box does. The sketch stays as it is.
+2. The half-drawn shape, the typed digits, or the first end of a bridge.
+3. An open edit (Offset, Mirror, Row), or the selected constraint.
+4. The selection.
+5. The tool, when there are shapes: "Your shapes stay. Press Finish sketch to use them, or Esc again to leave". Also when they were all
+   deleted or undone: "The sketch has no shapes now. Press Redo, or press Esc again to leave" (or "Undo that, ...").
+6. The sketch. With work the window first asks "Discard the sketch changes?". Only a click on Discard loses the work: Enter, Esc and a
+   click outside keep the sketch open.
+
+| With an open sketch | What happens |
+|---|---|
+| New, Open, Example, a recent file, Save, Save as, Import, Export | With a shape, a started shape or other work: "Finish or cancel the sketch first", also when an old sketch was not changed. When all shapes were deleted, also in a new sketch: "The sketch has no shapes now. Undo that, or cancel the sketch first". After Undo of all shapes: "... Press Redo, or cancel the sketch first". With nothing in the sketch, in its Undo and in its Redo the command runs. |
+| A tool, Hide, Duplicate, a click on a step, Delete of a step, a step moved in the list, the check mark that turns a step off | The same messages. A sketch with nothing in it, in its Undo and in its Redo closes, and the command goes on. (Extrude, Revolve and Sweep use what is drawn: "Draw a closed shape first".) |
+| The check mark that turns a step on | The step goes on and the sketch stays open: it can need the body of that step. Only the sketch of a step that is not kept yet gets the same messages. |
+| Cancel in the box "Working on ..." | Stops the update. The sketch stays as it is. An edit of its step from before the update stays one edit: when the sketch closes, the step is open again, and Cancel takes all of it back. When the model before the update does not have the step of this sketch, the update goes on and the message is "Finish or cancel the sketch first". (`Esc` is then for the sketch.) |
+| Finish of the path of a Sweep, and the body that the Sweep joins is not there | The sketch stays open. While the model is updating: "The model is still updating. Finish the sketch when it is there". Else: "The body of this sweep is not there. Turn its step on first", or "... Its step has an error: repair it first". |
+| Undo in a sketch that came back from a recovery | Takes back what was drawn or clicked since then. After that: "The sketch came back from a recovery. Its earlier steps cannot be undone". Nothing is dropped: the points of an unfinished line stay, also when Backspace took some of them. |
+
+The sketch of a step opens where its step stands. The document knows the place of a body, so this is right also before the model is
+there. A construction plane or a face comes with the model: the open sketch goes there when the model arrives, and it goes along when
+an update moves the plane or the face, for example after another named value or material (`ses_sketch_follow`). A new sketch does the
+same. What is drawn stays as it is in its plane. The place on a face is made each time from the plane that the sketch got when it
+opened, as the step does it at each replay. So when a face tilts and comes back, the sketch is where it was. Until the result is there,
+the old model shows, and the sketch stays on that.
+
+The path of a new Sweep and the sections of a Loft stand on a body where the document has that body, also when Sweep takes an open sketch
+on a face of it. Add section on a Loft that was placed opens above the Loft where it shows; the step keeps its sections in its own space.
+While the model is updating, the screen can still show the body at another place (after Undo or Redo of Place). Cancel of the update can
+give it its old place back. The open sketch goes along each time, so the result always stands on the body as it was drawn.
+
 ## Viewport drawing (session, into `canvas`)
 
 Order: background gradient (dark grey-blue, lighter at the bottom); bed: the printer's rectangle on z = 0 centred on the
@@ -119,6 +162,16 @@ bottom-left; print check overlay when on (triangles needing support tinted red f
 Labels use `Canvas.label2`. `set_viewport(w, h, scale)` gives the size in points and the pixel scale; `render(full)`
 draws at 1 x points while `full` is false and at `scale` when true. Coordinates in all pointer calls are points.
 `RenderMesh` per body is rebuilt only when `doc.rev` changes.
+
+Fit (`ses_fit`) also runs after Open, Recover and Example.
+
+| What is there | Distance of the camera |
+|---|---|
+| Nothing | The bed, as in a new window: 470 mm for a bed of 220 mm, and in proportion for another printer |
+| Bodies | The bodies fill the view, but not nearer than 300 mm. A small body gets at most 2.5 times the distance at which it fills the view |
+| A sketch with shapes | The shapes and the bodies fill the view |
+
+When the model comes later than the view (geometry process), the view is fitted once more, but only when the person did not move it since.
 
 ## Print check
 
@@ -155,11 +208,50 @@ Quality, the flag Printed look, and the buttons Save photo and Back to model. `E
 - Panels as drawn above, from `toolbar()`, `doc.bodies`, `doc.d.features` + `doc.errors` + `doc.d.cursor`, `panel()`, `doc.d.params`.
 - Step row: click = `click_step`; small buttons: on/off (`toggle_step`), delete (`delete_step`); a (!) with the error text under the row when `doc.errors[i] != ""`. A thin "history marker" row can be clicked into any position (`set_marker`).
 - Body row: eye (`toggle_body_hidden`), colour chip cycling 8 colours (`set_body_color`), click = `click_body`, double-click to rename.
-- Panel: one text field per `SesField` (commit on Enter, Tab or blur with `set_field`; Esc reverts), a checkbox per `SesFlag`, a segmented control or select per `SesChoice`, buttons per `SesButton` (`command(cmd)`). Re-sync the field texts whenever `panel_rev` changes. Field error text in red under the field.
-- Values section: rows "name = expression -> value"; add row; uses `set_param` / `remove_param`.
-- Command palette: all `ses_commands()` filtered by a case-insensitive substring; Enter runs the first match.
+- Panel: one text field per `SesField` (commit on Enter, Tab or blur with `set_field`; Esc reverts; a click selects the whole number, so typed digits replace it, and the next click places the caret; the text of a sketch text keeps the caret), a checkbox per `SesFlag`, a segmented control or select per `SesChoice`, buttons per `SesButton` (`command(cmd)`). Re-sync the field texts whenever `panel_rev` changes. Field error text in red under the field.
+- Values section: rows "name = expression -> value"; add row; uses `set_param` / `remove_param`. A click selects the whole expression, as in the panel.
+- Command palette: all `ses_commands()` filtered by a case-insensitive substring. The exact name comes first, then the names that start with the text, then the rest. Enter runs the first match.
 - Toast when `toast_seq` changes (2.5 s).
-- `request != 0`: run the file dialog / IO in the main loop (not in `on`), then call the matching session function and clear it. New/Open with unsaved changes: ask Save / Discard / Cancel.
-- Recovery: when the document is dirty and has changed, at most every 10 s, write `~/.bloodcad/recover.bwproj`; delete it on save, new and clean quit; on start, if it exists, open it and toast "Recovered unsaved work".
+- `request != 0`: run the file dialog / IO in the main loop (not in `on`), then call the matching session function and clear it. New, Open, Example and a recent file with unsaved changes ask "Save changes?" at the same press (`shell_next_action`; the live loop and `sht_turn_one` of the trace keep one order). Enter is Save, Esc is Cancel, and Discard needs a click.
+- File panels start in the folder of the project, else in the folder of the last file that a panel gave since the start of the program.
+- The Save panel shows the whole file name and gets no file type, because macOS adds the ending of a type that no program declares a second time. A missing ending is added. The panel did not ask about that file, so a file that is there already is not replaced: "lid.bloodcad is there already. Pick it in the panel to replace it, or type another name".
+- Save photo writes `NAME-photo-N.png` with the first free N beside the project. Without a project file, or when its folder is gone, it asks with a Save panel. It never writes to the working folder without a question.
+- Recovery: unsaved work is kept in a journal, and the next start offers it. See "The journal". (An old `~/.bloodcad/recover.bwproj` is still opened at the start: "Recovered unsaved work".)
 - Rendering: after each event, `if ses.render(false)` upload with `replace_image` and invalidate. When nothing happened for 200 ms and `scale > 1`, `render(true)` once.
 - `bloodcad --shot out.png [--demo] [--run "cmd,cmd,..."] [--size 1280x800]`: offscreen window, optional demo document, run command ids, write the PNG. This is how the app is checked without a person.
+
+## The journal: unsaved work after a crash or a closed window
+
+Each window has one folder, `~/.bloodcad/journal-N` (N from 1 to 40). A lock file beside it keeps other windows out. The journal writes
+nowhere else, and it does not change the project file format.
+
+| File | Holds |
+|---|---|
+| `doc.json` | the document, the list of its meshes, and the open sketch when it has work |
+| `assets/` | the meshes |
+| `path.txt` | the project file that the work belongs to |
+| `kept.txt` | only in a folder whose work was opened, but did not come back whole |
+
+- **Unsaved work** (`Session.unsaved`) is a change of the document, an open sketch with work, or a line with two or more points that is not
+  finished. The title shows it: "BloodCAD - not saved", or "lid * - BloodCAD" with a project file. A document without a file, a step and a
+  named value holds nothing, also with another printer or material: no question, no copy, no offer.
+- **All steps were deleted or undone** in a document without a file: it is work while Undo or Redo can bring a step or a named value back.
+  New and Open ask. The copy has no undo list, so it holds the last work: the newest state that holds something. Steps that were deleted one
+  after the other come back together. The copy never goes back past an edit: a step that was deleted before the last edit stays away.
+  Printer and material are a setting, not a step: the copy has the ones of now, as after Undo.
+- **All shapes of the open sketch were deleted or undone:** the copy holds the last ones, by the same rule. But when the document has them,
+  because it is the sketch of a step, the copy holds the sketch as it is. A change that was undone stays undone.
+- **Write:** 250 ms after the last change, on a thread, and never while the button is held. The window writes it once more when it closes,
+  because there is no question then. Save, New and a discarded sketch take the journal away.
+- **Recover** opens the document and then the sketch, with its plane, its tool and the points of a line that was not finished. Not kept: the
+  undo lists, the selection, the numbers of the tools, an open Offset, Mirror or Row, and the open Extrude that the sketch came from.
+- **The question** "Unsaved work found": Enter presses Recover. Esc and a click outside are "Ask next time". Only a click on Discard deletes
+  the work.
+- **A loss has a name:** "Recovered unsaved work. The open sketch could not be brought back". A sketch part that is damaged, or that does not
+  fit the document, costs only the sketch. The old folder then stays, and later starts offer it after all other folders, until
+  Discard or a Recover that brings everything back.
+- **Too large** (over 64 MB): "The open sketch is too large for the recovery file. Finish it, then save". The document and the name
+  of its file are written without the sketch. When the document alone is too large, the last copy stays: "The project is too large for the recovery file. Save it".
+- When the copy cannot be written after Recover, the message gives the reason, and the old folder stays.
+- A journal without a sketch part still opens. A build from before the sketch part ignores it and then clears the journal: accepted, because
+  no older build is in public use.

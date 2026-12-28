@@ -1,0 +1,1591 @@
+/// Tests of fix batch 2: files, dialogs and the window. A script runs through the window's own loop (`sht_turn_one`).
+namespace bw
+
+/// The lines of the trace of `script`. A test gives it files in memory.
+priv fn shell_b2_run(script: str) -> Vec<ShtLine> needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    std.sys.Fs.make_dir_all("/run") catch { std.sys.IoError { .. } => {} }
+    sht_t_run(script, "/run/t.jsonl").lines
+}
+
+test "b2 F6: the question about unsaved changes shows at the first press, key or list entry" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        for way in ["press:$CMD_NEW", "press:$CMD_OPEN", "key:n:c", "key:o:c", "key:k:c,type:Open example,look,key:enter"] {
+            let l = shell_b2_run("10,113,look,$way,seen")
+            let end = l.len() - 1
+            assert l[end].dialog == "Save changes?" && sht_t_shows(l[end], "Save changes?")
+            // The answer shows at once too.
+            let back = shell_b2_run("10,113,look,$way,tap:Cancel,seen")
+            assert back[end + 1].dialog == "" && !sht_t_shows(back[end + 1], "Save changes?") && back[end + 1].doc.steps.len() == 1
+        }
+    }
+}
+
+/// A window with one box.
+priv fn shell_b2_box() -> Shell {
+    let s = shell_new(Session.new())
+    s.ses.set_viewport(900.0, 600.0, 1.0)
+    let _ = s.ses.doc.push(feat_new(FK_BOX))
+    s.ses.doc.dirty = true
+    s
+}
+
+/// Runs a file command. The person takes the name that the panel offers, in the folder "/work".
+priv fn shell_b2_take(mut s: Shell, cmd: u64) -> str needs { ui.desktop.Host, ui.desktop.MemoryDesktopCtrl, std.sys.Fs } {
+    // The first call is cancelled: it only shows what is offered.
+    shell_run_action(mut s, cmd, "")
+    let asked = ui.desktop.MemoryDesktopCtrl.save_calls()
+    let last = asked[asked.len() - 1].clone()
+    // With a type, macOS adds the ending once more when no program on the Mac declares it.
+    assert last.allowed_extensions.len() == 0
+    let name = last.default_name ?? ""
+    ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/work/$name"))
+    shell_run_action(mut s, cmd, "")
+    name
+}
+
+test "b2 F5: a saved or exported file has the name that the panel shows, with one ending" {
+    provide { ui.desktop.Host.Memory } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/work")?
+            let s = shell_b2_box()
+            assert shell_b2_take(mut s, CMD_SAVE) == "part.bloodcad"
+            assert s.ses.path == "/work/part.bloodcad" && s.ses.toast == "Saved part.bloodcad" && doc_load(s.ses.path)?.d.features.len() == 1
+            assert shell_b2_take(mut s, CMD_SAVE_AS) == "part.bloodcad"
+            for f in ses_formats() {
+                assert shell_b2_take(mut s, f.cmd) == "part.${f.ext}"
+                assert std.sys.Fs.exists("/work/part.${f.ext}")?
+            }
+            assert shell_b2_take(mut s, CMD_SCREENSHOT) == "part.png"
+            // A file of an older version of the program: it has the ending twice.
+            s.ses.path = "/work/part.bloodcad.bloodcad"
+            assert shell_default_name(s, "stl") == "part.stl" && shell_default_name(s, "bloodcad") == "part.bloodcad"
+            s.ses.path = "/work/part.v2.bwproj.bloodcad"
+            assert shell_default_name(s, "stl") == "part.v2.stl"
+        }
+    }
+}
+
+test "b2 F5: a typed name gets the ending that it needs, and no other file is replaced for it" {
+    provide { ui.desktop.Host.Memory } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/work")?
+            for c in [("lid", "lid.bloodcad"), ("lid.v2", "lid.v2.bloodcad"), ("old.bwproj", "old.bwproj"), ("LID2.BloodCAD", "LID2.BloodCAD")] {
+                let s = shell_b2_box()
+                ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/work/${c.0}"))
+                shell_run_action(mut s, CMD_SAVE, "")
+                assert s.ses.path == "/work/${c.1}" && s.ses.toast == "Saved ${c.1}" && !s.ses.doc.dirty
+            }
+            let s = shell_b2_box()
+            for c in [(CMD_EXPORT_STEP, "a", "a.step"), (CMD_EXPORT_STEP, "b.stp", "b.stp"), (CMD_EXPORT_IGES, "c.iges", "c.iges"), (CMD_EXPORT_BREP, "d.brp", "d.brp"), (CMD_EXPORT_STL, "e.step", "e.step.stl")] {
+                ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/work/${c.1}"))
+                shell_run_action(mut s, c.0, "")
+                assert s.ses.toast == "Saved ${c.2}" && std.sys.Fs.exists("/work/${c.2}")?
+            }
+            // The panel asked nothing about "lid.bloodcad": the person typed "lid".
+            let old = std.sys.Fs.read("/work/lid.bloodcad")?
+            let n = s.ses.doc.push(feat_new(FK_SPHERE))
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/work/lid"))
+            shell_run_action(mut s, CMD_SAVE_AS, "")
+            assert n != 0 && s.ses.toast == "Could not save: lid.bloodcad is there already. Pick it in the panel to replace it, or type another name"
+            assert std.sys.Fs.read("/work/lid.bloodcad")? == old && s.ses.path == "" && s.ses.doc.dirty
+            // Picked in the panel, which asks: the file is replaced.
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/work/lid.bloodcad"))
+            shell_run_action(mut s, CMD_SAVE_AS, "")
+            assert s.ses.toast == "Saved lid.bloodcad" && std.sys.Fs.read("/work/lid.bloodcad")? != old
+        }
+    }
+}
+
+/// A window with one box in Photo mode, with a picture to save.
+priv fn shell_b2_photo() -> Shell needs { std.tasks.Tasks } {
+    let s = shell_b2_box()
+    s.ses.command(CMD_PHOTO)
+    while s.ses.photo_passes() < 1 { let _ = s.ses.photo_step(2000000) }
+    s
+}
+
+test "b2 F22: a photo of a project without a file asks where to save it" {
+    provide { ui.desktop.Host.Memory, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/work")?
+            let s = shell_b2_photo()
+            shell_run_action(mut s, CMD_PHOTO_SAVE, "")
+            let asked = ui.desktop.MemoryDesktopCtrl.save_calls()
+            assert asked.len() == 1 && (asked[0].default_name.clone() ?? "") == "part-photo-1.png" && asked[0].allowed_extensions.len() == 0
+            // Cancelled: nothing is written, also not in the working folder.
+            assert std.sys.Fs.list("/")?.len() == 1 && std.sys.Fs.list("/work")?.len() == 0 && !s.ses.toast.contains("photo")
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/work/part-photo-1.png"))
+            shell_run_action(mut s, CMD_PHOTO_SAVE, "")
+            assert s.ses.toast == "Saved photo: /work/part-photo-1.png" && std.sys.Fs.read("/work/part-photo-1.png")?.len() > 100
+            // The next one starts in the same folder with a free name.
+            shell_run_action(mut s, CMD_PHOTO_SAVE, "")
+            let next = ui.desktop.MemoryDesktopCtrl.save_calls()
+            assert (next[2].default_name.clone() ?? "") == "part-photo-2.png" && (next[2].directory.clone() ?? "") == "/work"
+            // A project with a file keeps its photos beside it, without a question.
+            s.ses.path = "/work/lid.bloodcad"
+            shell_run_action(mut s, CMD_PHOTO_SAVE, "")
+            assert s.ses.toast == "Saved photo: /work/lid-photo-1.png" && ui.desktop.MemoryDesktopCtrl.save_calls().len() == 3
+            // Its folder is gone: the program asks.
+            s.ses.path = "/gone/lid.bloodcad"
+            shell_run_action(mut s, CMD_PHOTO_SAVE, "")
+            let last = ui.desktop.MemoryDesktopCtrl.save_calls()
+            assert last.len() == 4 && (last[3].default_name.clone() ?? "") == "lid-photo-2.png" && (last[3].directory.clone() ?? "") == "/work"
+        }
+    }
+}
+
+test "b2 F48: a file panel starts in the folder of the project, else in the last one" {
+    provide { ui.desktop.Host.Memory } {
+        provide { std.sys.MemFs } {
+            for dir in ["/work", "/parts", "/out"] { std.sys.Fs.make_dir_all(dir)? }
+            let s = shell_b2_box()
+            // Nothing was used yet: macOS picks the folder.
+            for cmd in [CMD_SAVE, CMD_SAVE_AS, CMD_EXPORT_STL, CMD_SCREENSHOT] { shell_run_action(mut s, cmd, "") }
+            for cmd in [CMD_OPEN, CMD_IMPORT] { shell_run_action(mut s, cmd, "") }
+            for c in ui.desktop.MemoryDesktopCtrl.save_calls() { assert c.directory is .None }
+            for c in ui.desktop.MemoryDesktopCtrl.open_calls() { assert c.directory is .None }
+            // The last one that was used, for a project without a file.
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/out/a.stl"))
+            shell_run_action(mut s, CMD_EXPORT_STL, "")
+            assert shell_b2_dir(mut s, CMD_SAVE) == "/out" && shell_b2_dir(mut s, CMD_OPEN) == "/out"
+            ui.desktop.MemoryDesktopCtrl.push_open_reply(.Some(["/parts/no.stl"]))
+            shell_run_action(mut s, CMD_IMPORT, "")
+            assert shell_b2_dir(mut s, CMD_IMPORT) == "/parts"
+            // The folder of the project comes first.
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/work/lid.bloodcad"))
+            shell_run_action(mut s, CMD_SAVE, "")
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/out/b.stl"))
+            shell_run_action(mut s, CMD_EXPORT_STL, "")
+            for cmd in [CMD_SAVE_AS, CMD_EXPORT_STL, CMD_EXPORT_STEP, CMD_SCREENSHOT, CMD_OPEN, CMD_IMPORT] { assert shell_b2_dir(mut s, cmd) == "/work" }
+            // A new project: the last one again. A project from the list of recent files counts too.
+            shell_run_action(mut s, CMD_NEW, "")
+            assert shell_b2_dir(mut s, CMD_OPEN) == "/out"
+            assert shell_open_file(mut s, "/work/lid.bloodcad")
+            shell_run_action(mut s, CMD_NEW, "")
+            assert shell_b2_dir(mut s, CMD_OPEN) == "/work"
+            // A folder that is gone does not count.
+            s.ses.path = "/gone/lid.bloodcad"
+            assert shell_b2_dir(mut s, CMD_SAVE_AS) == "/work"
+        }
+    }
+}
+
+/// The folder where the panel of a file command starts, "" = macOS picks. The person cancels it.
+priv fn shell_b2_dir(mut s: Shell, cmd: u64) -> str needs { ui.desktop.Host, ui.desktop.MemoryDesktopCtrl, std.sys.Fs } {
+    let saves = ui.desktop.MemoryDesktopCtrl.save_calls().len()
+    let opens = ui.desktop.MemoryDesktopCtrl.open_calls().len()
+    shell_run_action(mut s, cmd, "")
+    let save = ui.desktop.MemoryDesktopCtrl.save_calls()
+    let open = ui.desktop.MemoryDesktopCtrl.open_calls()
+    if save.len() == saves + 1 { return save[saves].directory.clone() ?? "" }
+    if open.len() == opens + 1 { return open[opens].directory.clone() ?? "" }
+    "no panel"
+}
+
+/// The value of a field of the panel on the last line, "-" = there is no such field.
+priv fn shell_b2_field(l: Vec<ShtLine>, label: str) -> str {
+    let last = l.len() - 1
+    for i in 0..l[last].panel.fields.len() { if l[last].panel.fields[i].label == label { return l[last].panel.fields[i].value.clone() } }
+    "-"
+}
+
+test "b2 F15: a click in a number field selects the whole number" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        // macOS gives the text to the field that has the focus, a key comes in as a character.
+        for typed in ["type:55", "key:5,key:5"] {
+            assert shell_b2_field(shell_b2_run("10,field:Width,$typed,key:enter"), "Width") == "55"
+            // Again in the same field, and in one that Tab was in before.
+            assert shell_b2_field(shell_b2_run("10,field:Width,key:esc,field:Width,$typed,key:enter"), "Width") == "55"
+            assert shell_b2_field(shell_b2_run("10,field:Width,$typed,key:enter,field:Width,$typed,key:enter"), "Width") == "55"
+            assert shell_b2_field(shell_b2_run("10,field:Width,key:tab,key:esc,field:Depth,$typed,key:enter"), "Depth") == "55"
+            assert shell_b2_field(shell_b2_run("10,field:Width,field:Depth,field:Width,$typed,key:enter"), "Width") == "55"
+        }
+        // From a field with a new number to the next one: both numbers go in.
+        let two = shell_b2_run("10,field:Width,type:50,field:Depth,type:7,key:enter")
+        assert shell_b2_field(two, "Width") == "50" && shell_b2_field(two, "Depth") == "7"
+        // A click in the field that has the focus places the caret: one digit can be changed.
+        assert shell_b2_field(shell_b2_run("10,field:Width,field:Width,type:5,key:enter"), "Width") == "405"
+        assert shell_b2_field(shell_b2_run("10,field:Width,type:5,field:Width,type:6,key:enter"), "Width") == "56"
+        // Only a look: nothing changes.
+        let l = shell_b2_run("10,field:Width,field:Depth,key:enter")
+        assert shell_b2_field(l, "Width") == "40" && shell_b2_field(l, "Depth") == "30"
+        // A text is no number: the caret stays where the person clicked.
+        let text = shell_b2_run("2,at:-:-60:-60:0,do:$CMD_SK_TEXT,at:-:0:0:0,field:Text,type:s,key:enter")
+        assert shell_b2_field(text, "Text") == "Texts"
+    }
+}
+
+test "b2 F56: Enter presses Save in the question about unsaved changes" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        // Without a file the save panel opens, however the question came up.
+        for way in ["do:$CMD_NEW", "key:n:c", "press:$CMD_OPEN", "key:k:c,type:Open example,key:enter"] {
+            let l = shell_b2_run("10,113,$way,look,key:enter,look")
+            let n = l.len()
+            assert l[n - 3].dialog == "Save changes?" && l[n - 2].files.len() == 1 && l[n - 2].files[0].kind == "save"
+            // The panel was cancelled: the work is there, and nothing else opened.
+            assert l[n - 1].dialog == "" && l[n - 1].doc.steps.len() == 1 && l[n - 1].files.len() == 0
+        }
+        // With a file: saved, and the command goes on.
+        let l = shell_b2_run("10,113,reply:save:/run/a.bloodcad,do:$CMD_SAVE,11,at:-:60:0:0,113,do:$CMD_NEW,key:enter,look")
+        let last = l.len() - 1
+        assert l[last].dialog == "" && l[last].doc.steps.len() == 0 && l[last].path == "" && doc_load("/run/a.bloodcad")?.d.features.len() == 2
+    }
+}
+
+test "b2 F56: a question takes the keys from a field that has the focus" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        for way in ["key:n:c", "press:$CMD_NEW", "press:$CMD_OPEN", "key:o:c"] {
+            // The field of a named value stays on the screen, the field of an open tool closes with it.
+            for field in ["tap:Name", "e:0,field:Width"] {
+                // The first Enter saves, the first Esc goes back.
+                let save = shell_b2_run("10,113,$field,$way,look,key:enter,look")
+                let n = save.len()
+                assert save[n - 3].dialog == "Save changes?" && save[n - 2].files.len() == 1 && save[n - 1].dialog == ""
+                let back = shell_b2_run("10,113,$field,$way,look,key:7,key:esc,look")
+                let b = back.len() - 1
+                assert back[b].dialog == "" && back[b].toast == "" && back[b].doc.bodies.len() == 1 && absf(back[b].doc.bodies[0].hi.x - 20.0) < 1.0e-6
+                assert !sht_t_shows(back[b], "7")
+            }
+        }
+        // The question of a sketch: Esc and Enter keep drawing.
+        for key in ["enter", "esc"] {
+            let l = shell_b2_run("2,at:-:-60:-60:0,60,pull:-:-10:-10:0:10:10:0,$CMD_SK_PICK,at:-:40:40:0,tap:Name,press:$CMD_CANCEL,look,key:$key,look")
+            let n = l.len()
+            assert l[n - 3].dialog == "Discard the sketch changes?" && l[n - 1].dialog == "" && l[n - 1].sketch is .Some(_)
+        }
+    }
+}
+
+test "b2 F55: the key + zooms in, with and without Shift" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        let far = shell_b2_run("10,113,look")[3].view.dist
+        // The number block and some keyboards give "+" without Shift.
+        for key in ["+", "+:s", "="] { assert shell_b2_run("10,113,look,key:$key")[4].view.dist < far * 0.95 }
+        assert shell_b2_run("10,113,look,key:-")[4].view.dist > far * 1.05
+    }
+}
+
+test "b2 F31: a command with exactly the typed name comes first, then the names that start with it" {
+    let all = ses_commands()
+    // Every command, and in small letters too: its own name finds it.
+    for i in 0..all.len() {
+        for text in [all[i].title.clone(), shell_lower(all[i].title), " ${all[i].title} "] {
+            let found = shell_matches(all, text)
+            assert found.len() > 0 && all[found[0]].title == all[i].title
+        }
+    }
+    // The names that start with the text come before the others. In each part the order of the table stays.
+    for text in ["ro", "c", "s", "draw"] {
+        let found = shell_matches(all, text)
+        let rest = false
+        for k in 0..found.len() {
+            let starts = shell_lower(all[found[k]].title).starts_with(text)
+            assert !(rest && starts)
+            if k > 0 && !starts == rest { assert found[k] > found[k - 1] }
+            if !starts { rest = true }
+        }
+        let n: u64 = 0
+        for i in 0..all.len() { if shell_lower(all[i].title).contains(text) { n += 1 } }
+        assert found.len() == n
+    }
+    // Without a text: all of them, in the order of the table.
+    let open = shell_matches(all, "  ")
+    assert open.len() == all.len()
+    for i in 0..open.len() { assert open[i] == i }
+}
+
+test "b2 F31: Enter in the command list runs the first line of the list" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        for want in [("Magnet", CMD_MAGNET_BODY), ("circle", CMD_SK_CIRCLE)] {
+            let first = if want.1 == CMD_SK_CIRCLE { "2,at:-:-60:-60:0" } else { "10,113" }
+            let l = shell_b2_run("$first,key:k:c,type:${want.0},key:enter,look")
+            assert l[l.len() - 1].tool == want.1
+        }
+        let l = shell_b2_run("10,113,key:k:c,type:Undo,key:enter,look")
+        assert l[l.len() - 1].doc.steps.len() == 0 && l[l.len() - 1].redo == 1
+    }
+}
+
+/// The folder with unsaved work that the next start would offer, "" = none.
+priv fn shell_b2_left(home: str) -> str needs { std.sys.Fs } {
+    let s = shell_new(Session.new())
+    s.home = home.clone()
+    let j = shell_journals(home)
+    shell_offer_left(mut s, mut j)
+    shell_journals_close(move j)
+    s.offer.clone()
+}
+
+test "b2 F28: an empty document without a file has nothing to save" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        // A tool that was cancelled, another material, another printer: no copy, no mark in the title, no question.
+        for start in ["10,114", "131,tap:PLA,tap:ABS", "131,tap:Generic 220,tap:Creality K1"] {
+            for cmd in [CMD_NEW, CMD_OPEN, CMD_EXAMPLE] {
+                let l = shell_b2_run("$start,look,do:$cmd,look")
+                let n = l.len()
+                assert l[n - 3].doc.steps.len() == 0 && !l[n - 3].copy && l[n - 3].title == "BloodCAD" && l[n - 1].dialog == ""
+                assert (cmd != CMD_OPEN || l[n - 2].files.len() == 1) && (cmd != CMD_EXAMPLE || l[n - 1].doc.steps.len() > 0)
+            }
+        }
+        // With a step the question comes.
+        let l = shell_b2_run("10,113,look,do:$CMD_NEW,look")
+        assert l[3].copy && l[3].title == "BloodCAD - not saved" && l[5].dialog == "Save changes?"
+    }
+}
+
+/// A block, and an Extrude that is a part of it.
+priv fn shell_b2_two() -> Doc {
+    let doc = Doc.new()
+    let id: u64 = 0
+    for n in 0..2u64 {
+        let f = feat_new(FK_EXTRUDE)
+        let _ = f.sketch.add(sk_rect(v2(0.0, 0.0), v2(if n == 0 { 40.0 } else { 10.0 }, 20.0)))
+        f.x[0] = if n == 0 { "20" } else { "30" }
+        f.body = id
+        f.op = if n == 0 { FOP_NEW } else { FOP_ADD }
+        let made = doc.push(move f)
+        if n == 0 { id = made }
+    }
+    assert doc.error_count() == 0 && doc.bodies.len() == 1
+    doc
+}
+
+test "b2 F28: a document whose steps were deleted or undone is work while Undo or Redo can bring them back" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        for (way, back) in [("e:0,$CMD_DELETE", CMD_UNDO), ("$CMD_UNDO", CMD_REDO)] {
+            for cmd in [CMD_NEW, CMD_OPEN, CMD_EXAMPLE] {
+                let l = shell_b2_run("10,113,$way,look,do:$cmd,look,tap:Cancel,$back,look")
+                let n = l.len()
+                assert l[n - 6].doc.steps.len() == 0 && l[n - 6].copy && l[n - 6].title == "BloodCAD - not saved"
+                assert l[n - 4].dialog == "Save changes?"
+                assert l[n - 1].dialog == "" && l[n - 1].doc.steps.len() == 1 && l[n - 1].doc.bodies.len() == 1
+            }
+        }
+    }
+}
+
+test "b2 F28: the copy of a document whose steps are all gone holds the last work" {
+    provide { std.sys.MemFs } {
+        for way in 0..7u64 {
+            let home = "/home$way"
+            let s = shell_new(Session.new())
+            s.jdir = "$home/journal-1"
+            if way < 3 || way > 4 {
+                for _ in 0..3u64 { let _ = s.ses.doc.push(feat_new(FK_BOX)) }
+            }
+            if way == 3 { s.ses.import_mesh("cube", prim_box(v3(0.0, 0.0, 0.0), v3(5.0, 5.0, 5.0))) }
+            if way == 4 { assert s.ses.set_param("wall", "2.5") }
+            if way == 0 {
+                for _ in 0..3u64 { s.ses.command(CMD_UNDO) }
+            } else if way == 1 {
+                // Undo of one, then the other two were deleted, one after the other.
+                s.ses.command(CMD_UNDO)
+                for _ in 0..2u64 { s.ses.delete_step(s.ses.doc.d.features[0].id) }
+            } else if way == 2 {
+                // Other work was deleted before. It does not come back.
+                for _ in 0..3u64 { s.ses.delete_step(s.ses.doc.d.features[0].id) }
+                let _ = s.ses.doc.push(feat_new(FK_CYLINDER))
+                s.ses.delete_step(s.ses.doc.d.features[0].id)
+            } else if way == 4 {
+                s.ses.remove_param("wall")
+            } else {
+                while s.ses.doc.d.features.len() > 0 { s.ses.delete_step(s.ses.doc.d.features[0].id) }
+            }
+            // A project with a file, and a new sketch in the empty document, are kept as they are now.
+            if way == 5 { s.ses.path = "/work/lid.bloodcad" }
+            if way == 6 {
+                ses_sketch_on_bed(mut s.ses)
+                let _ = s.ses.sk.sk.add(sk_circle(v2(0.0, 0.0), 5.0))
+            }
+            assert doc_is_blank(s.ses.doc.d) && s.ses.unsaved()
+            let _ = shell_journal_tick(mut s, 1_000_000_000)
+            assert shell_journal_tick(mut s, 2_000_000_000) && doc_journal_exists("$home/journal-1")
+            shell_leave(mut s, "")
+            assert shell_b2_left(home) == "$home/journal-1"
+            let b = shell_w3_start("$home/journal-1", "$home/journal-2", false)
+            let d = b.ses.doc.d.clone()
+            assert b.ses.toast == "Recovered unsaved work" && b.ses.doc.error_count() == 0 && b.ses.unsaved()
+            assert d.features.len() == (if way == 0 { 3u64 } else if way == 1 { 2u64 } else if way < 4 { 1u64 } else { 0u64 })
+            assert b.ses.doc.bodies.len() == d.features.len() && d.params.len() == (if way == 4 { 1u64 } else { 0u64 })
+            assert way != 2 || d.features[0].kind == FK_CYLINDER
+            assert b.ses.path == (if way == 5 { "/work/lid.bloodcad" } else { "" }) && b.ses.sketching == (way == 6)
+        }
+    }
+}
+
+test "b2 F28: the copy never goes back past an edit, however many steps an older state had" {
+    provide { std.sys.MemFs } {
+        for way in 0..5u64 {
+            let home = "/edit$way"
+            let s = shell_new(Session.new())
+            s.jdir = "$home/journal-1"
+            if way < 2 {
+                // One of three boxes was deleted. Then another one got a new width.
+                for _ in 0..3u64 { let _ = s.ses.doc.push(feat_new(FK_BOX)) }
+                s.ses.delete_step(s.ses.doc.d.features[0].id)
+                s.ses.click_step(s.ses.doc.d.features[0].id)
+                s.ses.set_field(0, "33")
+                s.ses.command(CMD_ACCEPT)
+                assert s.ses.doc.d.features[0].x[0] == "33"
+            } else if way == 2 {
+                // Two steps became one: Bake.
+                s = shell_new(ses_w3_open(shell_b2_two()))
+                s.jdir = "$home/journal-1"
+                let id = s.ses.doc.d.features[0].id
+                assert s.ses.doc.bake(id).err == "" && s.ses.doc.d.features.len() == 1
+            } else {
+                // A named value got another size, and a box was placed.
+                assert s.ses.set_param("wall", "2.5") && s.ses.set_param("gap", "1") && s.ses.set_param("wall", "3.5")
+                if way == 4 {
+                    let id = s.ses.doc.push(feat_new(FK_BOX))
+                    s.ses.doc.checkpoint()
+                    assert s.ses.doc.try_place(id, shell_w3_spot(1)) == ""
+                }
+            }
+            let steps = std.json.encode(s.ses.doc.d.features)
+            let values = std.json.encode(s.ses.doc.d.params)
+            // Then all goes, one after the other: from the first one, or from the last one.
+            while s.ses.doc.d.features.len() > 0 {
+                let k = if way == 1 { s.ses.doc.d.features.len() - 1 } else { 0u64 }
+                s.ses.delete_step(s.ses.doc.d.features[k].id)
+            }
+            while s.ses.doc.d.params.len() > 0 {
+                let name = s.ses.doc.d.params[0].name.clone()
+                s.ses.remove_param(name)
+            }
+            assert doc_is_blank(s.ses.doc.d) && s.ses.unsaved()
+            shell_leave(mut s, "")
+            let b = shell_w3_start("$home/journal-1", "$home/journal-2", false)
+            assert std.json.encode(b.ses.doc.d.features) == steps && std.json.encode(b.ses.doc.d.params) == values
+            assert b.ses.doc.error_count() == 0 && b.ses.doc.bodies.len() == b.ses.doc.d.features.len()
+            assert way != 4 || shell_w3_same(b.ses.doc.bodies[0].place, shell_w3_spot(1))
+        }
+    }
+}
+
+test "b2 F28: the copy holds the last work also when all steps went while the model updates" {
+    provide { std.sys.Host } {
+        let l = geo_link_new("", [], "")
+        let w = geo_work_new()
+        provide { std.sys.MemFs } {
+            for way in 0..3u64 {
+                let s = shell_new(Session.new())
+                s.jdir = "/j/a"
+                s.ses.doc.geo.away = true
+                assert s.ses.set_param("h", "20")
+                let f = feat_new(FK_EXTRUDE)
+                let _ = f.sketch.add(sk_rect(v2(0.0, 0.0), v2(40.0, 20.0)))
+                f.x[0] = "h"
+                let id = s.ses.doc.push(move f)
+                assert id != 0
+                shell_w3_answer(mut l, mut w, mut s.ses)
+                assert !s.ses.doc.geo.waiting && s.ses.set_param("h", "33") && s.ses.doc.geo.waiting
+                if way == 0 {
+                    for _ in 0..3u64 { s.ses.command(CMD_UNDO) }
+                } else {
+                    // With 2 the change of the value is undone and done again before.
+                    if way == 2 { for cmd in [CMD_UNDO, CMD_REDO] { s.ses.command(cmd) } }
+                    s.ses.delete_step(id)
+                    s.ses.remove_param("h")
+                }
+                // Nothing waits in an empty document, so its lists are what the person sees.
+                assert doc_is_blank(s.ses.doc.d) && !s.ses.doc.geo.waiting && s.ses.unsaved()
+                shell_leave(mut s, "")
+                let b = shell_w3_start("/j/a", "/j/b", false)
+                assert b.ses.doc.d.features.len() == 1 && b.ses.doc.d.params.len() == 1 && b.ses.doc.d.params[0].expr == "33"
+                assert b.ses.doc.error_count() == 0 && absf(b.ses.doc.bodies[0].solid.bbox().hi.z - 33.0) < 0.000001
+                shell_journal_clear("/j/b")
+            }
+        }
+        geo_link_close(move l)
+    }
+}
+
+test "b2 F28: the copy has the printer and the material of now, also when it holds a step that is gone" {
+    provide { std.sys.MemFs } {
+        for way in 0..4u64 {
+            let home = "/choice$way"
+            let s = shell_new(Session.new())
+            s.jdir = "$home/journal-1"
+            let f = feat_new(FK_BOX)
+            // 30 with PLA, 70 with ABS.
+            f.x[0] = "shrink * 10000"
+            let _ = s.ses.doc.push(move f)
+            for turn in 0..2u64 {
+                // The choice comes before the step goes, or after it.
+                if (turn == 0) == (way < 2) {
+                    s.ses.set_printer("Voron 2.4 350")
+                    s.ses.set_material("ABS")
+                } else if way % 2 == 0 {
+                    s.ses.command(CMD_UNDO)
+                } else {
+                    s.ses.delete_step(s.ses.doc.d.features[0].id)
+                }
+            }
+            assert doc_is_blank(s.ses.doc.d) && s.ses.unsaved()
+            shell_leave(mut s, "")
+            let b = shell_w3_start("$home/journal-1", "$home/journal-2", false)
+            let d = b.ses.doc.d.clone()
+            assert b.ses.toast == "Recovered unsaved work" && d.features.len() == 1
+            assert d.printer == "Voron 2.4 350" && d.material == "ABS"
+            assert absf(ses_shown_box(b.ses.doc.bodies[0]).size().x - 70.0) < 0.000001
+        }
+    }
+}
+
+test "b2 F28: named values, an open sketch and a project with a file are still kept" {
+    let s = shell_new(Session.new())
+    s.jdir = "/home/journal-1"
+    s.ses.doc.dirty = true
+    assert !s.ses.unsaved() && !shell_journal_due(mut s, 0)
+    assert s.ses.set_param("wall", "2.5") && s.ses.unsaved() && s.ses.title() == "BloodCAD - not saved"
+    s.ses.request = CMD_NEW
+    assert shell_take_request(mut s) == 0 && s.confirm == CMD_NEW
+    // All steps of a saved project were deleted: that is a change.
+    let p = shell_new(Session.new())
+    p.ses.open_doc(Doc.new(), "/work/lid.bloodcad")
+    assert !p.ses.unsaved()
+    p.ses.doc.dirty = true
+    assert p.ses.unsaved() && p.ses.title() == "lid.bloodcad * - BloodCAD"
+    let k = shell_new(Session.new())
+    ses_sketch_on_bed(mut k.ses)
+    assert !k.ses.unsaved()
+    let _ = k.ses.sk.sk.add(sk_rect(v2(0.0, 0.0), v2(20.0, 10.0)))
+    assert k.ses.unsaved()
+}
+
+test "b2 F28: an empty copy is not offered" {
+    provide { std.sys.MemFs } {
+        // Copies that an older version left. Only the first one has nothing in it.
+        for case in 0..6u64 {
+            let home = "/old$case"
+            let doc = Doc.new()
+            if case == 1 { let _ = doc.push(feat_new(FK_BOX)) }
+            if case == 2 { doc.d.params.push(DocParam { name: "wall", expr: "2" }) }
+            doc_journal_write(doc, "$home/journal-1")?
+            std.sys.Fs.write("$home/journal-1/path.txt", std.bytes.of_str(if case == 3 { "/work/lid.bloodcad" } else { "" }))?
+            if case == 4 {
+                let job = doc_journal_snap(doc, "$home/journal-1")
+                job.sketch = "{}"
+                doc_journal_put_all(job)?
+            }
+            if case == 5 { std.sys.Fs.write("$home/journal-1/doc.json", std.bytes.of_str("not a journal"))? }
+            assert shell_b2_left(home) == (if case == 0 { "" } else { "$home/journal-1" })
+            // Its place is free again.
+            let j = shell_journals(home)
+            assert (j.mine == "$home/journal-1") == (case == 0)
+            shell_journals_close(move j)
+        }
+    }
+}
+
+test "b2 F28: an empty copy in the folder of the old name is not offered, and nothing changes there" {
+    provide { std.sys.MemFs } {
+        doc_journal_write(Doc.new(), "/old/journal-1")?
+        std.sys.Fs.write("/old/journal-1/path.txt", [])?
+        shell_old_take("/old", "/home")
+        let before = shell_old_print("/old")?
+        assert shell_b2_left("/home") == "" && shell_old_print("/old")? == before
+        let one = Doc.new()
+        let _ = one.push(feat_new(FK_BOX))
+        doc_journal_write(one, "/old2/journal-1")?
+        doc_journal_write(Doc.new(), "/old2/journal-2")?
+        doc_journal_write(one, "/old2/journal-3")?
+        shell_old_take("/old2", "/home2")
+        assert shell_b2_left("/home2") == "/old2/journal-1"
+        shell_old_write("/home2", ["/old2/journal-2", "/old2/journal-3"])
+        assert shell_b2_left("/home2") == "/old2/journal-3"
+    }
+}
+
+test "b2: the copy of a saved project names its file also when the open sketch is too large for the copy" {
+    provide { std.sys.MemFs } {
+        let s = shell_b2_box()
+        s.jdir = "/home/journal-1"
+        s.ses.path = "/work/lid.bloodcad"
+        ses_sketch_on_bed(mut s.ses)
+        let _ = s.ses.sk.sk.add(SkShape { text: .Some("x".repeat(DOC_JOURNAL_MAX)), ..sk_circle(v2(0.0, 0.0), 5.0) })
+        shell_leave(mut s, "")
+        assert s.ses.toast == "The open sketch is too large for the recovery file. Finish it, then save"
+        assert shell_b2_left("/home") == "/home/journal-1" && shell_journal_path("/home/journal-1") == "/work/lid.bloodcad"
+        let b = shell_w3_start("/home/journal-1", "/home/journal-2", false)
+        assert b.ses.path == "/work/lid.bloodcad" && b.ses.doc.d.features.len() == 1 && !b.ses.sketching
+        assert b.ses.toast == "Recovered unsaved work. The open sketch could not be brought back"
+    }
+}
+
+/// The view distance after Fit, with one box of this size.
+priv fn shell_b2_fit(x: str, y: str, z: str) -> f64 {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    let f = feat_new(FK_BOX)
+    f.x = [x.clone(), y.clone(), z.clone()]
+    let _ = s.doc.push(move f)
+    s.command(CMD_FIT)
+    s.cam.dist
+}
+
+test "b2 F24: Fit, Open and Recover leave some of the bed in sight" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        let box = "10,113"
+        for script in ["$box,$CMD_FIT", "$box,reply:save:/run/a.bloodcad,do:$CMD_SAVE,reply:open:/run/a.bloodcad,do:$CMD_OPEN", "$box,again:/run/j,look,tap:Recover"] {
+            let l = shell_b2_run("$script,look")
+            let v = l[l.len() - 1].view
+            assert l[l.len() - 1].doc.bodies.len() == 1 && absf(v.target.x) < 0.01 && absf(v.target.z - 10.0) < 0.01
+            // The start of the program has 470.
+            assert v.dist > 250.0 && v.dist < 470.0
+        }
+    }
+    // A small body does not become a dot, and a large one fills the view as before: 4.99 times its half diagonal.
+    let small = shell_b2_fit("6", "6", "3")
+    assert small > 40.0 && small < 90.0
+    let large = shell_b2_fit("200", "150", "60")
+    assert absf(large - 4.988 * v3(200.0, 150.0, 60.0).len() * 0.5) < 1.0
+    // A little larger is never a nearer view.
+    let last: f64 = 0.0
+    for k in 1..60u64 {
+        let d = shell_b2_fit("${4 * k}", "${3 * k}", "${2 * k}")
+        assert d >= last && d < last * 1.6 + 60.0
+        last = d
+    }
+}
+
+test "b2 F57: the empty bed has one distance" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        // The start, New, Fit, and Fit in a sketch without a shape.
+        let l = shell_b2_run("look,do:$CMD_NEW,look,$CMD_FIT,look,$CMD_SKETCH,at:-:0:0:0,$CMD_FIT,look")
+        for i in 0..l.len() { assert absf(l[i].view.dist - l[0].view.dist) < 0.01 && l[i].view.target.len() < 0.01 }
+        assert l[l.len() - 1].sketch is .Some(_)
+    }
+    // The bed of each printer fills the same part of the view.
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    let first = s.cam.dist / ses_printer_of(s.doc.d.printer).bed_x
+    for p in pc_printers() {
+        ses_set_printer(mut s, p.name)
+        s.command(CMD_FIT)
+        assert absf(s.cam.dist / maxf(p.p.bed_x, p.p.bed_y) - first) < 0.0001
+    }
+}
+
+test "b2 F57: Fit in a sketch frames its shapes" {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    ses_sketch_on_bed(mut s)
+    let _ = s.sk.sk.add(sk_rect(v2(50.0, 50.0), v2(70.0, 70.0)))
+    s.command(CMD_FIT)
+    assert s.cam.target.sub(v3(60.0, 60.0, 0.0)).len() < 0.001 && s.cam.dist > 60.0 && s.cam.dist < 80.0
+    // The points of a line that is not finished count too.
+    s.sk.pts = [v2(90.0, 60.0)]
+    s.command(CMD_FIT)
+    assert absf(s.cam.target.x - 70.0) < 0.001 && absf(s.cam.target.y - 60.0) < 0.001
+    // On a body, in the plane of its face: the body and the shapes are in the picture.
+    let b = ses_w3_box()
+    ses_w3_face(mut b, V3.axis(0))
+    b.command(CMD_SKETCH)
+    assert b.sketching && b.sk.has_face
+    let _ = b.sk.sk.add(sk_circle(b.sk.frame.local2(v3(20.0, 40.0, 10.0)), 5.0))
+    b.command(CMD_FIT)
+    assert absf(b.cam.target.x) < 0.001 && absf(b.cam.target.y - 15.0) < 0.001 && absf(b.cam.target.z - 10.0) < 0.001
+    // The section of a Loft that was drawn before.
+    let f = Frame.world()
+    f.o = v3(0.0, 0.0, 40.0)
+    let l = Session.new()
+    l.set_viewport(900.0, 600.0, 1.0)
+    ses_sketch_on_bed(mut l)
+    let one = Sketch.new()
+    let _ = one.add(sk_circle(v2(0.0, 0.0), 10.0))
+    l.sk.loft = [FeatPart { frame: Frame.world(), sketch: move one }]
+    l.sk.frame = f
+    let _ = l.sk.sk.add(sk_circle(v2(0.0, 0.0), 5.0))
+    l.command(CMD_FIT)
+    assert l.cam.target.sub(v3(0.0, 0.0, 20.0)).len() < 0.001
+}
+
+/// A project as a file gives it, without results in memory: a box beside the middle, with a hole that needs time.
+priv fn shell_b2_file() -> Doc {
+    let made = Doc.new()
+    let f = feat_new(FK_BOX)
+    f.frame.o = v3(60.0, 10.0, 0.0)
+    let id = made.push(move f)
+    let c = feat_new(FK_CYLINDER)
+    c.op = FOP_CUT
+    c.body = id
+    c.frame.o = v3(60.0, 10.0, 5.0)
+    let _ = made.push(move c)
+    let doc = Doc.new()
+    doc.d = made.d.clone()
+    doc
+}
+
+/// Opens a project whose model comes later, does `way`, and lets the model come. Gives the view before and after.
+priv fn shell_b2_late(mut l: GeoLink, mut w: GeoWork, way: str) -> (Camera, Camera) {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    s.doc.geo.away = true
+    s.open_doc(shell_b2_file(), "/work/a.bloodcad")
+    assert s.doc.geo.waiting
+    if way == "turn" { s.cam.orbit(30.0, 0.0) }
+    if way == "zoom" { s.command(CMD_ZOOM_IN) }
+    if way == "shift" { s.cam.pan(12.0, 5.0, 900.0, 600.0) }
+    if way == "front" { s.command(CMD_VIEW_FRONT) }
+    if way == "zoom, Fit" {
+        s.command(CMD_ZOOM_IN)
+        s.command(CMD_FIT)
+    }
+    if way == "Fit, zoom" {
+        s.command(CMD_FIT)
+        s.command(CMD_ZOOM_IN)
+    }
+    if way == "flat" { s.command(CMD_ORTHO) }
+    if way == "window" { s.set_viewport(1100.0, 700.0, 1.0) }
+    let was = s.cam
+    shell_w3_answer(mut l, mut w, mut s)
+    assert !s.doc.geo.waiting && s.doc.bodies.len() > 0
+    (was, s.cam)
+}
+
+test "b2 view: a model that comes later fits the view only while the person did not move it" {
+    provide { std.sys.Host } {
+        let l = geo_link_new("", [], "")
+        let w = geo_work_new()
+        // The view of the same project when nothing waits.
+        let now = Session.new()
+        now.set_viewport(900.0, 600.0, 1.0)
+        now.open_doc(shell_b2_file(), "/work/a.bloodcad")
+        assert now.doc.bodies.len() == 1 && absf(now.cam.target.x - 60.0) < 0.001
+        let wrong = ""
+        for way in ["", "zoom, Fit", "flat", "window"] {
+            let (_, got) = shell_b2_late(mut l, mut w, way)
+            if got.target.sub(now.cam.target).len() > 0.001 || absf(got.dist - now.cam.dist) > now.cam.dist * 0.06 || got.ortho != (way == "flat") { wrong.push(" $way: no fit;") }
+        }
+        for way in ["turn", "zoom", "shift", "front", "Fit, zoom"] {
+            let (was, got) = shell_b2_late(mut l, mut w, way)
+            if got.target.sub(was.target).len() > 0.0 || got.dist != was.dist || got.yaw != was.yaw || got.pitch != was.pitch { wrong.push(" $way: a jump;") }
+        }
+        // The same with an open sketch that came back from unsaved work.
+        provide { std.sys.MemFs } {
+            for moved in [false, true] {
+                let a = shell_new(shell_w3_case(3))
+                a.jdir = "/j/a"
+                shell_leave(mut a, "")
+                let b = shell_w3_start("/j/a", "/j/b", true)
+                assert b.ses.sketching && b.ses.doc.geo.waiting
+                if moved { b.ses.cam.zoom(0.3, 200.0, 100.0, 900.0, 600.0) }
+                let was = b.ses.cam
+                shell_w3_answer(mut l, mut w, mut b.ses)
+                assert b.ses.sketching && !b.ses.doc.geo.waiting && b.ses.doc.bodies.len() > 0
+                let same = b.ses.cam.dist == was.dist && b.ses.cam.target.sub(was.target).len() == 0.0
+                if same != moved { wrong.push(" sketch $moved;") }
+                shell_journal_clear("/j/b")
+            }
+        }
+        geo_link_close(move l)
+        assert wrong == ""
+    }
+}
+
+test "b2 sketch: only work in the open sketch holds up a step of the list and an import" {
+    // 0 = a new sketch without a shape, 1 = all shapes of an old one were deleted, 2 = a new one with a shape.
+    for kind in 0..3u64 {
+        for act in 0..5u64 {
+            let doc = shell_w3_boxes(2)
+            let e = feat_new(FK_EXTRUDE)
+            let _ = e.sketch.add(sk_rect(v2(0.0, 50.0), v2(20.0, 60.0)))
+            let last = doc.push(move e)
+            let s = ses_w3_open(move doc)
+            let first = s.doc.d.features[0].id
+            if kind == 1 {
+                s.click_step(last)
+                s.command(CMD_EDIT_SKETCH)
+                s.command(CMD_SK_PICK)
+                ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+                s.command(CMD_DELETE)
+            } else {
+                ses_sketch_on_bed(mut s)
+                if kind == 2 { let _ = s.sk.sk.add(sk_circle(v2(0.0, 0.0), 5.0)) }
+            }
+            assert s.sketching && s.sk.sk.is_empty() == (kind != 2)
+            let was = std.json.encode(s.doc.d)
+            s.toast = ""
+            if act == 0 { s.click_step(first) }
+            if act == 1 { s.delete_step(first) }
+            if act == 2 { let _ = s.move_step(first, 2) }
+            if act == 3 { s.import_mesh("cube", prim_box(v3(0.0, 0.0, 0.0), v3(5.0, 5.0, 5.0))) }
+            if act == 4 { s.toggle_step(first) }
+            if kind != 0 {
+                assert s.sketching && std.json.encode(s.doc.d) == was && !s.live.on
+                assert s.toast == if kind == 1 { "The sketch has no shapes now. Undo that, or cancel the sketch first" } else { "Finish or cancel the sketch first" }
+                continue
+            }
+            // It had nothing to lose: it closes, and the command runs.
+            assert !s.sketching && s.doc.error_count() == 0
+            assert (act == 0) == (s.live.on && s.live.step == first)
+            assert s.doc.d.features.len() == (if act == 1 { 2u64 } else if act == 3 { 4u64 } else { 3u64 })
+            assert act != 2 || s.doc.d.features[1].id == first
+            assert s.doc.d.features[0].off == (act == 4)
+        }
+    }
+}
+
+test "b2 sketch: a new sketch whose shapes were deleted or undone stays open, and Undo or Redo brings them back" {
+    // 0: Delete of the only shape. 1: Undo of it. 2: Delete of it, then Undo of both.
+    for way in 0..3u64 {
+        for act in 0..9u64 {
+            let s = ses_w3_open(shell_w3_boxes(2))
+            let first = s.doc.d.features[0].id
+            shell_b2_on_bed(mut s)
+            ses_sketch_mark(mut s)
+            let _ = s.sk.sk.add(sk_rect(v2(0.0, 50.0), v2(20.0, 60.0)))
+            if way != 1 {
+                s.command(CMD_SK_PICK)
+                ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+                s.command(CMD_DELETE)
+            }
+            for _ in 0..way { s.command(CMD_UNDO) }
+            let undo = s.sk.undo.len()
+            let redo = s.sk.redo.len()
+            assert s.sk.sk.is_empty() && (undo > 0) == (way == 0) && (redo > 0) == (way > 0)
+            let was = std.json.encode(s.doc.d)
+            s.toast = ""
+            if act == 0 { s.command(CMD_BOX) }
+            if act == 1 { s.click_step(first) }
+            if act == 2 { s.delete_step(first) }
+            if act == 3 { let _ = s.move_step(first, 2) }
+            if act == 4 { s.toggle_step(first) }
+            if act == 5 { s.import_mesh("cube", prim_box(v3(0.0, 0.0, 0.0), v3(5.0, 5.0, 5.0))) }
+            if act == 6 { s.command(CMD_NEW) }
+            if act == 7 { s.command(CMD_PHOTO) }
+            if act == 8 { s.command(CMD_EXAMPLE) }
+            assert s.sketching && s.sk.sk.is_empty() && !s.live.on && !s.fx.photo && s.request == 0 && std.json.encode(s.doc.d) == was
+            assert s.toast == "The sketch has no shapes now. ${if way == 0 { "Undo that" } else { "Press Redo" }}, or cancel the sketch first"
+            assert s.sk.undo.len() == undo && s.sk.redo.len() == redo
+            s.command(if way == 0 { CMD_UNDO } else { CMD_REDO })
+            assert s.sk.sk.shapes.len() == 1
+            s.command(CMD_SK_FINISH)
+            assert !s.sketching && s.live.on && s.doc.d.features.len() == 3 && s.doc.error_count() == 0
+        }
+    }
+    // A bin can be without pockets, so Finish is possible here.
+    let b = ses_w3_box()
+    b.command(CMD_GF_BIN)
+    b.command(CMD_ACCEPT)
+    b.click_step(b.doc.d.features[1].id)
+    b.command(CMD_GF_POCKETS)
+    ses_sketch_mark(mut b)
+    let _ = b.sk.sk.add(sk_circle(v2(0.0, 0.0), 5.0))
+    b.command(CMD_UNDO)
+    b.command(CMD_BOX)
+    assert b.sketching && b.sk.pockets && b.sk.redo.len() == 1 && b.toast == "Finish or cancel the sketch first"
+}
+
+test "b2 sketch: Esc in a sketch with something in Undo or Redo ends the tool, then asks, and loses nothing" {
+    // A new sketch: 0 its shape was undone, 1 deleted. An old one: 2 its change was undone, 3 all its shapes were
+    // deleted. 4: the second section of a Loft, undone.
+    for way in 0..5u64 {
+        for tool in [CMD_SK_RECT, CMD_SK_PICK] {
+            let s = ses_w3_open(shell_b2_two())
+            if way == 2 || way == 3 {
+                s.click_step(s.doc.d.features[0].id)
+                s.command(CMD_EDIT_SKETCH)
+            } else if way == 4 {
+                s.command(CMD_LOFT)
+                shell_b2_change(mut s, 0)
+                s.command(CMD_SK_FINISH)
+                assert s.sk.loft.len() == 1
+            } else {
+                shell_b2_on_bed(mut s)
+            }
+            let first = s.sk.sk.shapes.len()
+            if way == 1 || way == 3 {
+                if way == 1 { shell_b2_change(mut s, 0) }
+                s.command(CMD_SK_PICK)
+                ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+                s.command(CMD_DELETE)
+            } else {
+                shell_b2_change(mut s, 0)
+                s.command(CMD_UNDO)
+            }
+            assert s.sketching && s.sk.sk.is_empty() == (way != 2) && s.sk.undo.len() + s.sk.redo.len() > 0
+            s.command(tool)
+            assert s.unsaved() && s.sk.tool == tool
+            let was = std.json.encode(s.doc.d)
+            if tool != CMD_SK_PICK {
+                s.command(CMD_CANCEL)
+                assert s.sketching && s.sk.tool == CMD_SK_PICK && s.request == 0
+                let next = if way == 1 || way == 3 { "Undo that" } else { "Press Redo" }
+                assert s.toast == if way == 2 { "Your shapes stay. Press Finish sketch to use them, or Esc again to leave" } else { "The sketch has no shapes now. $next, or press Esc again to leave" }
+            }
+            s.command(CMD_CANCEL)
+            assert s.sketching && s.request == CMD_CANCEL
+            s.request = 0
+            s.answer_cancel(false)
+            s.command(if way == 1 || way == 3 { CMD_UNDO } else { CMD_REDO })
+            assert s.sketching && s.sk.sk.shapes.len() == if way == 3 { first } else { first + 1 }
+            s.answer_cancel(true)
+            assert !s.sketching && std.json.encode(s.doc.d) == was && !s.unsaved() == !s.doc.dirty
+        }
+    }
+    // A sketch in which nothing was drawn still closes at once.
+    for old in [false, true] {
+        let s = ses_w3_open(shell_b2_two())
+        if old {
+            s.click_step(s.doc.d.features[0].id)
+            s.command(CMD_EDIT_SKETCH)
+        } else {
+            shell_b2_on_bed(mut s)
+            s.command(CMD_SK_RECT)
+        }
+        s.command(CMD_CANCEL)
+        assert !s.sketching && s.request == 0 && !s.unsaved()
+    }
+}
+
+test "b2 sketch: the copy of a sketch whose shapes were deleted or undone holds the last ones, but never goes back past an edit" {
+    provide { std.sys.MemFs } {
+        let wrong = ""
+        for way in 0..10u64 {
+            // The window closes, or it stops without an end.
+            for crash in [false, true] {
+                let s = shell_new(ses_w3_open(shell_b2_two()))
+                let id = s.ses.doc.d.features[0].id
+                s.jdir = "/j/a"
+                if way == 5 {
+                    s.ses.command(CMD_LOFT)
+                    shell_b2_change(mut s.ses, 0)
+                    s.ses.command(CMD_SK_FINISH)
+                } else if way == 6 {
+                    // The first pockets of a bin: the document has no shape for them.
+                    s.ses.command(CMD_GF_BIN)
+                    s.ses.command(CMD_ACCEPT)
+                    s.ses.click_step(s.ses.doc.d.features[2].id)
+                    s.ses.command(CMD_GF_POCKETS)
+                    assert s.ses.sketching && s.ses.sk.pockets
+                } else if way == 7 || way == 8 {
+                    s.ses.click_step(id)
+                    s.ses.command(CMD_EDIT_SKETCH)
+                } else {
+                    shell_b2_on_bed(mut s.ses)
+                }
+                let own = std.json.encode(s.ses.sk.sk.shapes)
+                let del: u64 = 0
+                if way != 8 { shell_b2_change(mut s.ses, 0) }
+                let want = std.json.encode(s.ses.sk.sk.shapes)
+                if way == 1 || way == 8 {
+                    del = 1
+                } else if way == 2 || way == 3 {
+                    // A second shape. In way 2 the first one goes, and then the second one gets another size.
+                    s.ses.command(CMD_SK_CIRCLE)
+                    for p in [v2(60.0, 0.0), v2(65.0, 0.0)] { ses_w3_sk(mut s.ses, p) }
+                    assert s.ses.sk.sk.shapes.len() == 2
+                    want = std.json.encode(s.ses.sk.sk.shapes)
+                    del = 2
+                }
+                s.ses.command(CMD_SK_PICK)
+                for k in 0..del {
+                    ses_sk_select(mut s.ses, skr(1, SES_SK_ALL, 0), false)
+                    if way == 2 && k == 1 {
+                        s.ses.set_field(0, "14")
+                        want = std.json.encode(s.ses.sk.sk.shapes)
+                        assert s.ses.sk.sk.shapes.len() == 1 && s.ses.sk.sk.shapes[0].r == 7.0
+                    }
+                    s.ses.command(CMD_DELETE)
+                }
+                if del == 0 { s.ses.command(CMD_UNDO) }
+                if way == 4 || way == 9 {
+                    // A line is started then: with two points it is the last work.
+                    s.ses.command(CMD_SK_LINE)
+                    for k in 0..(if way == 4 { 2u64 } else { 1u64 }) { ses_w3_sk(mut s.ses, v2(20.0 * k.to_f64(), 40.0)) }
+                    if way == 4 { want = "[]" }
+                }
+                if way == 7 { want = own.clone() }
+                if way == 8 { want = "[]" }
+                assert s.ses.sk.sk.is_empty() == (way != 7) && s.ses.unsaved()
+                if crash {
+                    let _ = shell_journal_tick(mut s, 1_000_000_000)
+                    let _ = shell_journal_tick(mut s, 2_000_000_000)
+                } else {
+                    shell_leave(mut s, "")
+                }
+                let b = shell_w3_start("/j/a", "/j/b", false)
+                let got = std.json.encode(b.ses.sk.sk.shapes)
+                if !b.ses.sketching || got != want { wrong.push("\n$way $crash: $got") }
+                if way == 4 && b.ses.sk.pts.len() != 2 { wrong.push("\n$way $crash: ${b.ses.sk.pts.len()} points") }
+                if way == 5 && b.ses.sk.loft.len() != 1 { wrong.push("\n$way $crash: no first section") }
+                // It is work here too. But an old sketch whose change was undone is as its step has it.
+                if ses_sketch_unsaved(b.ses) != (way != 7) { wrong.push("\n$way $crash: unsaved ${ses_sketch_unsaved(b.ses)}") }
+                for dir in ["/j/a", "/j/b"] { shell_journal_clear(dir) }
+            }
+        }
+        assert wrong == ""
+    }
+}
+
+/// Every command that starts a tool or works on bodies, but not Extrude and Revolve: they finish a sketch.
+priv fn shell_b2_tools() -> Vec<u64> {
+    let out: Vec<u64> = [CMD_DUPLICATE, CMD_HIDE]
+    for c in CMD_BOX..50u64 { if c != CMD_EXTRUDE && c != CMD_REVOLVE { out.push(c) } }
+    for c in CMD_LOFT..CMD_RECENT { if c != CMD_KEEP_WAITING { out.push(c) } }
+    out
+}
+
+test "b2 sketch: a tool command closes a sketch with nothing in it and goes on" {
+    let wrong = ""
+    for cmd in shell_b2_tools() {
+        // In a plain sketch Sweep takes what is drawn: see `ses_can_sweep`.
+        let plain = cmd != CMD_SWEEP
+        let s = ses_w3_open(shell_w3_boxes(1))
+        if plain { shell_b2_on_bed(mut s) } else { s.command(CMD_SWEEP) }
+        assert s.sketching && s.sk.sk.is_empty()
+        s.toast = ""
+        s.command(cmd)
+        // The same as without the sketch.
+        let same = ses_w3_open(shell_w3_boxes(1))
+        same.command(cmd)
+        // An export takes the bodies as they are: the sketch can stay open, as for Save.
+        let file = ses_format(cmd) is .Some(_)
+        if file && (!s.sketching || s.request != cmd) { wrong.push(" $cmd") }
+        if !file && (s.sketching != same.sketching || s.tool != same.tool) { wrong.push(" $cmd") }
+        if s.request != same.request || s.live.on != same.live.on || s.live.tool != same.live.tool || s.toast != same.toast { wrong.push(" $cmd:${s.toast}") }
+        if std.json.encode(s.doc.d) != std.json.encode(same.doc.d) { wrong.push(" $cmd") }
+    }
+    assert wrong == ""
+}
+
+test "b2 sketch: a tool command does not touch a sketch that holds something" {
+    for kind in 0..3u64 {
+        let s = ses_w3_open(shell_w3_boxes(1))
+        shell_b2_on_bed(mut s)
+        if kind == 0 { let _ = s.sk.sk.add(sk_circle(v2(0.0, 0.0), 5.0)) }
+        if kind == 1 {
+            s.command(CMD_SK_LINE)
+            s.sk.pts = [v2(0.0, 0.0)]
+        }
+        if kind == 2 {
+            // The path of a Sweep: its profile was drawn before.
+            let _ = s.sk.sk.add(sk_circle(v2(0.0, 0.0), 5.0))
+            s.command(CMD_SWEEP)
+            s.command(CMD_CANCEL)
+            assert s.sk.stage == SES_STAGE_PATH && s.sk.sk.is_empty() && s.sk.pts.len() == 0
+        }
+        let was = std.json.encode(s.doc.d)
+        let kept = std.json.encode(ses_kept_step(s.sk))
+        for cmd in shell_b2_tools() {
+            if cmd == CMD_SWEEP && kind < 2 { continue }
+            s.toast = ""
+            s.command(cmd)
+            assert s.sketching && s.request == 0 && s.toast == "Finish or cancel the sketch first"
+            assert std.json.encode(s.doc.d) == was && std.json.encode(ses_kept_step(s.sk)) == kept
+        }
+        // File actions that only the window starts. As a command they do nothing.
+        for cmd in [CMD_RECENT, CMD_RECOVER, CMD_RECOVER_DROP] {
+            s.command(cmd)
+            assert s.sketching && s.request == 0
+            assert std.json.encode(s.doc.d) == was && std.json.encode(ses_kept_step(s.sk)) == kept
+        }
+    }
+}
+
+test "b2 sketch: the check mark can turn a step on beside an open sketch" {
+    provide { std.sys.Host } {
+        let l = geo_link_new("", [], "")
+        let w = geo_work_new()
+        for shapes in [false, true] {
+            let s = ses_w3_open(shell_w3_boxes(2))
+            let first = s.doc.d.features[0].id
+            s.toggle_step(first)
+            assert s.doc.bodies.len() == 1
+            ses_sketch_on_bed(mut s)
+            if shapes { let _ = s.sk.sk.add(sk_circle(v2(0.0, 0.0), 5.0)) }
+            s.toast = ""
+            s.toggle_step(first)
+            assert s.sketching && s.sk.sk.is_empty() != shapes && s.toast == "" && !s.doc.d.features[0].off && s.doc.bodies.len() == 2
+        }
+        // The sketch belongs to a step that is not kept yet: Cancel takes back that step, and nothing else.
+        for case in [3u64, 4] {
+            let s = shell_b2_busy(mut l, mut w, case)
+            s.doc.d.features[1].off = true
+            let was = std.json.encode(s.doc.d)
+            let points = s.doc.undo_stack.len()
+            s.toggle_step(s.doc.d.features[1].id)
+            assert s.sketching && s.sk.held.on && s.toast == "Finish or cancel the sketch first"
+            assert std.json.encode(s.doc.d) == was && s.doc.undo_stack.len() == points
+        }
+        geo_link_close(move l)
+    }
+}
+
+test "b2 sketch: a step that did not work when its empty sketch opened does not stay in the list" {
+    // A changed bin that cannot be made, then its pockets: there are none yet.
+    let s = ses_w3_box()
+    s.command(CMD_GF_BIN)
+    s.command(CMD_ACCEPT)
+    let bin = s.doc.d.features[1].id
+    let was = std.json.encode(s.doc.d.features[1])
+    for tool in [false, true] {
+        s.click_step(bin)
+        s.set_field(3, "1.2")
+        s.doc.d.features[1].x[4] = "gone"
+        s.doc.regen()
+        assert s.doc.error_count() == 1
+        s.command(CMD_GF_POCKETS)
+        assert s.sketching && s.sk.sk.is_empty() && s.sk.held.on
+        if tool {
+            s.command(CMD_CYLINDER)
+            assert !s.sketching && s.live.on && s.live.tool == CMD_CYLINDER
+        } else {
+            s.click_step(s.doc.d.features[0].id)
+            assert !s.sketching && s.live.on && s.live.step == s.doc.d.features[0].id
+        }
+        assert s.doc.error_count() == 0 && std.json.encode(s.doc.d.features[1]) == was
+        s.command(CMD_CANCEL)
+    }
+}
+
+/// Starts a sketch on an empty place of the bed, with the button and a click.
+priv fn shell_b2_on_bed(mut s: Session) {
+    s.command(CMD_SKETCH)
+    ses_w3_click(mut s, v3(0.0 - 40.0, 40.0, 0.0))
+    assert s.sketching && !s.live.on && s.sk.body == 0
+}
+
+/// An open sketch while the model is updating. 0: after a change of a step. 1: in a project that was just opened.
+/// 2: as 1, and its slow step is known. 3: the sketch of a new step that is not made yet. 4: the sketch of a step whose
+/// height was just changed.
+priv fn shell_b2_busy(mut l: GeoLink, mut w: GeoWork, case: u64) -> Session {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    s.doc.geo.away = true
+    s.open_doc(shell_b2_file(), "")
+    let hole = s.doc.d.features[1].id
+    if case == 2 { s.geo.step = hole }
+    if case == 0 || case >= 3 { shell_w3_answer(mut l, mut w, mut s) }
+    if case == 0 {
+        s.click_step(hole)
+        s.set_field(0, "7")
+        s.command(CMD_ACCEPT)
+    }
+    if case >= 3 {
+        ses_w3_face(mut s, V3.axis(2))
+        s.command(CMD_SKETCH)
+        let _ = s.sk.sk.add(sk_rect(v2(0.0 - 15.0, 0.0 - 10.0), v2(0.0 - 10.0, 10.0)))
+        s.command(CMD_SK_FINISH)
+        assert s.live.on && s.live.is_new && s.doc.geo.waiting
+    }
+    if case == 4 {
+        shell_w3_answer(mut l, mut w, mut s)
+        s.command(CMD_ACCEPT)
+        s.click_step(s.doc.d.features[2].id)
+        s.set_field(0, "3")
+    }
+    if case >= 3 {
+        s.command(CMD_EDIT_SKETCH)
+        assert s.sk.held.on && s.sk.edit_step == s.doc.d.features[2].id
+        ses_sketch_mark(mut s)
+        s.sk.sk.shapes[0].b = v2(0.0 - 5.0, 10.0)
+    } else {
+        // The new tool closes the step that waits.
+        shell_b2_on_bed(mut s)
+        let _ = s.sk.sk.add(sk_rect(v2(0.0, 50.0), v2(20.0, 60.0)))
+        // A line that is not finished.
+        s.command(CMD_SK_LINE)
+        s.sk.pts = [v2(0.0, 0.0), v2(5.0, 0.0)]
+    }
+    assert s.sketching && s.doc.geo.waiting && ses_sketch_unsaved(s)
+    s
+}
+
+test "b2 sketch: Cancel in the box of a running update stops the update, and the sketch stays as it is" {
+    provide { std.sys.Host } {
+        let l = geo_link_new("", [], "")
+        let w = geo_work_new()
+        for case in 0..5u64 {
+            let s = shell_b2_busy(mut l, mut w, case)
+            let good = std.json.encode(s.doc.geo.good)
+            let now = std.json.encode(s.doc.d)
+            let kept = std.json.encode(ses_kept_step(s.sk))
+            let pts = s.sk.pts.len()
+            s.toast = ""
+            s.stop_update()
+            assert s.sketching && s.request == 0 && std.json.encode(ses_kept_step(s.sk)) == kept && s.sk.pts.len() == pts
+            if case == 3 {
+                // Without the update there is no step for this sketch.
+                assert s.doc.geo.waiting && std.json.encode(s.doc.d) == now && s.toast == "Finish or cancel the sketch first"
+                shell_w3_answer(mut l, mut w, mut s)
+            } else if case == 2 {
+                assert s.toast == "Stopped. Cylinder 1 is off for now." && s.doc.d.features[1].off
+                shell_w3_answer(mut l, mut w, mut s)
+            } else {
+                assert !s.doc.geo.waiting && s.toast.starts_with("Stopped. The model is ")
+                assert std.json.encode(s.doc.d) == if case == 1 { now } else { good }
+            }
+            // The sketch goes on, and one Undo takes back what it made.
+            let was = std.json.encode(s.doc.d)
+            s.sk.pts.clear()
+            s.command(CMD_SK_FINISH)
+            shell_w3_answer(mut l, mut w, mut s)
+            s.command(CMD_ACCEPT)
+            shell_w3_answer(mut l, mut w, mut s)
+            assert !s.sketching && !s.live.on && s.doc.error_count() == 0 && s.doc.d.features.len() == 3
+            assert s.doc.d.features[2].sketch.shapes[0].b.x == (if case >= 3 { 0.0 - 5.0 } else { 20.0 })
+            s.command(CMD_UNDO)
+            shell_w3_answer(mut l, mut w, mut s)
+            assert (std.json.encode(s.doc.d) == was) == (case != 3)
+        }
+        geo_link_close(move l)
+    }
+}
+
+test "b2 sketch: a full undo list is as before after the Cancel that stops an update beside an open sketch" {
+    provide { std.sys.Host } {
+        let l = geo_link_new("", [], "")
+        let w = geo_work_new()
+        let s = Session.new()
+        s.set_viewport(900.0, 600.0, 1.0)
+        s.doc.geo.away = true
+        s.open_doc(shell_b2_file(), "")
+        shell_w3_answer(mut l, mut w, mut s)
+        for k in 0..120u64 {
+            s.doc.checkpoint()
+            let _ = s.doc.set_param("n", "$k")
+        }
+        s.doc.regen()
+        ses_sync(mut s)
+        assert !s.doc.geo.waiting && s.doc.undo_stack.len() == 100
+        let was = std.json.encode(s.doc.d)
+        let list = std.json.encode(s.doc.undo_stack)
+        s.click_step(s.doc.d.features[1].id)
+        s.set_field(0, "7")
+        shell_b2_on_bed(mut s)
+        let _ = s.sk.sk.add(sk_rect(v2(0.0, 50.0), v2(20.0, 60.0)))
+        // The list keeps its oldest point as long as the update can be stopped.
+        assert !s.live.on && s.doc.geo.waiting && s.doc.undo_stack.len() == 101
+        s.stop_update()
+        assert s.sketching && !s.doc.geo.waiting && std.json.encode(s.doc.d) == was
+        assert s.doc.undo_stack.len() == 100 && std.json.encode(s.doc.undo_stack) == list
+        geo_link_close(move l)
+    }
+}
+
+/// A start of the program that recovers what it offers, and then stops hard. Gives the offered folder and the message.
+priv fn shell_b2_crash(home: str) -> (str, str) needs { std.sys.Fs } {
+    let s = shell_new(Session.new())
+    s.home = home.clone()
+    let j = shell_journals(home)
+    s.jdir = j.mine.clone()
+    shell_offer_left(mut s, mut j)
+    let from = s.offer.clone()
+    shell_journal_recover(mut s)
+    shell_journals_close(move j)
+    (from, s.ses.toast.clone())
+}
+
+/// A journal with `n` boxes. `sketch` is the text of its open sketch, "" for none.
+priv fn shell_b2_journal(dir: str, n: u64, sketch: str) needs { std.sys.Fs } fails { DocError } {
+    let job = doc_journal_snap(shell_w3_boxes(n), dir)
+    job.sketch = sketch.clone()
+    doc_journal_put_all(job)?
+}
+
+test "b2 offer: Enter presses Recover in the question about unsaved work" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        for key in ["enter", "esc"] {
+            shell_b2_journal("/run/left", 2, "")?
+            // The second Enter goes to the window: nothing is recovered twice.
+            let l = shell_b2_run("offered:/run/left,look,key:$key,look,key:enter,look")
+            let n = l.len()
+            assert l[n - 5].dialog == "Unsaved work found" && l[n - 5].doc.steps.len() == 0 && sht_t_shows(l[n - 5], "Recover")
+            let took = key == "enter"
+            assert l[n - 3].dialog == "" && l[n - 3].doc.steps.len() == (if took { 2u64 } else { 0u64 }) && l[n - 3].dirty == took
+            assert l[n - 4].toast == if took { "Recovered unsaved work" } else { "" }
+            assert l[n - 1].dialog == "" && l[n - 1].doc.steps.len() == l[n - 3].doc.steps.len()
+            // Esc asks next time: the work is still there.
+            assert took || doc_journal_exists("/run/left")
+        }
+    }
+}
+
+test "b2 review 1: a journal that did not come back whole stays, and does not hide the others" {
+    provide { std.sys.MemFs } {
+        shell_b2_journal("/home/journal-1", 1, "{}")?
+        shell_b2_journal("/home/journal-2", 2, "")?
+        std.sys.Fs.make_dir_all("/home/journal-3/assets")?
+        std.sys.Fs.write("/home/journal-3/doc.json", std.bytes.of_str("damaged"))?
+        shell_b2_journal("/home/journal-4", 4, "")?
+        let lost = "Recovered unsaved work. The open sketch could not be brought back"
+        // Each start offers the next one. What was recovered is in the journal of that window, and comes in its turn.
+        let one = shell_b2_crash("/home")
+        assert one.0 == "/home/journal-1" && one.1 == lost
+        let two = shell_b2_crash("/home")
+        assert two.0 == "/home/journal-2" && two.1 == "Recovered unsaved work"
+        let three = shell_b2_crash("/home")
+        assert three.0 == "/home/journal-3" && three.1.starts_with("Could not recover unsaved work: ")
+        for _ in 0..6u64 { assert shell_b2_crash("/home").1 == "Recovered unsaved work" }
+        // Nothing is lost: both are there, and they are offered when no other one is left.
+        assert doc_journal_exists("/home/journal-1") && doc_journal_exists("/home/journal-3")
+        for n in 1..SHELL_JOURNAL_SLOTS + 1 { if n != 1 && n != 3 { shell_journal_clear("/home/journal-$n") } }
+        for at in ["/home/journal-1", "/home/journal-3"] {
+            let s = shell_new(Session.new())
+            let j = shell_journals("/home")
+            shell_offer_left(mut s, mut j)
+            assert s.offer == at
+            shell_journal_drop(mut s)
+            shell_journals_close(move j)
+        }
+        assert shell_b2_left("/home") == ""
+        // The place is free again, with nothing of the old journal in it.
+        shell_b2_journal("/home/journal-1", 1, "")?
+        shell_b2_journal("/home/journal-2", 1, "")?
+        assert shell_b2_left("/home") == "/home/journal-1"
+    }
+}
+
+test "b2 review 1: the same for the folder of the old name, which stays as it is" {
+    provide { std.sys.MemFs } {
+        shell_b2_journal("/old/journal-1", 1, "{}")?
+        shell_b2_journal("/old/journal-2", 2, "")?
+        shell_old_take("/old", "/home")
+        let before = shell_old_print("/old")?
+        assert shell_b2_crash("/home").0 == "/old/journal-1"
+        // The work that came back is in the new folder.
+        assert shell_b2_left("/home") == "/home/journal-1"
+        shell_journal_clear("/home/journal-1")
+        assert shell_b2_left("/home") == "/old/journal-2"
+        // One of the new folder that did not come back whole does not hide it.
+        shell_b2_journal("/home/journal-1", 1, "{}")?
+        assert shell_b2_crash("/home").0 == "/home/journal-1"
+        shell_journal_clear("/home/journal-2")
+        assert shell_b2_crash("/home").0 == "/old/journal-2"
+        assert shell_old_print("/old")? == before
+    }
+}
+
+test "b2 review 1: without a new copy the old journal is offered first again" {
+    provide { std.sys.MemFs } {
+        shell_b2_journal("/home/journal-1", 1, "{}")?
+        shell_b2_journal("/home/journal-2", 2, "")?
+        let s = shell_new(Session.new())
+        s.offer = "/home/journal-1"
+        // No folder of its own, as when no place is free.
+        shell_journal_recover(mut s)
+        assert s.ses.doc.bodies.len() == 1 && shell_b2_left("/home") == "/home/journal-1"
+    }
+}
+
+test "b2 review 2: Recover says when the new copy could not be written, and the old one stays" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home")?
+        std.sys.Fs.write("/home/file", std.bytes.of_str("no folder"))?
+        for sketch in ["", "{}"] {
+            shell_b2_journal("/home/journal-1", 1, sketch)?
+            let s = shell_new(Session.new())
+            s.offer = "/home/journal-1"
+            s.jdir = "/home/file/journal-2"
+            shell_journal_recover(mut s)
+            assert s.ses.doc.bodies.len() == 1 && s.j_failed
+            assert s.ses.toast == "Recovered unsaved work. ${if sketch == "" { "" } else { "The open sketch could not be brought back. " }}Could not make the recovery folder /home/file/journal-2"
+            assert shell_b2_left("/home") == "/home/journal-1"
+        }
+    }
+}
+
+/// Change number `n` of the open sketch, made with the tools of the window.
+priv fn shell_b2_change(mut s: Session, n: u64) {
+    if n == 0 {
+        s.command(CMD_SK_RECT)
+        for p in [v2(0.0, 0.0), v2(40.0, 20.0)] { ses_w3_sk(mut s, p) }
+    } else if n == 1 {
+        s.command(CMD_SK_LINE)
+        for p in [v2(0.0, 40.0), v2(20.0, 41.0), v2(20.0, 55.0)] { ses_w3_sk(mut s, p) }
+        s.command(CMD_ACCEPT)
+    } else if n == 2 {
+        s.command(CMD_SK_PICK)
+        ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+        s.set_field(0, "44")
+    } else if n == 3 {
+        let a = ses_w3_at(s, s.sk.frame.at2(v2(20.0, 41.0)))
+        let b = ses_w3_at(s, s.sk.frame.at2(v2(26.0, 46.0)))
+        s.pointer_move(a.x, a.y)
+        s.pointer_down(a.x, a.y, SesMods.none(), 1)
+        s.pointer_move((a.x + b.x) / 2.0, (a.y + b.y) / 2.0)
+        s.pointer_move(b.x, b.y)
+        s.pointer_up(b.x, b.y)
+    } else if n == 4 {
+        ses_sk_select(mut s, skr(2, SKR_SIDE, 0), false)
+        s.command(ses_con_cmd(SKC_DISTANCE))
+    } else if n == 5 {
+        ses_con_set(mut s, s.sk.con, "33")
+    } else if n == 6 {
+        s.command(CMD_SK_CON_DELETE)
+    } else if n == 7 {
+        ses_sk_select(mut s, skr(1, SES_SK_ALL, 0), false)
+        s.command(CMD_SK_OFFSET)
+        s.command(CMD_ACCEPT)
+    } else if n == 8 {
+        s.command(CMD_SK_TRIM)
+        ses_w3_sk(mut s, v2(20.0, 0.0))
+    } else if n == 9 {
+        s.command(CMD_SK_TEXT)
+        ses_w3_sk(mut s, v2(0.0 - 30.0, 0.0 - 30.0))
+    } else if n == 10 {
+        s.set_field(0, "Lid")
+    } else if n == 11 {
+        s.command(CMD_SK_CURVE)
+        for p in [v2(0.0 - 40.0, 0.0), v2(0.0 - 30.0, 10.0), v2(0.0 - 40.0, 20.0), v2(0.0 - 30.0, 30.0)] { ses_w3_sk(mut s, p) }
+        s.command(CMD_ACCEPT)
+    } else if n == 12 {
+        s.command(CMD_SK_PICK)
+        ses_sk_select(mut s, skr(s.sk.sk.shapes.len(), SES_SK_ALL, 0), false)
+        s.command(CMD_CURVE_RAISE)
+    } else if n == 13 {
+        s.command(CMD_DELETE)
+    } else if n == 14 {
+        s.command(CMD_UNDO)
+    } else if n == 15 {
+        s.command(CMD_REDO)
+    } else {
+        let _ = s.import_outline("a.svg", "<svg viewBox=\"0 0 20 20\"><rect x=\"2\" y=\"2\" width=\"9\" height=\"7\"/></svg>")
+    }
+}
+
+/// What the journal keeps of the drawing, read as a whole.
+priv fn shell_b2_whole(s: Session) -> str { std.json.encode(ses_kept_step(s.sk)) }
+
+test "b2 review 3: the journal reads the drawing of the open sketch only after a change, and it sees each change" {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    ses_sketch_on_bed(mut s)
+    s.cam.dist = 260.0
+    let bad = ""
+    for n in 0..17u64 {
+        let key = ses_sketch_key(mut s)
+        let was = shell_b2_whole(s)
+        shell_b2_change(mut s, n)
+        if shell_b2_whole(s) == was { bad.push(" $n:no change ${s.toast}") }
+        if ses_sketch_key(mut s) == key { bad.push(" $n:not seen") }
+        key = ses_sketch_key(mut s)
+        s.pointer_move(200.0 + n.to_f64(), 100.0)
+        if ses_sketch_key(mut s) != key { bad.push(" $n:a move of the mouse") }
+    }
+    assert bad == ""
+    // The next section of a Loft, and its height.
+    s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    s.command(CMD_LOFT)
+    let _ = s.sk.sk.add(sk_rect(v2(0.0, 0.0), v2(20.0, 10.0)))
+    let one = ses_sketch_key(mut s)
+    s.command(CMD_SK_FINISH)
+    assert s.sketching && s.sk.loft.len() == 1
+    let two = ses_sketch_key(mut s)
+    ses_loft_height(mut s, 33.0)
+    let three = ses_sketch_key(mut s)
+    assert one != two && two != three && one != 0 && three != 0
+    // Without a change the drawing is not read: here one that no tool made does not show.
+    s.sk.loft[0].sketch.shapes[0].b = v2(30.0, 10.0)
+    s.pointer_move(300.0, 300.0)
+    assert ses_sketch_key(mut s) == three
+    ses_sketch_mark(mut s)
+    assert ses_sketch_key(mut s) != three
+}
+
+/// The sketch of case `n`, back after the window closed.
+priv fn shell_b2_back(n: u64) -> Shell needs { std.sys.Fs } {
+    let a = shell_new(shell_w3_case(n))
+    a.jdir = "/j/a"
+    shell_leave(mut a, "")
+    shell_w3_start("/j/a", "/j/b", false)
+}
+
+test "b2 review 4: after a recovery Undo stops at the sketch that came back, says so, and drops nothing" {
+    provide { std.sys.MemFs } {
+        let note = "The sketch came back from a recovery. Its earlier steps cannot be undone"
+        let bad = ""
+        for n in 0..SHELL_W3_CASES {
+            let s = shell_b2_back(n)
+            let kept = shell_w3_kept(s.ses)
+            s.ses.command(CMD_UNDO)
+            if s.ses.toast != note || shell_w3_kept(s.ses) != kept { bad.push(" $n:first ${s.ses.toast}") }
+            // What came after the recovery goes as always, and not more.
+            if s.ses.sk.pts.len() > 0 { s.ses.sk.pts.push(v2(7.0, 7.0)) } else {
+                ses_sketch_mark(mut s.ses)
+                let _ = s.ses.sk.sk.add(sk_rect(v2(50.0, 50.0), v2(60.0, 60.0)))
+            }
+            s.ses.toast = ""
+            if shell_w3_kept(s.ses) == kept { bad.push(" $n:no change") }
+            s.ses.command(CMD_UNDO)
+            if s.ses.toast != "" || shell_w3_kept(s.ses) != kept { bad.push(" $n:new ${s.ses.toast}") }
+            s.ses.command(CMD_UNDO)
+            if s.ses.toast != note || shell_w3_kept(s.ses) != kept { bad.push(" $n:last ${s.ses.toast}") }
+            shell_journal_clear("/j/b")
+        }
+        assert bad == ""
+        // A line that was started again after the recovery goes, too.
+        let s = shell_b2_back(5)
+        assert s.ses.sk.pts.len() == 2
+        s.ses.command(CMD_CANCEL)
+        s.ses.sk.pts = [v2(1.0, 1.0)]
+        s.ses.command(CMD_UNDO)
+        assert s.ses.sketching && s.ses.sk.pts.len() == 0
+    }
+}
+
+test "b2: after a recovery Undo keeps the points of the unfinished line that are still there" {
+    provide { std.sys.MemFs } {
+        let note = "The sketch came back from a recovery. Its earlier steps cannot be undone"
+        let bad = ""
+        // d = Backspace, c = a click for one more point, f = Enter, which makes a shape of the line, e = Esc, u = Undo.
+        // After the actions: how many points and shapes are left, and if the last Undo says that it stops here.
+        for (way, pts, shapes, stops) in [
+            ("u", 5u64, 0u64, true), ("du", 4u64, 0u64, true), ("dduu", 3u64, 0u64, true), ("dddddu", 0u64, 0u64, true),
+            ("cu", 5u64, 0u64, false), ("cuu", 5u64, 0u64, true), ("dcu", 4u64, 0u64, false), ("dccuu", 4u64, 0u64, true),
+            ("fu", 0u64, 0u64, false), ("fuu", 0u64, 0u64, true), ("fucccccccu", 0u64, 0u64, false), ("fccccccu", 0u64, 0u64, false),
+            ("ecccccccu", 0u64, 0u64, false), ("ecccccccuu", 0u64, 0u64, true),
+        ] {
+            let a = shell_new(ses_w3_open(shell_w3_boxes(1)))
+            a.jdir = "/j/a"
+            shell_b2_on_bed(mut a.ses)
+            a.ses.command(CMD_SK_LINE)
+            let at = [v2(0.0, 0.0), v2(20.0, 2.0), v2(24.0, 18.0), v2(8.0, 26.0), v2(0.0 - 12.0, 14.0)]
+            for p in at { ses_w3_sk(mut a.ses, p) }
+            assert a.ses.sk.pts.len() == 5
+            shell_leave(mut a, "")
+            let b = shell_w3_start("/j/a", "/j/b", false)
+            assert b.ses.sk.pts.len() == 5
+            let n: f64 = 0.0
+            for c in way.chars() {
+                b.ses.toast = ""
+                if c == 'd' { b.ses.command(CMD_DELETE) }
+                if c == 'f' { b.ses.command(CMD_ACCEPT) }
+                if c == 'e' { b.ses.command(CMD_CANCEL) }
+                if c == 'u' { b.ses.command(CMD_UNDO) }
+                if c == 'c' {
+                    n += 1.0
+                    ses_w3_sk(mut b.ses, v2(0.0 - 40.0 + 5.0 * n, 0.0 - 30.0 + n * n))
+                }
+            }
+            let got = (b.ses.sk.pts.len(), b.ses.sk.sk.shapes.len(), b.ses.toast == note)
+            if !b.ses.sketching || got != (pts, shapes, stops) || (!stops && b.ses.toast != "") { bad.push(" $way:${got.0} ${got.1} ${b.ses.toast}") }
+            shell_journal_clear("/j/b")
+        }
+        assert bad == ""
+    }
+}
+
+test "b2 review 4: a sketch that came back without its shapes does not send the person to Undo" {
+    provide { std.sys.MemFs } {
+        for back in [false, true] {
+            let a = shell_new(shell_w3_case(7))
+            ses_sk_select(mut a.ses, skr(1, SES_SK_ALL, 0), false)
+            a.ses.command(CMD_DELETE)
+            a.jdir = "/j/a"
+            let s = move a
+            if back {
+                shell_leave(mut s, "")
+                s = shell_w3_start("/j/a", "/j/b", false)
+            }
+            assert s.ses.sketching && s.ses.sk.sk.is_empty() && s.ses.unsaved()
+            s.ses.command(CMD_SAVE)
+            assert s.ses.toast == "The sketch has no shapes now. ${if back { "Draw one" } else { "Undo that" }}, or cancel the sketch first"
+        }
+    }
+}

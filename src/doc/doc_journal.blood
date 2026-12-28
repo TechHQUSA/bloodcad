@@ -133,10 +133,17 @@ pub fn doc_journal_write(doc: Doc, dir: str) needs { std.sys.Fs } fails { DocErr
 /// its file is not there yet. `sketch` is the open sketch as JSON, "" for none.
 pub struct DocJournalJob { pub dir: str, pub doc: DocData, pub meshes: Vec<DocJournalMesh>, pub solids: Vec<Solid>, pub sketch: str }
 
-pub fn doc_journal_snap(doc: Doc, dir: str) -> DocJournalJob needs { std.sys.Fs } {
-    let job = DocJournalJob { dir: dir.clone(), doc: doc.d.clone(), meshes: [], solids: [], sketch: "" }
+pub fn doc_journal_snap(doc: Doc, dir: str) -> DocJournalJob needs { std.sys.Fs } { doc_journal_snap_of(doc, doc.d.clone(), dir) }
+
+/// The same for `d`, the state of the document now or one of its undo list.
+pub fn doc_journal_snap_of(doc: Doc, move d: DocData, dir: str) -> DocJournalJob needs { std.sys.Fs } {
+    let job = DocJournalJob { dir: dir.clone(), doc: move d, meshes: [], solids: [], sketch: "" }
+    let used: Map<str, bool> = Map.new()
+    for i in 0..job.doc.features.len() {
+        if job.doc.features[i].kind == FK_IMPORT { used.insert(job.doc.features[i].text.clone(), true) }
+    }
     for i in 0..doc.assets.len() {
-        if !doc_asset_used(doc, doc.assets[i].key) { continue }
+        if !used.contains(doc.assets[i].key) { continue }
         let m = DocJournalMesh { key: doc.assets[i].key.clone(), stamp: doc.assets[i].stamp, baked: doc.assets[i].baked }
         let there = std.sys.Fs.exists("$dir/assets/${doc_journal_name(m)}") catch { std.sys.IoError { .. } => false }
         // An empty solid stands for a file that is there.
@@ -146,7 +153,15 @@ pub fn doc_journal_snap(doc: Doc, dir: str) -> DocJournalJob needs { std.sys.Fs 
     job
 }
 
+/// Writes the journal. When the open sketch is too large for the file, that is a failure too.
 pub fn doc_journal_put_all(job: DocJournalJob) needs { std.sys.Fs } fails { DocError } {
+    let out = doc_journal_put_most(job)?
+    if out != "" { fail DocError { msg: move out } }
+}
+
+/// The same, but a sketch that is too large is no failure: the document is written then, and the result is the message.
+/// Else the result is "".
+pub fn doc_journal_put_most(job: DocJournalJob) -> str needs { std.sys.Fs } fails { DocError } {
     let dir = job.dir.clone()
     std.sys.Fs.make_dir_all("$dir/assets") catch { std.sys.IoError { .. } => fail DocError { msg: "Could not make the recovery folder $dir" } }
     let live: Map<str, bool> = Map.new()
@@ -160,14 +175,17 @@ pub fn doc_journal_put_all(job: DocJournalJob) needs { std.sys.Fs } fails { DocE
     }
     let all = DocJournal { doc: job.doc.clone(), meshes: job.meshes.clone(), open_sketch: job.sketch.clone() }
     let text = std.json.encode(all)
-    if text.len() > DOC_JOURNAL_MAX && job.sketch != "" {
-        // The next start reads no larger file: the document goes first.
+    // The next start reads no larger file.
+    let cut = text.len() > DOC_JOURNAL_MAX && job.sketch != ""
+    if cut {
         all.open_sketch = DOC_JOURNAL_NO_SKETCH.clone()
         text = std.json.encode(all)
     }
+    if text.len() > DOC_JOURNAL_MAX { fail DocError { msg: "The project is too large for the recovery file. Save it" } }
     doc_journal_put("$dir/doc.json", std.bytes.of_str(text))?
     // Only now: until here the old `doc.json` could still need the old files.
     doc_journal_sweep(dir, live)
+    if cut { "The open sketch is too large for the recovery file. Finish it, then save" } else { "" }
 }
 
 /// Removes the mesh files of a journal that `live` does not name.
@@ -185,6 +203,74 @@ priv fn doc_journal_sweep(dir: str, live: Map<str, bool>) needs { std.sys.Fs } {
 /// True when the folder holds a journal.
 pub fn doc_journal_exists(dir: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists("$dir/doc.json") catch { std.sys.IoError { .. } => false }
+}
+
+/// True when a document holds nothing that a person made: no step and no named value.
+pub fn doc_is_blank(d: DocData) -> bool { d.features.len() + d.params.len() == 0 }
+
+/// True when Undo or Redo can bring back a step or a named value.
+pub fn doc_had_work(doc: Doc) -> bool {
+    for i in 0..doc.redo_stack.len() { if !doc_is_blank(doc.redo_stack[i]) { return true } }
+    for i in 0..doc.undo_stack.len() { if !doc_is_blank(doc.undo_stack[i]) { return true } }
+    false
+}
+
+/// What a person made in a state, part by part: its steps and its named values.
+priv fn doc_work_of(d: DocData) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(d.features.len() + d.params.len())
+    for i in 0..d.features.len() { out.push(std.json.encode(d.features[i])) }
+    for i in 0..d.params.len() { out.push(std.json.encode(d.params[i])) }
+    out
+}
+
+/// True when `old` has all parts of `new`, unchanged and in the same order, and more: from `old` to `new` something was
+/// deleted, and nothing else was done.
+priv fn doc_has_more(old: [str], new: [str]) -> bool {
+    let k: u64 = 0
+    for i in 0..old.len() { if k < new.len() && old[i] == new[k] { k += 1 } }
+    k == new.len() && old.len() > new.len()
+}
+
+/// The last work in the `n` states before one that holds nothing: its place, the newest state first. `parts` gives the
+/// parts of a state. It is the newest state that holds something. Parts that were deleted one after the other come back
+/// together: an older state counts when only deletes lie between. So no edit is lost, and a part that was deleted
+/// before the last edit stays away. None: there is no work in them.
+pub fn doc_newest_work(n: u64, parts: (u64) -> Vec<str>) -> Option<u64> {
+    let at: Option<u64> = .None
+    let held: Vec<str> = []
+    for k in 0..n {
+        let now = parts(k)
+        if held.len() > 0 && !doc_has_more(now, held) { break }
+        if now.len() > 0 {
+            at = .Some(k)
+            held = move now
+        }
+    }
+    at
+}
+
+/// The last work of a document that holds nothing now, because its steps were deleted or undone: a place in its undo and
+/// redo lists for `doc_state_at`. None: Undo and Redo bring nothing back.
+pub fn doc_last_work(doc: Doc) -> Option<u64> {
+    let ahead = doc.redo_stack.len()
+    let n = ahead + doc.undo_stack.len()
+    doc_newest_work(n) { k => if k < ahead { doc_work_of(doc.redo_stack[k]) } else { doc_work_of(doc.undo_stack[n - 1 - k]) } }
+}
+
+/// State `k` of the undo and redo lists of a document, from the newest one back, as Undo or Redo brings it.
+pub fn doc_state_at(doc: Doc, k: u64) -> DocData {
+    let ahead = doc.redo_stack.len()
+    doc_come_back(doc.d, if k < ahead { doc.redo_stack[k].clone() } else { doc.undo_stack[ahead + doc.undo_stack.len() - 1 - k].clone() })
+}
+
+/// The most bytes of the `doc.json` of a document without a step. (It is about 200 long.)
+priv const DOC_JOURNAL_BLANK_MAX: u64 = 65536
+
+/// True when the journal in `dir` holds such a document and no open sketch. One that cannot be read can hold work.
+pub fn doc_journal_blank(dir: str) -> bool needs { std.sys.Fs } {
+    let raw = doc_journal_get("$dir/doc.json", DOC_JOURNAL_BLANK_MAX) catch { DocError { .. } => return false }
+    let jr = doc_journal_decode(raw) catch { DocError { .. } => return false }
+    jr.open_sketch == "" && doc_is_blank(jr.doc)
 }
 
 /// The bytes of a file. The size is checked before the read, so a huge file costs no memory.
@@ -340,14 +426,16 @@ test "journal: a damaged, missing or huge mesh file costs only its own step" {
     }
 }
 
-test "journal: a sketch comes back as it was given, but one that makes the file too large to read stays out" {
+test "journal: a sketch comes back as it was given, but one that makes the file too large to read stays out with a message" {
     provide { std.sys.MemFs } {
         let doc = doc_journal_test_doc(false)
         let kept: Vec<str> = []
         for n in [0u64, 3u64, DOC_JOURNAL_MAX] {
             let job = doc_journal_snap(doc, "jr")
             if n > 0 { job.sketch = "{\"words\":\"${"x".repeat(n)}\"}" }
-            doc_journal_put_all(job)?
+            let why = ""
+            doc_journal_put_all(job) catch { DocError { msg } => { why = msg.clone() } }
+            assert why == if n == DOC_JOURNAL_MAX { "The open sketch is too large for the recovery file. Finish it, then save" } else { "" }
             let lost: Vec<str> = []
             let sketch = ""
             let back = doc_journal_open("jr", mut lost, mut sketch)?
@@ -356,5 +444,18 @@ test "journal: a sketch comes back as it was given, but one that makes the file 
             kept.push(move sketch)
         }
         assert kept == ["", "{\"words\":\"xxx\"}", DOC_JOURNAL_NO_SKETCH.clone()]
+    }
+}
+
+test "journal: a document that is too large to read again does not take the place of the last one" {
+    provide { std.sys.MemFs } {
+        let doc = doc_journal_test_doc(false)
+        doc_journal_write(doc, "jr")?
+        doc.d.features[0].text = "x".repeat(DOC_JOURNAL_MAX)
+        let why = ""
+        doc_journal_write(doc, "jr") catch { DocError { msg } => { why = msg.clone() } }
+        assert why == "The project is too large for the recovery file. Save it"
+        let lost: Vec<str> = []
+        assert doc_journal_recover("jr", mut lost)?.bodies.len() == 2 && lost.len() == 0
     }
 }

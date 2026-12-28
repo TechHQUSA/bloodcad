@@ -3,9 +3,15 @@ namespace bw
 
 pub struct SesSketchState {
     pub sk: Sketch
+    /// Goes up at each change of `sk`. `key` is what `ses_sketch_key` read when it was `key_rev`.
+    pub rev: u64
+    pub key: u64
+    pub key_rev: u64
     /// The sketch plane where it shows.
     pub frame: Frame
-    /// The same plane as the steps of the body see it: what the new step stores.
+    /// The plane from when the sketch opened, as the steps of the body see it: what the new step stores. It stays as it
+    /// is when an update moves the face (`ses_sketch_on`). For the path of a new Sweep and a section of a Loft: the place
+    /// (`ses_sketch_stand`) that `frame`, `loft` and `up_from` were made with.
     pub home: Frame
     /// The Plane step the sketch lies on, 0 = none.
     pub plane: u64
@@ -24,6 +30,9 @@ pub struct SesSketchState {
     pub snap: u8
     pub undo: Vec<Sketch>
     pub redo: Vec<Sketch>
+    /// After a recovery: how many undo steps came back, and how many clicked points that are still there. Undo stops
+    /// there.
+    pub back: Option<(u64, u64)>
     /// Selected shape id, 0 = none.
     pub pick: u64
     pub sides: u64
@@ -55,6 +64,8 @@ pub struct SesSketchState {
     pub side: u64
     /// Which sketch of `edit_step`: 0 its own, k its part k - 1. A number past the end adds a part.
     pub edit_part: u64
+    /// The replay (`Doc.rev`) that `frame` comes from: see `ses_sketch_follow`.
+    pub model: u64
     /// Extra points to snap to.
     pub marks: Vec<V2>
     /// The selected parts, the part under the pointer, and the picked constraint label (0 = none).
@@ -84,11 +95,11 @@ pub struct SesDrawn { pub key: u64, pub pts: Vec<V2> }
 
 pub fn ses_sketch_none() -> SesSketchState {
     SesSketchState {
-        sk: Sketch.new(), frame: Frame.world(), home: Frame.world(), plane: 0, has_face: false, face: FRef { body: 0, feat: 0, local: 0, p: zero3(), n: zero3() },
+        sk: Sketch.new(), rev: 1, key: 0, key_rev: 0, frame: Frame.world(), home: Frame.world(), plane: 0, has_face: false, face: FRef { body: 0, feat: 0, local: 0, p: zero3(), n: zero3() },
         body: 0, edit_step: 0, tool: CMD_SK_RECT, pts: [], fresh: false, cur: v2(0.0, 0.0), have_cur: false, snap: SK_SNAP_NONE,
-        undo: [], redo: [], pick: 0, sides: 6, slot_w: 8.0, naca: "2412", chord: 100.0, revolve: false, grab: v2(0.0, 0.0), moved_once: false, refused: false,
+        undo: [], redo: [], back: .None, pick: 0, sides: 6, slot_w: 8.0, naca: "2412", chord: 100.0, revolve: false, grab: v2(0.0, 0.0), moved_once: false, refused: false,
         lofting: false, loft: [], brought: false, loft_step: 0, loft_body: 0, up_from: Frame.world(), up: 0.0, pockets: false,
-        stage: SES_STAGE_NONE, side: 0, edit_part: 0, marks: [],
+        stage: SES_STAGE_NONE, side: 0, edit_part: 0, model: 0, marks: [],
         sel: [], hov: skr_none(), con: 0, solve: SesSolve { free: 0, failed: [] }, op: 0, op_x: [], op_way: 0, held: ses_held_none(),
         trim: ses_trim_memo(), drawn: [], degree: 3, join: skr_none(), rebuild: sesc_rebuild_none(),
     }
@@ -196,6 +207,76 @@ pub fn ses_sketch_pick_plane(mut s: Session, x: f64, y: f64) {
     if rs_ray_plane(ro, rd, zero3(), V3.axis(2)) is .Some(_) { ses_sketch_on_bed(mut s) }
 }
 
+/// The plane of sketch `part` of step `i`, where it shows: the step may belong to a body that was placed.
+priv fn ses_sketch_plane(s: Session, i: u64, part: u64) -> Frame {
+    let f = s.doc.d.features[i].clone()
+    let at = ses_step_place(s, i)
+    if part > 0 && f.parts is .Some(ps) && part <= ps.len() { return doc_frame_in(at, ps[part - 1].frame) }
+    let fr = doc_frame_in(at, ses_live_frame(s, f))
+    // The pockets of a Gridfinity bin are drawn in its top plane.
+    if f.kind == FK_GF_BIN { fr.o = fr.o.madd(fr.z, 7.0 * ses_slot_value(s, i, 2)) }
+    fr
+}
+
+/// Where the document has the body on which the path of a new Sweep or a section of a Loft is drawn. A section of a Loft
+/// that is there already belongs to the body of that step.
+fn ses_sketch_stand(s: Session) -> Frame {
+    if s.sk.loft_step == 0 { return ses_place_of(s.doc, s.sk.loft_body) }
+    if s.doc.index_of(s.sk.loft_step) is .Some(i) { ses_step_place(s, i) } else { s.sk.home }
+}
+
+/// True for the path of a new Sweep and a section of a Loft: `home` is then a place.
+priv fn ses_on_place(k: SesSketchState) -> bool { k.edit_step == 0 && (k.stage == SES_STAGE_PATH || k.lofting) }
+
+priv fn ses_same_place(a: Frame, b: Frame) -> bool { a.o.dist(b.o) + a.x.dist(b.x) + a.y.dist(b.y) <= 0.000000001 }
+
+/// The sketches `ps` of a body that goes from the place `was` to the place `now`.
+pub fn ses_parts_carry(ps: [FeatPart], was: Frame, now: Frame) -> Vec<FeatPart> {
+    let out: Vec<FeatPart> = []
+    for i in 0..ps.len() { out.push(FeatPart { frame: doc_frame_in(now, ses_frame_into(was, ps[i].frame)), sketch: ps[i].sketch.clone() }) }
+    out
+}
+
+/// The plane of a new sketch on a face, in the space of its body. It is made from the plane that the sketch got when it
+/// opened, on the face as the screen shows it now, just as the step of the sketch does it at each replay. So a face that
+/// tilts and comes back brings the sketch back too.
+priv fn ses_sketch_on(s: Session) -> Frame { doc_frame(Feature { frame: s.sk.home, faces: [s.sk.face], ..feat_new(FK_EXTRUDE) }, s.doc.bodies) }
+
+/// A sketch can stand on a construction plane or on a face. These come with the model, or move with it, also after the
+/// sketch opened: then the sketch goes there. What is drawn stays as it is in its plane. (Until the result of an update
+/// is there, the screen shows the old model, and the sketch stays on that.)
+/// A path or a section on a body goes along with the body too: Cancel of an update can take its place back.
+pub fn ses_sketch_follow(mut s: Session) {
+    if s.sketching && ses_on_place(s.sk) {
+        let now = ses_sketch_stand(s)
+        let was = s.sk.home
+        if !ses_same_place(now, was) {
+            s.sk.frame = doc_frame_in(now, ses_frame_into(was, s.sk.frame))
+            s.sk.up_from = doc_frame_in(now, ses_frame_into(was, s.sk.up_from))
+            s.sk.loft = ses_parts_carry(s.sk.loft, was, now)
+            s.sk.home = now
+            s.view_dirty = true
+        }
+        return
+    }
+    if !s.sketching || s.sk.edit_part != 0 || s.doc.geo.waiting || s.sk.model == s.doc.rev { return }
+    s.sk.model = s.doc.rev
+    let at = s.sk.frame
+    if s.sk.edit_step != 0 {
+        let .Some(i) = s.doc.index_of(s.sk.edit_step) else { return }
+        if s.doc.d.features[i].plane is .None && s.doc.d.features[i].faces.len() == 0 { return }
+        if ses_frame_due(s, s.doc.d.features[i]) != 0 { return }
+        at = ses_sketch_plane(s, i, 0)
+    } else if s.sk.plane != 0 {
+        at = s.doc.frame_of(s.sk.plane) ?? at
+    } else if s.sk.has_face && ses_find_body(s.doc.bodies, s.sk.body) is .Some(b) {
+        at = doc_frame_in(s.doc.bodies[b].place, ses_sketch_on(s))
+    }
+    if ses_same_place(at, s.sk.frame) { return }
+    s.sk.frame = at
+    s.view_dirty = true
+}
+
 /// Reopens a sketch of a step: part 0 is its own, part k the sketch `parts[k - 1]`.
 pub fn ses_sketch_edit(mut s: Session, id: u64, part: u64) {
     let held = ses_close_held(mut s)
@@ -203,17 +284,12 @@ pub fn ses_sketch_edit(mut s: Session, id: u64, part: u64) {
         let f = s.doc.d.features[i].clone()
         s.sk = ses_sketch_none()
         s.sk.sk = f.sketch.clone()
-        // The plane where it shows: the step may belong to a body that was placed.
-        let at = Frame.world()
-        let owner = if feat_makes_shape(f.kind) && f.op == FOP_NEW { f.id } else { f.body }
-        if ses_find_body(s.doc.bodies, owner) is .Some(bi) { at = s.doc.bodies[bi].place }
-        s.sk.frame = doc_frame_in(at, ses_live_frame(s, f))
+        s.sk.frame = ses_sketch_plane(s, i, part)
         s.sk.edit_step = id
         s.sk.held = move held
         if part > 0 && f.parts is .Some(ps) {
             if part <= ps.len() {
                 s.sk.sk = ps[part - 1].sketch.clone()
-                s.sk.frame = doc_frame_in(at, ps[part - 1].frame)
                 s.sk.edit_part = part
                 if f.kind == FK_SWEEP { s.sk.stage = SES_STAGE_PATH }
             }
@@ -237,7 +313,7 @@ pub fn ses_sketch_leave(mut s: Session) {
 
 /// Finish sketch: on to Extrude (or Revolve).
 pub fn ses_sketch_finish(mut s: Session, revolve: bool) {
-    if !s.sketching || ses_sketch_waits(mut s) { return }
+    if !s.sketching || ses_sketch_waits(mut s, false) { return }
     if ses_is_point_tool(s.sk.tool) && s.sk.pts.len() >= 2 {
         // A path with three or more points closes itself.
         if s.sk.tool == CMD_SK_LINE && s.sk.pts.len() >= 3 && !ses_wants_open(s) { ses_close_path(mut s) } else { ses_end_path(mut s) }
@@ -262,7 +338,10 @@ pub fn ses_sketch_finish(mut s: Session, revolve: bool) {
         return
     }
     if s.sk.stage == SES_STAGE_PROFILE {
-        let part = FeatPart { frame: s.sk.frame, sketch: s.sk.sk.clone() }
+        // A profile on a face goes where the document has the body. The plane was made from the place on the screen, and
+        // that can be another one while the model updates.
+        let at = if s.sk.has_face { doc_frame_in(ses_place_of(s.doc, s.sk.body), ses_sketch_on(s)) } else { s.sk.frame }
+        let part = FeatPart { frame: at, sketch: s.sk.sk.clone() }
         ses_sweep_path(mut s, move part, s.sk.body)
         s.sk.brought = true
         return
@@ -405,7 +484,9 @@ pub fn ses_sketch_keep_tool(mut s: Session) {
 
 // ---------------- editing ----------------
 
+/// The undo step before a change of the drawing. (`ses_solve` counts the changes without one.)
 pub fn ses_sketch_mark(mut s: Session) {
+    s.sk.rev += 1
     s.sk.undo.push(s.sk.sk.clone())
     s.sk.redo.clear()
 }
@@ -418,10 +499,24 @@ priv fn ses_sketch_mark_from(mut s: Session, move was: Sketch) {
     s.sk.sk = move now
 }
 
+/// Runs after each action. Of the points that came back from a recovery, one that was taken away does not count any
+/// more: Undo keeps the others, and a point that is clicked in its place is a new one.
+pub fn ses_sketch_fewer(mut s: Session) {
+    if s.sk.back is .Some((steps, pts)) && s.sk.pts.len() < pts { s.sk.back = .Some((steps, s.sk.pts.len())) }
+}
+
 pub fn ses_sketch_undo(mut s: Session, redo: bool) {
     if !redo && s.sk.join.shape != 0 {
         // Only the first end of a bridge is there: that goes, and nothing else.
         s.sk.join = skr_none()
+        s.view_dirty = true
+        return
+    }
+    if !redo && s.sk.back is .Some((steps, pts)) && s.sk.undo.len() <= steps {
+        if s.sk.pts.len() <= pts { s.say("The sketch came back from a recovery. Its earlier steps cannot be undone") }
+        // What was clicked since then goes.
+        while s.sk.pts.len() > pts { let _ = s.sk.pts.pop() ?? v2(0.0, 0.0) }
+        s.typed = ""
         s.view_dirty = true
         return
     }
@@ -477,14 +572,26 @@ pub fn ses_sketch_delete(mut s: Session) {
     s.say("Pick a shape to delete it")
 }
 
-/// True when leaving the sketch now loses something that was drawn: the shapes of a new sketch, a change to an old
-/// one (also when all its shapes were deleted), or the section or profile that was drawn before this sketch.
+/// True when Undo or Redo of the open sketch can change something.
+priv fn ses_sketch_can_turn(s: Session) -> bool { s.sk.undo.len() > 0 || s.sk.redo.len() > 0 }
+
+/// True when leaving the sketch now loses something that was drawn: the shapes of a new sketch, a change (also one that
+/// was undone, and shapes that were deleted: Undo or Redo brings them back), or the section or profile that was drawn
+/// before this sketch.
 pub fn ses_sketch_has_work(s: Session) -> bool {
-    s.sk.brought || (if s.sk.edit_step == 0 { !s.sk.sk.is_empty() } else { s.sk.undo.len() > 0 })
+    s.sk.brought || ses_sketch_can_turn(s) || (s.sk.edit_step == 0 && !s.sk.sk.is_empty())
 }
 
-/// Esc: drops the half-drawn shape first, then an open edit, then the selection, then ends the tool, then leaves
-/// the sketch. When that loses something that was drawn it only sets `request` to CMD_CANCEL: the window asks,
+/// What brings shapes into a sketch that has none now.
+fn ses_sketch_next(s: Session) -> str {
+    if s.sk.redo.len() > 0 { return "Press Redo" }
+    // After a recovery Undo goes back to what came back, and not more.
+    let undo = if s.sk.back is .Some((steps, _)) { s.sk.undo.len() > steps } else { s.sk.undo.len() > 0 }
+    if undo { "Undo that" } else { "Draw one" }
+}
+
+/// Esc, when no update runs: drops the half-drawn shape first, then an open edit, then the selection, then ends the tool,
+/// then leaves the sketch. When that loses something that was drawn it only sets `request` to CMD_CANCEL: the window asks,
 /// and `answer_cancel` has the answer. (An open sketch is not in the undo list of the document.)
 pub fn ses_sketch_cancel(mut s: Session) {
     if s.sk.pts.len() > 0 || s.typed != "" || s.sk.join.shape != 0 {
@@ -505,9 +612,9 @@ pub fn ses_sketch_cancel(mut s: Session) {
         s.view_dirty = true
         return
     }
-    if s.sk.tool != CMD_SK_PICK && !s.sk.sk.is_empty() {
+    if s.sk.tool != CMD_SK_PICK && (!s.sk.sk.is_empty() || ses_sketch_can_turn(s)) {
         ses_sketch_set_tool(mut s, CMD_SK_PICK)
-        s.say("Your shapes stay. Press Finish sketch to use them, or Esc again to leave")
+        s.say(if s.sk.sk.is_empty() { "The sketch has no shapes now. ${ses_sketch_next(s)}, or press Esc again to leave" } else { "Your shapes stay. Press Finish sketch to use them, or Esc again to leave" })
         return
     }
     if ses_sketch_has_work(s) {
@@ -526,7 +633,7 @@ pub fn Session.answer_cancel(mut s: Session, drop: bool) {
 }
 
 /// Leaves the sketch without its changes.
-priv fn ses_sketch_drop(mut s: Session) {
+fn ses_sketch_drop(mut s: Session) {
     let step = if s.sk.edit_step != 0 { s.sk.edit_step } else { s.sk.loft_step }
     let held = std.mem.replace(mut s.sk.held, ses_held_none())
     ses_sketch_leave(mut s)
@@ -1016,7 +1123,7 @@ pub fn ses_sketch_fields(s: Session) -> Vec<SesField> {
     }
     if s.sk.tool == CMD_SK_PICK {
         if s.sk.sk.index_of(s.sk.pick) is .Some(i) {
-            if s.sk.sk.shapes[i].kind == SK_TEXT { out.push(SesField { label: "Text", value: sk_text_of(s.sk.sk.shapes[i]), suffix: "", error: ses_text_missing(sk_text_of(s.sk.sk.shapes[i])) }) }
+            if s.sk.sk.shapes[i].kind == SK_TEXT { out.push(SesField { label: "Text", value: sk_text_of(s.sk.sk.shapes[i]), suffix: "", error: ses_text_missing(sk_text_of(s.sk.sk.shapes[i])), text: true }) }
             let dims = sk_dims(s.sk.sk.shapes[i])
             for k in 0..dims.len() {
                 let label = dims[k].label.clone()
@@ -1181,9 +1288,33 @@ pub fn ses_sketch_unsaved(s: Session) -> bool {
     s.sketching && (ses_sketch_has_work(s) || (ses_is_point_tool(s.sk.tool) && s.sk.pts.len() > 1))
 }
 
-priv fn ses_kept_step(k: SesSketchState) -> Feature {
+/// The parts of a drawing: its shapes and its constraints.
+priv fn ses_drawn_parts(k: Sketch) -> Vec<str> {
+    let out: Vec<str> = []
+    if k.is_empty() { return out }
+    for i in 0..k.shapes.len() { out.push(std.json.encode(k.shapes[i])) }
+    if k.cons is .Some(cs) { for i in 0..cs.len() { out.push(std.json.encode(cs[i])) } }
+    out
+}
+
+/// State `i` of the Redo and Undo lists of the sketch, from the newest one back.
+priv fn ses_sketch_state(k: SesSketchState, i: u64) -> Sketch {
+    let ahead = k.redo.len()
+    if i < ahead { k.redo[i].clone() } else { k.undo[ahead + k.undo.len() - 1 - i].clone() }
+}
+
+/// The copy has no Undo and no Redo. So when all shapes were deleted or undone, it holds the last ones: their place for
+/// `ses_sketch_state`. None: it holds the drawing as it is now. That has shapes or an unfinished line, or the document
+/// has the shapes that were deleted.
+priv fn ses_kept_state(k: SesSketchState) -> Option<u64> {
+    if !k.sk.is_empty() || (ses_is_point_tool(k.tool) && k.pts.len() > 1) { return .None }
+    if k.edit_step != 0 && k.undo.len() > 0 && !k.undo[0].is_empty() { return .None }
+    doc_newest_work(k.redo.len() + k.undo.len()) { i => ses_drawn_parts(ses_sketch_state(k, i)) }
+}
+
+fn ses_kept_step(k: SesSketchState) -> Feature {
     let f = feat_new(FK_EXTRUDE)
-    f.sketch = k.sk.clone()
+    f.sketch = if ses_kept_state(k) is .Some(i) { ses_sketch_state(k, i) } else { k.sk.clone() }
     f.frame = k.frame
     f.body = k.body
     if k.plane != 0 { f.plane = .Some(k.plane) }
@@ -1195,19 +1326,36 @@ priv fn ses_kept_step(k: SesSketchState) -> Feature {
 /// The open sketch for the journal, `.None` when nothing in it could be lost.
 pub fn ses_sketch_kept(s: Session) -> Option<SesKept> {
     if !ses_sketch_unsaved(s) { return .None }
+    let step = ses_kept_step(s.sk)
+    let home = s.sk.home
+    let up_from = s.sk.up_from
+    if s.sk.loft_step != 0 {
+        // As the step has its sections, so that an older build can go on with the copy too.
+        step.frame = ses_frame_into(home, step.frame)
+        step.parts = .Some(ses_parts_carry(s.sk.loft, home, Frame.world()))
+        up_from = ses_frame_into(home, up_from)
+        home = Frame.world()
+    }
     .Some(SesKept {
-        step: ses_kept_step(s.sk), home: s.sk.home, tool: s.sk.tool, pts: s.sk.pts.clone(), marks: s.sk.marks.clone()
+        step: move step, home, tool: s.sk.tool, pts: s.sk.pts.clone(), marks: s.sk.marks.clone()
         revolve: s.sk.revolve, pockets: s.sk.pockets, stage: s.sk.stage, side: s.sk.side
-        edit_step: s.sk.edit_step, edit_part: s.sk.edit_part, changed: s.sk.edit_step != 0 && s.sk.undo.len() > 0
+        edit_step: s.sk.edit_step, edit_part: s.sk.edit_part
+        changed: s.sk.edit_step != 0 && (s.sk.undo.len() > 0 || ses_kept_state(s.sk) is .Some(_))
         lofting: s.sk.lofting, brought: s.sk.brought, loft_step: s.sk.loft_step, loft_body: s.sk.loft_body
-        up_from: s.sk.up_from, up: s.sk.up, clean: !s.doc.dirty
+        up_from, up: s.sk.up, clean: !s.doc.dirty
     })
 }
 
-/// A number that is another one after each change of what the journal keeps of the sketch. 0 = nothing to keep.
-pub fn ses_sketch_key(s: Session) -> u64 {
+/// A number that is another one after each change of what the journal keeps of the sketch. 0 = nothing to keep. The
+/// window asks at every event, so the drawing is read only when `rev` says that it changed.
+pub fn ses_sketch_key(mut s: Session) -> u64 {
     if !ses_sketch_unsaved(s) { return 0 }
-    let h = doc_mix(doc_mix(doc_feat_hash(ses_kept_step(s.sk)), s.sk.edit_step), s.sk.edit_part)
+    if s.sk.key_rev != s.sk.rev {
+        s.sk.key = doc_feat_hash(ses_kept_step(s.sk))
+        s.sk.key_rev = s.sk.rev
+    }
+    // The height of a section and the side of a path move the plane alone.
+    let h = doc_mix(doc_mix(doc_mix(s.sk.key, doc_frame_hash(s.sk.frame)), s.sk.edit_step), s.sk.edit_part)
     doc_mix(doc_mix(h, s.sk.loft_step), if ses_is_point_tool(s.sk.tool) { s.sk.pts.len() } else { 0u64 })
 }
 
@@ -1240,24 +1388,54 @@ pub fn ses_sketch_back(mut s: Session, text: str) -> bool {
     s.sk.loft_body = k.loft_body
     s.sk.up_from = k.up_from
     s.sk.up = k.up
-    // Undo gives the sketch that the step has.
+    // An older copy has another frame here. The place is that of the document beside the sketch, and the sections of
+    // a Loft that is there already are in the space of its step.
+    if ses_on_place(s.sk) { s.sk.home = if k.loft_step == 0 { ses_sketch_stand(s) } else { Frame.world() } }
+    // The mark of a changed sketch: see `ses_sketch_has_work`.
     if k.changed && s.doc.index_of(k.edit_step) is .Some(i) { s.sk.undo.push(ses_sketch_of(s.doc.d.features[i], k.edit_part)) }
     let _ = ses_solve(mut s, skr_none())
     s.sk.tool = if ses_is_sketch_tool(k.tool) { k.tool } else { CMD_SK_PICK }
     if ses_is_point_tool(k.tool) { s.sk.pts = k.pts.clone() }
+    s.sk.back = .Some((s.sk.undo.len(), s.sk.pts.len()))
     ses_sketch_enter(mut s)
     s.doc.dirty = !k.clean
     ses_sync(mut s)
     true
 }
 
-/// True, with a message, when the path of a Sweep ends before the body that the Sweep joins is there: after a recovery
-/// the sketch comes first, and the model can need a while. Each way out of a sketch that looks for a body asks this.
-pub fn ses_sketch_waits(mut s: Session) -> bool {
+/// True, with a message, when the path of a Sweep ends and the body that the Sweep joins is not there. After a recovery
+/// the sketch comes first: the model can need a while, or its slow step went off. A named value can make the step fail.
+/// Each way out of a sketch that looks for a body asks this. `along`: the path is a 3D curve. The placement of the body
+/// becomes a Move step then, made from the place and the middle that the screen shows: these must not be old.
+pub fn ses_sketch_waits(mut s: Session, along: bool) -> bool {
     let need = if s.sk.stage == SES_STAGE_PATH { s.sk.loft_body } else { 0u64 }
-    if !s.doc.geo.waiting || need == 0 || ses_find_body(s.doc.bodies, need) is .Some(_) { return false }
-    s.say("The model is still updating. Finish the sketch when it is there")
+    if need == 0 { return false }
+    if ses_find_body(s.doc.bodies, need) is .Some(b) {
+        let placed = s.doc.bodies[b].is_placed() || !ses_same_place(s.sk.home, Frame.world())
+        if !along || !placed || !s.doc.geo.waiting { return false }
+    }
+    if s.doc.geo.waiting {
+        s.say("The model is still updating. Finish the sketch when it is there")
+        return true
+    }
+    ses_say_gone(mut s, "body of this sweep", ses_maker_of(need))
+}
+
+/// Says that what step `id` makes is not there, and what to do. False when the document has no such step.
+pub fn ses_say_gone(mut s: Session, what: str, id: u64) -> bool {
+    let .Some(i) = s.doc.index_of(id) else { return false }
+    let next = if s.doc.d.features[i].off { "Turn its step on first" } else { "Its step has an error: repair it first" }
+    s.say("The $what is not there. $next")
     true
+}
+
+/// Cancel in the box of a running update: it stops the update, as Esc does. An open sketch stays as it is. So the update
+/// goes on when the model before it does not have the step of that sketch.
+pub fn Session.stop_update(mut s: Session) {
+    s.dropped = ""
+    ses_pull_fit_stop(mut s)
+    if !geo_cancel(mut s) && s.sketching && s.doc.geo.waiting { ses_sketch_first(mut s) }
+    ses_sync(mut s)
 }
 
 /// Sketch `part` of a step: 0 is its own, k its part k - 1. Past the end there is none yet.

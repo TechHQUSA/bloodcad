@@ -250,15 +250,42 @@ priv fn ses_view(mut s: Session, view: u8) {
     if s.live.on && s.live.grab != 0 { ses_grab_restart(mut s) }
 }
 
+/// Fit does not come nearer than this, so the bed around a body stays in sight.
+priv const SES_FIT_NEAR: f64 = 300.0
+/// But a small body shows at least at 1 / 2.5 of the size with which it fills the view.
+priv const SES_FIT_ROOM: f64 = 2.5
+
+/// The box of the open sketch: its shapes, the points of a line that is not finished, and the sections before it.
+priv fn ses_fit_sketch(s: Session) -> Aabb {
+    let out = Aabb.empty()
+    if !s.sketching { return out }
+    for p in s.sk.pts { out = out.add(s.sk.frame.at2(p)) }
+    for i in 0..(s.sk.loft.len() + 1) {
+        let own = i == s.sk.loft.len()
+        let f = if own { s.sk.frame } else { s.sk.loft[i].frame }
+        let sk = if own { s.sk.sk.clone() } else { ses_solved(s.sk.loft[i].sketch, s.doc.env) }
+        if sk.is_empty() { continue }
+        let (lo, hi) = sk_bbox(sk)
+        out = out.add(f.at2(lo)).add(f.at2(hi)).add(f.at(lo.x, hi.y, 0.0)).add(f.at(hi.x, lo.y, 0.0))
+    }
+    out
+}
+
 pub fn ses_fit(mut s: Session) {
-    let box = s.doc.bbox().join(sesc_box(s))
+    let shapes = ses_fit_sketch(s)
+    let box = s.doc.bbox().join(sesc_box(s)).join(shapes)
     if box.is_empty() {
-        s.cam.frame(ses_bed_box(s.doc.d.printer))
+        s.cam.target = zero3()
+        s.cam.dist = ses_bed_dist(s.doc.d.printer)
     } else {
         s.cam.frame(box)
+        // The shapes of a sketch fill the view.
+        if shapes.is_empty() { s.cam.dist = maxf(s.cam.dist, minf(SES_FIT_NEAR, s.cam.dist * SES_FIT_ROOM)) }
+        // The camera fits the height; a tall viewport needs to step back for the width.
+        if s.vh > s.vw { s.cam.dist = s.cam.dist * s.vh / s.vw }
     }
-    // The camera fits the height; a tall viewport needs to step back for the width.
-    if s.vh > s.vw { s.cam.dist = s.cam.dist * s.vh / s.vw }
+    // The bodies that are not there yet: once more when they are.
+    s.geo.fit = if s.doc.geo.waiting { .Some(s.cam) } else { .None }
     s.view_dirty = true
     if s.live.on && s.live.grab != 0 { ses_grab_restart(mut s) }
 }
@@ -293,16 +320,25 @@ priv fn ses_tool_waits(s: Session) -> bool {
 }
 
 /// Says what must happen to the open sketch before another command. Finish does not take a sketch whose shapes were
-/// all deleted. (But a bin can be without pockets, and a Loft without a guide.)
-priv fn ses_sketch_first(mut s: Session) {
-    let emptied = s.sk.sk.is_empty() && s.sk.undo.len() > 0 && s.sk.pts.len() == 0 && !s.sk.pockets && s.sk.stage != SES_STAGE_GUIDE
-    s.say(if emptied { "The sketch has no shapes now. Undo that, or cancel the sketch first" } else { "Finish or cancel the sketch first" })
+/// all deleted or undone. (But a bin can be without pockets, and a Loft without a guide.)
+fn ses_sketch_first(mut s: Session) {
+    let emptied = s.sk.sk.is_empty() && s.sk.undo.len() + s.sk.redo.len() > 0 && s.sk.pts.len() == 0 && !s.sk.pockets && s.sk.stage != SES_STAGE_GUIDE
+    s.say(if emptied { "The sketch has no shapes now. ${ses_sketch_next(s)}, or cancel the sketch first" } else { "Finish or cancel the sketch first" })
 }
 
-/// True (with a message) when the open sketch holds work that a file command would lose or leave out.
+/// True (with a message) when the open sketch holds work that a file command would lose or leave out. A sketch without
+/// shapes holds work too while Undo or Redo can bring some back.
 priv fn ses_sketch_in_the_way(mut s: Session) -> bool {
     if !s.sketching || (s.sk.sk.is_empty() && s.sk.pts.len() == 0 && !ses_sketch_has_work(s)) { return false }
     ses_sketch_first(mut s)
+    true
+}
+
+/// For a command that cannot run in a sketch. A sketch without work closes, and the command goes on. False, with a
+/// message, when the sketch holds work.
+pub fn ses_sketch_aside(mut s: Session) -> bool {
+    if ses_sketch_in_the_way(mut s) { return false }
+    if s.sketching { ses_sketch_drop(mut s) }
     true
 }
 
@@ -347,6 +383,7 @@ priv fn ses_show_all(mut s: Session) {
 /// True when the open sketch is a plain new one.
 priv fn ses_can_sweep(s: Session) -> bool { s.sk.stage == SES_STAGE_NONE && !s.sk.lofting && !s.sk.pockets && s.sk.edit_step == 0 }
 
+/// A command while a sketch is open. False when `ses_do` must carry it out, as without a sketch.
 priv fn ses_do_sketching(mut s: Session, cmd: u64) -> bool {
     if cmd == CMD_CURVE_RAISE || cmd == CMD_CURVE_REBUILD {
         sesc_rework(mut s, cmd)
@@ -391,8 +428,9 @@ priv fn ses_do_sketching(mut s: Session, cmd: u64) -> bool {
         ses_sketch_set_tool(mut s, CMD_SK_PICK)
     } else if cmd == CMD_SKETCH {
         s.say("A sketch is already open")
-    } else if (cmd >= CMD_BOX && cmd < 50) || (cmd >= CMD_LOFT && cmd < 200) || cmd == CMD_DUPLICATE || cmd == CMD_HIDE {
-        ses_sketch_first(mut s)
+    } else if ses_format(cmd) is .None && ((cmd >= CMD_BOX && cmd < 50) || (cmd >= CMD_LOFT && cmd < CMD_RECENT) || cmd == CMD_DUPLICATE || cmd == CMD_HIDE) {
+        // A tool. When the sketch holds nothing it closes, and the tool starts.
+        return !ses_sketch_aside(mut s)
     } else {
         return false
     }
@@ -772,7 +810,6 @@ pub fn ses_load(mut s: Session, move doc: Doc, path: str) {
     s.doc.geo.ask = ask
     s.geo = ses_geo_none()
     s.doc.regen()
-    s.geo.fit = s.doc.geo.waiting
     s.doc.dirty = false
     s.path = move p
     // A new document can carry the same revision number as the old one.

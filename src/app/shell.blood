@@ -176,8 +176,8 @@ pub struct Shell {
     pub tip_x: f32 = 0.0
     pub tip_y: f32 = 0.0
     pub check_key: str = ""
-    /// Where a photo goes when the project has no file yet ("" = the working folder).
-    pub photo_dir: str = ""
+    /// The last file that a file panel gave or that was opened, "" = none yet. See `shell_panel_dir`.
+    pub last_file: str = ""
     // what was forwarded to the session (tests read these)
     pub last_cmd: u64 = 0
     pub n_down: u64 = 0
@@ -210,6 +210,7 @@ pub enum ShellMsg {
     FieldCommit { ix: u64 }
     FieldRevert { ix: u64 }
     FieldBlur { ix: u64 }
+    FieldFocus { ix: u64 }
     FieldTab { ix: u64 }
     Flag { ix: u64 }
     Pick { which: u64 }
@@ -218,6 +219,7 @@ pub enum ShellMsg {
     ValueCommit { ix: u64 }
     ValueRevert { ix: u64 }
     ValueBlur { ix: u64 }
+    ValueFocus { ix: u64 }
     ValueRemove { ix: u64 }
     NewName { change: ui.FieldChange }
     NewExpr { change: ui.FieldChange }
@@ -254,6 +256,8 @@ pub enum ShellMsg {
     /// SHELL_CONFIRM_SAVE = recover, _DISCARD = throw away, _CANCEL = ask at the next start.
     Offer { choice: u8 }
     Recent { ix: u64 }
+    /// Cancel in the box of a running update.
+    StopUpdate
     ToastClear
     /// Go to the next theme.
     NextTheme
@@ -429,6 +433,13 @@ pub fn shell_sync_values(mut s: Shell) {
     }
 }
 
+/// Puts the caret of a field that lost the focus at its end. The window takes over only a selection that is new:
+/// a field that keeps "all" from its last visit would not be selected again.
+fn shell_unselect(mut f: ui.TextField) {
+    let end = f.value.len()
+    f.select(end, end)
+}
+
 // ---- commits -----------------------------------------------------------------
 
 fn shell_commit_field(mut s: Shell, ix: u64) {
@@ -527,12 +538,21 @@ pub fn shell_take_request(mut s: Shell) -> u64 {
     let r = s.ses.request
     if r == 0 { return 0 }
     s.ses.request = 0
-    if shell_discards(r) && s.ses.doc.dirty {
+    if shell_discards(r) && s.ses.unsaved() {
         s.confirm = r
         s.palette = false
         return 0
     }
     r
+}
+
+/// The step of the window's loop after its frame: the file action to run now, or 0. A question that opens here must
+/// show in this turn, so it sets `changed`: nothing else asks for a new frame.
+fn shell_next_action(mut s: Shell, mut changed: bool) -> u64 {
+    let asked = s.confirm
+    let action = shell_take_request(mut s)
+    if s.confirm != asked { changed = true }
+    action
 }
 
 pub fn shell_confirm(mut s: Shell, choice: u8) {
@@ -664,7 +684,15 @@ pub fn shell_on(mut s: Shell, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) 
             }
             cmds.focus(shell_vp_id())
         }
-        .FieldBlur { ix } => shell_commit_field(mut s, ix)
+        .FieldBlur { ix } => {
+            shell_commit_field(mut s, ix)
+            if ix < s.fields.len() { shell_unselect(mut s.fields[ix]) }
+        }
+        // The first click takes the whole number, so that the typed one replaces it. A second one places the caret.
+        // A text keeps the caret where the click was.
+        .FieldFocus { ix } => {
+            if ix < s.fields.len() && ix < s.view.panel.fields.len() && !s.view.panel.fields[ix].text { s.fields[ix].select_all() }
+        }
         .FieldTab { ix } => {
             shell_commit_field(mut s, ix)
             shell_sync(mut s)
@@ -708,7 +736,13 @@ pub fn shell_on(mut s: Shell, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) 
             }
             cmds.focus(shell_vp_id())
         }
-        .ValueBlur { ix } => shell_commit_value(mut s, ix)
+        .ValueBlur { ix } => {
+            shell_commit_value(mut s, ix)
+            if ix < s.value_fields.len() { shell_unselect(mut s.value_fields[ix]) }
+        }
+        .ValueFocus { ix } => {
+            if ix < s.value_fields.len() { s.value_fields[ix].select_all() }
+        }
         .ValueRemove { ix } => {
             if ix < s.value_names.len() {
                 let name = s.value_names[ix].clone()
@@ -869,6 +903,7 @@ pub fn shell_on(mut s: Shell, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) 
             s.tip = ""
         }
         .Confirm { choice } => shell_confirm(mut s, choice)
+        .StopUpdate => s.ses.stop_update()
         .ToastClear => s.toast = ""
         .NextTheme => {
             shell_command(mut s, CMD_THEME)
@@ -899,14 +934,20 @@ fn shell_upper(text: str) -> str {
     done
 }
 
-/// Indexes of the commands whose title contains `query`, ignoring case.
+/// Indexes of the commands whose title contains `query`, ignoring case. Enter runs the first one: the command with exactly
+/// that title, else one whose title starts with it. In each part the order of the table stays.
 pub fn shell_matches(commands: Vec<SesCmd>, query: str) -> Vec<u64> {
     let want = shell_lower(query.trim())
-    let out: Vec<u64> = []
+    let same: Vec<u64> = []
+    let starts: Vec<u64> = []
+    let has: Vec<u64> = []
     for i in 0..commands.len() {
-        if want.is_empty() || shell_lower(commands[i].title).contains(want) { out.push(i) }
+        let title = shell_lower(commands[i].title)
+        if want.is_empty() || title == want { same.push(i) } else if title.starts_with(want) { starts.push(i) } else if title.contains(want) { has.push(i) }
     }
-    out
+    for i in starts { same.push(i) }
+    for i in has { same.push(i) }
+    same
 }
 
 // ---- ids ---------------------------------------------------------------------
@@ -1663,7 +1704,7 @@ fn shell_draw_field(s: Shell, mut v: ui.View<ShellMsg>, i: u64, f: SesField) {
                     v.on_key(ui.KeyIn.Escape, ui.Mods {}, ShellMsg.FieldRevert { ix: i })
                     v.on_key(ui.KeyIn.Tab, ui.Mods {}, ShellMsg.FieldTab { ix: i })
                     v.on_input { move e =>
-                        if e.kind is .Blur { .Send(ShellMsg.FieldBlur { ix: i }) } else { .Pass }
+                        if e.kind is .Blur { .Send(ShellMsg.FieldBlur { ix: i }) } else if e.kind is .Focus { .Send(ShellMsg.FieldFocus { ix: i }) } else { .Pass }
                     }
                 }
             }
@@ -1793,7 +1834,7 @@ fn shell_draw_values(s: Shell, mut v: ui.View<ShellMsg>, values: Vec<ShellValueR
                         v.on_key(ui.KeyIn.Escape, ui.Mods {}, ShellMsg.ValueRevert { ix: i })
                         v.on_key(ui.KeyIn.Tab, ui.Mods {}, ShellMsg.ValueTab { ix: i })
                         v.on_input { move e =>
-                            if e.kind is .Blur { .Send(ShellMsg.ValueBlur { ix: i }) } else { .Pass }
+                            if e.kind is .Blur { .Send(ShellMsg.ValueBlur { ix: i }) } else if e.kind is .Focus { .Send(ShellMsg.ValueFocus { ix: i }) } else { .Pass }
                         }
                     }
                 }
@@ -2082,6 +2123,7 @@ fn shell_draw_confirm(s: Shell, mut v: ui.View<ShellMsg>) {
         return
     }
     shell_dialog(mut v, "confirm", s.confirm != 0, "Save changes?", s.ses.theme, ShellMsg.Confirm { choice: SHELL_CONFIRM_CANCEL }) { mut v =>
+        v.key(ui.KeyIn.Enter, ui.Mods {}, ShellMsg.Confirm { choice: SHELL_CONFIRM_SAVE })
         shell_text(mut v, "why", "Your changes are lost if you do not save them.", 13.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.dim))
         v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
             shell_button(mut v, "discard", "Discard", false, .Hug, ShellMsg.Confirm { choice: SHELL_CONFIRM_DISCARD }, s.ses.theme)
@@ -2208,6 +2250,8 @@ fn shell_keys(s: Shell, mut v: ui.View<ShellMsg>) {
         if !cmd && (c == '=' || c == '+') {
             v.key(ui.KeyIn.Char { ch: '=' }, plain, ShellMsg.Cmd { id: msg_id })
             v.key(ui.KeyIn.Char { ch: '+' }, ui.Mods { shift: true }, ShellMsg.Cmd { id: msg_id })
+            // The number block and some keyboards give it without Shift.
+            v.key(ui.KeyIn.Char { ch: '+' }, plain, ShellMsg.Cmd { id: msg_id })
             continue
         }
         // A shifted letter arrives uppercase; a Cmd chord stays lowercase.
@@ -2346,22 +2390,52 @@ pub fn shell_base_name(path: str) -> str {
     parts[parts.len() - 1].clone()
 }
 
+/// The name of the project without its ending, "part" before its first save.
+fn shell_project_stem(s: Shell) -> str {
+    if s.ses.path.is_empty() { return "part" }
+    let stem = shell_base_name(s.ses.path)
+    // An older version could save "part.bloodcad.bloodcad".
+    for _ in 0..4u64 { stem = doc_project_stem(stem) }
+    stem
+}
+
 /// The file name to offer in a save panel: the project name with a new ending.
-pub fn shell_default_name(s: Shell, ext: str) -> str {
-    let stem = "part"
-    if !s.ses.path.is_empty() {
-        stem = doc_project_stem(shell_base_name(s.ses.path))
+pub fn shell_default_name(s: Shell, ext: str) -> str { "${shell_project_stem(s)}.$ext" }
+
+/// `path` with the ending `ext`. A name that has it, or another one for the same files, stays as it is.
+fn shell_with_ending(path: str, ext: str) -> str {
+    let known: Vec<str> = if ext == "bloodcad" { ["bwproj"] } else if ext == "step" { ["stp"] } else if ext == "igs" { ["iges"] } else if ext == "brep" { ["brp"] } else { [] }
+    known.push(ext.clone())
+    for one in known { if doc_path_ends(path, ".$one") { return path.clone() } }
+    "$path.$ext"
+}
+
+/// The folder of the file `path`, "" when there is none or it is gone.
+fn shell_dir_of(path: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.parent(path) catch { std.NotFound { .. } => return "" }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir)) catch { std.sys.IoError { .. } => return "" }
+    if st.kind is .Dir { dir } else { "" }
+}
+
+/// The folder where a file panel starts: that of the project, else that of the last file. `.None`: macOS picks.
+fn shell_panel_dir(s: Shell) -> Option<str> needs { std.sys.Fs } {
+    for file in [s.ses.path.clone(), s.last_file.clone()] {
+        let dir = shell_dir_of(file)
+        if !dir.is_empty() { return .Some(dir) }
     }
-    "$stem.$ext"
+    .None
 }
 
 pub struct ShellDialogError { pub msg: str }
 
-fn shell_ask_open(title: str, move exts: Vec<str>) -> Option<str> needs { ui.desktop.Host } fails { ShellDialogError } {
+fn shell_ask_open(mut s: Shell, title: str, move exts: Vec<str>) -> Option<str> needs { ui.desktop.Host, std.sys.Fs } fails { ShellDialogError } {
     try {
-        let picked = ui.desktop.Host.open_files(ui.desktop.OpenFileOptions { title: .Some(title.clone()), allowed_extensions: move exts })?
+        let picked = ui.desktop.Host.open_files(ui.desktop.OpenFileOptions { title: .Some(title.clone()), directory: shell_panel_dir(s), allowed_extensions: move exts })?
         if picked is .Some(paths) {
-            if paths.len() > 0 { return .Some(paths[0].clone()) }
+            if paths.len() > 0 {
+                s.last_file = paths[0].clone()
+                return .Some(paths[0].clone())
+            }
         }
         .None
     } catch {
@@ -2372,15 +2446,26 @@ fn shell_ask_open(title: str, move exts: Vec<str>) -> Option<str> needs { ui.des
     }
 }
 
-fn shell_ask_save(title: str, move name: str, ext: str) -> Option<str> needs { ui.desktop.Host } fails { ShellDialogError } {
-    try {
-        ui.desktop.Host.save_file(ui.desktop.SaveFileOptions { title: .Some(title.clone()), default_name: .Some(move name), allowed_extensions: [ext.clone()] })?
+/// Asks for a file to write. The panel gets no file type: macOS adds the ending of a type that no program on this Mac
+/// declares once more ("part.bloodcad.bloodcad"). So the file has the name that the panel shows, and `ext` is added here
+/// when the person left it out.
+fn shell_ask_save(mut s: Shell, title: str, move name: str, ext: str) -> Option<str> needs { ui.desktop.Host, std.sys.Fs } fails { ShellDialogError } {
+    let picked = try {
+        ui.desktop.Host.save_file(ui.desktop.SaveFileOptions { title: .Some(title.clone()), default_name: .Some(move name), directory: shell_panel_dir(s) })?
     } catch {
         ui.desktop.Error.Unsupported => fail ShellDialogError { msg: "the file dialog is not available" }
         ui.desktop.Error.InvalidUrl { message } => fail ShellDialogError { msg: message.clone() }
         ui.desktop.Error.InvalidInput { message } => fail ShellDialogError { msg: message.clone() }
         ui.desktop.Error.Failed { message } => fail ShellDialogError { msg: message.clone() }
     }
+    let .Some(path) = picked else { return .None }
+    s.last_file = path.clone()
+    let full = shell_with_ending(path, ext)
+    // The panel asked only whether to replace `path`.
+    if full != path && (std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }) {
+        fail ShellDialogError { msg: "${shell_base_name(full)} is there already. Pick it in the panel to replace it, or type another name" }
+    }
+    .Some(full)
 }
 
 /// Where the recovery copy lives. "" when HOME is not set.
@@ -2458,7 +2543,8 @@ fn shell_save(mut s: Shell, ask: bool, recovery: str) -> bool needs { ui.desktop
         return shell_save_to(mut s, path, recovery)
     }
     try {
-        let picked = shell_ask_save("Save project", shell_default_name(s, "bloodcad"), "bloodcad")?
+        let name = shell_default_name(s, "bloodcad")
+        let picked = shell_ask_save(mut s, "Save project", move name, "bloodcad")?
         if picked is .Some(path) { return shell_save_to(mut s, path, recovery) }
         false
     } catch {
@@ -2483,6 +2569,7 @@ pub fn shell_open_file(mut s: Shell, path: str) -> bool needs { std.sys.Fs } {
         let doc = doc_open(path)?
         s.ses.open_doc(move doc, path.clone())
         s.ses.say("Opened ${shell_base_name(path)}")
+        s.last_file = path.clone()
         shell_recent_add(mut s, path)
         true
     } catch {
@@ -2495,7 +2582,7 @@ pub fn shell_open_file(mut s: Shell, path: str) -> bool needs { std.sys.Fs } {
 
 fn shell_open(mut s: Shell, recovery: str) needs { ui.desktop.Host, std.sys.Fs } {
     try {
-        let picked = shell_ask_open("Open project", ["bloodcad", "bwproj"])?
+        let picked = shell_ask_open(mut s, "Open project", ["bloodcad", "bwproj"])?
         if picked is .Some(path) {
             if shell_open_file(mut s, path) { shell_forget(mut s, recovery) }
         }
@@ -2533,11 +2620,11 @@ pub fn shell_import_file(mut s: Shell, path: str) needs { std.sys.Fs } {
 fn shell_import(mut s: Shell, id: u64) needs { ui.desktop.Host, std.sys.Fs } {
     try {
         let picked = if id == CMD_SK_DAT {
-            shell_ask_open("Import an airfoil into the sketch", ["dat"])?
+            shell_ask_open(mut s, "Import an airfoil into the sketch", ["dat"])?
         } else if id == CMD_SK_IMPORT {
-            shell_ask_open("Import outlines into the sketch", ["svg", "dxf"])?
+            shell_ask_open(mut s, "Import outlines into the sketch", ["svg", "dxf"])?
         } else {
-            shell_ask_open("Import a file", ["step", "stp", "iges", "igs", "brep", "brp", "stl", "3mf", "svg", "dxf", "dat"])?
+            shell_ask_open(mut s, "Import a file", ["step", "stp", "iges", "igs", "brep", "brp", "stl", "3mf", "svg", "dxf", "dat"])?
         }
         if picked is .Some(path) { shell_import_file(mut s, path) }
     } catch {
@@ -2557,7 +2644,8 @@ fn shell_export(mut s: Shell, id: u64) needs { ui.desktop.Host, std.sys.Fs } {
         } else {
             ses_export_data(s.ses, id)?
         }
-        let picked = shell_ask_save("Export", shell_default_name(s, ext), ext)?
+        let name = shell_default_name(s, ext)
+        let picked = shell_ask_save(mut s, "Export", move name, ext)?
         let .Some(path) = picked else { return }
         std.sys.Fs.write(path, data)?
         s.ses.say("Saved ${shell_base_name(path)}")
@@ -2579,21 +2667,27 @@ fn shell_photo_path(dir: str, stem: str) -> str needs { std.sys.Fs } {
     "$base-photo.png"
 }
 
-/// Writes the photo beside the project file, or into the working folder when there is none.
-fn shell_photo_save(mut s: Shell) needs { std.sys.Fs } {
+/// Writes the photo beside the project file, or asks where when there is none: a person does not know the working folder,
+/// and it is "/" for a program from the Finder.
+fn shell_photo_save(mut s: Shell) needs { ui.desktop.Host, std.sys.Fs } {
     let png = s.ses.photo_png()
     if png.is_empty() {
         s.ses.say("The photo is not ready yet")
         return
     }
-    let dir = s.photo_dir.clone()
-    let stem = "bloodcad"
-    if !s.ses.path.is_empty() {
-        dir = std.path.parent(s.ses.path) catch { std.NotFound { .. } => "" }
-        let name = doc_project_stem(shell_base_name(s.ses.path))
-        if !name.is_empty() { stem = move name }
-    }
-    let path = shell_photo_path(dir, stem)
+    let stem = shell_project_stem(s)
+    let dir = shell_dir_of(s.ses.path)
+    let path = if dir.is_empty() {
+        let name = shell_base_name(shell_photo_path(shell_panel_dir(s) ?? "", stem))
+        let picked = shell_ask_save(mut s, "Save photo", move name, "png") catch {
+            ShellDialogError { msg } => {
+                s.ses.say("Could not save the photo: $msg")
+                return
+            }
+        }
+        let .Some(to) = picked else { return }
+        to
+    } else { shell_photo_path(dir, stem) }
     try {
         std.sys.Fs.write(path, png)?
         s.ses.say("Saved photo: $path")
@@ -3024,7 +3118,6 @@ fn shell_live(file: str, own: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host
     s.ses.theme = thm_named(theme_name)
     let quality = shell_quality_load(mut s.ses, dir)
     if std.os.macos() { s.chrome_left = 66.0 }
-    s.photo_dir = std.os.env("PWD") catch { std.NotFound { .. } => "" }
     // An estimate until the first layout: the window without the side panels and bars.
     let ps = sh.pixel_size()
     let scale = ps.w.to_f64() / 1280.0
@@ -3066,7 +3159,7 @@ fn shell_live(file: str, own: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host
         if !open { break }
         shell_present(s, mut w, mut sh)
         let changed = false
-        let action = shell_take_request(mut s)
+        let action = shell_next_action(mut s, mut changed)
         if action != 0 {
             let _ = shell_writer_end(mut writer, mut s, true)
             shell_run_action(mut s, action, recovery)
