@@ -498,7 +498,7 @@ f("silent", "Minor", "Commands that do nothing and say nothing",
   "Add a message at each of these returns",
   [117, 132, 70, 71, 72, 209, 212, 200], "L[1].toast == ''",
   "said(1, -1) != ''",
-  more=[(n, s, "L[-1].toast == ''", "said(-1) != ''") for n, s in (("Show edges", "10,113,132"), ("Lock X", "10,113,70"), ("Lock Y", "10,113,71"), ("Lock Z", "10,113,72"), ("Delete a constraint", LINES + ",209"), ("Round corner", SK + ",212"))]
+  more=[(n, s, "L[-1].toast == ''", "said(-1) != ''") for n, s in (("Show edges", "10,113,132"), ("Lock X", "10,113,70"), ("Lock Y", "10,113,71"), ("Lock Z", "10,113,72"), ("Delete a constraint", LINES + ",209"), ("Round corner", SK + ",212"), ("Lock X, a step from the list", "10,113,31,set:Move X:5,113,114,e:1,70"), ("Lock X, Move waits for a body", TWO + ",31,70"))]
   + [("Open line", SK + ",200,at:-:-10:-10:0,113", "L[-1].toast == '' and L[-2].sketch.clicked == 1 and L[-1].sketch.clicked == 1 and L[-1].sketch.shapes == 0", "said(-1) != ''")])
 
 f("move-first", "Minor", "Move, Turn, Scale, Place with nothing selected and two bodies",
@@ -526,6 +526,8 @@ f("texts", "Minor", "Messages that do not say what to do",
         ("open", "reply:open:{in}/nothing.bloodcad,do:101", "L[-1].toast.startswith('Could not open: Could not read')", "tells(said(-1)) and said(-1).count('Could not') < 2"),
         ("save", "10,113,reply:save:{out}/no/such/folder/a.bloodcad,do:102", "L[-1].toast.startswith('Could not save: Could not write')", "tells(said(-1)) and said(-1).count('Could not') < 2"),
         ("import of a project", "reply:open:{in}/part.bloodcad,do:104", "'is not a .stl' in L[-1].toast and 'Open' not in L[-1].toast", "'Open' in said(-1) and said(-1).count('part.bloodcad') == 1 and '/' not in said(-1)"),
+        ("import of a text file", "reply:open:{in}/notes.txt,do:104", "'/' in said(-1)", "tells(said(-1)) and '/' not in said(-1)"),
+        ("export of a hidden body", "10,113,116,do:105", "'there is no visible body' in said(-1)", "tells(said(-1))"),
         ("export of a reference", "10,113,180,do:105", "L[-1].doc.bodies[0].shown and 'there is no visible body' in L[-1].toast and not tells(said(-1))", "tells(said(-1))"),
         ("flat export of an empty bed", "do:191", "'has no lines' in L[-1].toast and not tells(said(-1))", "tells(said(-1))"),
         ("bake of one step", "10,113,179", "'1 steps became one' in L[-1].toast", "said(-1) != '' and '1 steps' not in said(-1)")],
@@ -672,7 +674,7 @@ f("photo-modes", "Minor", "Next photo studio, Next photo finish, Printed look wi
   "Give the message of Save photo",
   [143, 145, 144], "not L[-1].modes.photo and L[3].toast != '' and 'Photo mode' not in L[3].toast",
   "L[3].modes.photo or 'Photo mode' in said(3)",
-  more=[("finish", "10,113,145,look", "not L[-1].modes.photo and L[3].toast != '' and 'Photo mode' not in L[3].toast"), ("printed", "10,113,144,look", "not L[-1].modes.photo and L[3].toast != '' and 'Photo mode' not in L[3].toast")])
+  more=[("finish", "10,113,145,look", "not L[-1].modes.photo and L[3].toast != '' and 'Photo mode' not in L[3].toast"), ("quality", "10,113,146,look", "not L[-1].modes.photo and L[3].toast != '' and 'Photo mode' not in L[3].toast"), ("printed", "10,113,144,look", "not L[-1].modes.photo and L[3].toast != '' and 'Photo mode' not in L[3].toast")])
 
 f("plus-key", "Minor", "The key + without Shift (number block, some keyboards)",
   "10,113,key:+",
