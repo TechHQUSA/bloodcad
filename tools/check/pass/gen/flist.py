@@ -13,6 +13,7 @@ RIGHT = [
     "SILENT | 1 | Select is on already in a new document, and the hint says where to start | / empty: nothing changes and nothing is said",
     "SILENT | 113 | Enter has nothing to keep: a second Enter after a step must not bring a message, and no OK button shows | / empty: nothing changes and nothing is said",
     "SILENT | 114 | Esc has nothing to close: a person presses it more than once to be sure | / empty: nothing changes and nothing is said",
+    "SILENT | 120 | a new document shows the whole bed already, as Fit does | / empty: nothing changes and nothing is said",
     "SILENT | 127 | a new document is in the Iso view already, and its button is lit | / empty: nothing changes and nothing is said",
     "SILENT | 183 | only the box of a slow model has the button, so a person cannot press it here | / empty: nothing changes and nothing is said",
     "SILENT | 193 | only a row of the recent projects starts it, so a person cannot press it here | / empty: nothing changes and nothing is said",
