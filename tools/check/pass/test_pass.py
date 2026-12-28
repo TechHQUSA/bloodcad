@@ -7,6 +7,7 @@ import contextlib
 import fcntl
 import importlib.util
 import io
+import json
 import math
 import os
 import stat
@@ -135,11 +136,15 @@ class Pass(unittest.TestCase):
                     code = self.module.main(list(args))
                 except SystemExit as e:
                     code = e.code
+            self.findings, self.totals = "", {}
             path = os.path.join(folder, "out", "findings.txt")
-            self.findings = ""
             if os.path.exists(path):
                 with open(path, encoding="utf-8") as f:
                     self.findings = f.read()
+            path = os.path.join(folder, "out", "totals.json")
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    self.totals = json.load(f)
             return code, out.getvalue()
 
     def test_a_clean_run_is_0(self):
@@ -213,6 +218,29 @@ class Pass(unittest.TestCase):
         self.assertEqual(says(), [])
         self.go({"one": ONE + GOOD}, "one")
         self.assertEqual(says({"WANT": 3}), [])
+
+    def test_what_the_document_says_about_a_fixed_fault(self):
+        """mkdoc.py calls a fault fixed only when each of its scripts showed that in the run of the document."""
+        m = fault_list()
+        unread = "== 6 unread\nkind = fault\nfixed = L[-1].doc.bodies[0].id == 7\n-- it | 940 | L[-1].doc.bodies[5].id == 0\n"
+        groups = {"one": ONE + GOOD, "faults": FAULTS + unread}
+        code, out = self.go(groups, "one", "faults")
+        self.assertEqual(code, 0, out)
+        # Open: still there, gone but not fixed, gone with a question, no script, and a script that cannot say it.
+        self.assertEqual(m.open_faults(self.totals, 6), {1, 3, 4, 5, 6})
+        # A run without all of the faults says nothing about the others.
+        for args in (("one",), ("one", "faults:2")):
+            self.go(groups, *args)
+            self.assertRaisesRegex(AssertionError, "--expect-gone", m.open_faults, self.totals, 6)
+
+    def test_the_words_of_the_document_for_a_command(self):
+        m = fault_list()
+        ours = [("Blocker", 2), ("Major", 1), ("Major", 7), ("Minor", 3)]
+        self.assertEqual(m.command_state([], {1, 3, 7}), ("pass", ""))
+        self.assertEqual(m.command_state(ours, {1, 3, 7}), ("FAULT", "Major F1 F7; Minor F3; fixed F2"))
+        self.assertEqual(m.command_state(ours, {2, 9}), ("FAULT", "Blocker F2; fixed F1 F7 F3"))
+        self.assertEqual(m.command_state(ours, {9}), ("fixed", "fixed F2 F1 F7 F3"))
+        self.assertEqual(m.command_state(ours[:1], {2}), ("FAULT", "Blocker F2"))
 
     def test_a_command_without_a_button_is_skipped(self):
         code, out = self.go({"one": "== 947 Bare\nkind = now\nundos = 0\n"}, "one")

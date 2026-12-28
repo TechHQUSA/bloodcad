@@ -788,6 +788,25 @@ f("ref-steps", "Major", "Reference on a body that a step changed",
 NUM = {x["key"]: i + 1 for i, x in enumerate(F)}
 assert len(NUM) == len(F)
 
+WEIGHTS = ("Blocker", "Major", "Minor")
+
+
+def open_faults(totals, count=len(F)):
+    """The numbers of the faults that are open, from the totals.json of a run. A fault is fixed only when each of its
+    scripts showed that in this run. All others are open: still there, not clear, or without a script."""
+    ran = totals.get("faults", {})
+    assert len(ran) == count, "this run did not look at every fault: run.sh --strict --shots --expect-gone LIST"
+    return {int(n) for n, fixed in ran.items() if not fixed}
+
+
+def command_state(ours, still):
+    """The state of a command in the document, and the numbers of its faults for the note. `ours`: its faults as
+    (weight, number), the worst first. `still`: the open faults."""
+    bad = [f"{w} " + " ".join(f"F{n}" for v, n in ours if v == w and n in still) for w in WEIGHTS if any(v == w and n in still for v, n in ours)]
+    good = [f"F{n}" for _, n in ours if n not in still]
+    return "FAULT" if bad else "fixed" if good else "pass", "; ".join(bad + (["fixed " + " ".join(good)] if good else []))
+
+
 STATES = ("CANCEL", "UNDO", "REDO", "NOT THE SAME")
 
 

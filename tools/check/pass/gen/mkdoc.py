@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Writes docs/click-through.md from flist.py, the command table of the source, the group files and out/pass. Use:
-    tools/check/pass/run.sh --shots && python3 -B tools/check/pass/gen/mkdoc.py
-The numbers of the runs are those of the last full run (out/pass/totals.json), so make that run first."""
+    tools/check/pass/run.sh --strict --shots --expect-gone LIST && python3 -B tools/check/pass/gen/mkdoc.py
+LIST: the faults that are fixed (the last document has the list). The numbers of the runs and the state of each fault are
+those of the last run (out/pass/totals.json): a fault is "fixed" only when all its scripts showed that in this run."""
 import importlib.util
 import json
 import os
 import re
 import sys
+import time
 
 sys.dont_write_bytecode = True
 import flist
@@ -24,7 +26,7 @@ LIVE = {2: "starts the sketch mode on the bed", 10: "button and key B", 11: "wor
         20: "works", 23: "by a drag of an edge; stops at the largest radius with a message", 25: "works", 27: "panel only, then Cancel", 34: "panel only, then Cancel",
         35: "works", 36: "works", 40: "works", 41: "stands beside the bin", 42: "works", 43: "works",
         47: "Iso draws; Front refuses with a message; a drag in Front lifts the point", 48: "closes its own curve", 60: "works", 67: "goes on to Extrude",
-        100: "asks \"Save changes?\" on the second press (F6)", 101: "a file round trip works; other file types are grey; F6 seen one time", 102: "a file round trip works; the name has the ending two times (F5); the title shows a star after a change",
+        100: "asks \"Save changes?\" on the second press (F6)", 101: "a file round trip works; other file types are grey; one time only the second press worked (F6)", 102: "a file round trip works; the name has the ending two times (F5); the title shows a star after a change",
         105: "12 triangles, 684 bytes", 172: "the menu opens", 110: "works", 111: "works", 113: "works", 114: "works", 120: "key F (F24)", 121: "key 1", 124: "works", 125: "works",
         127: "key 0", 128: "key 5; the model stays in its place", 131: "works", 140: "Shift+T", 141: "works", 194: "brings the work back"}
 NOT = {183: "The geometry runs inside the process in this mode, so nobody waits. The live window has a worker process.",
@@ -54,9 +56,13 @@ def table():
 
 # ---- the numbers of the last full run ----
 T = json.loads(P.read(os.path.join(OUT, "totals.json")))
+FINDINGS = P.read(os.path.join(OUT, "findings.txt"))
+DAY = time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(os.path.join(OUT, "totals.json"))))
 assert T["commands"] > 150 and T["pictures"], "make a full run with --shots first"
 assert "TRAP" not in T["kinds"], "the program stopped in the last full run, and this document says that it does not"
-OTHER = flist.other_state(P.read(os.path.join(OUT, "findings.txt")), T["kinds"])
+assert "<- not explained" not in FINDINGS, "a finding has no reason, and this document says that each one has: see run.sh --strict"
+OPEN = flist.open_faults(T)
+OTHER = flist.other_state(FINDINGS, T["kinds"])
 
 pieces, blocks, lines = {}, {}, []
 for name in sorted(os.listdir(os.path.join(HERE, ".."))):
@@ -74,26 +80,33 @@ for c, b in blocks.items():
 assert sum(n for n, _ in runs_of.values()) == T["scenarios"], "the group files changed after the last full run"
 
 # ---- the state of each command ----
-RANK = {"Blocker": 0, "Major": 1, "Minor": 2}
 mine = {}
-for i, x in enumerate(F, 1):
-    for c in x["cmds"]:
-        mine.setdefault(c, []).append((RANK[x["weight"]], i))
-wide = [f"F{i}" for i, x in enumerate(F, 1) if not x["cmds"]]
-SHARED = ("several", "again", "miss-click", "texts", "con-text")
-shared = {NUM[k] for k in SHARED}
+for w in flist.WEIGHTS:
+    for i, x in enumerate(F, 1):
+        if x["weight"] == w:
+            for c in x["cmds"]:
+                mine.setdefault(c, []).append((w, i))
+wide = [i for i, x in enumerate(F, 1) if not x["cmds"]]
+SHARED = [NUM[k] for k in ("several", "again", "miss-click", "texts", "con-text")]
+
+
+def names(numbers, empty="none"):
+    return ", ".join(f"F{i}" for i in numbers) or empty
+
+
+def now(text):
+    """What the first pass saw, with a word at each fault that is fixed since then."""
+    return re.sub(r"F(\d+)\b", lambda m: m[0] if int(m[1]) in OPEN else m[0] + ", now fixed", text)
 
 
 def row(group, name, key, cmd):
     if cmd in NOT:
         return "not reachable without a window", f"| {group} | {name} | {key} | not reachable without a window | {NOT[cmd]} |"
-    fs = sorted(mine.get(cmd, []))
-    note = "; ".join(f"{w} " + " ".join(f"F{i}" for r, i in fs if r == RANK[w]) for w in RANK if any(r == RANK[w] for r, _ in fs))
+    state, note = flist.command_state(mine.get(cmd, []), OPEN)
     parts = [note] if note else []
     parts.append(f"{runs_of[cmd][0]} runs" + (", 8 views" if runs_of[cmd][1] else "") if cmd in runs_of else NOTE[cmd])
     if cmd in LIVE:
-        parts.append("live: " + LIVE[cmd])
-    state = "FAULT" if fs else "pass"
+        parts.append("live: " + now(LIVE[cmd]))
     return state, f"| {group} | {name} | {key} | {state} | {'. '.join(parts)} |"
 
 
@@ -103,12 +116,16 @@ for group, name, key, cmd in table() + [(g, n, "", c) for g, n, c in EXTRA]:
     states[cmd], text = row(group, name, key, cmd)
     rows.append(text)
 assert set(states) == set(blocks) | {183, 185} and not set(NOT) & set(mine), set(states) ^ set(blocks)
-worst = [0, 0, 0]
-for c, s in states.items():
-    if s == "FAULT":
-        worst[min(mine[c])[0]] += 1
-only = sum(1 for c, s in states.items() if s == "FAULT" and {i for _, i in mine[c]} <= shared)
-n = {w: sum(1 for x in F if x["weight"] == w) for w in RANK}
+bad = {c: [(w, i) for w, i in mine[c] if i in OPEN] for c, s in states.items() if s == "FAULT"}
+worst = {w: sum(1 for fs in bad.values() if fs[0][0] == w) for w in flist.WEIGHTS}
+only = sum(1 for fs in bad.values() if {i for _, i in fs} <= set(SHARED))
+many = f"""
+{only} of the {len(bad)} FAULT rows have only a fault that many tools share ({names(i for i in SHARED if i in OPEN)}).
+""" if only else ""
+weights = "\n".join(f"| {w} | {len(q)} | {len(q) - len(o)} | {len(o)}{': ' + names(o) if o else ''} |" for w in flist.WEIGHTS
+                    for q in [[i for i, x in enumerate(F, 1) if x["weight"] == w]] for o in [[i for i in q if i in OPEN]])
+blind = [i for i, x in enumerate(F, 1) if not x["check"]]
+fixed = [i for i in range(1, len(F) + 1) if i not in OPEN]
 eight = sum(1 for _, views in runs_of.values() if views)
 
 
@@ -117,7 +134,7 @@ def cell(s):
     return s.replace("{in}", "out/pass/in").replace("{out}", "out/pass/files")
 
 
-ftable = "\n".join(f"| F{i} | {x['weight']} | {cell(x['where'])} | `{cell(x['steps'])}` | {cell(x['happens'])} | {cell(x['should'])} | {cell(x['cause'])} | {cell(x['fix'])} | {cell(x['src'])} |" for i, x in enumerate(F, 1))
+ftable = "\n".join(f"| F{i} | {x['weight']} | {'open' if i in OPEN else 'fixed'} | {cell(x['where'])} | `{cell(x['steps'])}` | {cell(x['happens'])} | {cell(x['should'])} | {cell(x['cause'])} | {cell(x['fix'])} | {cell(x['src'])} |" for i, x in enumerate(F, 1))
 asks = [f"F{i}" for i, x in enumerate(F, 1) if x["fixed"].startswith("?")]
 proofs = sum(1 + len(x["more"]) for x in F if x["check"])
 reasons = "\n".join("- " + x.split("|", 3)[2].strip() for x in flist.RIGHT)
@@ -129,35 +146,38 @@ def k(*keys):
 
 doc = f"""# Click-through of the window
 
-Two passes drove the commands and wrote down what a person would see (2026-12-27):
+Two passes drove the commands and wrote down what a person would see:
 
-- Live pass: a test copy of the program (commit 3f214aa) in a real window, with its own home folder.
-- Trace pass: the program of this commit, without a window. Scripts go through the real session and window code. After
-  every action the program writes one line with all that the window shows (`--trace FILE`).
+- Live pass, on 2026-12-27: a test copy of the program (commit 3f214aa) in a real window, with its own home folder.
+- Trace pass, first on 2026-12-27 and again on {DAY}: the program of this commit, without a window. Scripts go through the
+  real session and window code. After every action the program writes one line with all that the window shows
+  (`--trace FILE`).
 
 ## Result
 
-**{len(F)} faults: {n['Blocker']} Blocker, {n['Major']} Major, {n['Minor']} Minor.** Start with F1 to F4: they lose work or make wrong geometry, and they
-say nothing.
+**{len(F)} faults were found, and {len(fixed)} of them are fixed.** A fault is "fixed" when each of its scripts shows, in the last trace pass,
+that the program does what it should. Every other fault is "open", also one that no script can show ({names(blind)}).
+
+| Weight | Found | Fixed | Open |
+|---|---|---|---|
+{weights}
 
 | State | Commands |
 |---|---|
-| pass | {sum(1 for s in states.values() if s == 'pass')} |
-| FAULT, the worst one a Blocker | {worst[0]} |
-| FAULT, the worst one Major | {worst[1]} |
-| FAULT, the worst one Minor | {worst[2]} |
+| pass: no fault was found | {sum(1 for s in states.values() if s == 'pass')} |
+| fixed: it had faults, and all of them are fixed | {sum(1 for s in states.values() if s == 'fixed')} |
+| FAULT: a fault is open, the worst one is a Blocker | {worst['Blocker']} |
+| FAULT, the worst one is Major | {worst['Major']} |
+| FAULT, the worst one is Minor | {worst['Minor']} |
 | not reachable without a window | {len(NOT)} |
 | all | {len(states)} |
-
-{only} of the {sum(worst)} FAULT rows have only a fault that many tools share ({k(*SHARED)}). Five fixes clear them.
-
+{many}
 What works in all {T['scenarios']} runs:
 
 - There is no trap, and every body that a step makes is closed.
-- Cancel, Undo and Redo bring back the exact state{", except in the runs of " + ", ".join(f"F{i}" for i in OTHER) if OTHER else ""}.
+- Cancel, Undo and Redo bring back the exact state{", except in the runs of " + names(OTHER) if OTHER else ""}.
 - Save and Open give the same document. STL, 3MF, STEP, IGES and BREP files come back with the same volume (within 0.05 %).
-- All drawing tools work, also on a face in Front, Right, Top and Iso. Each of the 13 constraints works; two of them on one
-  side can go wrong ({k('con-collapse')}).
+- All drawing tools work, also on a face in Front, Right, Top and Iso. Each of the 13 constraints works{f"; two of them on one{chr(10)}  side can go wrong ({k('con-collapse')})" if NUM["con-collapse"] in OPEN else ""}.
 - Only the button of the present view is lit. Eight presses of Persp/Flat give the exact earlier view.
 
 ## Run it again
@@ -169,7 +189,8 @@ tools/check/pass/run.sh change:22 --shots   # one command, with its pictures
 tools/check/pass/run.sh --strict            # the gate for a change: every finding needs a reason
 tools/check/pass/run.sh faults              # which faults of the table are still there, 1 minute
 tools/check/pass/run.sh faults --expect-gone 12,13   # the gate for a fix: these two are fixed, all others are still there
-python3 -B tools/check/pass/test_pass.py    # the tests of the runner, 10 seconds
+tools/check/pass/run.sh --strict --shots --expect-gone LIST   # all of it: the run that this document is made from
+python3 -B tools/check/pass/test_pass.py    # the tests of the runner, 20 seconds
 ```
 
 | Exit code | Meaning |
@@ -185,28 +206,34 @@ window, `LAYOUT=` the top bar without the room for the macOS buttons.
 Each script of `tools/check/pass/faults.txt` has two expressions. The first one is true while the program has the fault.
 `fixed` is true only when the program does what the column "What should happen" says. So a fault can be gone and not
 fixed; the gate refuses that. {len(asks)} faults have a question there, because no trace can show them: {', '.join(asks)}.
-Look at these by hand: `--expect-gone` cannot hold when it names one of them.
+Look at these by hand: `--expect-gone` cannot hold when it names one of them. The LIST of the faults that are fixed today:
+
+```
+{",".join(str(i) for i in fixed) or "none"}
+```
 
 A script changes files only in the folder of its trace and below, whatever way it takes. It never changes `.bloodcad` or
 `.bendwright`, the folders where the program keeps its unsaved work. An action that is refused says so in `miss`.
 
-To change a row of the table, change `tools/check/pass/gen/flist.py`. Then run `mkfaults.py` and `mkdoc.py` of that folder.
+To change a row of the table, change `tools/check/pass/gen/flist.py`. Then run `mkfaults.py`, the pass with everything, and
+`mkdoc.py`. Nobody writes "fixed" by hand: it comes from that run.
 
 Today {T['clean']} of {T['scenarios']} runs have no finding, and {T['skipped']} were skipped: they press the button of a command that has none on the screen.
-The other {T['scenarios'] - T['clean'] - T['skipped']} have {T['findings']} findings. {T['findings'] - T['right']} of them come from a fault of the table. {T['right']} are no fault
+The other {T['scenarios'] - T['clean'] - T['skipped']} have {T['findings']} findings. {T['findings'] - T['right']} of them come from an open fault of the table. {T['right']} are no fault
 (the lines `right` of `faults.txt`):
 
 {reasons}
 
 ## Faults found
 
-The worst fault is first. Only {k('ref-steps')} stands at the end: it was found when the numbers were in use. "Steps" is the script
+The worst fault is first. Only {k('ref-steps')} stands at the end: it was found when the numbers were in use. The row of a fixed fault
+tells what was wrong, and its lines of code are those of the day when it was found. "Steps" is the script
 for `--trace FILE --mac --run "STEPS"`; the head of `src/app/shell_trace.blood` explains the actions. A script that saves
 a file needs a FILE in `out/pass`. All {proofs} scripts that prove a fault are in `tools/check/pass/faults.txt`, under the same
 number. "Seen" says where: in the live window, in the trace, or in a picture (`--shot`).
 
-| # | Weight | Where | Steps | What happens | What should happen | Cause | Fix | Seen |
-|---|---|---|---|---|---|---|---|---|
+| # | Weight | State | Where | Steps | What happens | What should happen | Cause | Fix | Seen |
+|---|---|---|---|---|---|---|---|---|---|
 {ftable}
 
 The first list of the live pass had other numbers. 1 is {k('axpress')}, 2 and 8 are {k('origin')}, 3 is {k('zoom-moves')}, 4 is {k('no-steps')}, 5 is {k('no-turn')}, 6 is {k('save-name')},
@@ -229,7 +256,7 @@ These are choices, not faults:
 | | Live pass | Trace pass |
 |---|---|---|
 | Commands | {len(LIVE)} of {len(states)} | {len(states) - len(NOT)} of {len(states)} |
-| How | real clicks and keys. Each click was a drag of 1 pt, because the window ignores presses of assistive tools ({k('axpress')}) | {T['scenarios']} scripts, {T['pictures']} pictures. Each full run makes the pictures again; only those of the first pass were looked at |
+| How | real clicks and keys. Each click was a drag of 1 pt, because the window ignored presses of assistive tools ({now(k('axpress'))}) | {T['scenarios']} scripts, {T['pictures']} pictures. Each full run makes the pictures again; only those of the first pass were looked at |
 | Window | one window in its first size | 1280 x 800, 1000 x 640, and the layout without the macOS buttons |
 | Files | through the real file panels | the answer of the file panel is in the script; the files are real |
 
@@ -243,25 +270,26 @@ wrong light on a button, a step with an error, a press that does nothing and say
 They do not know what the tool must make: a wrong size or a wrong place in one of these scripts is not seen. The other
 {len(lines) - len(bare)} extra scripts, and the main script of all but {sum(1 for c, b in blocks.items() if not b.get('want') and c not in NOT)} commands, check the result too (volume, place, count, message).
 
-The smallest window (1000 x 640) has the same faults. Its cut hints ({k('hint-long')}) and narrow faces ({k('thin-face')}) are worse.
+In the first pass, the smallest window (1000 x 640) had the same faults. Its cut hints ({now(k('hint-long'))}) and narrow faces
+({now(k('thin-face'))}) were worse.
 
 Check of the method: the trace agrees with the live window on all 35 rows of the first live pass. The width of the texts is
 within 1 pt of a real picture.
 
 The trace cannot see these, so a live pass must:
 
-- The real file panels: the name that is offered ({k('save-name')}), the first folder ({k('save-folder')}), which files are grey.
-- The files of the running program: unsaved work after a crash ({k('no-steps')}), the list of recent projects.
-- The worker process and time: Keep waiting, long steps, the first press on New ({k('first-press')}).
-- The trackpad, a drag that leaves the window, a start from the Finder ({k('photo-finder')}).
-- Assistive tools ({k('axpress')}).
+- The real file panels: the name that is offered ({now(k('save-name'))}), the first folder ({now(k('save-folder'))}), which files are grey.
+- The files of the running program: unsaved work after a crash ({now(k('no-steps'))}), the list of recent projects.
+- The worker process and time: Keep waiting, long steps, the first press on New ({now(k('first-press'))}).
+- The trackpad, a drag that leaves the window, a start from the Finder ({now(k('photo-finder'))}).
+- Assistive tools ({now(k('axpress'))}).
 
 macOS sends no right mouse button to the program, so a right click does nothing. That agrees with the specification.
 
 ## Commands
 
-FAULT: a fault of the table belongs to this command. The note has the numbers. Faults of the whole window do not count here:
-{', '.join(wide)}.
+FAULT: an open fault of the table belongs to this command. "fixed": it had faults, and all of them are fixed. The note has
+the numbers. Faults of the whole window do not count here: open {names(i for i in wide if i in OPEN)}; fixed {names(i for i in wide if i not in OPEN)}.
 "8 views": also in Front, Right, Top and Iso, in perspective and flat. "live": seen in the real window too. The last
 {len(EXTRA)} rows have no name in the command list.
 
@@ -272,4 +300,4 @@ FAULT: a fault of the table belongs to this command. The note has the numbers. F
 if __name__ == "__main__":
     with open(os.path.join(ROOT, "docs", "click-through.md"), "w", encoding="utf-8") as f:
         f.write(doc)
-    print(f"{len(F)} faults, {len(states)} commands, {T['scenarios']} runs, {len(bare)} of {len(lines)} extra scripts without a check of their own")
+    print(f"{len(F)} faults, {len(fixed)} fixed, {len(states)} commands, {T['scenarios']} runs, {len(bare)} of {len(lines)} extra scripts without a check of their own")
