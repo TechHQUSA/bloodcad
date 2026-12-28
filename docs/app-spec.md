@@ -46,8 +46,8 @@ Left 210 pt, right 290 pt, top bar 44 pt, status 26 pt. Dark theme. Minimum wind
 | Shift + left drag | pan |
 | Two-finger scroll (`precise`) | orbit. With Shift: pan. With Cmd, Opt or Ctrl: zoom |
 | Mouse wheel (not `precise`) | zoom at the cursor |
-| `F` fit, `1` front, `3` right, `7` top, `0` iso, `5` ortho on/off, `+` `-` zoom | views |
-| `Esc` cancel the tool, `Enter` accept, `Delete`/`Backspace` delete | |
+| `F` fit, `1` front, `3` right, `7` top, `0` iso, `5` ortho on/off, `+` (with or without Shift) `-` zoom | views |
+| `Esc` cancel the tool (in a sketch: see Sketch mode), `Enter` accept, `Delete`/`Backspace` delete | |
 | `Cmd+Z`, `Shift+Cmd+Z` undo, redo. `Cmd+S` save, `Cmd+O` open, `Cmd+N` new, `Cmd+E` export STL | |
 | `Space` or `Cmd+K` | command palette (shell) |
 | `G` move, `R` turn, `S` scale; then `X` `Y` `Z` lock an axis; digits type an exact value | on the selected body |
@@ -105,6 +105,28 @@ face "Flat face, 40 x 30 mm, 1200 mm2" or "Round face, diameter 8 mm"; edge "Edg
 body "Body Lid: 40 x 30 x 20 mm, 24.0 cm3, about 30 g PLA"; two parallel flat faces or two edges "Distance 12.5 mm"; two faces at an angle "Angle 90 deg".
 Nothing selected: the size of everything.
 
+## Sketch mode: leave, undo, keep
+
+An open sketch is not in the undo list of the document, and not in the project file. It holds work (`ses_sketch_has_work`) when it is
+new and has a shape, when an old sketch was changed, or when a section or a profile was drawn before it.
+
+`Esc` takes back one thing at each press, in this order:
+
+1. The half-drawn shape, the typed digits, or the first end of a bridge.
+2. An open edit (Offset, Mirror, Row), or the selected constraint.
+3. The selection.
+4. The tool, when there are shapes: "Your shapes stay. Press Finish sketch to use them, or Esc again to leave".
+5. The sketch. With work the window first asks "Discard the sketch changes?". Only a click on Discard loses the work: Enter, Esc and a
+   click outside keep the sketch open.
+
+| With an open sketch | What happens |
+|---|---|
+| New, Open, Example, a recent file, Save, Save as, Import, Export | With work or a started shape: "Finish or cancel the sketch first". When all shapes were deleted: "The sketch has no shapes now. Undo that, or cancel the sketch first". Without work the command runs. |
+| A click on a step, Delete of a step, a step moved in the list | The same messages. A sketch without work closes, and the command goes on. |
+| Cancel in the box "Working on ..." | Stops the update. The sketch stays as it is. When the model before the update does not have the step of this sketch, the update goes on and the message is "Finish or cancel the sketch first". |
+| Finish of the path of a Sweep, and the body that the Sweep joins is not there yet | "The model is still updating. Finish the sketch when it is there" |
+| Undo in a sketch that came back from a recovery | Takes back what was drawn or clicked since then. After that: "The sketch came back from a recovery. Its earlier steps cannot be undone". Nothing is dropped. |
+
 ## Viewport drawing (session, into `canvas`)
 
 Order: background gradient (dark grey-blue, lighter at the bottom); bed: the printer's rectangle on z = 0 centred on the
@@ -117,6 +139,16 @@ Labels use `Canvas.label2`. `set_viewport(w, h, scale)` gives the size in points
 draws at 1 x points while `full` is false and at `scale` when true. Coordinates in all pointer calls are points.
 `RenderMesh` per body is rebuilt only when `doc.rev` changes.
 
+Fit (`ses_fit`) also runs after Open, Recover and Example.
+
+| What is there | Distance of the camera |
+|---|---|
+| Nothing | The bed, as in a new window: 470 mm for a bed of 220 mm, and in proportion for another printer |
+| Bodies | The bodies fill the view, but not nearer than 300 mm. A small body gets at most 2.5 times the distance at which it fills the view |
+| A sketch with shapes | The shapes and the bodies fill the view |
+
+When the model comes later than the view (geometry process), the view is fitted once more, but only when the person did not move it since.
+
 ## Print check
 
 `CMD_CHECK` toggles it. `check_lines()` returns lines with a level (0 good, 1 note, 2 warning, 3 problem) from
@@ -128,11 +160,42 @@ support area, thinnest wall, plus each `PcIssue`. Printer and material are choic
 - Panels as drawn above, from `toolbar()`, `doc.bodies`, `doc.d.features` + `doc.errors` + `doc.d.cursor`, `panel()`, `doc.d.params`.
 - Step row: click = `click_step`; small buttons: on/off (`toggle_step`), delete (`delete_step`); a (!) with the error text under the row when `doc.errors[i] != ""`. A thin "history marker" row can be clicked into any position (`set_marker`).
 - Body row: eye (`toggle_body_hidden`), colour chip cycling 8 colours (`set_body_color`), click = `click_body`, double-click to rename.
-- Panel: one text field per `SesField` (commit on Enter, Tab or blur with `set_field`; Esc reverts), a checkbox per `SesFlag`, a segmented control or select per `SesChoice`, buttons per `SesButton` (`command(cmd)`). Re-sync the field texts whenever `panel_rev` changes. Field error text in red under the field.
-- Values section: rows "name = expression -> value"; add row; uses `set_param` / `remove_param`.
-- Command palette: all `ses_commands()` filtered by a case-insensitive substring; Enter runs the first match.
+- Panel: one text field per `SesField` (commit on Enter, Tab or blur with `set_field`; Esc reverts; a click selects the whole number, so typed digits replace it, and the next click places the caret; the text of a sketch text keeps the caret), a checkbox per `SesFlag`, a segmented control or select per `SesChoice`, buttons per `SesButton` (`command(cmd)`). Re-sync the field texts whenever `panel_rev` changes. Field error text in red under the field.
+- Values section: rows "name = expression -> value"; add row; uses `set_param` / `remove_param`. A click selects the whole expression, as in the panel.
+- Command palette: all `ses_commands()` filtered by a case-insensitive substring. The exact name comes first, then the names that start with the text, then the rest. Enter runs the first match.
 - Toast when `toast_seq` changes (2.5 s).
-- `request != 0`: run the file dialog / IO in the main loop (not in `on`), then call the matching session function and clear it. New/Open with unsaved changes: ask Save / Discard / Cancel.
-- Recovery: when the document is dirty and has changed, at most every 10 s, write `~/.bloodcad/recover.bwproj`; delete it on save, new and clean quit; on start, if it exists, open it and toast "Recovered unsaved work".
+- `request != 0`: run the file dialog / IO in the main loop (not in `on`), then call the matching session function and clear it. New, Open, Example and a recent file with unsaved changes ask "Save changes?" at the same press (`shell_next_action`; the live loop and `sht_turn_one` of the trace keep one order). Enter is Save, Esc is Cancel, and Discard needs a click.
+- File panels start in the folder of the project, else in the folder of the last file that a panel gave since the start of the program.
+- The Save panel shows the whole file name and gets no file type, because macOS adds the ending of a type that no program declares a second time. A missing ending is added. The panel did not ask about that file, so a file that is there already is not replaced: "lid.bloodcad is there already. Pick it in the panel to replace it, or type another name".
+- Save photo writes `NAME-photo-N.png` with the first free N beside the project. Without a project file, or when its folder is gone, it asks with a Save panel. It never writes to the working folder without a question.
+- Recovery: unsaved work is kept in a journal, and the next start offers it. See "The journal". (An old `~/.bloodcad/recover.bwproj` is still opened at the start: "Recovered unsaved work".)
 - Rendering: after each event, `if ses.render(false)` upload with `replace_image` and invalidate. When nothing happened for 200 ms and `scale > 1`, `render(true)` once.
 - `bloodcad --shot out.png [--demo] [--run "cmd,cmd,..."] [--size 1280x800]`: offscreen window, optional demo document, run command ids, write the PNG. This is how the app is checked without a person.
+
+## The journal: unsaved work after a crash or a closed window
+
+Each window has one folder, `~/.bloodcad/journal-N` (N from 1 to 40). A lock keeps other windows out. The project file format does not
+change, and nothing is written outside this folder.
+
+| File | Holds |
+|---|---|
+| `doc.json` | the document, the list of its meshes, and the open sketch when it has work |
+| `assets/` | the meshes |
+| `path.txt` | the project file that the work belongs to |
+| `kept.txt` | only in a folder whose work was opened, but did not come back whole |
+
+- **Unsaved work** (`Session.unsaved`) is a change of the document, an open sketch with work, or a line with two or more points that is not
+  finished. The title shows it: "BloodCAD - not saved", or "lid * - BloodCAD" with a project file. A document without a file, a step and a
+  named value holds nothing: no question, no copy, no offer.
+- **Write:** 250 ms after the last change, on a thread, and never while the button is held. The window writes it once more when it closes,
+  because there is no question then. Save, New and a discarded sketch take the journal away.
+- **Recover** opens the document and then the sketch, with its plane, its tool and the points of a line that was not finished. Not kept: the
+  undo lists, the selection, the numbers of the tools, an open Offset, Mirror or Row, and the open Extrude that the sketch came from.
+- **A loss has a name:** "Recovered unsaved work. The open sketch could not be brought back". A sketch part that is damaged, or that does not
+  fit the document, costs only the sketch. The old folder then stays, and later starts offer it after all other folders, until
+  Discard or a Recover that brings everything back.
+- **Too large** (over 64 MB): "The open sketch is too large for the recovery file. Finish it, then save". The document is written without
+  the sketch. When the document alone is too large, the last copy stays: "The project is too large for the recovery file. Save it".
+- When the copy cannot be written after Recover, the message gives the reason, and the old folder stays.
+- A journal without a sketch part still opens. A build from before the sketch part ignores it and then clears the journal: accepted, because
+  no older build is in public use.
