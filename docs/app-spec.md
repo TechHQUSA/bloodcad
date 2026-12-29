@@ -37,6 +37,9 @@ Goals, in order: **approachable** (a beginner makes a printable part in a minute
 ```
 Left 210 pt, right 290 pt, top bar 44 pt, status 26 pt. Dark theme. Minimum window 1000 x 640.
 
+The status line shows the hint and the readout whole. When they need the room (`shell_status_fit`), it leaves out first the name of the theme (its dot
+stays), then the replay time and the triangles, then the end of the body's name inside the readout, and only then the end of the hint.
+
 ## Mouse and keys (macOS sends no right or middle button)
 
 | Input | Effect |
@@ -123,7 +126,8 @@ If the last regen took more than 60 ms, drags update a cheap ghost (lines) and r
 | Delete | Selected body: `FK_DELETE` step. Selected step (from the list): removes the step. In a sketch: the selected shape. | |
 | Drop to bed | `FK_MOVE` with Move Z so the body's lowest point is at 0. | |
 | Lay flat for printing | `pc_auto_orient` gives a matrix; turn it into Turn X/Y/Z + Move of an `FK_MOVE` step (if that is not exact, add the step only when the result matches within 1e-6; else toast "Could not find a better way up"). | |
-| Import mesh | shell reads the file and calls `Session.import_mesh` (STL) or `Session.import_meshes` (3MF, the objects keep their places next to each other; a file with more than 24 objects comes in as one body); adds `FK_IMPORT` steps on the bed, to the right of the bodies already there. The stored mesh is centred, so a click places the body by its middle. | `FK_IMPORT` |
+| Import | The shell reads the file and calls `Session.import_file`: STEP, IGES, BREP, STL, 3MF. Each body gets an `FK_IMPORT` step. The bodies keep their places next to each other, and together they stand on the bed, to the right of the bodies already there. They are selected then. The stored mesh is centred, so a click places the body by its middle. A 3MF file with more than 24 objects comes in as one body, and its open objects as another; the same for an exact file with more than 200 bodies. | `FK_IMPORT` |
+| STEP assembly | Each part is a body of its own, one for each use, where the file puts it: moved, turned, mirrored and scaled, in the length unit of the part. It has the name of its part, with a number when the name comes more than once. The parts are one group in the list of bodies, with the name of the assembly, or of the file when nothing in it holds all parts. One part alone has no group. With more than 1000 parts, or more than half of the steps that the project has left, the closed parts are one body and the open ones another. A part whose place cannot be read, or that is more than 1 km from the origin, stands without its placement. A part that the model has no room for is left out. The message says first what is about the whole file: "Imported lamp.step. The file has 1001 parts: they are now one body (and 1 more note)". One Undo takes all parts back. The parts do not hold together: select the group with its row in the list, then move it with Place. | `FK_IMPORT` for each part |
 
 Until the kernel `ops` module is merged, the steps Round, Chamfer, Shell, Push/Pull, Hole, Grow/Shrink, Mirror,
 patterns, Split and Threaded hole fail with "This step is not available yet". The tools must still create them correctly.
@@ -164,6 +168,7 @@ was undone too.
 | The check mark that turns a step on | The step goes on and the sketch stays open: it can need the body of that step. Only the sketch of a step that is not kept yet gets the same messages. |
 | Cancel in the box "Working on ..." | Stops the update. The sketch stays as it is. An edit of its step from before the update stays one edit: when the sketch closes, the step is open again, and Cancel takes all of it back. When the model before the update does not have the step of this sketch, the update goes on and the message is "Finish or cancel the sketch first". (`Esc` is then for the sketch.) |
 | Finish of the path of a Sweep, and the body that the Sweep joins is not there | The sketch stays open. While the model is updating: "The model is still updating. Finish the sketch when it is there". Else: "The body of this sweep is not there. Turn its step on first", or "... Its step has an error: repair it first". |
+| Undo in a sketch | With a started shape (a first corner, the points of an unfinished line): that goes, and nothing else. Then the last finished change. While the button holds a shape or draws one, what it holds goes back and the drag ends. Redo with nothing to redo: "Nothing to redo", and a started shape stays. |
 | Undo in a sketch that came back from a recovery | Takes back what was drawn or clicked since then. After that: "The sketch came back from a recovery. Its earlier steps cannot be undone". Nothing is dropped: the points of an unfinished line stay, also when Backspace took some of them. |
 
 The sketch of a step opens where its step stands. The document knows the place of a body, so this is right also before the model is
@@ -186,6 +191,12 @@ and hover/selection tints; feature edges (dark, 1 px; selected edges orange 3 px
 (plane grid, shapes in white, the shape being drawn in orange, closed areas with a faint fill, snap marker, size labels);
 tool handles (arrow for extrude / push-pull, axis lines for G/R/S, hole centre cross); view cube stand-in: a small XYZ triad
 bottom-left; print check overlay when on (triangles needing support tinted red from `pc_overhang_maps` with the same bed height as `pc_check`, kept in `Session.over`; bed-fit warning outline when the model is larger than the bed).
+Size labels of a sketch (`ses_size.blood`, up to 12 shapes): a label stands below its shape, else above, right or left of it, and inside only when
+the shape fills the view (`ses_size_place`). No two labels touch, the labels of constraints count too, and a label hides a line only when there is
+no other place. While a shape is drawn, its label is on the far side of the pointer. A text has the size of its letters. A trace lists the labels in `seen`.
+The hint at the lower end of the view (`ses_hint_lines`) takes two lines when it must. Two lines of the smallest window (1000 x 640) have 38 characters
+each, so a hint has at most 76, and it must break at a space: a test runs every command for it. The panel has room for a longer text. The hint, the bar
+beside the selection and the size labels share the room there (`SES_HINT_ROOM`).
 Labels use `Canvas.label2`. `set_viewport(w, h, scale)` gives the size in points and the pixel scale; `render(full)`
 draws at 1 x points while `full` is false and at `scale` when true. Coordinates in all pointer calls are points.
 `RenderMesh` per body is rebuilt only when `doc.rev` changes.
@@ -243,6 +254,7 @@ Quality, the flag Printed look, and the buttons Save photo and Back to model. `E
   "Photo done at pass 256 (limit)". In Photo mode it does not say the time of the last replay.
 - A change of the view, the model, the colours, the studio, the finish or the printed look starts the picture again. A change of the quality
   does not: the picture goes on, or it is done at once.
+- Save photo never writes the picture from before a change. Until the tracer had its next step it says "The photo is not ready yet".
 - `Shift+L`, `Shift+F` and `Shift+Q` go to the next studio, finish and quality. The quality is kept in `settings.json` as `photo_quality`
   (no field = Normal).
 - `--shot out.png --photo N` makes a picture of exactly N passes. The grain and the quality do not count there, so the same command gives
@@ -256,6 +268,9 @@ Quality, the flag Printed look, and the buttons Save photo and Back to model. `E
 - Step row: click = `click_step`; small buttons: on/off (`toggle_step`), delete (`delete_step`); a (!) with the error text under the row when `doc.errors[i] != ""`. A thin "history marker" row can be clicked into any position (`set_marker`).
 - Body row: eye (`toggle_body_hidden`), colour chip cycling 8 colours (`set_body_color`), click = `click_body`, double-click to rename.
 - Panel: one text field per `SesField` (commit on Enter, Tab or blur with `set_field`; Esc reverts; a click selects the whole number, so typed digits replace it, and the next click places the caret; the text of a sketch text keeps the caret), a checkbox per `SesFlag`, a segmented control or select per `SesChoice`, buttons per `SesButton` (`command(cmd)`). Re-sync the field texts whenever `panel_rev` changes. Field error text in red under the field.
+- Bar beside the selection (`ses_quick.blood`): at most six tools for what is selected. It stands above the selected bodies, else below them,
+  else right or left of them (`ses_quick_place`). When they leave no room, the body of the last click counts alone, then the selected face or
+  edge alone. In a sketch: the shapes with a selected part, then the selected parts, then the last one. The bar always stays in the view, above the hint.
 - Arrow keys (`ses_nudge.blood`, `shell_nudge.blood`): Up and Down in a number field change the number by the step of the field (`SesField.nud`: step, limits, whole numbers) and set it as Enter does. The field keeps the focus with the whole number selected. A typed number that is not set yet counts. In a formula, a name or a text the two keys move the caret. The presses in one field are one change for Undo, until another change, a command or the end of the focus. `Cmd+Z` in the field takes them back, as long as the field stays (`nud_follow`: a field that goes away with the focus in it gets no Blur). The named values work the same. The value of a new name changes only its text, and in the view the keys change the last number that is typed.
 - Named values: rows "name = expression -> value"; add row; uses `set_param` / `remove_param`. A click selects the whole expression, as in the panel.
   Each empty field of the add row shows an example (`wall`, `2.4 or width / 2`) and has a tip until it has the focus. A line under the row says what
@@ -263,6 +278,10 @@ Quality, the flag Printed look, and the buttons Save photo and Back to model. `E
 - Command palette: all `ses_commands()` filtered by a case-insensitive substring. The exact name comes first, then the names that start with the text, then the rest. Enter runs the first match.
 - Toast when `toast_seq` changes (2.5 s).
 - `request != 0`: run the file dialog / IO in the main loop (not in `on`), then call the matching session function and clear it. New, Open, Example and a recent file with unsaved changes ask "Save changes?" at the same press (`shell_next_action`; the live loop and `sht_turn_one` of the trace keep one order). Enter is Save, Esc is Cancel, and Discard needs a click.
+- **A project file that leaves out sizes of a step**, because somebody changed it by hand, opens with the standard values for them, and the
+  message names the steps: "Opened lid.bloodcad. Box 1 has standard values for sizes that the file leaves out". The star shows, because the
+  file does not have these sizes. Recover and the command line say the same. Sizes that a kind of step got later are no loss: an old project
+  opens without a word.
 - File panels start in the folder of the project, else in the folder of the last file that a panel gave since the start of the program.
 - The Save panel shows the whole file name and gets no file type, because macOS adds the ending of a type that no program declares a second time. A missing ending is added. The panel did not ask about that file, so a file that is there already is not replaced: "lid.bloodcad is there already. Pick it in the panel to replace it, or type another name".
 - Save photo writes `NAME-photo-N.png` with the first free N beside the project. Without a project file, or when its folder is gone, it asks with a Save panel. It never writes to the working folder without a question.
@@ -286,6 +305,10 @@ nowhere else, and it does not change the project file format.
 - **Unsaved work** (`Session.unsaved`) is a change of the document, an open sketch with work, or a line with two or more points that is not
   finished. The title shows it: "BloodCAD - not saved", or "lid * - BloodCAD" with a project file. A document without a file, a step and a
   named value holds nothing, also with another printer or material: no question, no copy, no offer.
+- **Undo back to what the file has** (`Doc.like_file` compares the text of the file): the star goes and no copy stays, because the file has
+  all of it. While Redo can bring back work from after the file was written, New, Open, Example and a recent file ask "Discard the undone
+  work?". Enter and Esc keep it, and there is no Save button: Save cannot keep it. After a recovery the program does not know what the file
+  has, so the star stays until the next Save.
 - **All steps were deleted or undone** in a document without a file: it is work while Undo or Redo can bring a step or a named value back.
   New and Open ask. The copy has no undo list, so it holds the last work: the newest state that holds something. Steps that were deleted one
   after the other come back together. The copy never goes back past an edit: a step that was deleted before the last edit stays away.

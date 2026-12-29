@@ -25,7 +25,8 @@ pub struct ShellStepRow { pub id: u64, pub name: str, pub off: bool, pub selecte
 pub struct ShellValueRow { pub name: str, pub expr: str, pub result: str }
 
 pub struct ShellView {
-    pub title: str
+    /// What stands beside the name of the program: `Session.doc_title`.
+    pub doc_title: str
     pub groups: Vec<SesGroup>
     pub panel: SesPanel
     pub bodies: Vec<ShellBodyRow>
@@ -51,10 +52,11 @@ pub struct ShellView {
     pub ortho: bool = false
     /// Photo mode is on.
     pub photo: bool = false
-    /// The tools offered beside the selection, at viewport point (`quick_x`, `quick_y`).
+    /// The tools offered beside the selection (see `SesQuick`).
     pub quick: Vec<SesTool> = []
-    pub quick_x: f32 = 0.0
-    pub quick_y: f32 = 0.0
+    pub quick_x: f64 = 0.0
+    pub quick_y: f64 = 0.0
+    pub quick_keep: Vec<SesRect> = []
 }
 
 fn shell_empty_panel() -> SesPanel {
@@ -63,7 +65,7 @@ fn shell_empty_panel() -> SesPanel {
 
 fn shell_empty_view() -> ShellView {
     ShellView {
-        title: "BloodCAD",
+        doc_title: "",
         groups: [],
         panel: shell_empty_panel(),
         bodies: [],
@@ -292,7 +294,7 @@ pub fn shell_thousands(n: u64) -> str {
 /// Refreshes the cache from the session. Cheap enough to run after every message.
 pub fn shell_sync(mut s: Shell) {
     if !s.fake {
-        s.view.title = s.ses.title()
+        s.view.doc_title = s.ses.doc_title()
         s.view.groups = s.ses.toolbar()
         s.view.panel = s.ses.panel()
         s.view.hint = s.ses.hint.clone()
@@ -301,8 +303,9 @@ pub fn shell_sync(mut s: Shell) {
         s.view.ortho = s.ses.cam.ortho
         s.view.photo = s.ses.photo_on()
         let q = s.ses.quick()
-        s.view.quick_x = q.x.to_f32()
-        s.view.quick_y = q.y.to_f32()
+        s.view.quick_x = q.x
+        s.view.quick_y = q.y
+        s.view.quick_keep = q.keep.clone()
         s.view.quick = if q.on { q.tools.clone() } else { [] }
         shell_sync_lists(mut s)
         shell_sync_check(mut s)
@@ -534,7 +537,7 @@ fn shell_command(mut s: Shell, id: u64) {
 fn shell_discards(id: u64) -> bool { id == CMD_NEW || id == CMD_OPEN || id == CMD_EXAMPLE || id == CMD_RECENT }
 
 /// Takes the session's `request` and returns the file action to run now, or 0.
-/// With unsaved changes, New, Open and Example first show the "Save changes?" dialog.
+/// New, Open, Example and a recent file first show a question when they would lose something: see `shell_confirm_title`.
 pub fn shell_take_request(mut s: Shell) -> u64 {
     if s.todo != 0 {
         let now = s.todo
@@ -544,7 +547,7 @@ pub fn shell_take_request(mut s: Shell) -> u64 {
     let r = s.ses.request
     if r == 0 { return 0 }
     s.ses.request = 0
-    if shell_discards(r) && s.ses.unsaved() {
+    if shell_discards(r) && s.ses.would_lose() {
         s.confirm = r
         s.palette = false
         return 0
@@ -1114,12 +1117,17 @@ fn shell_icon_button(mut v: ui.View<ShellMsg>, key: str, name: str, color: ui.Co
 
 /// A text button. `primary` is filled with the accent colour.
 pub fn shell_button(mut v: ui.View<ShellMsg>, key: str, label: str, primary: bool, width: ui.Sizing, move msg: ShellMsg, th: Theme) {
+    shell_switch(mut v, key, label, primary, false, width, move msg, th)
+}
+
+/// The same for a button that can be on: then it has the look of a button of the top bar that is on.
+fn shell_switch(mut v: ui.View<ShellMsg>, key: str, label: str, primary: bool, on: bool, width: ui.Sizing, move msg: ShellMsg, th: Theme) {
     let st = v.style(ui.Style {
         radius: 5.0,
-        bg: .Some(shell_rgb(if primary { th.accent } else { th.raised })),
-        hover_bg: .Some(shell_rgb(if primary { thm_mix(th.accent, th.glow, 0.45) } else { th.hover })),
-        border: .Some(shell_rgb(if primary { th.accent } else { th.line })),
-        hover_border: .Some(shell_rgb(if primary { th.glow } else { thm_mix(th.line, th.accent, 0.45) })),
+        bg: .Some(shell_rgb(if primary { th.accent } else if on { thm_lit(th) } else { th.raised })),
+        hover_bg: .Some(shell_rgb(if primary { thm_mix(th.accent, th.glow, 0.45) } else if on { thm_lit_hover(th) } else { th.hover })),
+        border: .Some(shell_rgb(if primary { th.accent } else if on { thm_mix(th.line, th.accent, 0.7) } else { th.line })),
+        hover_border: .Some(shell_rgb(if primary { th.glow } else if on { th.accent } else { thm_mix(th.line, th.accent, 0.45) })),
         border_w: 1.0,
         pad: ui.Insets.xy(12.0, 0.0),
     })
@@ -1147,6 +1155,10 @@ fn shell_field_spec(mut v: ui.View<ShellMsg>, value: str, th: Theme) -> ui.Field
 
 // ---- top bar -----------------------------------------------------------------
 
+/// What the button of the projection says: the view that is on now.
+const SHELL_VIEW_FLAT: str = "Flat"
+const SHELL_VIEW_PERSP: str = "Persp"
+
 /// A top bar button: a symbol, a label, or both. `active` lights it: a mode that is on, the view in use.
 fn shell_top_button(mut v: ui.View<ShellMsg>, cmd: u64, symbol: str, label: str, active: bool, th: Theme) {
     let face = ui.Style {
@@ -1164,12 +1176,21 @@ fn shell_top_button(mut v: ui.View<ShellMsg>, cmd: u64, symbol: str, label: str,
         return
     }
     let st = v.style(ui.Style { pad: ui.Insets.xy(if label.is_empty() { 0.0 } else { 7.0 }, 0.0), ..face })
-    let wide: ui.Sizing = if label.is_empty() { ui.Sizing.Fixed { pt: 30.0 } } else { ui.Sizing.Hug }
+    let wide: ui.Sizing = if label.is_empty() { ui.Sizing.Fixed { pt: 30.0 } } else if cmd == CMD_ORTHO { shell_ortho_wide(mut v) } else { ui.Sizing.Hug }
     v.row_at("b", cmd, ui.Box { w: wide, h: .Fixed { pt: 30.0 }, gap: 4.0, align: .Center, justify: .Center, style: st }) { mut v =>
         v.on_click(ShellMsg.Cmd { id: cmd })
         if !symbol.is_empty() { shell_symbol(mut v, "i", symbol, 13.0, shell_rgb(if active { th.glow } else { th.dim })) }
         if !label.is_empty() { shell_text(mut v, "t", label, 12.0, ui.FACE_MEDIUM, shell_rgb(th.text)) }
     }
+}
+
+/// The width of the button that changes its label with the view: room for the longer of the two, so that the buttons
+/// after it stay where they are. 35: the padding, the symbol and the gap.
+priv fn shell_ortho_wide(mut v: ui.View<ShellMsg>) -> ui.Sizing {
+    let font = shell_font(12.0, ui.FACE_MEDIUM)
+    let flat = v.measure_text(SHELL_VIEW_FLAT, font)
+    let persp = v.measure_text(SHELL_VIEW_PERSP, font)
+    .Fixed { pt: (if persp > flat { persp } else { flat }) + 35.0 }
 }
 
 fn shell_divider(mut v: ui.View<ShellMsg>, key: str, th: Theme) {
@@ -1215,8 +1236,8 @@ fn shell_draw_top(s: Shell, mut v: ui.View<ShellMsg>) {
         v.row("strip", ui.Box { h: .Fixed { pt: SHELL_STRIP_H }, gap: 7.0, align: .Center, justify: .Center, style: strip }) { mut v =>
             shell_symbol(mut v, "mark", "drop.fill", 12.0, shell_rgb(s.ses.theme.accent))
             shell_caps(mut v, "app", "BloodCAD", 11.0, shell_rgb(s.ses.theme.text))
-            if s.view.title != "BloodCAD" {
-                shell_line(mut v, "doc", s.view.title, 11.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.dim), 420.0)
+            if s.view.doc_title != "" {
+                shell_line(mut v, "doc", s.view.doc_title, 11.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.dim), 420.0)
             }
         }
         shell_draw_tools(s, mut v, 40.0, false)
@@ -1233,8 +1254,8 @@ fn shell_draw_tools(s: Shell, mut v: ui.View<ShellMsg>, h: f32, named: bool) {
                 shell_symbol(mut v, "mark", "drop.fill", 15.0, shell_rgb(s.ses.theme.accent))
                 v.col("words", ui.Box { gap: 2.0 }) { mut v =>
                     shell_caps(mut v, "app", "BloodCAD", 12.0, shell_rgb(s.ses.theme.text))
-                    if s.view.title != "BloodCAD" {
-                        shell_line(mut v, "doc", s.view.title, 10.5, ui.FACE_REGULAR, shell_rgb(s.ses.theme.dim), name_w - 30.0)
+                    if s.view.doc_title != "" {
+                        shell_line(mut v, "doc", s.view.doc_title, 10.5, ui.FACE_REGULAR, shell_rgb(s.ses.theme.dim), name_w - 30.0)
                     }
                 }
             }
@@ -1255,7 +1276,7 @@ fn shell_draw_tools(s: Shell, mut v: ui.View<ShellMsg>, h: f32, named: bool) {
         shell_top_button(mut v, CMD_VIEW_ISO, "", "Iso", s.view.view_name == "Iso", s.ses.theme)
         // The projection is a switch, not one more view: it stands apart and its label says what is on now.
         shell_divider(mut v, "d2b", s.ses.theme)
-        shell_top_button(mut v, CMD_ORTHO, if s.view.ortho { "square" } else { "cube" }, if s.view.ortho { "Flat" } else { "Persp" }, false, s.ses.theme)
+        shell_top_button(mut v, CMD_ORTHO, if s.view.ortho { "square" } else { "cube" }, if s.view.ortho { SHELL_VIEW_FLAT } else { SHELL_VIEW_PERSP }, false, s.ses.theme)
         shell_divider(mut v, "d2c", s.ses.theme)
         shell_top_button(mut v, CMD_ZOOM_IN, "plus.magnifyingglass", "", false, s.ses.theme)
         shell_top_button(mut v, CMD_ZOOM_OUT, "minus.magnifyingglass", "", false, s.ses.theme)
@@ -1569,7 +1590,15 @@ fn shell_marker(mut v: ui.View<ShellMsg>, n: u64, active: bool, end: bool, drop:
     }
 }
 
-fn shell_step_height(step: ShellStepRow) -> f32 { if step.error.is_empty() && step.note.is_empty() { 28.0 } else { 44.0 } }
+/// The text under the name of a step: its error, or else its note. A line of 39 characters fits in the list, so the height
+/// of a row is known also where no view measures the text (`shell_drag_move`).
+priv fn shell_step_lines(step: ShellStepRow) -> Vec<str> { ses_lines(if step.error.is_empty() { step.note } else { step.error }, 39, 6) }
+
+/// The height of the row of a step in the list.
+pub fn shell_step_height(step: ShellStepRow) -> f32 {
+    let n = shell_step_lines(step).len()
+    if n == 0 { 28.0 } else { 30.0 + n.to_f32() * 14.0 }
+}
 
 fn shell_draw_steps(s: Shell, mut v: ui.View<ShellMsg>, steps: Vec<ShellStepRow>, cursor: u64, max_h: f32) {
     shell_heading(mut v, "sh", "Steps", if steps.is_empty() { "" } else { "${steps.len()}" }, s.ses.theme)
@@ -1630,13 +1659,13 @@ fn shell_draw_steps(s: Shell, mut v: ui.View<ShellMsg>, steps: Vec<ShellStepRow>
                     shell_icon_button(mut v, "on", if steps[i].off { "circle" } else { "checkmark.circle.fill" }, quiet, ShellMsg.StepToggle { id }, s.ses.theme)
                     shell_icon_button(mut v, "del", "xmark", shell_rgb(s.ses.theme.dim), ShellMsg.StepDelete { id }, s.ses.theme)
                 }
-                if !steps[i].error.is_empty() {
-                    v.row("err", ui.Box { h: .Fixed { pt: 16.0 } }) { mut v =>
-                        shell_line(mut v, "t", steps[i].error, 11.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.bad), 260.0)
-                    }
-                } else if !steps[i].note.is_empty() {
-                    v.row("note", ui.Box { h: .Fixed { pt: 16.0 } }) { mut v =>
-                        shell_line(mut v, "t", steps[i].note, 11.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.dim), 260.0)
+                let under = shell_step_lines(steps[i])
+                if under.len() > 0 {
+                    let color = shell_rgb(if steps[i].error.is_empty() { s.ses.theme.dim } else { s.ses.theme.bad })
+                    v.col("under", ui.Box { h: .Fixed { pt: shell_step_height(steps[i]) - 28.0 } }) { mut v =>
+                        for k in 0..under.len() {
+                            v.row_ix(k, ui.Box { h: .Fixed { pt: 14.0 } }) { mut v => shell_line(mut v, "t", under[k], 11.0, ui.FACE_REGULAR, color, 260.0) }
+                        }
                     }
                 }
             }
@@ -1646,6 +1675,9 @@ fn shell_draw_steps(s: Shell, mut v: ui.View<ShellMsg>, steps: Vec<ShellStepRow>
 }
 
 // ---- property panel ----------------------------------------------------------
+
+/// The rows that an open list shows at once.
+const SHELL_PICK_ROWS: u64 = 7
 
 /// A drop-down that opens in place: the button, then the options below it.
 fn shell_draw_pick(mut v: ui.View<ShellMsg>, which: u64, open: bool, options: Vec<str>, current: str, th: Theme) {
@@ -1665,7 +1697,7 @@ fn shell_draw_pick(mut v: ui.View<ShellMsg>, which: u64, open: bool, options: Ve
     }
     if !open { return }
     let n = options.len()
-    let shown = if n < 7 { n } else { 7 }
+    let shown = if n < SHELL_PICK_ROWS { n } else { SHELL_PICK_ROWS }
     let box = v.style(ui.Style { radius: 4.0, bg: .Some(shell_rgb(th.win)), border: .Some(shell_rgb(th.line)), border_w: 1.0, pad: ui.Insets.all(3.0) })
     v.col("menu", ui.Box { style: box }) { mut v =>
         v.scroll("list", ui.Box { h: .Fixed { pt: shown.to_f32() * 26.0 } }) { mut v =>
@@ -1681,6 +1713,13 @@ fn shell_draw_pick(mut v: ui.View<ShellMsg>, which: u64, open: bool, options: Ve
                     v.on_click(ShellMsg.Chose { which, option: i })
                     shell_line(mut v, "t", options[i], 12.0, ui.FACE_REGULAR, shell_rgb(th.text), 240.0)
                 }
+            }
+        }
+        if n > shown {
+            // Whole rows give no sign that there are more.
+            let foot = v.style(ui.Style { pad: ui.Insets.xy(5.0, 0.0) })
+            v.row("more", ui.Box { h: .Fixed { pt: 20.0 }, align: .Center, style: foot }) { mut v =>
+                shell_line(mut v, "t", "$shown of $n. Scroll for more", 11.0, ui.FACE_REGULAR, shell_rgb(th.dim), 240.0)
             }
         }
     }
@@ -1804,7 +1843,7 @@ fn shell_draw_buttons(mut v: ui.View<ShellMsg>, buttons: Vec<SesButton>, th: The
             for k in r * 2..r * 2 + 2 {
                 if k < n {
                     v.row_ix(k, ui.Box { w: .Fill }) { mut v =>
-                        shell_button(mut v, "b", buttons[k].label, buttons[k].primary, .Fill, ShellMsg.Cmd { id: buttons[k].cmd }, th)
+                        shell_switch(mut v, "b", buttons[k].label, buttons[k].primary, buttons[k].on, .Fill, ShellMsg.Cmd { id: buttons[k].cmd }, th)
                     }
                 }
             }
@@ -1938,35 +1977,72 @@ fn shell_stat(mut v: ui.View<ShellMsg>, key: str, label: str, value: str, th: Th
 
 pub fn shell_theme_id() -> ui.Id { shell_root_id().child("status").child("theme") }
 
+/// The readout in at most `width` points. A long name of a body loses its end, so that the size behind it stays whole.
+fn shell_fit_readout(mut v: ui.View<ShellMsg>, text: str, width: f32) -> str {
+    let font = shell_font(11.0, ui.FACE_TABULAR_MONO)
+    if v.measure_text(text, font) <= width { return text.clone() }
+    let start = "Body ".len()
+    let end = text.find(": ") ?? 0
+    if text.starts_with("Body ") && end > start {
+        let keep = end
+        while keep > start + 6 {
+            keep = text.floor_char_boundary(keep - 1)
+            let out = "${text[0..keep]}…${text[end..text.len()]}"
+            if v.measure_text(out, font) <= width { return out }
+        }
+    }
+    shell_fit(mut v, text, 11.0, ui.FACE_TABULAR_MONO, width)
+}
+
+/// What the status line has room for.
+struct ShellStatus { hint: str, readout: str, stats: bool, theme: bool }
+
+/// The hint and the readout come first. When they need the room, the name of the theme goes, then the replay time and the
+/// triangles, then a part of the readout (`shell_fit_readout`), and at last the end of the hint.
+fn shell_status_fit(s: Shell, mut v: ui.View<ShellMsg>) -> ShellStatus {
+    let mono = shell_font(11.0, ui.FACE_TABULAR_MONO)
+    let caps = shell_font(9.0, ui.FACE_SEMIBOLD)
+    // The edges, the lamp, the dot of the theme, and the gaps between the lamp, the hint, the free space and the dot.
+    let room = s.win_w - 16.0 - 6.0 - 20.0 - 30.0 - 2.0
+    let hint = v.measure_text(s.view.hint, shell_font(12.0, ui.FACE_REGULAR))
+    // Two gaps and the rule behind it.
+    let readout: f32 = if s.view.readout.is_empty() { 0.0 } else { v.measure_text(s.view.readout, mono) + 21.0 }
+    let theme = v.measure_text(shell_spaced(shell_upper(s.ses.theme.name)), caps) + 6.0
+    let stats: f32 = 0.0
+    if !s.view.stat_ms.is_empty() || !s.view.stat_tris.is_empty() {
+        stats = v.measure_text(shell_spaced("REPLAY"), caps) + v.measure_text(s.view.stat_ms, mono) + v.measure_text(shell_spaced("TRI"), caps) + v.measure_text(s.view.stat_tris, mono) + 54.0
+    } else if !s.view.stats.is_empty() {
+        stats = v.measure_text(s.view.stats, mono) + 21.0
+    }
+    if hint + readout + stats <= room { return ShellStatus { hint: s.view.hint.clone(), readout: s.view.readout.clone(), stats: true, theme: hint + readout + stats + theme <= room } }
+    let least = room * 0.4
+    let text = shell_fit_readout(mut v, s.view.readout, if room - hint > least { room - hint - 21.0 } else { least - 21.0 })
+    let left = room - (if text.is_empty() { 0.0f32 } else { v.measure_text(text, mono) + 21.0 })
+    ShellStatus { hint: shell_fit(mut v, s.view.hint, 12.0, ui.FACE_REGULAR, left), readout: text, stats: false, theme: false }
+}
+
 /// The status bar: hint | size | replay time | triangles | theme.
 fn shell_draw_status(s: Shell, mut v: ui.View<ShellMsg>) {
     let st = v.style(ui.Style { bg: .Some(shell_rgb(s.ses.theme.panel)), pad: ui.Insets { left: 10.0, right: 6.0 } })
     v.row("status", ui.Box { h: .Fixed { pt: SHELL_STATUS_H }, gap: 10.0, align: .Center, style: st }) { mut v =>
         let mono = ui.FACE_TABULAR_MONO
         let split = !s.view.stat_ms.is_empty() || !s.view.stat_tris.is_empty()
-        let readout = shell_fit(mut v, s.view.readout, 11.0, mono, s.win_w * 0.36)
-        let used = v.measure_text(readout, shell_font(11.0, mono))
-        if split {
-            used += v.measure_text(s.view.stat_ms, shell_font(11.0, mono)) + v.measure_text(s.view.stat_tris, shell_font(11.0, mono)) + 150.0
-        } else {
-            used += v.measure_text(s.view.stats, shell_font(11.0, mono)) + 40.0
-        }
-        used += v.measure_text(shell_spaced(shell_upper(s.ses.theme.name)), shell_font(9.0, ui.FACE_SEMIBOLD)) + 110.0
+        let fit = shell_status_fit(s, mut v)
         // A lamp: the accent colour while a tool is open, else quiet.
         let lamp = v.style(ui.Style { bg: .Some(shell_rgb(if s.view.panel.title.is_empty() { s.ses.theme.faint } else { s.ses.theme.glow })), radius: 3.0 })
         shell_bar(mut v, "lamp", .Fixed { pt: 6.0 }, 6.0, lamp)
-        shell_line(mut v, "hint", s.view.hint, 12.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.text), s.win_w - used)
+        shell_text(mut v, "hint", fit.hint, 12.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.text))
         v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
-        if !readout.is_empty() {
-            shell_text(mut v, "readout", readout, 11.0, mono, shell_rgb(s.ses.theme.dim))
+        if !fit.readout.is_empty() {
+            shell_text(mut v, "readout", fit.readout, 11.0, mono, shell_rgb(s.ses.theme.dim))
             shell_status_rule(mut v, "r1", s.ses.theme)
         }
-        if split {
+        if split && fit.stats {
             shell_stat(mut v, "ms", "Replay", s.view.stat_ms, s.ses.theme)
             shell_status_rule(mut v, "r2", s.ses.theme)
             shell_stat(mut v, "tri", "Tri", s.view.stat_tris, s.ses.theme)
             shell_status_rule(mut v, "r3", s.ses.theme)
-        } else if !s.view.stats.is_empty() {
+        } else if fit.stats && !s.view.stats.is_empty() {
             shell_text(mut v, "stats", s.view.stats, 11.0, mono, shell_rgb(s.ses.theme.dim))
             shell_status_rule(mut v, "r3", s.ses.theme)
         }
@@ -1976,7 +2052,7 @@ fn shell_draw_status(s: Shell, mut v: ui.View<ShellMsg>) {
             v.on_click(ShellMsg.NextTheme)
             let dot = v.style(ui.Style { bg: .Some(shell_rgb(s.ses.theme.accent)), radius: 4.0 })
             shell_bar(mut v, "dot", .Fixed { pt: 8.0 }, 8.0, dot)
-            shell_caps(mut v, "t", s.ses.theme.name, 9.0, shell_rgb(s.ses.theme.dim))
+            if fit.theme { shell_caps(mut v, "t", s.ses.theme.name, 9.0, shell_rgb(s.ses.theme.dim)) }
         }
     }
 }
@@ -2052,13 +2128,16 @@ pub fn shell_dialog(mut v: ui.View<ShellMsg>, key: str, open: bool, title: str, 
     })
 }
 
+/// The height of the command list: 11 rows of 28 points, with 2 between them. It ends with a whole row.
+const SHELL_PAL_H: f32 = 328.0
+
 fn shell_draw_palette(s: Shell, mut v: ui.View<ShellMsg>) {
     shell_dialog(mut v, "pal", s.palette, "Commands", s.ses.theme, ShellMsg.Palette { open: false }) { mut v =>
         let spec = shell_field_spec(mut v, s.query.value, s.ses.theme)
         v.text_field("query", "Search commands", s.query, spec, { move c => ShellMsg.Query { change: move c } })
         v.on_key(ui.KeyIn.Enter, ui.Mods {}, ShellMsg.PaletteFirst)
         let found = shell_matches(s.commands, s.query.value)
-        v.scroll("list", ui.Box { h: .Fixed { pt: 336.0 }, gap: 2.0 }) { mut v =>
+        v.scroll("list", ui.Box { h: .Fixed { pt: SHELL_PAL_H }, gap: 2.0 }) { mut v =>
             if found.is_empty() { shell_text(mut v, "none", "No command has that name.", 12.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.dim)) }
             for k in 0..found.len() {
                 let i = found[k]
@@ -2121,7 +2200,11 @@ fn shell_draw_menu(s: Shell, mut v: ui.View<ShellMsg>) {
                     if all[i].flat && !all[i - 1].flat { shell_heading(mut v, "h2", "Flat drawing", "", th) }
                     shell_menu_row(mut v, all[i], th)
                 }
-                shell_wrapped(mut v, "flat", "A flat drawing shows ${ses_flat_what(s.ses)}.", 11.0, shell_rgb(th.dim), 306.0)
+                // Its left edge is that of the names in the rows.
+                let about = v.style(ui.Style { pad: ui.Insets.xy(SHELL_MENU_PAD, 0.0) })
+                v.col("about", ui.Box { style: about }) { mut v =>
+                    shell_wrapped(mut v, "flat", "A flat drawing shows ${ses_flat_what(s.ses)}.", 11.0, shell_rgb(th.dim), 302.0)
+                }
             }
         }
     }
@@ -2129,8 +2212,11 @@ fn shell_draw_menu(s: Shell, mut v: ui.View<ShellMsg>) {
 
 pub fn shell_menu_id(cmd: u64) -> ui.Id { ui.key("app").child("menu").child("at").child("box").child("f").index(cmd) }
 
+/// The room left and right of a text in the Export menu.
+const SHELL_MENU_PAD: f32 = 8.0
+
 fn shell_menu_row(mut v: ui.View<ShellMsg>, f: SesFormat, th: Theme) {
-    let st = v.style(ui.Style { radius: 4.0, hover_bg: .Some(shell_rgb(th.hover)), pad: ui.Insets.xy(8.0, 0.0) })
+    let st = v.style(ui.Style { radius: 4.0, hover_bg: .Some(shell_rgb(th.hover)), pad: ui.Insets.xy(SHELL_MENU_PAD, 0.0) })
     v.row_at("f", f.cmd, ui.Box { h: .Fixed { pt: 28.0 }, gap: 8.0, align: .Center, style: st }) { mut v =>
         v.on_click(ShellMsg.Cmd { id: f.cmd })
         v.col("name", ui.Box { w: .Fixed { pt: 48.0 } }) { mut v => shell_line(mut v, "n", f.name, 13.0, ui.FACE_MEDIUM, shell_rgb(th.text), 48.0) }
@@ -2138,25 +2224,36 @@ fn shell_menu_row(mut v: ui.View<ShellMsg>, f: SesFormat, th: Theme) {
     }
 }
 
-/// Cancel in a sketch with changes. Enter, Esc and a click outside keep drawing.
-fn shell_draw_drop(s: Shell, mut v: ui.View<ShellMsg>) {
-    shell_dialog(mut v, "confirm", true, "Discard the sketch changes?", s.ses.theme, ShellMsg.Confirm { choice: SHELL_CONFIRM_CANCEL }) { mut v =>
+/// The question that is open. Save does not help a project that is like its file: only Redo has the rest of the work.
+pub fn shell_confirm_title(s: Shell) -> str {
+    if s.confirm == CMD_CANCEL { return "Discard the sketch changes?" }
+    if s.ses.unsaved() { "Save changes?" } else { "Discard the undone work?" }
+}
+
+/// A question about work that Save cannot keep. Enter, Esc and a click outside keep it.
+fn shell_draw_drop(s: Shell, mut v: ui.View<ShellMsg>, why: str, keep: str) {
+    shell_dialog(mut v, "confirm", true, shell_confirm_title(s), s.ses.theme, ShellMsg.Confirm { choice: SHELL_CONFIRM_CANCEL }) { mut v =>
         v.key(ui.KeyIn.Enter, ui.Mods {}, ShellMsg.Confirm { choice: SHELL_CONFIRM_CANCEL })
-        shell_text(mut v, "why", "You lose what you drew here. Undo cannot bring it back.", 13.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.dim))
+        shell_text(mut v, "why", why, 13.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.dim))
         v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
             shell_button(mut v, "discard", "Discard", false, .Hug, ShellMsg.Confirm { choice: SHELL_CONFIRM_DISCARD }, s.ses.theme)
             v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
-            shell_button(mut v, "keep", "Keep drawing", true, .Hug, ShellMsg.Confirm { choice: SHELL_CONFIRM_CANCEL }, s.ses.theme)
+            shell_button(mut v, "keep", keep, true, .Hug, ShellMsg.Confirm { choice: SHELL_CONFIRM_CANCEL }, s.ses.theme)
         }
     }
 }
 
 fn shell_draw_confirm(s: Shell, mut v: ui.View<ShellMsg>) {
+    if s.confirm == 0 { return }
     if s.confirm == CMD_CANCEL {
-        shell_draw_drop(s, mut v)
+        shell_draw_drop(s, mut v, "You lose what you drew here. Undo cannot bring it back.", "Keep drawing")
         return
     }
-    shell_dialog(mut v, "confirm", s.confirm != 0, "Save changes?", s.ses.theme, ShellMsg.Confirm { choice: SHELL_CONFIRM_CANCEL }) { mut v =>
+    if !s.ses.unsaved() {
+        shell_draw_drop(s, mut v, "The file does not have what you took back with Undo.", "Cancel")
+        return
+    }
+    shell_dialog(mut v, "confirm", true, shell_confirm_title(s), s.ses.theme, ShellMsg.Confirm { choice: SHELL_CONFIRM_CANCEL }) { mut v =>
         v.key(ui.KeyIn.Enter, ui.Mods {}, ShellMsg.Confirm { choice: SHELL_CONFIRM_SAVE })
         shell_text(mut v, "why", "Your changes are lost if you do not save them.", 13.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.dim))
         v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
@@ -2200,16 +2297,11 @@ fn shell_draw_quick(s: Shell, mut v: ui.View<ShellMsg>) {
     for i in 0..s.view.quick.len() {
         width += v.measure_text(s.view.quick[i].label, shell_font(11.5, ui.FACE_MEDIUM)) + 36.0
     }
-    // Viewport: from x 210 to the right panel, from y 44 to the status bar.
-    let lo_x: f32 = SHELL_LEFT_W + 6.0
-    let hi_x: f32 = s.win_w - SHELL_RIGHT_W - 6.0 - width
-    let left = SHELL_LEFT_W + s.view.quick_x + 18.0
-    if left > hi_x { left = hi_x }
-    if left < lo_x { left = lo_x }
-    // Above the point; below it when the point is near the top.
-    let top = shell_top_h(s) + s.view.quick_y - 52.0
-    if top < shell_top_h(s) + 8.0 { top = shell_top_h(s) + s.view.quick_y + 22.0 }
-    if top > s.win_h - 70.0 { top = s.win_h - 70.0 }
+    let view_w = (s.win_w - SHELL_LEFT_W - SHELL_RIGHT_W).to_f64()
+    let view_h = (s.win_h - shell_top_h(s) - SHELL_STATUS_H).to_f64()
+    let at = ses_quick_place(s.view.quick_x, s.view.quick_y, s.view.quick_keep, width.to_f64(), view_w, view_h)
+    let left = SHELL_LEFT_W + at.x.to_f32()
+    let top = shell_top_h(s) + at.y.to_f32()
     let layer = v.style(ui.Style { overlay: true, blocks_input: false })
     v.col("quick", ui.Box { w: .Fill, h: .Fill, style: layer, pad: ui.Insets { left, top } }) { mut v =>
         let box = v.style(ui.Style {
@@ -2560,7 +2652,7 @@ pub fn shell_recover(mut s: Shell, path: str) needs { std.sys.Fs } {
             let doc = doc_open(path)?
             s.ses.open_doc(move doc, "")
             s.ses.doc.dirty = true
-            s.ses.say("Recovered unsaved work")
+            s.ses.say(shell_with_mended("Recovered unsaved work", s.ses.doc))
         }
     } catch {
         DocError { msg } => {
@@ -2612,6 +2704,9 @@ pub fn shell_open_told(why: str) -> str {
     "Could not open: $reason. ${if why.contains("newer") { "Update BloodCAD" } else { "Choose another file" }}"
 }
 
+/// `text`, and what the program had to put into the document when it opened the file.
+pub fn shell_with_mended(text: str, doc: Doc) -> str { if doc.mended == "" { text.clone() } else { "$text. ${doc.mended}" } }
+
 /// Opens the project file `path`. False, with a message, when it cannot be read: the session stays as it was.
 pub fn shell_open_file(mut s: Shell, path: str) -> bool needs { std.sys.Fs } {
     try {
@@ -2619,7 +2714,7 @@ pub fn shell_open_file(mut s: Shell, path: str) -> bool needs { std.sys.Fs } {
         // The session runs the replay.
         let doc = doc_open(path)?
         s.ses.open_doc(move doc, path.clone())
-        s.ses.say("Opened ${shell_base_name(path)}")
+        s.ses.say(shell_with_mended("Opened ${shell_base_name(path)}", s.ses.doc))
         s.last_file = path.clone()
         shell_recent_add(mut s, path)
         true

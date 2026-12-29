@@ -19,8 +19,8 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # 940 adds a body, 941 changes only the data of the project, 942 stops the program, 943 misses, 944 opens a question,
-# 945 opens a panel with an error, 947 has no button, 948 has one that no press reaches. With 946 in the script the first
-# start stops before the trace, with 949 every start.
+# 945 opens a panel with an error, 947 has no button, 948 has one that no press reaches, 950 has a hint that a small
+# window cuts. With 946 in the script the first start stops before the trace, with 949 every start.
 PROGRAM = f"#!{sys.executable} -ISB" + r'''
 import json, os, sys
 a = sys.argv[1:]
@@ -31,10 +31,10 @@ if "949" in script or "946" in script and not os.path.exists(opt("--trace") + ".
     os.kill(os.getpid(), 9)
 bodies, data, undo, redo, dialog = 0, 0, [], [], ""
 out = open(opt("--trace"), "w")
-def line(n, act, miss="", toast="", error="", fields=[]):
+def line(n, act, miss="", toast="", error="", fields=[], hint="h", room=9):
     body = lambda i: {"id": i, "name": f"Box {i}", "shown": True, "reference": False, "placed": False, "group": "", "triangles": 12, "volume": 1.0,
                       "lo": {"x": i * 9, "y": 0, "z": 0}, "hi": {"x": i * 9 + 1, "y": 1, "z": 1}, "problem": "", "gap": "", "shape": "a"}
-    out.write(json.dumps({"n": n, "act": act, "miss": miss, "title": "t", "hint": "h", "hint_len": 1, "hint_room": [9, 9], "toast": toast, "dialog": dialog,
+    out.write(json.dumps({"n": n, "act": act, "miss": miss, "title": "t", "hint": hint, "hint_len": len(hint), "hint_room": [len(hint), len(hint), min(len(hint), room)], "toast": toast, "dialog": dialog,
         "tool": 1, "live": 0, "typed": "", "panel": {"title": "", "hint": "", "error": error, "fields": fields, "flags": [], "choices": [], "buttons": [], "more": []},
         "quick": [], "off": [], "lit": [], "doc": {"data": f"{data:08x}", "marker": 0, "steps": [], "bodies": [body(i) for i in range(bodies)]}, "dirty": False, "path": "",
         "undo": len(undo), "redo": len(redo), "sel": [], "readout": "", "view": {"name": "Iso", "flat": False, "w": 800, "h": 600, "target": {"x": 0, "y": 0, "z": 0}, "yaw": 0.0, "pitch": 0.5, "dist": 470.0},
@@ -53,6 +53,9 @@ for n, act in enumerate(script, 1):
     elif cmd == "944": dialog = "Save changes?"
     elif cmd == "945":
         line(n, act, error="Too small", fields=[{"label": "Width", "value": "x", "suffix": "mm", "error": e, "enabled": True} for e in ("", "Not a number")])
+        continue
+    elif cmd == "950":
+        line(n, act, hint="Click it twice")
         continue
     elif cmd == "110" and undo:
         redo.append((bodies, data)); bodies = undo.pop()[0]
@@ -388,6 +391,13 @@ class Pass(unittest.TestCase):
         code, out = self.go({"one": "== 948 Covered\nkind = now\nundos = 0\n"}, "one")
         self.assertEqual(code, 2, out)
 
+    def test_a_hint_that_the_view_cuts(self):
+        code, out = self.go({"one": "== 950 Long\nkind = now\nundos = 0\n-- it | 950 | True\n"}, "one")
+        self.assertEqual(code, 0, out)
+        self.assertRegex(self.findings, r"CUT +one 950 Long / it: the view shows 9 of 14 characters of the hint in a window 1000 wide: 'Click it twice'")
+        self.assertEqual(self.go({"one": ONE + GOOD}, "one")[0], 0)
+        self.assertNotIn("CUT", self.findings)
+
     def test_strict(self):
         code, out = self.go({"one": ONE + GOOD + WRONG, "faults": STILL}, "one", "--strict")
         self.assertEqual(code, 1, out)
@@ -536,6 +546,22 @@ class Pass(unittest.TestCase):
             self.assertEqual(m.covers(line, body), hides, (x, y))
         line.quick = []
         self.assertRaises(ValueError, m.covers, line, body)
+
+    def test_the_size_labels(self):
+        m = runner({"one": ONE}, tempfile.mkdtemp(prefix="pass-test-"))
+        plate = {"x": 550.0, "y": 372.0, "w": 98.0, "h": 74.0}
+        hole = {"x": 588.0, "y": 397.0, "w": 24.0, "h": 24.0}
+
+        def line(*labels):
+            return m.wrap({"seen": {"labels": [{"text": "1", "x": x, "y": y, "w": 40.0, "h": 17.0, "own": own} for x, y, own in labels]}})
+
+        self.assertTrue(m.apart(line((580, 450, plate), (580, 425, hole))))
+        self.assertTrue(m.apart(line((580, 446, plate), (580, 463, hole))))
+        # On its shape, on the other label, on both.
+        self.assertFalse(m.apart(line((580, 400, plate))))
+        self.assertFalse(m.apart(line((580, 450, plate), (600, 460, hole))))
+        self.assertFalse(m.apart(line((580, 400, plate), (590, 400, hole))))
+        self.assertRaises(ValueError, m.apart, line())
 
     def test_split_and_places(self):
         m = runner({"one": ONE}, tempfile.mkdtemp(prefix="pass-test-"))

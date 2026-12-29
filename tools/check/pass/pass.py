@@ -606,6 +606,18 @@ def covers(line, body):
     return min(b.x for b in bar) < max(xs) and max(b.x + b.w for b in bar) > min(xs) and min(b.y for b in bar) < max(ys) and max(b.y + b.h for b in bar) > min(ys)
 
 
+def apart(line):
+    """Each size label of the open sketch stands beside its shape, and no two of them touch."""
+    if not line.seen.labels:
+        raise ValueError("no size label")
+
+    def touch(a, b):
+        return a.x < b.x + b.w and a.x + a.w > b.x and a.y < b.y + b.h and a.y + a.h > b.y
+
+    all_ = line.seen.labels
+    return not any(touch(a, a.own) or any(touch(a, b) for b in all_[:i]) for i, a in enumerate(all_))
+
+
 def reader(lines):
     """Gives the value of an expression of faults.txt for these lines, or why it has none: what it reads is not there."""
     L = wrap(lines)
@@ -623,7 +635,7 @@ def reader(lines):
         out = [x for line in L[a : b + 1] for x in [line.toast, line.panel.error] + [f.error for f in line.panel.fields] if x]
         return " / ".join(dict.fromkeys(out))
 
-    env = {f.__name__: f for f in (near, same, said, words, shows, shapes, num, straight, same_view, tells, covers, abs, all, any, len, max, min, round, set, sorted, str, sum)}
+    env = {f.__name__: f for f in (near, same, said, words, shows, shapes, num, straight, same_view, tells, covers, apart, abs, all, any, len, max, min, round, set, sorted, str, sum)}
     env.update(__builtins__={}, L=L)
 
     def value(text):
@@ -723,6 +735,9 @@ def check(case):
             once("HINT", "", f"no hint {after(i)}")
         if i <= begin:
             continue
+        for room, where in zip(d["hint_room"], ("in this window", "in a window 1280 wide", "in a window 1000 wide")):
+            if room < d["hint_len"]:
+                once("CUT", d["hint"], f"the view shows {room} of {d['hint_len']} characters of the hint {where}: {d['hint']!r}")
         places = {}
         old = {b["id"]: b for b in L[i - 1]["doc"]["bodies"]}
         stood = {(b["shape"], json.dumps(b["lo"]), json.dumps(b["hi"])) for b in L[begin]["doc"]["bodies"]}
@@ -983,7 +998,7 @@ def report(run, cases, reasons):
                     if text:
                         says.setdefault(where + text, c.id)
     with open(os.path.join(OUT, "texts.txt"), "w", encoding="utf-8") as f:
-        f.write("HINTS: characters, text (the view shows 85 in a window 1280 wide and 38 in one 1000 wide)\n")
+        f.write("HINTS: characters, text (the view shows two lines, of 85 in a window 1280 wide and of 38 in one 1000 wide)\n")
         for t in sorted(hints, key=lambda t: -len(t)):
             f.write(f"{len(t):4d} {t}    <- {hints[t]}\n")
         f.write("\nMESSAGES\n")
