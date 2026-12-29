@@ -73,7 +73,7 @@ pub fn rt_resolve(film: RtFilm, mut rgba: Vec<u8>)                    // every r
 pub fn rt_resolve_rows(film: RtFilm, mut rgba: Vec<u8>, y0: u64, y1: u64)
 ```
 
-Film: `sum` holds 3 floats per pixel (linear red, green, blue sums). `n[y]` is the number of samples row `y` holds. `next_row` is the first row of the pass in work that is not done. `passes` counts whole passes. `rt_resolve` divides each row by its own `n`, so a half-done pass shows no bands; a row with `n == 0` gives the studio backdrop colour.
+Film: `sum` holds 3 floats per pixel (linear red, green, blue sums). `n[y]` is the number of samples row `y` holds. `next_row` is the first row of the pass in work that is not done. `passes` counts whole passes. `rt_resolve` divides each row by its own `n`, so a half-done pass shows no bands; a row with `n == 0` has no light yet and gives black (the window shows the preview there).
 
 Units: `layer_mm` in mm, 0 = off, the printed look uses the printer's layer height (0.2 by default). `exposure` in stops, 0 = as the studio sets it. `aperture` is the lens radius in mm, 0 = everything sharp. `focus` is the distance from the eye in mm, 0 = `cam.dist`.
 
