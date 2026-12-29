@@ -112,6 +112,9 @@ kind = fault
 fixed = ? Is it so in the live window?
 """
 STILL = "== 1 there\nkind = fault\nfixed = L[-1].dialog != ''\n-- it | 940 | len(L[-1].doc.bodies) == 1\n"
+GONE = "== 1 gone\nkind = fault\nfixed = len(L[-1].doc.bodies) == 1\n-- it | 940 | len(L[-1].doc.bodies) == 6\n"
+# The run that mkdoc.py makes the document from, when fault 1 is fixed.
+WHOLE = ("--strict", "--shots", "--expect-gone", "1")
 
 
 def fault_list():
@@ -123,29 +126,33 @@ def fault_list():
 
 
 class Pass(unittest.TestCase):
+    def run_once(self, *args):
+        """The exit code and what the runner prints. `findings` and `totals` are what stands in the folder then."""
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            try:
+                code = self.module.main(list(args))
+            except SystemExit as e:
+                code = e.code
+        self.findings, self.totals = "", {}
+        path = os.path.join(self.module.OUT, "findings.txt")
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                self.findings = f.read()
+        path = os.path.join(self.module.OUT, "totals.json")
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                self.totals = json.load(f)
+        return code, out.getvalue()
+
     def go(self, groups, *args, busy=False):
-        """The exit code and what the runner prints. `busy`: another run has the folder."""
+        """One run in a folder of its own. `busy`: another run has the folder."""
         with tempfile.TemporaryDirectory() as folder, contextlib.ExitStack() as held:
             self.module = runner(groups, folder)
             if busy:
                 os.makedirs(self.module.OUT)
                 fcntl.flock(held.enter_context(open(os.path.join(self.module.OUT, "lock"), "w")), fcntl.LOCK_EX)
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-                try:
-                    code = self.module.main(list(args))
-                except SystemExit as e:
-                    code = e.code
-            self.findings, self.totals = "", {}
-            path = os.path.join(folder, "out", "findings.txt")
-            if os.path.exists(path):
-                with open(path, encoding="utf-8") as f:
-                    self.findings = f.read()
-            path = os.path.join(folder, "out", "totals.json")
-            if os.path.exists(path):
-                with open(path, encoding="utf-8") as f:
-                    self.totals = json.load(f)
-            return code, out.getvalue()
+            return self.run_once(*args)
 
     def test_a_clean_run_is_0(self):
         code, out = self.go({"one": ONE + GOOD}, "one")
@@ -232,6 +239,87 @@ class Pass(unittest.TestCase):
         for args in (("one",), ("one", "faults:2")):
             self.go(groups, *args)
             self.assertRaisesRegex(AssertionError, "--expect-gone", m.open_faults, self.totals, 6)
+
+    def swap(self, path, old, new):
+        """Changes a file of the test, as a person does between two runs."""
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn(old, text)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text.replace(old, new))
+
+    def test_the_totals_are_those_of_the_last_run(self):
+        """A run of the faults alone must not leave the totals of an earlier run, where a fault that is back was fixed."""
+        with tempfile.TemporaryDirectory() as folder:
+            self.module = runner({"one": ONE + GOOD, "faults": GONE}, folder)
+            code, out = self.run_once(*WHOLE)
+            self.assertEqual((code, self.totals["faults"]), (0, {"1": True}), out)
+            self.swap(self.module.BIN, "bodies += 1", "bodies += 6")
+            code, out = self.run_once("faults")
+            self.assertRegex(out, "F1 gone: still there")
+            self.assertEqual(self.totals["faults"], {"1": False})
+            self.assertEqual(self.findings.splitlines()[0], f"run {self.totals['run']}")
+            # A run that does not end leaves none.
+            self.swap(self.module.BIN, "#!", "#!/no/such/")
+            self.assertEqual(self.run_once("faults")[0], 2)
+            self.assertEqual(self.totals, {})
+
+    def test_the_document_needs_one_whole_run_of_today(self):
+        """mkdoc.py asks stale(): the last run must have everything, and be of the program, the runner and the scripts of today."""
+        with tempfile.TemporaryDirectory() as folder:
+            self.module = m = runner({"one": ONE + GOOD, "two": ONE.replace("940", "941"), "faults": GONE}, folder)
+            self.assertRegex("; ".join(m.stale()), "no totals.json")
+            for args, why in ((("faults",), "no group one, no group two, no --strict, no --shots, no --expect-gone"), (("one:940", "two", *WHOLE), "only a part of one"), (("one", *WHOLE), "no group two"),
+                              (WHOLE[:1] + WHOLE[2:], "no --shots"), (WHOLE[1:] + ("one", "two"), "no --strict"), (WHOLE[:2] + ("one", "two", "faults"), "no --expect-gone")):
+                self.run_once(*args)
+                self.assertEqual(m.stale(), [f"the last run was not a whole one: {why}"], args)
+            self.assertEqual(self.run_once(*WHOLE[:3], "none")[0], 1)
+            self.assertEqual(m.stale(), ["the last run ended with exit code 1"])
+
+            code, out = self.run_once(*WHOLE)
+            self.assertEqual((code, m.stale()), (0, []), out)
+            # What is changed after the run, by name. An expression of a fault counts too.
+            scripts = os.path.join(folder, "scripts")
+            for name, path, old, new in (("the program", m.BIN, "bodies += 1", "bodies += 6"), ("faults.txt", os.path.join(scripts, "faults.txt"), "== 6", "== 5"), ("one.txt", os.path.join(scripts, "one.txt"), "a body", "one body")):
+                self.swap(path, old, new)
+                self.assertEqual(m.stale(), [f"changed after the last run: {name}"])
+                self.swap(path, new, old)
+                self.assertEqual(m.stale(), [])
+            more = os.path.join(scripts, "more.txt")
+            with open(more, "w", encoding="utf-8") as f:
+                f.write(ONE)
+            self.assertEqual(m.stale(), ["changed after the last run: more.txt"])
+            os.remove(more)
+            # The findings of another run, and a program that is older than its source.
+            self.swap(os.path.join(m.OUT, "findings.txt"), "run ", "run 1")
+            self.assertEqual(m.stale(), ["findings.txt is from another run"])
+            self.swap(os.path.join(m.OUT, "findings.txt"), "run 1", "run ")
+            os.utime(m.BIN, (1, 1))
+            self.assertRegex("; ".join(m.stale()), r"^the program is older than \S+")
+            # The totals of the runner before this rule.
+            with open(os.path.join(m.OUT, "totals.json"), "w", encoding="utf-8") as f:
+                json.dump({"scenarios": 6, "faults": {"1": True}}, f)
+            self.assertEqual(m.stale(), ["totals.json is from an older runner"])
+
+    def test_the_document_is_not_written_from_a_part(self):
+        """mkdoc.py itself: it says why, and leaves the document as it is."""
+        document = os.path.join(HERE, "..", "..", "..", "docs", "click-through.md")
+        with open(document, encoding="utf-8") as f:
+            before = f.read()
+        with tempfile.TemporaryDirectory() as folder:
+            self.module = runner({"one": ONE + GOOD, "faults": GONE}, folder)
+            self.run_once("faults")
+            run = subprocess.run([sys.executable, "-B", os.path.join(HERE, "gen", "mkdoc.py")], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("no document: the last run was not a whole one: no group one", run.stderr)
+        with open(document, encoding="utf-8") as f:
+            self.assertEqual(f.read(), before)
+
+    def test_the_fault_list_is_written_out(self):
+        """faults.txt is what gen/flist.py says: a changed expression there does nothing before gen/mkfaults.py ran."""
+        text = subprocess.run([sys.executable, "-B", "-c", "import mkfaults; print(mkfaults.text(), end='')"], cwd=os.path.join(HERE, "gen"), capture_output=True, text=True, check=True).stdout
+        with open(os.path.join(HERE, "faults.txt"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), text)
 
     def test_the_document_needs_a_reason_for_each_finding(self):
         """mkdoc.py: a finding that only a fixed fault explains has no reason, as for --strict."""

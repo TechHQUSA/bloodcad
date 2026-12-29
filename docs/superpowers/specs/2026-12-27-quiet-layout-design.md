@@ -988,7 +988,8 @@ and `gate.sh` stand in `tools/check/pass/`. "In Quiet" means with
 
 **"As before"** compares two runs of `run.sh --shots`, each with its own folder
 in `OUT`: one with the program before the stage, one with the program after it.
-`diff` compares the two `findings.txt`. `diff -rq -x 'look_14[1345]_*'` compares
+`diff` compares the two `findings.txt`: only the first line differs, the id of
+the run. `diff -rq -x 'look_14[1345]_*'` compares
 the two folders `shots`, without the six pictures of the photo commands: their
 tracing follows the clock. The other 134 are 133 of today and a new one (#4).
 The first commit of stage 1 makes them repeatable (#2).

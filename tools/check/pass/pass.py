@@ -20,7 +20,10 @@ Each scenario is one run of `bloodcad --trace FILE --run SCRIPT` with its own pr
 scenario. The traces are out/pass/GROUP_COMMAND_NAME.jsonl: the program changes files only in the folder of its trace.
 out/pass/findings.txt has every finding with its script and what explains it, out/pass/summary.txt the state at each
 mark of each scenario, out/pass/texts.txt every hint and message. A finding is a place to look at, not always a fault.
-A scenario is skipped when its command has no button in the state that it needs.
+A scenario is skipped when its command has no button in the state that it needs. out/pass/totals.json has the numbers of
+the last run, what it left out, and a hash of the program, of this file and of each file with scripts: gen/mkdoc.py
+writes no document when one of them changed since then (`stale`). Its `run` is the first line of findings.txt too, so
+that line is another one in each run.
 
 A group file has blocks:
 
@@ -70,12 +73,14 @@ import argparse
 import concurrent.futures
 import fcntl
 import glob
+import hashlib
 import json
 import math
 import os
 import re
 import subprocess
 import sys
+import time
 import zipfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", ".."))
@@ -944,9 +949,10 @@ def command_titles():
     return out
 
 
-def report(cases, reasons):
+def report(run, cases, reasons):
     hints, says = {}, {}
     with open(os.path.join(OUT, "summary.txt"), "w", encoding="utf-8") as f, open(os.path.join(OUT, "findings.txt"), "w", encoding="utf-8") as g:
+        g.write(f"run {run}\n\n")
         for c in cases:
             f.write(f"\n{c.block.group} {c.id}: {len(c.lines)} lines, {len(c.found)} findings{', skipped' if c.skipped else ''}\n    {c.script}\n")
             for mark, n in c.marks.items():
@@ -1012,6 +1018,49 @@ def take_folder():
     except OSError:
         stop(f"another run uses {OUT}: wait for it, or give this one its own folder with OUT=FOLDER")
     return f
+
+
+def inputs():
+    """What decides the result of a run, by name: a hash of the program, of this file and of each file with scripts."""
+    files = {"the program": BIN, "pass.py": os.path.abspath(__file__), **{f: os.path.join(HERE, f) for f in sorted(os.listdir(HERE)) if f.endswith(".txt")}}
+    out = {}
+    for name, path in files.items():
+        with open(path, "rb") as f:
+            out[name] = hashlib.sha256(f.read()).hexdigest()
+    return out
+
+
+def lacks(o, groups, wanted):
+    """What gen/mkdoc.py needs and this run does not have."""
+    out = [f"no group {g}" for g in groups if g not in wanted] + [f"only a part of {g}" for g in groups if wanted.get(g)]
+    out += [f"no --{k}" for k, v in (("strict", o.strict), ("shots", o.shots), ("expect-gone", o.expect_gone)) if not v]
+    return out + ([] if (SIZE, LAYOUT) == NORMAL else [f"another window: {SIZE} {' '.join(LAYOUT)}"])
+
+
+def stale():
+    """Why the last run in OUT does not say what is fixed today. Empty when it does."""
+    path = os.path.join(OUT, "totals.json")
+    if not os.path.exists(path):
+        return ["there is no totals.json: no run ended"]
+    t, out = json.loads(read(path)), []
+    if "run" not in t:
+        return ["totals.json is from an older runner"]
+    if t["lacks"]:
+        out.append(f"the last run was not a whole one: {', '.join(t['lacks'])}")
+    elif t["exit"]:
+        out.append(f"the last run ended with exit code {t['exit']}")
+    if read(os.path.join(OUT, "findings.txt")).partition("\n")[0] != f"run {t['run']}":
+        out.append("findings.txt is from another run")
+    now = inputs()
+    changed = [k for k in {**t["inputs"], **now} if t["inputs"].get(k) != now.get(k)]
+    if changed:
+        out.append(f"changed after the last run: {', '.join(changed)}")
+    # The hash cannot say this: somebody changed the source and did not build. The same source gives the same program.
+    source = glob.glob(os.path.join(ROOT, "src", "**", "*.blood"), recursive=True) + glob.glob(os.path.join(ROOT, "package.*"))
+    last = max(source, key=os.path.getmtime)
+    if os.path.getmtime(BIN) < os.path.getmtime(last):
+        out.append(f"the program is older than {os.path.relpath(last, ROOT)}: remove it and build it. When it comes out the same, the run still holds")
+    return out
 
 
 def options(argv):
@@ -1089,8 +1138,12 @@ def main(argv):
     for d in (FILES, WRITES, WORK, os.path.join(OUT, "shots")):
         os.makedirs(d, exist_ok=True)
     held = take_folder()  # until main ends
-    for f in glob.glob(os.path.join(WORK, "bloodcad-photo-*.png")) + glob.glob(os.path.join(OUT, "make.jsonl")):
+    # The old totals go first: a run that does not end must leave none.
+    for f in glob.glob(os.path.join(OUT, "totals.json")) + glob.glob(os.path.join(WORK, "bloodcad-photo-*.png")) + glob.glob(os.path.join(OUT, "make.jsonl")):
         os.remove(f)
+    if not os.path.exists(BIN):
+        stop(f"there is no program {BIN}: build it")
+    this, made_of = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {os.getpid()}", inputs()
 
     # What explains a finding.
     rules = right + [r for b in faults.values() for r in b.rules]
@@ -1107,7 +1160,7 @@ def main(argv):
             play(proofs, pool)
         made = list(pool.map(shoot, pictures))
     state = {n: Fault(b, [c for c in cases + proofs if c.block is b]) for n, b in ran.items()}
-    report(cases, {(c, what, detail): ", ".join(r.reason for r in fits) or "not explained" for c, what, detail, fits in found})
+    report(this, cases, {(c, what, detail): ", ".join(r.reason for r in fits) or "not explained" for c, what, detail, fits in found})
 
     for path, why in made:
         print(path + (f": {why}" if why else ""))
@@ -1120,17 +1173,15 @@ def main(argv):
         print(f"{count(len(shown), 'fault')}: {k.count('there')} still there, {sum(1 for f in shown if f.fixed)} gone and fixed, {sum(1 for f in done if f.unfixed)} gone but not fixed, "
               f"{sum(1 for f in done if f.question and not f.unfixed)} gone with a question, {k.count('look')} to look at, {k.count('none')} without a script")
     mine = [c for c in cases if c.block.get("kind") != "fault"]
+    by, bare = {}, sorted({c.block.cmd for c in mine if c.skipped})
+    for _, what, _, _ in found:
+        by[what] = by.get(what, 0) + 1
+    clean = sum(1 for c in mine if not c.found and not c.skipped)
+    commands = len({(c.block.group, c.block.cmd) for c in mine})
+    if bare:
+        print(f"skipped: {len(bare)} by button, there is none on the screen: {' '.join(map(str, bare))}")
     if mine:
-        by, bare = {}, sorted({c.block.cmd for c in mine if c.skipped})
-        for _, what, _, _ in found:
-            by[what] = by.get(what, 0) + 1
-        clean = sum(1 for c in mine if not c.found and not c.skipped)
-        commands = len({(c.block.group, c.block.cmd) for c in mine})
-        if bare:
-            print(f"skipped: {len(bare)} by button, there is none on the screen: {' '.join(map(str, bare))}")
         print(f"{count(len(mine), 'scenario')} of {count(commands, 'command')}: {clean} without a finding, {len(bare)} skipped, {len(mine) - clean - len(bare)} with findings. " + ", ".join(f"{k} {v}" for k, v in sorted(by.items())))
-        with open(os.path.join(OUT, "totals.json"), "w", encoding="utf-8") as f:
-            json.dump({"scenarios": len(mine), "commands": commands, "clean": clean, "skipped": len(bare), "findings": len(found), "kinds": by, "right": sum(1 for *_, fits in found if fits and fits[0].fault is None), "pictures": len(made), "faults": {f.block.cmd: f.fixed for f in shown}}, f)
     lost = [f"{c.block.group} {c.id} (exit {c.lost[0]})" for c in cases + proofs if c.lost]
     if lost:
         print(f"started again: {len(lost)}, the program stopped before its first action: {'; '.join(lost)}")
@@ -1159,7 +1210,11 @@ def main(argv):
     broken += [f"{path}: {why}" for path, why in made if why]
     for text in broken:
         print(f"could not run: {text}")
-    return 2 if broken else code
+    code = 2 if broken else code
+    with open(os.path.join(OUT, "totals.json"), "w", encoding="utf-8") as f:
+        json.dump({"run": this, "exit": code, "lacks": lacks(o, groups, wanted), "inputs": made_of, "scenarios": len(mine), "commands": commands, "clean": clean, "skipped": len(bare), "findings": len(found), "kinds": by,
+                   "right": sum(1 for *_, fits in found if fits and fits[0].fault is None), "pictures": len(made), "faults": {f.block.cmd: f.fixed for f in shown}}, f)
+    return code
 
 
 if __name__ == "__main__":
