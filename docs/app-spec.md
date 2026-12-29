@@ -78,9 +78,10 @@ When another program comes to the front in the middle of a drag, no release come
 
 "Show frame rate" (149) shows a line such as `24 fps · 41 ms · 486k tri · 780x730` at the top right of the view (`shell_fps.blood`): the
 average rate of the last half second, the whole work for the last picture (event, drawing, upload, window), the triangles of the shown bodies
-("tri shown" when a body is hidden: the chip at the left counts all bodies) and the pixels of the picture. While the view rests there is no
-rate, only the last picture. Off at first; the choice stays in `settings.json` (`frame_rate`). It never asks for a picture of the view. A
-`--shot` and a `--trace` script have no clock: there the rate and the time are dashes. Photo mode does not show it.
+("tri shown" when a body is hidden: the chip at the left counts all bodies) and the pixels of the picture. It goes below the box of a slow
+step. While the view rests there is no rate, only the last picture. Off at first; the choice stays in `settings.json` (`frame_rate`). It
+never asks for a picture of the view. A `--shot` and a `--trace` script have no clock: there the rate and the time are dashes. Photo mode
+does not show it.
 
 ## Tools = live steps
 
