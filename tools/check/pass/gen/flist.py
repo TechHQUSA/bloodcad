@@ -377,7 +377,8 @@ f("hint-long", "Minor", "The hint in the view is cut",
   "`src/app/ses_scene.blood:500-509` (`ses_hud`) cuts the hint to one line (`ses_cut`); the status line: `src/app/shell.blood:1862, 1873` (`shell_draw_status`)",
   "Break the hint into two lines and keep each hint under 76 characters: two lines of 38 in the smallest window. `sht_hint_room` (`src/app/shell_trace.blood`) has the same sum for the trace: change it too",
   [], "L[-1].hint_len > L[-1].hint_room[0]",
-  "L[-1].hint != L[-3].hint and L[-1].hint_len <= min(L[-1].hint_room)",
+  # The view (at three widths) and the status line, which is below the view.
+  "L[-1].hint != L[-3].hint and L[-1].hint_len <= min(L[-1].hint_room) and any(t.text == L[-1].hint and t.cut == '' and t.y > 44 + L[-1].view.h for t in L[-1].seen.texts)",
   more=[(n, s + ",look", "L[-1].hint_len > L[-1].hint_room[0]") for n, s in (("Open line", SK + ",200"), ("Spline", SK + ",201"),
         ("Loft guide", "150," + R20 + ",67,60,pull:-:-5:-5:20:5:5:20,67,181"), ("an edge", "10,113,114,at:-:0:-15:20"), ("Photo mode", "10,113,141"))],
   explains=[r"CUT | * |  at \d+ 62[01], "])

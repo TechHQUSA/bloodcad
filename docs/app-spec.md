@@ -37,6 +37,9 @@ Goals, in order: **approachable** (a beginner makes a printable part in a minute
 ```
 Left 210 pt, right 290 pt, top bar 44 pt, status 26 pt. Dark theme. Minimum window 1000 x 640.
 
+The status line shows the hint and the readout whole. When they need the room (`shell_status_fit`), it leaves out first the name of the theme (its dot
+stays), then the replay time and the triangles, then the end of the body's name inside the readout, and only then the end of the hint.
+
 ## Mouse and keys (macOS sends no right or middle button)
 
 | Input | Effect |
@@ -189,6 +192,9 @@ bottom-left; print check overlay when on (triangles needing support tinted red f
 Size labels of a sketch (`ses_size.blood`, up to 12 shapes): a label stands below its shape, else above, right or left of it, and inside only when
 the shape fills the view (`ses_size_place`). No two labels touch, the labels of constraints count too, and a label hides a line only when there is
 no other place. While a shape is drawn, its label is on the far side of the pointer. A text has the size of its letters. A trace lists the labels in `seen`.
+The hint at the lower end of the view (`ses_hint_lines`) takes two lines when it must. Two lines of the smallest window (1000 x 640) have 38 characters
+each, so a hint has at most 76, and it must break at a space: a test runs every command for it. The panel has room for a longer text. The hint, the bar
+beside the selection and the size labels share the room there (`SES_HINT_ROOM`).
 Labels use `Canvas.label2`. `set_viewport(w, h, scale)` gives the size in points and the pixel scale; `render(full)`
 draws at 1 x points while `full` is false and at `scale` when true. Coordinates in all pointer calls are points.
 `RenderMesh` per body is rebuilt only when `doc.rev` changes.

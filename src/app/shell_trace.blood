@@ -145,7 +145,7 @@ struct ShtLine {
     title: str
     hint: str
     hint_len: u64
-    /// How many characters of a hint show: in this window, in one 1280 points wide, and in the smallest (1000).
+    /// How many characters of this hint the view shows: in this window, in one 1280 points wide, and in the smallest (1000).
     hint_room: Vec<u64>
     /// The message that this action showed.
     toast: str
@@ -202,12 +202,13 @@ struct ShtRun {
     shown: u64 = 0
 }
 
-/// How many characters of the hint a view `w` points wide shows at `q` pixels per point, as `ses_hud` cuts it.
-pub fn sht_hint_room(w: f64, q: f64) -> u64 {
-    let cell = (FONT_W * ses_text_scale(q)).to_f64()
-    let room = w * q - 248.0 * q
-    if room <= cell * 8.0 { return 0 }
-    ((room - 19.0 * q) / cell).floor().to_u64()
+/// How many characters of `hint` a view `w` points wide shows at `q` pixels per point.
+priv fn sht_hint_room(hint: str, w: f64, q: f64) -> u64 {
+    let lines = ses_hint_lines(hint, ses_hint_most(w * q, q))
+    if std.text.join(lines, " ") == hint { return sht_len(hint) }
+    let n: u64 = 0
+    for i in 0..lines.len() { n += sht_len(lines[i]) - (if lines[i].ends_with("...") { 3u64 } else { 0u64 }) }
+    n
 }
 
 fn sht_len(text: str) -> u64 {
@@ -382,7 +383,7 @@ fn sht_line(s: Shell, r: ShtRun, act: str, files: Vec<ShtAsk>) -> ShtLine {
         title: s.ses.title()
         hint: s.ses.hint.clone()
         hint_len: sht_len(s.ses.hint)
-        hint_room: [sht_hint_room(s.ses.vw, s.ses.scale), sht_hint_room(1280.0 - sides, 2.0), sht_hint_room(1000.0 - sides, 2.0)]
+        hint_room: [sht_hint_room(s.ses.hint, s.ses.vw, s.ses.scale), sht_hint_room(s.ses.hint, 1280.0 - sides, 2.0), sht_hint_room(s.ses.hint, 1000.0 - sides, 2.0)]
         toast: if s.ses.toast_seq != r.toast { s.ses.toast.clone() } else { "" }
         dialog: sht_dialog(s)
         tool: s.ses.tool
@@ -1651,11 +1652,17 @@ test "trace: the keys - and =, Option with a drag, the right button and a disabl
     assert curve[5].doc.data != flat[5].doc.data
 }
 
-/// The picture of a view with a hint of `n` characters that ends in `end`.
-priv fn sht_t_hud(w: f64, q: f64, n: u64, end: str) -> u64 {
+/// A hint of `n` characters in words of up to 6 letters. It ends in `end`.
+priv fn sht_t_hint(n: u64, end: str) -> str {
     let hint = ""
-    for i in 0..n - 1 { hint.push("a") }
+    for i in 0..n - 1 { hint.push(if i % 7 == 6 && i + 2 < n { " " } else { "a" }) }
     hint.push(end)
+    hint
+}
+
+/// The picture of a view with such a hint.
+priv fn sht_t_hud(w: f64, q: f64, n: u64, end: str) -> u64 {
+    let hint = sht_t_hint(n, end)
     let cv = Canvas.new((w * q).to_u64(), (300.0 * q).to_u64())
     ses_hud(mut cv, Camera.default(), SesHud { view: "Iso", ortho: false, tris: 0, ms: 0.0, hint, note: "" }, q, thm_named("Blood"))
     std.hash.fnv1a(cv.rgba.view_of())
@@ -1664,11 +1671,18 @@ priv fn sht_t_hud(w: f64, q: f64, n: u64, end: str) -> u64 {
 test "trace: the room for a hint is what the view draws" {
     for w in [500.0f64, 700.0f64, 780.0f64] {
         for q in [1.0f64, 1.5f64, 2.0f64] {
-            let room = sht_hint_room(w, q)
-            assert room > 8
-            // The last character shows in a hint of that length, and not in one that is longer by one.
-            assert sht_t_hud(w, q, room, "b") != sht_t_hud(w, q, room, "c")
-            assert sht_t_hud(w, q, room + 1, "b") == sht_t_hud(w, q, room + 1, "c")
+            let most = ses_hint_most(w * q, q)
+            assert most > 8
+            let whole: u64 = 0
+            for n in [most, most + 1, 2 * most - 6, 2 * most - 3, 2 * most - 1, 2 * most, 2 * most + 1, 2 * most + 9] {
+                // The last character shows when the trace says that all of them do.
+                let all = sht_hint_room(sht_t_hint(n, "b"), w, q) == n
+                assert (sht_t_hud(w, q, n, "b") != sht_t_hud(w, q, n, "c")) == all
+                assert all || sht_hint_room(sht_t_hint(n, "b"), w, q) < n
+                if all { whole += 1 }
+            }
+            // One line and two lines are whole, more is not.
+            assert whole >= 3 && whole <= 6
         }
     }
 }
@@ -2622,6 +2636,40 @@ test "trace: the buttons of the top bar stay in their place when Persp becomes F
             let a = sht_t_place(l[1], cmd)
             let b = sht_t_place(l[3], cmd)
             assert a.w > 0.0 && absf(a.x - b.x) < 0.01 && absf(a.w - b.w) < 0.01
+        }
+    }
+}
+
+test "trace: a narrow status line has the hint and the size whole, and a long name loses its end" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/run")?
+        for long in [false, true] {
+            let sh = ui.Window.headless(.Dark)
+            // A letter of the test window is 7.8 wide, a real one 5.9 or 6.6: these 1200 are like 1000 on a screen.
+            let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 640.0)
+            let s = shell_new(Session.new())
+            s.win_w = 1200.0
+            s.win_h = 640.0
+            s.ses.set_viewport(700.0, 570.0, 1.0)
+            s.ses.command(CMD_BOX)
+            s.ses.command(CMD_ACCEPT)
+            if long { s.ses.rename_body(s.ses.doc.bodies[0].id, "A lid with a name that is too long for the line") }
+            assert sht_run(mut s, mut w, mut sh, "look", "/run/t.jsonl")
+            let lines = sht_t_lines("/run/t.jsonl")
+            let l = lines[1].clone()
+            assert l.hint.starts_with("G moves") && sht_t_cuts(l, l.hint) == "."
+            assert l.readout.ends_with(": 40 x 30 x 20 mm, 24 cm3, about 30 g PLA")
+            // The replay time and the name of the theme made room.
+            assert !sht_t_shows(l, shell_spaced("REPLAY")) && !sht_t_shows(l, shell_spaced(shell_upper(s.ses.theme.name)))
+            if !long {
+                assert sht_t_cuts(l, l.readout) == "."
+                continue
+            }
+            // The size behind the name is whole.
+            let size = l.readout[(l.readout.find(": ") ?? 0)..l.readout.len()]
+            let shown = ""
+            if l.seen is .Some(now) { for i in 0..now.texts.len() { if now.texts[i].text.starts_with("Body A lid") { shown = now.texts[i].text.clone() } } }
+            assert shown.ends_with("…$size") && shown.len() < l.readout.len()
         }
     }
 }

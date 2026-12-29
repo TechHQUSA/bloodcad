@@ -735,6 +735,9 @@ def check(case):
             once("HINT", "", f"no hint {after(i)}")
         if i <= begin:
             continue
+        for room, where in zip(d["hint_room"], ("in this window", "in a window 1280 wide", "in a window 1000 wide")):
+            if room < d["hint_len"]:
+                once("CUT", d["hint"], f"the view shows {room} of {d['hint_len']} characters of the hint {where}: {d['hint']!r}")
         places = {}
         old = {b["id"]: b for b in L[i - 1]["doc"]["bodies"]}
         stood = {(b["shape"], json.dumps(b["lo"]), json.dumps(b["hi"])) for b in L[begin]["doc"]["bodies"]}
@@ -995,7 +998,7 @@ def report(run, cases, reasons):
                     if text:
                         says.setdefault(where + text, c.id)
     with open(os.path.join(OUT, "texts.txt"), "w", encoding="utf-8") as f:
-        f.write("HINTS: characters, text (the view shows 85 in a window 1280 wide and 38 in one 1000 wide)\n")
+        f.write("HINTS: characters, text (the view shows two lines, of 85 in a window 1280 wide and of 38 in one 1000 wide)\n")
         for t in sorted(hints, key=lambda t: -len(t)):
             f.write(f"{len(t):4d} {t}    <- {hints[t]}\n")
         f.write("\nMESSAGES\n")
