@@ -812,12 +812,17 @@ screen of 60 (2.6).
 
 *   **`offscreen: bool`.** `shell_live` presents to the screen, the loop of a script does not. The window keeps a record of
     the frame that waits for each of the two (2.6). `offscreen` picks the record and the present that belong together.
-*   **Step 1 shows first when `shell_waits(s) != 0 || s.ses.photo_builds()`.** These are the two things that can hold the
-    loop without a limit of time. The condition for a command is not `s.todo != 0 || s.ses.request != 0`: that is also true
-    in the turn that only opens "Save changes?", where nothing holds the loop.
+*   **Step 1 shows first when `shell_waits(s) != 0 || s.ses.photo_builds()`.** A file panel stays open until the person
+    closes it, and the scene of a photo took up to 256 ms. The condition for a command is not
+    `s.todo != 0 || s.ses.request != 0`: that is also true in the turn that only opens "Save changes?", where nothing holds
+    the loop.
 *   **Photo mode builds its scene** when it starts, and when a body comes or goes. That takes 140 to 250 ms for 473,344
     triangles, outside the limit of a step. Without the second part of the condition a press on Photo got no answer for so
-    long (measured). In every other turn of Photo mode a change of a panel waits for the step of the photo.
+    long (measured). It is also true while the geometry process owes an answer: a body can then come in this turn, after
+    the condition was read. Another studio, finish or quality does not build the scene. In every other turn of Photo mode
+    a change of a panel waits for the step of the photo.
+*   **Other work without a limit does not show step 1 first:** the picture of the view (20 to 35 ms with 473,344
+    triangles), and the sharp picture 200 ms after the last move (40 to 65 ms). The turn shows their result.
 *   **`n_frame` counts a frame that the window took** (`present` gives its time in microseconds, or 0). A frame that the
     window refused does not count.
 *   **`run_present` of `ui` (`UI-SRC/window/run.blood:66-71`) does the same job, but it is `priv`** and knows only the frame
@@ -832,7 +837,7 @@ screen of 60 (2.6).
 | A turn that changes only a panel: a message, a tip, a question, a menu | 2/0 with a message or a tip, fails | 1/0 |
 | A turn without a change | 0/0 | 0/0 |
 | A file command: the frame of step 1, then the command, then the frame of its result | 2/0 | 2/0 |
-| Photo mode: a press on Photo, a press on the eye of a body | 2/1 | 2/1 |
+| Photo mode: a press on Photo, on Undo or Redo of a step, on the eye of a body | 2/1 | 2/1 |
 | Photo mode: a swipe | 2/1, fails | 1/1 |
 
 Two more tests hold what only the new functions have: the file is not there yet when the first frame shows, and the two
