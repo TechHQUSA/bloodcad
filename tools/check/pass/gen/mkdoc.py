@@ -142,6 +142,9 @@ def cell(s):
 
 ftable = "\n".join(f"| F{i} | {x['weight']} | {'open' if i in OPEN else 'fixed'} | {cell(x['where'])} | `{cell(x['steps'])}` | {cell(x['happens'])} | {cell(x['should'])} | {cell(x['cause'])} | {cell(x['fix'])} | {cell(x['src'])} |" for i, x in enumerate(F, 1))
 asks = [f"F{i}" for i, x in enumerate(F, 1) if x["fixed"].startswith("?")]
+ask = f"""{len(asks)} faults have a question there, because no trace can show them: {', '.join(asks)}.
+Look at these by hand: `--expect-gone` cannot hold when it names one of them.""" if len(asks) != 1 else f"""1 fault has a question there, because no trace can show it: {asks[0]}.
+Look at it by hand: `--expect-gone` cannot hold when it names it."""
 proofs = sum(1 + len(x["more"]) for x in F if x["check"])
 reasons = "\n".join(dict.fromkeys("- " + x.split("|", 3)[2].strip() for x in flist.RIGHT))
 
@@ -212,8 +215,7 @@ window, `LAYOUT=` the top bar without the room for the macOS buttons.
 Each script of `tools/check/pass/faults.txt` has two expressions. The first one is true while the program has the fault.
 `fixed` is true only when the program does what the column "What should happen" says. So a fault can be gone and not
 fixed; the gate refuses that. A script with an action that could not run is not fixed either (a line `misses` names the
-exceptions). {len(asks)} faults have a question there, because no trace can show them: {', '.join(asks)}.
-Look at these by hand: `--expect-gone` cannot hold when it names one of them. The LIST of the faults that are fixed today:
+exceptions). {ask} The LIST of the faults that are fixed today:
 
 ```
 {",".join(str(i) for i in fixed) or "none"}

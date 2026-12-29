@@ -162,20 +162,29 @@ In the owner's order of work: first cut done, public git, sharing, then these.
 
 ## After small wins, round 4 (2026-12-28)
 
-Minors of the last review, open:
-- `src/app/shell.blood:595,613`: a drag ends when one sample is exactly the window point (-1, -1). Rare on macOS. On Windows at 100 % scale a captured drag reports whole pixels, so the corner can be hit. On Linux (X11) the host sends that point for an ungrab whatever the button state. Needs a "left, no button" flag from the `ui` package before the Windows and Linux builds.
-- `src/app/shell_files.blood:156-165`: on a slow model a waiting size does not change the key of the recovery copy. After the one write at 15 s, later sizes of that drag are not copied, and Recover can show a size that was never fitted.
-- `src/app/ses_live_tests.blood:67-71`: `ses_lv_lock` replays by itself and can hide a lock that never replays.
-- `src/app/ses_live.blood:1390`: a result of the geometry process during a new press binds the hand to "no step" (harmless).
-- A held sketch shape during Cmd+Z: `ses_grip_ok` checks only `sketching` (older, not traced).
-- A project file edited by hand that leaves out sizes can stop the program: Raise degree and Rebuild (`src/app/ses_curve.blood:611`), the ghost of Move (`src/app/ses_overlay.blood:467`).
-- An axis lock with a typed number replays twice (`src/app/ses_grab.blood:357`).
+One Minor of the last review is open:
+- `shell_pointer_out` (`src/app/shell.blood`): a drag ends when one sample is exactly the window point (-1, -1). Rare on macOS. On Windows at 100 % scale a captured drag reports whole pixels, so the corner can be hit. On Linux (X11) the host sends that point for an ungrab whatever the button state. Needs a "left, no button" flag from the `ui` package before the Windows and Linux builds.
 
-## After Photo mode, last points (2026-12-28)
+## After the open Minors (2026-12-29)
 
-Open Minors from the review of `d0ba10a` (in main as `746d552`):
+62 of 63 faults of `docs/click-through.md` are closed. Open: F23 (one element per button; a press in a live window must prove it).
 
-- Save photo directly after a change of the view, before the next step of the tracer, writes the picture of the old view (older than this change).
-- `src/app/ses_fx.blood:531,552`: the first guess of the step time counts a band as 120 ms at most. On a very slow machine the first steps of a pass run long until measured slices correct it.
-- `src/render/rt_lanes_tests.blood:341`: the only test of a model far from the origin uses places that single precision holds exactly. Add a small model at a place such as 100000.003 mm and assert no self-shadow on a flat face.
-- After the Mac slept, the bench lines for pass time and meter time are wrong. Nothing else reads these sums.
+Fixed, from the lists above:
+
+| What | Commit |
+|---|---|
+| F27, F44, F45, F46, F47, F58, F59, F61, F62 | `52f4d9b`, `f8e39c7`, `b41c523`, `9066b82`, `29c3d45`, `039eedc`, `0ed6472`, `40a4385`, `607d8fa` |
+| Save photo directly after a change of the view wrote the old view. It says "The photo is not ready yet" now | `551739b` |
+| Photo mode on a very slow machine: the first guess of the step time comes from the preview, not from a limit of 120 ms | `f6f1fcb` |
+| The bench sums leave out the time that the Mac slept | `8548783` |
+| The recovery copy missed later sizes of a long drag. It also missed a second placement with the open tool, and each name, colour or eye while the undo list was full | `8bd1b03` |
+| An axis lock with a typed number replayed twice. The test helper `ses_lv_lock` hid a lock that does not replay | `43e88f5`, `da67c96` |
+| A late "cannot work" of a pull bound the hand of a new press | `2dda72b` |
+| Undo while the button holds a shape of a sketch. A started line or shape is what Undo takes back first, and not the finished shape before it too | `ee9c30b`, `2f8685e` |
+| A test of a small model at 100000.003 mm: no shadow on its own flat face | `1dab66a` |
+| A project file that leaves out sizes stopped the program. It opens with the standard values, and the message names the steps | `3d7f442` |
+
+Seen on the way, open:
+- In the smallest window (1000 x 640) the message "Saved photo: PATH" loses its end when the path is long.
+- A message shows for 2.5 s, also one of 100 characters.
+- Undo with an unfinished sketch line takes all its points, and Redo does not bring them back. `Backspace` takes one point.
