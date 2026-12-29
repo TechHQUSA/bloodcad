@@ -1316,11 +1316,43 @@ and highest of 3 runs with the example and of 2 runs with the large model):
 *   A camera move starts with two or three frames that do not wait for the screen. So it says a little more than 60.
 *   The answer to a press that changes the view comes with the picture. With the large model a press on Fit shows after 23
     ms, where the button lit up after 1 ms before. The picture itself comes at the same time as before (23 to 24 ms).
-*   The three runs of the example were made before the rule for the scene of a photo came in. The program as committed
-    gave 59.8, 60.8, 60.5, 64.1 and 62.2 for the first five rows. In that run of 21 seconds, with its rests, 721 frames
-    came to the glass and 6 were skipped.
-*   A press on Photo with the large model shows its light after 1 to 3 ms, and its first picture after 148 to 155 ms.
-*   With other programs at work (load 10 to 16) one run of the new order with the example gave 33 to 41.
+*   The table is from the first version of this stage. The final program, merged with `main` 25d8732, gave for the first
+    five rows 59.8, 60.6, 60.0, 63.6 and 63.6 with the example, and 32.5, 29.8, 30.8, 35.2 and 35.5 with 473,344
+    triangles (one run each, load 10).
+*   The glass, one run of 21 seconds of the first version with the example, with its rests: 721 frames, 6 skipped.
+*   `BLOODCAD_TURN_BENCH=large` has another model, a ball, so its numbers do not compare with the table: 46.1, 45.4 and
+    45.6 for the drag, the swipe and the coast in the quietest of seven runs (load 8). The software draws on all cores,
+    so other programs count for much: the six other runs gave 17 to 38 at a load of 9 to 18.
+*   A press on Photo with the large model shows its light after 1 to 7 ms, and its first picture after 148 to 334 ms.
+
+**The first frame after an event**, in ms, when slow work is due in the same turn (8 to 13 events for each number).
+`c0cd9eb` is the first version, which showed first only before a file command and the scene of a photo. "Now" is
+`490a2d5`, before the last merge of `main`. The load was 6 to 10 in the first three rows, and 15 to 37 in the last two:
+
+| Slow work in the turn | Before stage 1a | `c0cd9eb` | Now |
+|---|---|---|---|
+| The sharp picture, example | 0.3 to 2.5 | 16 to 20 | 0.4 to 3.8 |
+| The sharp picture, 473,344 triangles | 0.3 to 2.2 | 51 to 82 | 0.3 to 4.0 |
+| An answer with 462,726 triangles | 0.4 to 2.2 | 76 to 100 | 0.3 to 2.2 |
+| Photo mode at work, example | 0.4 to 4.0 | 0.7 to 52, 11 of 13 over 12 | 0.5 to 3.9 |
+| Photo mode at work, 473,344 triangles | 0.5 to 3.8 | 24 to 50 | 0.4 to 4.9 |
+
+*   One event of nine in the first three rows changes nothing in the panels (an open menu covers the button). Its first
+    frame is the one with the picture, in all three programs. The table leaves it out.
+*   The window opens with its panels first again: 57 to 60 ms after the start of the loop, the picture 7 to 22 ms later.
+*   An arrow key held in a field with 462,726 triangles has 1.11 frames for each turn, because the field shows before a
+    large answer: 25.7 new pictures per second, 26.7 without the rule. A pull of the arrow has one frame.
+
+**Frames that the window loses, and rest:**
+
+*   A test aid took the places for frames away from 1 second before one change of the view to 3 seconds after it. Before
+    the rule of 2.6 no frame came in the 9 seconds after the change (2 runs). Now the picture came 2.8 to 3.9 s after it,
+    when there was a place again (3 runs).
+*   Hidden, in the Dock, or taken off the screen by the program, the window lost no frame: neither with a new picture in
+    each turn, nor with one change in the middle. The count says that the window took the frames. What the glass showed
+    after the return was not looked at.
+*   At rest the loop turns 9.8 to 9.9 times per second and shows no frame, and the last frame said that nothing moves (13
+    states). An idle window uses 0.03 to 0.04 s of processor time in 20 s, on the screen, hidden and in the Dock.
 
 **Done when:** the tests pass; the software pictures are unchanged; the script says 55 or more new pictures per second for
 the drag, the swipe and the coast, and the glass says the same number of frames.
