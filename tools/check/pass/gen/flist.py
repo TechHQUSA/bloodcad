@@ -752,13 +752,13 @@ f("loft-label", "Minor", "Loft: the field for the next section",
   explains=["CUT | 150 | Above the last"])
 
 f("text-size", "Minor", "Text in a sketch: its size label",
-  SK + ",202,at:-:0:0:0,look",
+  SK + ",202,at:-:0:0:0,look,67",
   "The label shows the box of the font (32.67 x 17.25), not of the letters (31.65 x 11.4).",
   "The size of the letters.",
   "`src/app/ses_overlay.blood:241-246` (`ses_shape_size`) uses the box of `sk_text_box` (`src/doc/sketch.blood:425`)",
   "Show the Height of the text",
-  [202], "",
-  "? Only a picture shows it: does the label give the size of the letters?",
+  [202], "[x.text for x in L[-2].seen.labels] == ['32.67 x 17.25']",
+  "[x.text for x in L[-2].seen.labels] == ['31.67 x 11.41'] and abs(L[-1].doc.bodies[0].hi.x - L[-1].doc.bodies[0].lo.x - 31.67) < 0.03 and abs(L[-1].doc.bodies[0].hi.y - L[-1].doc.bodies[0].lo.y - 11.41) < 0.03",
   src="picture",
   shot=("a text", SK + ",202,at:-:0:0:0"))
 
