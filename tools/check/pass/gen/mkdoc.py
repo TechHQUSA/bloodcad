@@ -210,7 +210,7 @@ python3 -B tools/check/pass/test_pass.py    # the tests of the runner, 20 second
 
 `out/pass/findings.txt` has the places to look at and the reason of each one, `summary.txt` the states, `texts.txt` every
 hint and message, `shots/` the pictures. The traces are `out/pass/GROUP_COMMAND_NAME.jsonl`. `SIZE=1000x640` runs the smallest
-window, `LAYOUT=` the top bar without the room for the macOS buttons.
+window (`--strict` holds in both sizes), `LAYOUT=` the top bar without the room for the macOS buttons.
 
 Each script of `tools/check/pass/faults.txt` has two expressions. The first one is true while the program has the fault.
 `fixed` is true only when the program does what the column "What should happen" says. So a fault can be gone and not
