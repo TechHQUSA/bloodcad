@@ -286,6 +286,10 @@ nowhere else, and it does not change the project file format.
 - **Unsaved work** (`Session.unsaved`) is a change of the document, an open sketch with work, or a line with two or more points that is not
   finished. The title shows it: "BloodCAD - not saved", or "lid * - BloodCAD" with a project file. A document without a file, a step and a
   named value holds nothing, also with another printer or material: no question, no copy, no offer.
+- **Undo back to what the file has** (`Doc.like_file` compares the text of the file): the star goes and no copy stays, because the file has
+  all of it. While Redo can bring back work from after the file was written, New, Open, Example and a recent file ask "Discard the undone
+  work?". Enter and Esc keep it, and there is no Save button: Save cannot keep it. After a recovery the program does not know what the file
+  has, so the star stays until the next Save.
 - **All steps were deleted or undone** in a document without a file: it is work while Undo or Redo can bring a step or a named value back.
   New and Open ask. The copy has no undo list, so it holds the last work: the newest state that holds something. Steps that were deleted one
   after the other come back together. The copy never goes back past an edit: a step that was deleted before the last edit stays away.
