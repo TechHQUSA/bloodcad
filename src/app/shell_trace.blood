@@ -193,6 +193,8 @@ struct ShtRun {
     saves: u64
     opens: u64
     seen: Option<ShtSeen>
+    /// Frames that showed a new picture of the view.
+    shown: u64 = 0
 }
 
 /// How many characters of the hint a view `w` points wide shows at `q` pixels per point, as `ses_hud` cuts it.
@@ -505,8 +507,8 @@ fn sht_look(s: Shell, w: ui.Scene<ShellMsg>, sh: ui.Window) -> ShtSeen {
         let f = found[i].clone()
         // The labels of the tool buttons start at the left on purpose.
         if f.rule is .PillPadAsymmetry { continue }
-        // The name of a `btn_at` is not on the screen, so it has no room there either.
-        if f.node.to_u64() < w.slab.v.decl.font.len() && w.slab.v.decl.font[f.node.to_u64()].effective_pt() <= BTN_NAME_PT { continue }
+        // The name of a `btn_at` is not on the screen, so it needs no room there. The button itself can have a fault.
+        if f.rule is .ContentOverflow && f.node.to_u64() < w.slab.v.decl.font.len() && w.slab.v.decl.font[f.node.to_u64()].effective_pt() <= BTN_NAME_PT { continue }
         layout.push("${f.rule.slug()}: ${f.detail} at ${ses_num(f.rect.x.to_f64())} ${ses_num(f.rect.y.to_f64())} size ${ses_num(f.rect.w.to_f64())} ${ses_num(f.rect.h.to_f64())}")
     }
     let view = ShtBox { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
@@ -560,9 +562,11 @@ fn sht_find(s: Shell, w: ui.Scene<ShellMsg>, cmd: u64) -> Option<ui.Id> {
 
 // ---- the window's loop -------------------------------------------------------
 
-fn sht_present(s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window) needs { ui.WindowHost } {
+/// One frame of the window. True when the window drew it.
+fn sht_present(s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
     let kind = w.step_host_with(s, mut sh, shell_draw)
-    if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present_offscreen(mut w, kind, false) }
+    // The time of the frame in microseconds. 0 = no frame.
+    !(kind is ui.engine.FrameKind.Idle) && sh.present_offscreen(mut w, kind, false) > 0
 }
 
 /// The turns of the window's loop after an event. An action that waits for the next turn (New after its Save)
@@ -585,8 +589,9 @@ fn sht_theme(s: Shell, mut sh: ui.Window, mut r: ShtRun) -> bool needs { ui.Wind
 /// theme, then a second frame only when one of these changed. It is a copy of the order in `shell_live`, which
 /// needs a real window: a change there must come here too.
 fn sht_turn_one(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
-    sht_present(s, mut w, mut sh)
+    let _ = sht_present(s, mut w, mut sh)
     let changed = false
+    let pictures = s.n_img
     if r.asked == 0 { r.asked = if s.todo != 0 { s.todo } else { s.ses.request } }
     let action = shell_next_action(mut s, mut changed)
     if action != 0 {
@@ -612,7 +617,7 @@ fn sht_turn_one(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut 
     if changed {
         shell_sync(mut s)
         w.invalidate()
-        sht_present(s, mut w, mut sh)
+        if sht_present(s, mut w, mut sh) && s.n_img > pictures { r.shown += 1 }
     }
 }
 
@@ -662,7 +667,7 @@ fn sht_fresh(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: 
         w.invalidate()
         r.now += 400_000_000
         w.input_with(mut s, .Tick { now_ns: r.now }, shell_draw, shell_on)
-        sht_present(s, mut w, mut sh)
+        let _ = sht_present(s, mut w, mut sh)
     }
 }
 
@@ -1445,7 +1450,7 @@ fn sht_script(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, script
 
 /// The time in ms of one whole turn of the window while a drag turns the view: the median of 40 pointer moves, 3
 /// points each. The first moves only start the drag, they do not count. The view is then as it was.
-/// 0 = a move did not turn the view, so there is no such time.
+/// 0 = a move did not turn the view, or its new picture did not show, so there is no such time.
 fn sht_bench(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window) -> f64 needs { ui.WindowHost, std.sys.Fs, std.tasks.Tasks } {
     provide { ui.desktop.Host.Memory, ShtRefused.Kept, ShtFiles("") } {
         let r = ShtRun { file: "", root: "", n: 0, toast: s.ses.toast_seq, now: 1_000_000_000, miss: "", asked: 0, copy: false, theme: "", saves: 0, opens: 0, seen: .None }
@@ -1460,10 +1465,11 @@ fn sht_bench(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window) -> f64 
         let times: Vec<f64> = []
         for k in 1..45u64 {
             let yaw = s.ses.cam.yaw
+            let shown = r.shown
             let from = std.perf.now_ns()
             sht_send(mut s, mut w, mut sh, mut r, 16, ui.engine.EV_MOVE, 0u32, sht_fx(x + k.to_f64() * 3.0), sht_fx(y))
             let ms = (std.perf.now_ns() - from).to_f64() / 1000000.0
-            if k > 4 && s.ses.cam.yaw != yaw { times.push(ms) }
+            if k > 4 && s.ses.cam.yaw != yaw && r.shown > shown { times.push(ms) }
         }
         sht_send(mut s, mut w, mut sh, mut r, 40, ui.engine.EV_UP, 0u32, sht_fx(x + 132.0), sht_fx(y))
         s.ses.cam = cam
@@ -1638,10 +1644,44 @@ test "trace: say presses the node with a name, as an assistive tool finds it" {
     assert lines[10].modes.check != lines[9].modes.check
 }
 
+/// A window with a surface but without a place on the screen: only such a window takes a picture of the view.
+priv fn sht_t_open(w: f32, h: f32) -> ui.Window needs { ui.WindowHost } {
+    ui.Window.open(w, h, "BloodCAD trace test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+}
+
+test "trace: a turn whose picture does not show has no time" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        // A window without a surface, and one that draws its frames but has no place for another picture.
+        for full in [false, true] {
+            let sh = if full { sht_t_open(1000.0, 640.0) } else { ui.Window.headless(.Dark) }
+            defer sh.close()
+            assert sh.is_open() == full
+            let dot: Vec<u8> = [0, 0, 0, 255]
+            let taken: u64 = 0
+            while full && taken < 10000 && !sh.replace_image(ui.ImageId.none(), dot.view_of(), 1, 1).is_none() { taken += 1 }
+            assert (taken > 0) == full && taken < 10000
+            let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+            let s = shell_new(Session.new())
+            s.win_w = 1000.0
+            s.win_h = 640.0
+            s.ses.open_doc(ses_demo_doc(), "")
+            w.invalidate()
+            assert sht_present(s, mut w, mut sh) == full
+            let cam = s.ses.cam.yaw
+            let moves = s.n_move
+            assert sht_bench(mut s, mut w, mut sh) == 0.0
+            // The drag was there, and it turned the view and back.
+            assert s.n_move == moves + 45 && s.ses.cam.yaw == cam
+        }
+    }
+}
+
 test "trace: the time of a turn comes from a drag that turns the view, and leaves everything as it was" {
     provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
         for mac in [false, true] {
-            let sh = ui.Window.headless(.Dark)
+            let sh = sht_t_open(1000.0, 640.0)
+            defer sh.close()
+            assert sh.is_open()
             let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
             let s = shell_new(Session.new())
             s.win_w = 1000.0
@@ -1733,30 +1773,43 @@ test "trace: a button with one node is found, lit and pressed, and its spoken na
     }
 }
 
-/// A button that is smaller than its spoken name.
+/// A button that is smaller than its spoken name: `Shell.vw` points wide and high.
 priv fn sht_t_narrow(s: Shell, mut v: ui.View<ShellMsg>) {
     v.col("rows", ui.Box { h: .Fill }) { mut v =>
         let name = "Combine two bodies: the first one keeps its name, and the second one goes away when the step is done"
-        let _ = btn_at(mut v, "b", 0, Btn { name, w: .Fixed { pt: 30.0 }, h: 30.0, pad: 0.0 }, ui.Style.plain(), ShellMsg.Cmd { id: s.last_cmd }) { mut v => v.spacer("sp", .Fill, .Fill) }
+        let _ = btn_at(mut v, "b", 0, Btn { name, w: .Fixed { pt: s.vw }, h: s.vw, pad: 0.0 }, ui.Style.plain(), ShellMsg.Cmd { id: s.last_cmd }) { mut v => v.spacer("sp", .Fill, .Fill) }
     }
 }
 
-test "trace: a spoken name that is wider than its button is no fault of the layout" {
+test "trace: a spoken name that is wider than its button is no fault of the layout, all else is" {
     provide { ui.WindowHost } {
-        let sh = ui.Window.headless(.Dark)
-        let w = ui.Scene.open<ShellMsg>(256, 200.0, 100.0)
-        let s = shell_new(Session.new())
-        s.win_w = 200.0
-        s.win_h = 100.0
-        w.invalidate()
-        let kind = w.step_host_with(s, mut sh, sht_t_narrow)
-        let _ = sh.present_offscreen(mut w, kind, false)
-        // The package says it, and a look leaves it out.
-        let found = ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 200.0, 100.0) })
-        let .Some(at) = w.slab.v.decl.find(btn_id(ui.key("rows"), "b", 0)) else { fail std.NotFound {} }
-        assert found.len() == 1 && found[0].node.to_u64() == at.to_u64()
-        let f = sht_look(s, w, sh)
-        assert f.layout.len() == 0 && f.texts.len() == 0
+        for size in [30.0f32, 12.0f32] {
+            let sh = ui.Window.headless(.Dark)
+            let w = ui.Scene.open<ShellMsg>(256, 200.0, 100.0)
+            let s = shell_new(Session.new())
+            s.win_w = 200.0
+            s.win_h = 100.0
+            s.vw = size
+            w.invalidate()
+            let kind = w.step_host_with(s, mut sh, sht_t_narrow)
+            let _ = sh.present_offscreen(mut w, kind, false)
+            // The package says it, and a look leaves it out. A button that is too small to hit is a fault.
+            let found = ui.lint_layout(w, ui.LayoutLintConfig { viewport: ui.Rect.new(0.0, 0.0, 200.0, 100.0) })
+            let .Some(at) = w.slab.v.decl.find(btn_id(ui.key("rows"), "b", 0)) else { fail std.NotFound {} }
+            let rules: Vec<str> = []
+            for i in 0..found.len() {
+                assert found[i].node.to_u64() == at.to_u64()
+                rules.push(found[i].rule.slug())
+            }
+            let f = sht_look(s, w, sh)
+            assert f.texts.len() == 0
+            if size == 30.0 {
+                assert rules == ["content_overflow"] && f.layout.len() == 0
+            } else {
+                assert rules == ["tiny_hit_target", "content_overflow"]
+                assert f.layout.len() == 1 && f.layout[0].starts_with("tiny_hit_target: ")
+            }
+        }
     }
 }
 

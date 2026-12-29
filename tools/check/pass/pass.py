@@ -10,6 +10,8 @@
     tools/check/pass/run.sh faults:12,13         the same for two faults, after a fix
     tools/check/pass/run.sh faults --expect-gone 12,13   the gate for a fix: these two are gone, all others are there
                                                  (--expect-gone none: no fault is gone)
+    tools/check/pass/run.sh --strict --shots --expect-gone 12,13   every group, every fault, the pictures and both gates:
+                                                 the run that gen/mkdoc.py makes docs/click-through.md from
 
 Exit code: 0. 1 when --strict or --expect-gone does not hold. 2 when nothing ran or a script could not run (the program
 stopped, an action has a `miss` that no fault explains, a picture failed), so the run says nothing about the program.
@@ -659,6 +661,11 @@ class Fault:
         """The scripts that do not do what they should."""
         return [c for c in self.cases if c.is_fixed is False]
 
+    @property
+    def fixed(self):
+        """Each script shows that the program does what it should, and there is no question."""
+        return self.state == "gone" and not self.unfixed and not self.question
+
     def text(self):
         asks = f" Question: {self.question}" if self.question else ""
         if self.state == "none":
@@ -1110,8 +1117,7 @@ def main(argv):
     if shown:
         k = [f.state for f in shown]
         done = [f for f in shown if f.state == "gone"]
-        good = [f for f in done if not f.unfixed and not f.question]
-        print(f"{count(len(shown), 'fault')}: {k.count('there')} still there, {len(good)} gone and fixed, {sum(1 for f in done if f.unfixed)} gone but not fixed, "
+        print(f"{count(len(shown), 'fault')}: {k.count('there')} still there, {sum(1 for f in shown if f.fixed)} gone and fixed, {sum(1 for f in done if f.unfixed)} gone but not fixed, "
               f"{sum(1 for f in done if f.question and not f.unfixed)} gone with a question, {k.count('look')} to look at, {k.count('none')} without a script")
     mine = [c for c in cases if c.block.get("kind") != "fault"]
     if mine:
@@ -1124,7 +1130,7 @@ def main(argv):
             print(f"skipped: {len(bare)} by button, there is none on the screen: {' '.join(map(str, bare))}")
         print(f"{count(len(mine), 'scenario')} of {count(commands, 'command')}: {clean} without a finding, {len(bare)} skipped, {len(mine) - clean - len(bare)} with findings. " + ", ".join(f"{k} {v}" for k, v in sorted(by.items())))
         with open(os.path.join(OUT, "totals.json"), "w", encoding="utf-8") as f:
-            json.dump({"scenarios": len(mine), "commands": commands, "clean": clean, "skipped": len(bare), "findings": len(found), "kinds": by, "right": sum(1 for *_, fits in found if fits and fits[0].fault is None), "pictures": len(made)}, f)
+            json.dump({"scenarios": len(mine), "commands": commands, "clean": clean, "skipped": len(bare), "findings": len(found), "kinds": by, "right": sum(1 for *_, fits in found if fits and fits[0].fault is None), "pictures": len(made), "faults": {f.block.cmd: f.fixed for f in shown}}, f)
     lost = [f"{c.block.group} {c.id} (exit {c.lost[0]})" for c in cases + proofs if c.lost]
     if lost:
         print(f"started again: {len(lost)}, the program stopped before its first action: {'; '.join(lost)}")

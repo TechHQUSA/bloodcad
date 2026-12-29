@@ -265,6 +265,7 @@ Quality, the flag Printed look, and the buttons Save photo and Back to model. `E
 - Save photo writes `NAME-photo-N.png` with the first free N beside the project. Without a project file, or when its folder is gone, it asks with a Save panel. It never writes to the working folder without a question.
 - Recovery: unsaved work is kept in a journal, and the next start offers it. See "The journal". (An old `~/.bloodcad/recover.bwproj` is still opened at the start: "Recovered unsaved work".)
 - Rendering: after each event, `if ses.render(false)` upload with `replace_image` and invalidate. When nothing happened for 200 ms and `scale > 1`, `render(true)` once.
+- `BLOODCAD_LOG_A11Y=1` prints what assistive tools send and which command ran (`src/app/btn_log.blood`). Each turn of the window then first builds the list of all nodes: leave it off when you measure time. `--bench` does not read it.
 - `bloodcad --shot out.png [--demo] [--run "cmd,cmd,..."] [--size 1280x800]`: offscreen window, optional demo document, run command ids, write the PNG. This is how the app is checked without a person.
 
 ## The journal: unsaved work after a crash or a closed window
