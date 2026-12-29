@@ -50,8 +50,8 @@ Left 210 pt, right 290 pt, top bar 44 pt, status 26 pt. Dark theme. Minimum wind
 | `Esc` cancel the tool (in a sketch: see Sketch mode), `Enter` accept, `Delete`/`Backspace` delete | `Delete`/`Backspace` take typed digits away first. While the button holds a handle, a point, a shape or a label, they delete nothing |
 | `Cmd+Z`, `Shift+Cmd+Z` undo, redo. `Cmd+S` save, `Cmd+O` open, `Cmd+N` new, `Cmd+E` export STL | |
 | `Space` or `Cmd+K` | command palette (shell) |
-| `G` move, `R` turn, `S` scale; then `X` `Y` `Z` lock an axis; digits type an exact value | on the selected body. When `Backspace` has emptied the number, the body is where the mouse has it again at once, also when the mouse does not move |
-| Digits while the button holds the arrow of a tool, an edge or a face | the exact size: the mouse no longer changes it, until `Backspace` has emptied it. Then the size is that of the mouse again at once, also when the mouse does not move. `Enter`, `Esc` and every command that closes the open step or opens another one (Save, Undo, a tool) end the drag: the mouse then changes nothing until the button goes down again |
+| `G` move, `R` turn, `S` scale; then `X` `Y` `Z` lock an axis; digits type an exact value | on the selected body. When the view turns, a typed number stays. When `Backspace` has emptied the number, the body is where the mouse has it again at once, also when the mouse does not move. After a turn of the view it is where the number counted from, and the next movement starts there |
+| Digits while the button holds the arrow of a tool, an edge or a face | the exact size: the mouse no longer changes it, until `Backspace` has emptied it. Then the size is that of the mouse again at once, also when the mouse does not move. `Enter`, `Esc` and every command that closes the open step or opens another one (Save, Undo, a tool) end the drag: the mouse then changes nothing until the button goes down again. The same when the step gets another kind (Revolve instead), when the steps list opens, switches off, deletes or moves a step, and when results of the geometry process close it. The release is then no click |
 | A drag of an arrow, a face or a locked axis that points at the eye | up on the screen is out |
 | `Up` and `Down` in a number field, or after digits typed in the view | one step more or less: 1 mm, 1 degree, 1 of a count, 0.1 of a factor. `Shift`: 10 times that, `Option`: a tenth of it (a count: 1). The number stops at the limits of the field. See Shell duties |
 | `K` sketch, `B` box, `C` cylinder, `E` extrude, `P` push/pull, `H` hole, `V` select | tools |
@@ -59,7 +59,7 @@ Left 210 pt, right 290 pt, top bar 44 pt, status 26 pt. Dark theme. Minimum wind
 
 Modifiers arrive only on `pointer_down` and `wheel`; the session latches them for the drag.
 
-When another program comes to the front in the middle of a drag, no release comes. The window calls `pointer_leave`, and the drag ends where it is (`ses_let_go`). A press that did not move is no click then.
+When another program comes to the front in the middle of a drag, no release comes. The window calls `pointer_leave`, and the drag ends where it is (`ses_let_go`). A press that did not move is no click then. The same when a release gets lost in another way: a pointer that leaves the window or the view with no button down ends the drag.
 
 ### Touch pad
 
@@ -289,8 +289,9 @@ nowhere else, and it does not change the project file format.
   Printer and material are a setting, not a step: the copy has the ones of now, as after Undo.
 - **All shapes of the open sketch were deleted or undone:** the copy holds the last ones, by the same rule. But when the document has them,
   because it is the sketch of a step, the copy holds the sketch as it is. A change that was undone stays undone.
-- **Write:** 250 ms after the last change, on a thread, and never while the button is held. The window writes it once more when it closes,
-  because there is no question then. Save, New and a discarded sketch take the journal away.
+- **Write:** 250 ms after the last change, on a thread, and not while the button is held. But a change waits 15 s at most: a longer drag is
+  written while it goes on, and so is work after a release that got lost. The window writes it once more when it closes, because there is no
+  question then. Save, New and a discarded sketch take the journal away.
 - **Recover** opens the document and then the sketch, with its plane, its tool and the points of a line that was not finished. Not kept: the
   undo lists, the selection, the numbers of the tools, an open Offset, Mirror or Row, and the open Extrude that the sketch came from.
 - **The question** "Unsaved work found": Enter presses Recover. Esc and a click outside are "Ask next time". Only a click on Discard deletes
