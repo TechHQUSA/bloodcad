@@ -512,7 +512,7 @@ So the new turn is:
  -----------                                                          --------
  1  poll: events go to shell_on
  2  step 1: the panels as the events left them. Do not present.
-    Only when a file command runs in this turn (`shell_waits`): present now, because a file panel can block the loop
+    Only when the loop can stand for long now, present: a file command runs, or Photo mode builds its scene (4.3)
  3  command, geometry process, size of the view, move of the camera
  4  record the list                          0.2 to 0.4 ms
  5  gpu_mesh for each new body                3 to 6 ms for 500,000 triangles, once
@@ -543,7 +543,7 @@ So the new turn is:
     a picture without a place on the screen (`has_pending_offscreen`, `present_offscreen`). Each step fills both, each
     present empties its own. The loop of a script uses the second one, so the two functions take `offscreen: bool`.
 *   A change of a panel shows together with the picture of its turn. So it waits for that picture, and in Photo mode for
-    the step of the photo (at most 30 ms). Before stage 1a it showed first.
+    the step of the photo (30 ms as a rule, 45 ms in 95 % of the turns). Before stage 1a it showed first.
 
 **A window that nobody sees.** macOS shows a window only when the program reads its events. A window that is not shown
 takes about 120 frames per second and none comes to the glass (measured). `--shot` opens such a window. So a loop that
@@ -797,12 +797,13 @@ screen of 60 (2.6).
 
 | File | Change |
 |---|---|
-| `src/app/shell.blood` | `shell_turn_open(mut s, mut w, mut sh, offscreen, mut changed) -> u64`: step 1, a present only when a file command runs in this turn, then `shell_next_action`. It gives the command to run, or 0 |
+| `src/app/shell.blood` | `shell_turn_open(mut s, mut w, mut sh, offscreen, mut changed) -> u64`: step 1, a present only when the loop can stand for long now, then `shell_next_action`. It gives the command to run, or 0 |
 | | `shell_turn_close(mut s, mut w, mut sh, offscreen, changed) -> bool`: sync and step 2 when something changed, then one present when a frame waits. True when the window took it |
 | | `shell_show(mut s, mut w, mut sh, offscreen) -> bool`: the only place of these loops that presents, and the only one that counts |
 | | `Shell.n_frame`: the counter of shown frames, beside `n_img` |
 | | `shell_waits(s) -> u64`: the file command that would run now, or 0. It only reads. `shell_take_request` uses it too, so the condition is written once |
 | | `shell_live` calls the first two |
+| `src/app/ses_fx.blood` | `Session.photo_builds(s) -> bool`: the next step of Photo mode builds its scene first. It only reads |
 | `src/app/shell_trace.blood` | `sht_turn_one` and the swipe of `--bench` call the same two |
 | `src/app/turn_bench.blood` | The scripted measure in the real window: `BLOODCAD_TURN_BENCH=1` |
 | `docs/app-spec.md` | "Shell duties": the new order. "Frame rate": what one frame is |
@@ -811,24 +812,28 @@ screen of 60 (2.6).
 
 *   **`offscreen: bool`.** `shell_live` presents to the screen, the loop of a script does not. The window keeps a record of
     the frame that waits for each of the two (2.6). `offscreen` picks the record and the present that belong together.
-*   **The condition is `shell_waits(s) != 0`,** not `s.todo != 0 || s.ses.request != 0`. The second one is also true in the
-    turn that only opens "Save changes?". Nothing holds the loop there, so that turn has one frame.
+*   **Step 1 shows first when `shell_waits(s) != 0 || s.ses.photo_builds()`.** These are the two things that can hold the
+    loop without a limit of time. The condition for a command is not `s.todo != 0 || s.ses.request != 0`: that is also true
+    in the turn that only opens "Save changes?", where nothing holds the loop.
+*   **Photo mode builds its scene** when it starts, and when a body comes or goes. That takes 140 to 250 ms for 473,344
+    triangles, outside the limit of a step. Without the second part of the condition a press on Photo got no answer for so
+    long (measured). In every other turn of Photo mode a change of a panel waits for the step of the photo.
 *   **`n_frame` counts a frame that the window took** (`present` gives its time in microseconds, or 0). A frame that the
     window refused does not count.
 *   **`run_present` of `ui` (`UI-SRC/window/run.blood:66-71`) does the same job, but it is `priv`** and knows only the frame
     for the screen. So `shell_show` does it.
-*   **Photo mode has no present of its own.** A change of a panel waits for the step of the photo, at most 30 ms. To show
-    it first, the condition in `shell_turn_open` gets `|| (s.ses.photo_busy() && !s.ses.view_dirty)`.
 
 **Tests** (in `shell_trace.blood`; `frames/new pictures of the view` for one turn):
 
 | Test | Order before | Now |
 |---|---|---|
-| A turn that changes the view: Fit, Zoom in, Check, a drag, a swipe, its coast, Photo mode | 2/1, fails | 1/1 |
+| A turn that changes the view: Fit, Zoom in, Check, a drag, a swipe, its coast | 2/1, fails | 1/1 |
 | A camera move, without events and while the pointer moves | 1/1 and 2/1, fails | 1/1 |
 | A turn that changes only a panel: a message, a tip, a question, a menu | 2/0 with a message or a tip, fails | 1/0 |
 | A turn without a change | 0/0 | 0/0 |
 | A file command: the frame of step 1, then the command, then the frame of its result | 2/0 | 2/0 |
+| Photo mode: a press on Photo, a press on the eye of a body | 2/1 | 2/1 |
+| Photo mode: a swipe | 2/1, fails | 1/1 |
 
 Two more tests hold what only the new functions have: the file is not there yet when the first frame shows, and the two
 records of a frame that waits do not mix. A test in `shell_tests.blood` holds that `shell_waits` changes nothing and names
@@ -842,23 +847,31 @@ HOME="$PWD/out/home" BLOODCAD_TURN_BENCH=1 out/bloodcad_next
 metalperftrace collect --last 1m out/glass_a && metalperftrace overview --predicate 'processName == "bloodcad_next"' out/glass_a/*.atrc
 ```
 
-**Measured** (the example with 15,000 triangles, picture of 780 x 706 px while it moves, screen of 60 Hz, load of the Mac
-4 to 5; three runs of each order in turn, lowest and highest):
+**Measured** (picture of 780 x 706 px while it moves, screen of 60 Hz, load of the Mac 4 to 7, both orders in turn, lowest
+and highest of 3 runs with the example and of 2 runs with the large model):
 
-| New pictures of the view per second | Order before | Now |
-|---|---|---|
-| Drag | 30.0 | 59.9 |
-| Swipe | 30.4 to 30.6 | 60.8 to 61.0 |
-| Coast after a swipe | 30.3 | 60.0 to 60.5 |
-| Camera move without events | 62.6 to 64.2 | 62.6 to 63.8 |
-| Camera move while the pointer moves | 31.9 to 35.2 | 63.8 to 64.5 |
+| New pictures of the view per second | Example, 15,000 triangles: before | Now | 473,344 triangles: before | Now |
+|---|---|---|---|---|
+| Drag | 30.0 | 59.9 | 28.9 to 29.1 | 29.9 to 30.9 |
+| Swipe | 30.4 to 30.6 | 60.8 to 61.0 | 25.6 to 28.3 | 31.2 to 32.5 |
+| Coast after a swipe | 30.3 | 60.0 to 60.5 | 23.1 to 27.8 | 28.6 to 30.9 |
+| Camera move without events | 62.6 to 64.2 | 62.6 to 63.8 | 24.8 to 38.5 | 34.2 to 35.2 |
+| Camera move while the pointer moves | 31.9 to 35.2 | 63.8 to 64.5 | 22.6 to 32.6 | 28.2 to 33.3 |
+| Pull of the arrow of a step (a box, one run) | 29.8 | 59.9 | | |
+| Arrow key held in a field (a box, one run) | 30.0 | 60.3 | | |
 
-*   The readout says "30 fps · 33 ms" before and "60 fps · 16 ms" or "17 ms" now.
-*   The glass shows a frame each 16.67 ms in both orders while the view turns. Before, every second one was the old picture.
+*   A large model gains little: the processor needs most of the turn for the picture. That is the work of stage 1b.
+*   The readout says "30 fps · 33 ms" before and "60 fps · 16 ms" or "17 ms" now, with the example.
+*   The glass shows a frame each 16.67 ms in both orders while the example turns. Before, every second one was the old
+    picture.
 *   Before, a camera move ended after 4 pictures (84 to 91 ms) when the pointer moved, because its turns took more than
-    `MOT_SLOW_NS`. Now it has 17 to 20 pictures (244 to 293 ms).
+    `MOT_SLOW_NS`. Now it has 17 to 20 pictures (241 to 293 ms) with the example.
 *   A camera move starts with two or three frames that do not wait for the screen. So it says a little more than 60.
-*   With other programs at work (load 10 to 16) one run of the new order gave 33 to 41 pictures per second.
+*   The answer to a press that changes the view comes with the picture. With the large model a press on Fit shows after 23
+    ms, where the button lit up after 1 ms before. The picture itself comes at the same time as before (23 to 24 ms).
+*   The three runs of the example were made before the rule for the scene of a photo came in. One run after it gave 60.0,
+    60.7, 60.5, 64.3 and 64.7 for the first five rows.
+*   With other programs at work (load 10 to 16) one run of the new order with the example gave 33 to 41.
 
 **Done when:** the tests pass; the software pictures are unchanged; the script says 55 or more new pictures per second for
 the drag, the swipe and the coast, and the glass says the same number of frames.
