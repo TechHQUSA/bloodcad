@@ -1,0 +1,118 @@
+/// The picture of a project file, read from the disk without the rest of the file: a project can have 2 GB, and the
+/// list of recent projects shows up to twelve of them.
+namespace bw
+
+/// The most bytes of the list of entries that are read for a picture. A project has at most about 5,000 entries.
+priv const DTH_LIST_MOST: u64 = 4000000
+
+priv fn doc_thumb_u16(b: [u8], at: u64) -> u64 { std.bytes.load_u16_le(b, at).to_u64() }
+priv fn doc_thumb_u32(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+
+/// The picture (PNG bytes) of the project file `path`. Empty when the file has none or is no project file. A pipe or a
+/// device does not hold the program.
+pub fn doc_thumb_file(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let none: Vec<u8> = []
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) catch { std.sys.IoError { .. } => return none }
+    let png = doc_thumb_find(fd) catch { _ => none }
+    std.sys.Fs.close_quiet(move fd)
+    png
+}
+
+/// Reads the list of entries at the end of a zip file, and the entry `thumb.png`.
+priv fn doc_thumb_find(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, zip.Error } {
+    let none: Vec<u8> = []
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) || st.len < 22 { return none }
+    // The last record has 22 bytes, and a comment of at most 65,535 bytes can follow.
+    let n = if st.len < 65557 { st.len } else { 65557u64 }
+    let tail = std.sys.Fs.read_exact_at(fd, st.len - n, n)?
+    let e = n - 22
+    while e > 0 && doc_thumb_u32(tail, e) != 0x06054B50 { e -= 1 }
+    if doc_thumb_u32(tail, e) != 0x06054B50 { return none }
+    let size = doc_thumb_u32(tail, e + 12)
+    if size > DTH_LIST_MOST { return none }
+    let list = std.sys.Fs.read_exact_at(fd, doc_thumb_u32(tail, e + 16), size)?
+    let at: u64 = 0
+    while at + 46 <= size && doc_thumb_u32(list, at) == 0x02014B50 {
+        let name = at + 46
+        let name_end = name + doc_thumb_u16(list, at + 28)
+        let next = name_end + doc_thumb_u16(list, at + 30) + doc_thumb_u16(list, at + 32)
+        if next > size { return none }
+        if std.bytes.eq(list[name..name_end], std.bytes.of_str("thumb.png")) { return doc_thumb_take(fd, list[at..name])? }
+        at = next
+    }
+    none
+}
+
+/// Reads and unpacks the entry with this record in the list.
+priv fn doc_thumb_take(fd: std.os.Fd, line: [u8]) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError, zip.Error } {
+    let packed = doc_thumb_u32(line, 20)
+    let plain = doc_thumb_u32(line, 24)
+    let none: Vec<u8> = []
+    // A picture is small: a huge entry is not one.
+    if packed > DOC_MAX_THUMB || plain > DOC_MAX_THUMB { return none }
+    let from = doc_thumb_u32(line, 42)
+    let head = std.sys.Fs.read_exact_at(fd, from, 30)?
+    if doc_thumb_u32(head, 0) != 0x04034B50 { return none }
+    let data = std.sys.Fs.read_exact_at(fd, from + 30 + doc_thumb_u16(head, 26) + doc_thumb_u16(head, 28), packed)?
+    // The package unpacks the data and compares the check sum.
+    let a = zip.Archive.new()
+    let way: zip.Method = if doc_thumb_u16(line, 10) == 0 { .Stored } else { .Deflated }
+    a.put_entry(zip.Entry { path: "thumb.png", method: way, crc32: std.bytes.load_u32_le(line, 16), uncompressed_size: plain, raw_compressed: move data })?
+    a.bytes_at(0, DocMost.new().zip())?
+}
+
+/// A project file with one box and a picture, and the picture.
+fn doc_thumb_test_file(mut png: Vec<u8>) -> Vec<u8> fails { DocError, IoError } {
+    let doc = Doc.new()
+    let _ = doc.push(feat_new(FK_BOX))
+    png = png_encode_rgba(Vec.filled<u8>(4 * 4 * 4, 200u8), 4, 4)?
+    doc_save_bytes_thumb(doc, png)?
+}
+
+test "thumb: the picture of a project comes from the file, also from one of 70 MB" {
+    let png: Vec<u8> = []
+    let bytes = doc_thumb_test_file(mut png)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/a.bloodcad", bytes)?
+        assert png.len() > 50 && doc_thumb_file("/a.bloodcad") == png
+        // Before, a file over 64 MB had no picture in the list of recent projects.
+        let a = zip.Archive.from_bytes(bytes)?
+        a.put("other/data", Vec.filled<u8>(70000000, 7u8), .Stored)?
+        std.sys.Fs.write("/b.bloodcad", a.to_bytes())?
+        assert doc_thumb_file("/b.bloodcad") == png
+        // A comment at the end of the file.
+        let c = bytes.clone()
+        c[c.len() - 2] = 3u8
+        for x in [1u8, 2u8, 3u8] { c.push(x) }
+        std.sys.Fs.write("/c.bloodcad", c)?
+        assert doc_thumb_file("/c.bloodcad") == png
+    }
+}
+
+test "thumb: a file without a picture, a damaged file and no file give none" {
+    let png: Vec<u8> = []
+    let bytes = doc_thumb_test_file(mut png)?
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/plain.bloodcad", doc_save_bytes(Doc.new())?)?
+        std.sys.Fs.write("/text.bloodcad", std.bytes.of_str("This is no project, but a text of some words."))?
+        std.sys.Fs.write("/empty.bloodcad", [])?
+        std.sys.Fs.make_dir_all("/dir.bloodcad")?
+        for p in ["/plain.bloodcad", "/text.bloodcad", "/empty.bloodcad", "/dir.bloodcad", "/none.bloodcad"] { assert doc_thumb_file(p).is_empty() }
+        // A picture that is too large for a project.
+        let a = zip.Archive.from_bytes(doc_save_bytes(Doc.new())?)?
+        a.put("thumb.png", Vec.filled<u8>(DOC_MAX_THUMB + 1, 7u8), .Stored)?
+        std.sys.Fs.write("/large.bloodcad", a.to_bytes())?
+        assert doc_thumb_file("/large.bloodcad").is_empty()
+        // Each byte wrong, and each length: no trap, and no picture of another size.
+        for i in 0..bytes.len() {
+            let bad = bytes.clone()
+            bad[i] = 255u8 - bad[i]
+            std.sys.Fs.write("/bad.bloodcad", bad)?
+            let got = doc_thumb_file("/bad.bloodcad").len()
+            assert got == 0 || got == png.len()
+            std.sys.Fs.write("/short.bloodcad", bytes[0..i].to_vec())?
+            assert doc_thumb_file("/short.bloodcad").is_empty()
+        }
+    }
+}

@@ -188,3 +188,11 @@ Seen on the way, open:
 - In the smallest window (1000 x 640) the message "Saved photo: PATH" loses its end when the path is long.
 - A message shows for 2.5 s, also one of 100 characters.
 - Undo with an unfinished sketch line takes all its points, and Redo does not bring them back. `Backspace` takes one point.
+
+## After the save of large projects (2026-12-29)
+
+Fixed, from the list above: a message of any length shows whole, on more lines when it needs them, and stays 2.5 to 12 s (`5a2563e`).
+
+Open:
+- The window still closes at once when BloodCAD cannot keep the changes for the next start (the mark RECOVERY OFF). `shell_may_close` (`src/app/shell_files.blood`) asks "Save changes?" then and has its tests, but the loop `shell_live` does not call it yet. The worker who owns the loop adds the call, with a test of the loop.
+- A mesh far from the origin can lose triangles when its project opens again (older fault, proven). The `.stl` form of a mesh that is not baked has single precision: at 100 m two points closer than 0.008 mm can become one point, at 1 km points closer than 0.06 mm. A ball of 0.1 mm at 900 m on each axis keeps 32 of 224 triangles. A baked mesh (`.bwm`) keeps all. A mesh from an STL file loses nothing more: its points have single precision already.
