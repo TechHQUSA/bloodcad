@@ -107,6 +107,42 @@ test "the tip of a top bar button shows in the plain window and in the macOS one
     }
 }
 
+test "no tip stands over the open Export menu, not even in its first frame" {
+    provide { ui.WindowHost } {
+        for left in [0.0f32, 66.0f32] {
+            let sh = ui.Window.headless(.Dark)
+            let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+            let s = shell_t_fake()
+            s.chrome_left = left
+            shell_t_step(mut sh, mut w, mut s)
+            let r = shell_t_rect(w, shell_top_id(CMD_EXPORT, left > 0.0))
+            let x = r.x + r.w / 2.0
+            let y = r.y + r.h / 2.0
+            let tip = ui.key("app").child("tip")
+            shell_t_at(mut sh, mut w, mut s, ui.engine.EV_MOVE, x, y, 1000)
+            assert shell_hover_tip(mut s, w) && s.tip.starts_with("Export")
+            shell_t_step(mut sh, mut w, mut s)
+            assert w.rect_of(tip) is .Some(_)
+            shell_t_at(mut sh, mut w, mut s, ui.engine.EV_DOWN, x, y, 1100)
+            shell_t_at(mut sh, mut w, mut s, ui.engine.EV_UP, x, y, 1200)
+            assert s.menu && w.rect_of(shell_menu_id(CMD_EXPORT_3MF)) is .Some(_)
+            assert w.rect_of(tip) is .None
+            // A pointer that moves over the button under the menu gives no tip either.
+            shell_t_at(mut sh, mut w, mut s, ui.engine.EV_MOVE, x + 1.0, y, 1300)
+            let _ = shell_hover_tip(mut s, w)
+            shell_t_step(mut sh, mut w, mut s)
+            assert s.menu && s.tip == "" && w.rect_of(tip) is .None
+            // The menu closes, and the tip comes back with the next move.
+            shell_t_key(mut sh, mut w, mut s, ui.engine.HOST_KEY_ESCAPE, 0u32)
+            assert !s.menu
+            shell_t_at(mut sh, mut w, mut s, ui.engine.EV_MOVE, x, y, 6000)
+            assert shell_hover_tip(mut s, w) && s.tip.starts_with("Export")
+            shell_t_step(mut sh, mut w, mut s)
+            assert w.rect_of(tip) is .Some(_)
+        }
+    }
+}
+
 test "a press by an assistive tool on Front, found by its name, turns the view" {
     provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
         for left in [0.0f32, 66.0f32] {
@@ -144,6 +180,33 @@ test "Enter after a toolbar click accepts, it does not press the button again" {
     }
 }
 
+test "Enter and Space after a click on Front accept and open the command list, they do not press it again" {
+    provide { ui.WindowHost } {
+        for left in [0.0f32, 66.0f32] {
+            let sh = ui.Window.headless(.Dark)
+            let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+            let s = shell_t_fake()
+            s.chrome_left = left
+            shell_t_step(mut sh, mut w, mut s)
+            let front = shell_top_id(CMD_VIEW_FRONT, left > 0.0)
+            for t in [1000u64, 3000] {
+                s.log.clear()
+                shell_t_click(mut sh, mut w, mut s, front, t)
+                // The click gives the button the focus, so without the keys of the window it would take them.
+                assert s.log == ["cmd $CMD_VIEW_FRONT"] && w.focused() == front
+                s.log.clear()
+                if t == 1000 {
+                    shell_t_key(mut sh, mut w, mut s, ui.engine.HOST_KEY_ENTER, 0u32)
+                    assert s.log == ["cmd $CMD_ACCEPT"] && !s.palette
+                } else {
+                    shell_t_key(mut sh, mut w, mut s, ui.engine.HOST_KEY_SPACE, 0u32)
+                    assert s.log.len() == 0 && s.palette
+                }
+            }
+        }
+    }
+}
+
 test "a drag in the view ends when another program comes to the front" {
     provide { ui.WindowHost } {
         let sh = ui.Window.headless(.Dark)
@@ -160,6 +223,20 @@ test "a drag in the view ends when another program comes to the front" {
         shell_t_at(mut sh, mut w, mut s, ui.engine.EV_MOVE, 600.0, 400.0, 2000)
         assert !s.held && !s.ses.ptr.down && s.ses.cam.yaw == yaw
     }
+}
+
+test "a pointer that leaves the view has no button down, also when a release got lost" {
+    let s = shell_new(Session.new())
+    s.ses.set_viewport(700.0, 730.0, 1.0)
+    let ev = ui.InputEvent { kind: .Down { button: .Left, clicks: 1u32 }, x: 300.0, y: 300.0, rect: ui.Rect.new(230.0, 40.0, 700.0, 730.0), mods: ui.Mods {}, time_ns: 1_000 }
+    shell_pointer(mut s, ev.clone())
+    shell_pointer(mut s, ui.InputEvent { kind: .Move, x: 340.0, ..ev.clone() })
+    let yaw = s.ses.cam.yaw
+    assert s.held && s.ses.ptr.down && yaw != Session.new().cam.yaw
+    // The window sends Leave only to a view that has no press.
+    shell_pointer(mut s, ui.InputEvent { kind: .Leave, x: 400.0, ..ev.clone() })
+    shell_pointer(mut s, ui.InputEvent { kind: .Move, x: 460.0, ..ev.clone() })
+    assert !s.held && !s.ses.ptr.down && s.ses.cam.yaw == yaw
 }
 
 test "hotkeys send commands, digits are typed" {
@@ -520,6 +597,23 @@ test "recovery: a written copy is opened and stays unsaved" {
         assert next.ses.doc.dirty
         shell_recovery_delete("/home/.bloodcad/recover.bwproj")
         assert !std.sys.Fs.exists("/home/.bloodcad/recover.bwproj")?
+    }
+}
+
+test "recovery: a long drag, or a button that only seems to be down, holds the copy back for 15 seconds at most" {
+    for row in [false, true] {
+        let s = shell_new(Session.new())
+        s.jdir = "/j/a"
+        s.ses.command(CMD_BOX)
+        if row { s.drag = SHELL_DRAG_STEP } else { s.held = true }
+        // A change every two seconds, until 38 seconds. The loop turns ten times a second.
+        let wrote: Vec<u64> = []
+        for k in 0..900u64 {
+            if k % 20 == 0 && k < 400 { s.ses.set_field(0, "${30 + k / 20}") }
+            if shell_journal_due(mut s, 1_000_000_000 + k * 100_000_000) { wrote.push(k) }
+        }
+        // 15 seconds after the first change that has no copy. Without a new change there is no new copy.
+        assert wrote.len() == 3 && wrote[0] == 150 && wrote[1] == 310 && wrote[2] == 470
     }
 }
 

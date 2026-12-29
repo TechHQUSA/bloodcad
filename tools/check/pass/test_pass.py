@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Tests of pass.py with a small stand-in for the program: python3 -B tools/check/pass/test_pass.py
+"""Tests of pass.py and gate.sh with small stand-ins for the program: python3 -B tools/check/pass/test_pass.py
 
-The stand-in knows the actions of the group files below and writes the lines of a trace. The program itself has its own
-tests in src/app/shell_trace.blood."""
+The stand-in of pass.py knows the actions of the group files below and writes the lines of a trace. The program itself has
+its own tests in src/app/shell_trace.blood."""
 import contextlib
 import fcntl
 import importlib.util
 import io
+import json
 import math
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -134,11 +136,15 @@ class Pass(unittest.TestCase):
                     code = self.module.main(list(args))
                 except SystemExit as e:
                     code = e.code
+            self.findings, self.totals = "", {}
             path = os.path.join(folder, "out", "findings.txt")
-            self.findings = ""
             if os.path.exists(path):
                 with open(path, encoding="utf-8") as f:
                     self.findings = f.read()
+            path = os.path.join(folder, "out", "totals.json")
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    self.totals = json.load(f)
             return code, out.getvalue()
 
     def test_a_clean_run_is_0(self):
@@ -212,6 +218,42 @@ class Pass(unittest.TestCase):
         self.assertEqual(says(), [])
         self.go({"one": ONE + GOOD}, "one")
         self.assertEqual(says({"WANT": 3}), [])
+
+    def test_what_the_document_says_about_a_fixed_fault(self):
+        """mkdoc.py calls a fault fixed only when each of its scripts showed that in the run of the document."""
+        m = fault_list()
+        unread = "== 6 unread\nkind = fault\nfixed = L[-1].doc.bodies[0].id == 7\n-- it | 940 | L[-1].doc.bodies[5].id == 0\n"
+        groups = {"one": ONE + GOOD, "faults": FAULTS + unread}
+        code, out = self.go(groups, "one", "faults")
+        self.assertEqual(code, 0, out)
+        # Open: still there, gone but not fixed, gone with a question, no script, and a script that cannot say it.
+        self.assertEqual(m.open_faults(self.totals, 6), {1, 3, 4, 5, 6})
+        # A run without all of the faults says nothing about the others.
+        for args in (("one",), ("one", "faults:2")):
+            self.go(groups, *args)
+            self.assertRaisesRegex(AssertionError, "--expect-gone", m.open_faults, self.totals, 6)
+
+    def test_the_document_needs_a_reason_for_each_finding(self):
+        """mkdoc.py: a finding that only a fixed fault explains has no reason, as for --strict."""
+        m = fault_list()
+        ours = ["WANT          one 940 One / no body: n == 0"]
+        there = STILL.replace("-- it", "explains = WANT | 940 | / no body:\n-- it")
+        self.go({"one": ONE + WRONG, "faults": there}, "one", "faults")
+        self.assertEqual(m.unexplained(self.findings, {1}), [])
+        self.assertEqual(m.unexplained(self.findings, {2, 11}), ours)
+        self.go({"one": ONE + WRONG, "faults": STILL}, "one", "faults")
+        self.assertEqual(m.unexplained(self.findings, {1}), ours)
+        self.go({"one": ONE + WRONG, "faults": "right = WANT | 940 | the test wants it, F1 too | / no body:\n" + STILL}, "one")
+        self.assertEqual(m.unexplained(self.findings, set()), [])
+
+    def test_the_words_of_the_document_for_a_command(self):
+        m = fault_list()
+        ours = [("Blocker", 2), ("Major", 1), ("Major", 7), ("Minor", 3)]
+        self.assertEqual(m.command_state([], {1, 3, 7}), ("pass", ""))
+        self.assertEqual(m.command_state(ours, {1, 3, 7}), ("FAULT", "Major F1 F7; Minor F3; fixed F2"))
+        self.assertEqual(m.command_state(ours, {2, 9}), ("FAULT", "Blocker F2; fixed F1 F7 F3"))
+        self.assertEqual(m.command_state(ours, {9}), ("fixed", "fixed F2 F1 F7 F3"))
+        self.assertEqual(m.command_state(ours[:1], {2}), ("FAULT", "Blocker F2"))
 
     def test_a_command_without_a_button_is_skipped(self):
         code, out = self.go({"one": "== 947 Bare\nkind = now\nundos = 0\n"}, "one")
@@ -363,6 +405,77 @@ class Pass(unittest.TestCase):
         # The program changes files only in the folder of the trace: all that a scenario writes is there.
         for path in (m.FILES, m.WORK, m.WRITES):
             self.assertEqual(os.path.dirname(path), m.OUT)
+
+
+# Stand-ins for gate.sh: the program, and the two that say how busy the machine is. The program prints the lines of
+# --bench, but no turn when TURN is "no", and nothing at start number HANGS. There it also does not obey a kill.
+GATE = {
+    "program": r'''#!/bin/sh
+while [ $# -gt 0 ]; do [ "$1" = --size ] && size=$2; shift; done
+case "$size" in
+1280x800) view="1560 x 1412" turn=10.5 ;;
+1724x836) view="2448 x 1484" turn=11 ;;
+1000x640) view="1000 x 1092" turn=6.5 ;;
+1444x676) view="1888 x 1164" turn="$TURN" ;;
+esac
+echo $$ >>"$OUT/started"
+if [ "$(wc -l <"$OUT/started")" -eq "$HANGS" ]; then trap "" TERM; exec sleep 30; fi
+[ "$TURN" = no ] || echo "turn $turn ms"
+echo "view $view px, scale 2.0"
+exec sleep 30
+''',
+    "sysctl": "#!/bin/sh\necho '{ 3.10 2.00 2.00 }'\n",
+    "iostat": "#!/bin/sh\necho ' us sy id   1m   5m   15m'\necho '  4  6 90  3.10 2.00 2.00'\n",
+}
+
+
+class Gate(unittest.TestCase):
+    def start(self, turn="7", hangs=0, limit=20):
+        folder = tempfile.mkdtemp(prefix="gate-test-")
+        for name, text in GATE.items():
+            path = os.path.join(folder, name)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            os.chmod(path, 0o755)
+        out = os.path.join(folder, "out")
+        env = dict(os.environ, PATH=folder + ":" + os.environ["PATH"], BIN=os.path.join(folder, "program"), OUT=out, RUNS="1", WAIT="5", LIMIT=str(limit), TURN=turn, HANGS=str(hangs))
+        run = subprocess.Popen([os.path.join(HERE, "gate.sh")], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        run.started = os.path.join(out, "started")
+        return run
+
+    def end(self, run):
+        """The exit code and the text of the gate, and whether each program that it started is gone."""
+        try:
+            text, _ = run.communicate(timeout=25)
+        except subprocess.TimeoutExpired:
+            run.kill()
+            self.fail("the gate does not end")
+        with open(run.started, encoding="utf-8") as f:
+            pids = [int(x) for x in f.read().split()]
+        self.assertTrue(pids)
+        for pid in pids:
+            self.assertRaises(ProcessLookupError, os.kill, pid, 0)
+        return run.returncode, text, len(pids)
+
+    def test_pass_and_fail(self):
+        # On slow cores the small Quiet window may need at most 1.10 times the 6.5 ms of today's.
+        good, bad = self.start(turn="7.1"), self.start(turn="7.2")
+        code, text, n = self.end(good)
+        self.assertEqual((code, n, text.splitlines()[-1]), (0, 8, "PASS"), text)
+        code, text, n = self.end(bad)
+        self.assertEqual((code, n, text.splitlines()[-1]), (1, 8, "FAIL"), text)
+
+    def test_no_turn_is_not_measured(self):
+        code, text, n = self.end(self.start(turn="no"))
+        self.assertEqual((code, n), (2, 1), text)
+
+    def test_a_program_that_hangs_is_stopped(self):
+        # The first start is on normal cores, the fifth one on slow cores. The limit holds for the good ones before it too:
+        # on a busy machine, a start on slow cores can need more than a second.
+        for hangs, run in [(k, self.start(hangs=k, limit=5)) for k in (1, 5)]:
+            code, text, n = self.end(run)
+            self.assertEqual((code, n), (2, hangs), text)
+            self.assertIn('no line "view" in 5 s', text.splitlines()[-1])
 
 
 if __name__ == "__main__":
