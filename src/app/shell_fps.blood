@@ -1,0 +1,302 @@
+/// The frame rate in a corner of the 3D view: how many pictures come in a second, what the last one cost, how many
+/// triangles it shows and how many pixels it has. `CMD_FPS` shows and hides it.
+/// `shell_live` measures. A `--shot` and a script with `--trace` do not: there the two times are dashes, so two runs
+/// give the same picture.
+namespace bw
+
+// The picture that a turn of the window's loop drew.
+pub const FPS_NONE: u8 = 0u8
+/// The view changes.
+pub const FPS_MOVE: u8 = 1u8
+/// The view rests: the sharp picture.
+pub const FPS_SHARP: u8 = 2u8
+
+/// The rate is an average over this time.
+const FPS_SPAN_NS: u64 = 500_000_000
+
+pub struct FpsMeter {
+    /// When each of the last pictures was on the screen.
+    pub ends: Vec<u64> = []
+    /// The work for the last picture, from the event of the hand to the window with the new picture.
+    pub cost_ns: u64 = 0
+    /// The last picture was the sharp one: nothing moves.
+    pub rests: bool = false
+    /// FPS_NONE, FPS_MOVE or FPS_SHARP, for the turn that runs now.
+    pub drew: u8 = 0u8
+    /// The work for the events of this turn.
+    pub hand_ns: u64 = 0
+    /// The time of the last look at the clock, and the text at that time.
+    pub now_ns: u64 = 0
+    pub shown: str = ""
+}
+
+/// The window carried out an event. The work started at `from_ns`.
+pub fn fps_hand(mut m: FpsMeter, from_ns: u64) { m.hand_ns += std.perf.now_ns() - from_ns }
+
+/// The end of a turn of the window's loop, after the new picture is in the window. The work of the turn started at
+/// `from_ns`: the wait for an event does not count.
+pub fn fps_end(mut m: FpsMeter, from_ns: u64, end_ns: u64) {
+    let drew = m.drew
+    let hand = m.hand_ns
+    m.drew = FPS_NONE
+    m.hand_ns = 0
+    if drew == FPS_NONE { return }
+    let kept: Vec<u64> = []
+    let n = m.ends.len()
+    // After a rest a new move starts: the rest is no slow picture.
+    if n > 0 && !m.rests && from_ns <= m.ends[n - 1] + hand + FPS_SPAN_NS {
+        for i in 0..n {
+            // The last one always stays: then two slow pictures give a rate too.
+            if i + 1 == n || m.ends[i + 1] + FPS_SPAN_NS > end_ns { kept.push(m.ends[i]) }
+        }
+    }
+    kept.push(end_ns)
+    m.ends = move kept
+    m.cost_ns = end_ns - from_ns + hand
+    m.rests = drew == FPS_SHARP
+}
+
+/// Pictures in a second. 0 = the view rests, or its move has only one picture yet.
+pub fn fps_rate(m: FpsMeter) -> f64 {
+    let n = m.ends.len()
+    if m.rests || n < 2 || m.now_ns > m.ends[n - 1] + FPS_SPAN_NS { return 0.0 }
+    let span = (m.ends[n - 1] - m.ends[0]).to_f64()
+    if span > 0.0 { (n - 1).to_f64() * 1000000000.0 / span } else { 0.0 }
+}
+
+/// A rate or a time: one decimal below 10.
+priv fn fps_num(x: f64) -> str {
+    let one = std.f64.round(x * 10.0) / 10.0
+    ses_num(if one < 10.0 { one } else { std.f64.round(x) })
+}
+
+/// 950, 1.2k, 486k, 1.3M.
+pub fn fps_count(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let k = n.to_f64() / 1000.0
+    if k < 999.5 { "${fps_num(k)}k" } else { "${fps_num(k / 1000.0)}M" }
+}
+
+/// The text for these numbers. `rate` 0 = no rate, so none is named.
+pub fn fps_line(rate: f64, ms: f64, tris: u64, w: u64, h: u64) -> str {
+    let first = if rate > 0.0 { "${fps_num(rate)} fps · " } else { "" }
+    "$first${fps_num(ms)} ms · ${fps_count(tris)} tri · ${w}x${h}"
+}
+
+/// The text now.
+pub fn fps_text(s: Shell) -> str {
+    let tris: u64 = 0
+    for i in 0..s.ses.doc.bodies.len() { if !s.ses.doc.bodies[i].hidden { tris += s.ses.doc.bodies[i].solid.ntri() } }
+    let w = s.ses.canvas.w
+    let h = s.ses.canvas.h
+    if s.fps.ends.len() == 0 { return "-- fps · -- ms · ${fps_count(tris)} tri · ${w}x${h}" }
+    fps_line(fps_rate(s.fps), s.fps.cost_ns.to_f64() / 1000000.0, tris, w, h)
+}
+
+/// Photo mode says its passes in the view, and has no frames in this sense.
+priv fn fps_shows(s: Shell) -> bool { s.ses.fps && !s.ses.photo_on() }
+
+/// One turn of the window's loop. True when the text is another one, so that the window must show it. It is the same
+/// again soon after the last picture, so a view that rests gets no more frames.
+pub fn fps_tick(mut s: Shell, now_ns: u64) -> bool {
+    s.fps.now_ns = now_ns
+    if !fps_shows(s) { return false }
+    let text = fps_text(s)
+    if text == s.fps.shown { return false }
+    s.fps.shown = move text
+    true
+}
+
+/// The readout, at the top right of the view. It takes no clicks. In a narrow window it stands below the line of the
+/// chip with the view name, which is long there.
+pub fn fps_draw(s: Shell, mut v: ui.View<ShellMsg>) {
+    if !fps_shows(s) { return }
+    let th = s.ses.theme
+    let top = shell_top_h(s) + (if s.vw >= 740.0 { 18.0f32 } else { 41.0f32 })
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("fps", ui.Box { w: .Fill, h: .Fill, align: .End, style: layer, pad: ui.Insets { top, right: SHELL_RIGHT_W + 18.0 } }) { mut v =>
+        let box = v.style(ui.Style { bg: .Some(shell_rgb(th.win)), radius: 3.0, pad: ui.Insets.xy(7.0, 0.0) })
+        v.row("box", ui.Box { w: .Hug, h: .Fixed { pt: 17.0 }, align: .Center, style: box }) { mut v =>
+            shell_text(mut v, "t", fps_text(s), 11.0, ui.FACE_TABULAR_MONO, shell_rgb(th.dim))
+        }
+    }
+}
+
+/// Gives the session the choice of the last run. Returns it.
+pub fn fps_load(mut s: Session, dir: str) -> bool needs { std.sys.Fs } {
+    s.fps = thm_fps_load(dir)
+    s.fps
+}
+
+/// Saves the choice when it is not `saved` any more.
+pub fn fps_keep(s: Session, dir: str, mut saved: bool) needs { std.sys.Fs } {
+    if s.fps == saved { return }
+    saved = s.fps
+    thm_fps_save(dir, saved)
+}
+
+// ---------------- tests ----------------
+
+const FPS_T_MS: u64 = 1_000_000
+
+/// Pictures that end every `gap` ms after `at` ms and cost `cost` ms each. Returns the end of the last one, in ms.
+priv fn fps_t_move(mut m: FpsMeter, at: u64, n: u64, gap: u64, cost: u64) -> u64 {
+    for i in 0..n {
+        m.drew = FPS_MOVE
+        let end = at + (i + 1) * gap
+        fps_end(mut m, (end - cost) * FPS_T_MS, end * FPS_T_MS)
+        m.now_ns = end * FPS_T_MS
+    }
+    at + n * gap
+}
+
+test "fps: the text for given numbers" {
+    assert fps_line(24.4, 41.3, 486_200, 1560, 1460) == "24 fps · 41 ms · 486k tri · 1560x1460"
+    // At rest there is no rate, and no 0.
+    assert fps_line(0.0, 612.0, 486_200, 1560, 1460) == "612 ms · 486k tri · 1560x1460"
+    assert fps_line(3.24, 4.06, 12, 780, 730) == "3.2 fps · 4.1 ms · 12 tri · 780x730"
+    assert fps_line(9.96, 9.94, 0, 8, 8) == "10 fps · 9.9 ms · 0 tri · 8x8"
+    let counts: Vec<u64> = [0, 999, 1000, 1249, 9949, 9950, 10_400, 999_499, 999_500, 1_250_000, 12_600_000]
+    let texts: Vec<str> = ["0", "999", "1k", "1.2k", "9.9k", "10k", "10k", "999k", "1M", "1.3M", "13M"]
+    for i in 0..counts.len() { assert fps_count(counts[i]) == texts[i] }
+}
+
+test "fps: the rate is the average of the last half second, and the time is that of the last picture" {
+    let m = FpsMeter {}
+    assert fps_rate(m) == 0.0
+    let at = fps_t_move(mut m, 1000, 1, 40, 30)
+    // One picture gives no rate.
+    assert fps_rate(m) == 0.0 && m.cost_ns == 30 * FPS_T_MS
+    at = fps_t_move(mut m, at, 30, 40, 30)
+    assert absf(fps_rate(m) - 25.0) < 0.001 && m.ends.len() < 16
+    // One slow picture in a fast move changes the average only a little.
+    at = fps_t_move(mut m, at, 1, 80, 70)
+    assert fps_rate(m) > 21.0 && fps_rate(m) < 25.0 && m.cost_ns == 70 * FPS_T_MS
+    // Pictures that take longer than the half second have a rate too.
+    at = fps_t_move(mut m, at, 6, 800, 790)
+    assert absf(fps_rate(m) - 1.25) < 0.001 && m.ends.len() == 2
+    // The work for the event of the hand counts.
+    m.hand_ns = 5 * FPS_T_MS
+    let _ = fps_t_move(mut m, at, 1, 40, 30)
+    assert m.cost_ns == 35 * FPS_T_MS && m.hand_ns == 0
+}
+
+test "fps: a view that rests has no rate, and a new move starts a new average" {
+    let m = FpsMeter {}
+    let at = fps_t_move(mut m, 1000, 20, 20, 10)
+    assert absf(fps_rate(m) - 50.0) < 0.001
+    // A turn without a picture changes nothing.
+    fps_end(mut m, (at + 90) * FPS_T_MS, (at + 100) * FPS_T_MS)
+    m.now_ns = (at + 100) * FPS_T_MS
+    assert absf(fps_rate(m) - 50.0) < 0.001 && m.cost_ns == 10 * FPS_T_MS
+    m.now_ns = (at + 501) * FPS_T_MS
+    assert fps_rate(m) == 0.0 && m.cost_ns == 10 * FPS_T_MS
+    // The next move: the rest does not count.
+    at = fps_t_move(mut m, at + 3000, 1, 20, 10)
+    assert fps_rate(m) == 0.0 && m.ends.len() == 1
+    at = fps_t_move(mut m, at, 5, 20, 10)
+    assert absf(fps_rate(m) - 50.0) < 0.001
+    // The sharp picture ends a move at once.
+    m.drew = FPS_SHARP
+    fps_end(mut m, (at + 200) * FPS_T_MS, (at + 900) * FPS_T_MS)
+    m.now_ns = (at + 900) * FPS_T_MS
+    assert fps_rate(m) == 0.0 && m.cost_ns == 700 * FPS_T_MS
+    let _ = fps_t_move(mut m, at + 900, 1, 20, 10)
+    assert m.ends.len() == 1 && !m.rests
+}
+
+test "fps: the window shows the new numbers once, and rests" {
+    let s = shell_new(Session.new())
+    s.ses.set_viewport(300.0, 200.0, 2.0)
+    s.ses.command(CMD_BOX)
+    s.ses.command(CMD_ACCEPT)
+    assert s.ses.render(false)
+    // Off: no text and no frame.
+    s.fps.drew = FPS_MOVE
+    fps_end(mut s.fps, 1000 * FPS_T_MS, 1030 * FPS_T_MS)
+    assert !fps_tick(mut s, 1040 * FPS_T_MS) && s.fps.shown == ""
+    // On: the last picture is known already.
+    s.ses.command(CMD_FPS)
+    assert fps_tick(mut s, 1050 * FPS_T_MS) && s.fps.shown == "30 ms · 12 tri · 300x200"
+    assert !fps_tick(mut s, 1060 * FPS_T_MS)
+    let _ = fps_t_move(mut s.fps, 1030, 10, 50, 40)
+    assert fps_tick(mut s, 1570 * FPS_T_MS) && s.fps.shown == "20 fps · 40 ms · 12 tri · 300x200"
+    // Nothing moves any more: one frame takes the rate away, then no more.
+    assert !fps_tick(mut s, 1700 * FPS_T_MS)
+    assert fps_tick(mut s, 2100 * FPS_T_MS) && s.fps.shown == "40 ms · 12 tri · 300x200"
+    for i in 0..5u64 { assert !fps_tick(mut s, (2200 + i * 100) * FPS_T_MS) }
+    // The sharp picture has more pixels.
+    assert s.ses.settle()
+    s.fps.drew = FPS_SHARP
+    fps_end(mut s.fps, 3000 * FPS_T_MS, 3100 * FPS_T_MS)
+    assert fps_tick(mut s, 3110 * FPS_T_MS) && s.fps.shown == "100 ms · 12 tri · 600x400"
+    assert !fps_tick(mut s, 9000 * FPS_T_MS)
+    // A hidden body is not drawn.
+    s.ses.toggle_body_hidden(s.ses.doc.bodies[0].id)
+    assert fps_text(s) == "100 ms · 0 tri · 600x400"
+    // Photo mode has its own text.
+    s.ses.command(CMD_PHOTO)
+    assert !fps_tick(mut s, 9100 * FPS_T_MS) && s.ses.fps
+}
+
+test "fps: the command changes the readout and nothing else, also in a tool, a sketch and Photo mode" {
+    let s = Session.new()
+    s.set_viewport(300.0, 200.0, 1.0)
+    assert !s.fps
+    s.command(CMD_BOX)
+    assert s.render(false)
+    let before = s.canvas.rgba.clone()
+    s.command(CMD_FPS)
+    assert s.fps && s.toast == "Frame rate on, at the top right of the view" && s.live.on && s.tool == CMD_BOX
+    // The view is not drawn again, and a new picture has the same bytes.
+    assert !s.view_dirty && !s.render(false)
+    s.view_dirty = true
+    assert s.render(false) && s.canvas.rgba == before
+    s.command(CMD_ACCEPT)
+    let points = s.doc.undo_stack.len()
+    s.command(CMD_FPS)
+    assert !s.fps && s.toast == "Frame rate off" && s.doc.undo_stack.len() == points
+    s.command(CMD_PHOTO)
+    s.command(CMD_FPS)
+    assert s.fps && s.photo_on() && s.toast == "Frame rate on. It shows when Photo mode is off"
+    s.open_doc(Doc.new(), "")
+    assert s.fps
+}
+
+test "fps: a picture without a clock has dashes for the two times" {
+    let s = shell_new(Session.new())
+    s.ses.set_viewport(300.0, 200.0, 1.0)
+    let _ = s.ses.render(false)
+    s.ses.command(CMD_FPS)
+    assert fps_text(s) == "-- fps · -- ms · 0 tri · 300x200"
+}
+
+test "fps: the text reads well on every theme" {
+    let all = thm_list()
+    for i in 0..all.len() { assert thm_contrast(all[i].win, all[i].dim) >= 4.5 }
+}
+
+test "fps: the next start has the choice of the last one, and a file is written only after a change" {
+    provide { std.sys.MemFs } {
+        let s = Session.new()
+        let saved = fps_load(mut s, "/h")
+        fps_keep(s, "/h", mut saved)
+        assert !s.fps && !std.sys.Fs.exists("/h/settings.json")?
+        s.command(CMD_FPS)
+        fps_keep(s, "/h", mut saved)
+        assert saved && std.sys.Fs.read_text("/h/settings.json")? == "{\"theme\":\"Blood\",\"frame_rate\":true}"
+        let next = Session.new()
+        assert fps_load(mut next, "/h") && next.fps
+        // The other settings stay, and theirs do not touch this one.
+        thm_pad_save("/h", PadSet { two: PAD_ZOOM })
+        thm_settings_save("/h", "Bone")
+        next.command(CMD_FPS)
+        fps_keep(next, "/h", mut saved)
+        assert !thm_fps_load("/h") && thm_settings_load("/h") == "Bone" && thm_pad_load("/h").two == PAD_ZOOM
+        // A wrong value costs only this setting.
+        for wrong in ["7", "\"yes\"", "null", "[1]"] {
+            std.sys.write_text("/h/settings.json", "{\"theme\":\"Slate\",\"two_fingers\":\"Zoom\",\"frame_rate\":$wrong}")?
+            assert !thm_fps_load("/h") && thm_settings_load("/h") == "Slate" && thm_pad_load("/h").two == PAD_ZOOM
+        }
+    }
+}

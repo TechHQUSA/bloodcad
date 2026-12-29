@@ -74,6 +74,14 @@ When another program comes to the front in the middle of a drag, no release come
 - `Wheel` in the view has no phase. So `shell_live` reads the raw events of each turn after the view had them (`shp_seen`).
 - No pinch reaches the program: the Mac window of `ui` v0.0.23 does not take it. Set two fingers to Zoom, or hold Cmd.
 
+### Frame rate
+
+"Show frame rate" (149) shows a line such as `24 fps · 41 ms · 486k tri · 780x730` at the top right of the view (`shell_fps.blood`): the
+average rate of the last half second, the whole work for the last picture (event, drawing, upload, window), the triangles of the shown bodies
+and the pixels of the picture. While the view rests there is no rate, only the last picture. Off at first; the choice stays in
+`settings.json` (`frame_rate`). It never asks for a picture of the view. A `--shot` and a `--trace` script have no clock: there the rate and
+the time are dashes. Photo mode does not show it.
+
 ## Tools = live steps
 
 Starting a tool that makes a step: `doc.checkpoint()`, `doc.add(step)`, `doc.regen()`. The step is real at once, so
