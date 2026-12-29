@@ -491,6 +491,38 @@ priv fn rs_rigid(a: V3, b: V3, c: V3) -> bool {
     absf(a.len2() - 1.0) < t && absf(b.len2() - 1.0) < t && absf(c.len2() - 1.0) < t && absf(a.dot(b)) < t && absf(a.dot(c)) < t && absf(b.dot(c)) < t
 }
 
+/// True when all of the box is more than `pad` pixels beside one side of the picture, or nearer than the near plane:
+/// then nothing in it can draw a pixel. False also for some boxes that show nothing. Each test is a plane through the
+/// eye (or along the view), so when all corners are on its far side, the whole box is.
+priv fn rs_beside(v: RsView, box: Aabb, model: M4, w: f64, h: f64, pad: f64) -> bool {
+    if box.is_empty() { return false }
+    // The draw data has less digits than the box.
+    let more = 0.000001 * maxf(maxf(box.lo.len(), box.hi.len()), 1.0)
+    let near = true
+    let left = true
+    let right = true
+    let over = true
+    let under = true
+    for k in 0..8u64 {
+        let p = V3 {
+            x: if k & 1 == 0 { box.lo.x - more } else { box.hi.x + more },
+            y: if k & 2 == 0 { box.lo.y - more } else { box.hi.y + more },
+            z: if k & 4 == 0 { box.lo.z - more } else { box.hi.z + more },
+        }
+        let l = v.local(model.point(p))
+        // The pixel is cx + x * scale / z: with the depth on the other side the tests hold behind the eye too.
+        let z = if v.persp { l.z } else { 1.0 }
+        let x = l.x * v.scale
+        let y = l.y * v.scale
+        near = near && l.z < v.near
+        left = left && x + (v.cx + pad) * z < 0.0
+        right = right && x - (w + pad - v.cx) * z > 0.0
+        over = over && y - (v.cy + pad) * z > 0.0
+        under = under && y + (h + pad - v.cy) * z < 0.0
+    }
+    near || left || right || over || under
+}
+
 /// Rasterizes the mesh with z-buffer. `model` places the body, `body` goes into the id buffer.
 /// Back faces are culled and triangles crossing the near plane are clipped.
 ///
@@ -499,6 +531,7 @@ priv fn rs_rigid(a: V3, b: V3, c: V3) -> bool {
 pub fn Canvas.draw_mesh(mut cv: Canvas, m: RenderMesh, model: M4, cam: Camera, color: u32, body: u64, tint: RsTint) {
     if cv.w == 0 || cv.h == 0 { return }
     let v = rs_view(cam, cv.w.to_f64(), cv.h.to_f64())
+    if rs_beside(v, m.bbox, model, cv.w.to_f64(), cv.h.to_f64(), 2.0) { return }
     let lt = rs_lights(v, color, cv.look)
     let sign = if model.det() < 0.0 { 0.0 - 1.0 } else { 1.0 }
     // Normals transform by the cofactor matrix of the linear part.
@@ -733,6 +766,8 @@ pub fn Canvas.line3(mut cv: Canvas, cam: Camera, a: V3, b: V3, color: u32, alpha
 /// Draws the feature edges, depth-tested with a bias so their own surface does not hide them.
 pub fn Canvas.draw_edges(mut cv: Canvas, m: RenderMesh, model: M4, cam: Camera, color: u32, width: f64) {
     let v = rs_view(cam, cv.w.to_f64(), cv.h.to_f64())
+    // As far as `rs_stroke` looks beside the picture.
+    if rs_beside(v, m.bbox, model, cv.w.to_f64(), cv.h.to_f64(), clampf(width, 1.0, 64.0) + 2.0) { return }
     let dt = rs_line_test(v, width)
     for e in 0..m.edge_f.len() / 2 {
         let a = model.point(rs_load(m.edges, e * 6))
@@ -1216,4 +1251,48 @@ test "twenty thousand triangles at 800x600" {
     cv.clear(0x303844, 0x14181E)
     cv.draw_mesh(m, M4.identity(), cam, 0xB0B8C0, 0, RsTint.none())
     assert cv.id_at(400.0, 300.0) != 0
+}
+
+test "raster: a body beside the picture is left out, and no pixel changes" {
+    let boxes: Vec<RenderMesh> = []
+    let whole: Vec<RenderMesh> = []
+    for i in 0..5u64 {
+        for k in 0..5u64 {
+            let c = v3(i.to_f64() * 30.0 - 60.0, k.to_f64() * 30.0 - 60.0, 0.0)
+            let m = RenderMesh.build(if (i + k) % 2 == 0 { prim_box(c, v3(18.0, 12.0, 25.0)) } else { prim_sphere(c, 9.0) })
+            // The same with a box that is never beside the picture.
+            whole.push(RenderMesh { bbox: Aabb { lo: v3(0.0 - 100000.0, 0.0 - 100000.0, 0.0 - 100000.0), hi: v3(100000.0, 100000.0, 100000.0) }, ..m.clone() })
+            boxes.push(move m)
+        }
+    }
+    let out: u64 = 0
+    let shown: u64 = 0
+    for k in 0..60u64 {
+        let cam = Camera.default()
+        // Each distance comes with both views: the near plane cuts in both.
+        cam.ortho = k % 3 == 0
+        cam.target = v3((k % 7).to_f64() * 20.0 - 60.0, (k % 5).to_f64() * 25.0 - 50.0, 5.0)
+        cam.dist = [15.0f64, 40.0f64, 90.0f64, 300.0f64][k % 4]
+        cam.yaw = k.to_f64() * 0.7
+        cam.pitch = (k % 9).to_f64() * 0.35 - 1.4
+        // Some bodies are placed or mirrored.
+        let model = if k % 5 == 1 { Frame.from_normal(v3(12.0, 7.0, 3.0), v3(0.3, 0.5, 0.8)).matrix() } else if k % 5 == 2 { M4.mirror(zero3(), V3.axis(0)) } else { M4.identity() }
+        let a = Canvas.new(150, 110)
+        let b = Canvas.new(150, 110)
+        a.clear(0, 0)
+        b.clear(0, 0)
+        let v = rs_view(cam, 150.0, 110.0)
+        for i in 0..boxes.len() {
+            if rs_beside(v, boxes[i].bbox, model, 150.0, 110.0, 2.0) { out += 1 } else { shown += 1 }
+            assert !rs_beside(v, whole[i].bbox, model, 150.0, 110.0, 2.0)
+            a.draw_mesh(boxes[i], model, cam, 0x8090A0, i, RsTint.none())
+            b.draw_mesh(whole[i], model, cam, 0x8090A0, i, RsTint.none())
+        }
+        for i in 0..boxes.len() {
+            a.draw_edges(boxes[i], model, cam, 0x102030, 3.0)
+            b.draw_edges(whole[i], model, cam, 0x102030, 3.0)
+        }
+        assert a.rgba == b.rgba && a.depth == b.depth && a.id == b.id
+    }
+    assert out > 500 && shown > 200
 }
