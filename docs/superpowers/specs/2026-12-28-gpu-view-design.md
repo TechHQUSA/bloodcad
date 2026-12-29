@@ -488,22 +488,22 @@ no depth write, and the blending of a mark. The vertex shader puts all other tri
 
 ### 2.6 One turn of the loop
 
-Today a moving turn shows two frames (read: `shell.blood:3259-3322`; a message makes the scene "Rebuild", so the first
-`shell_present` is never idle: `UI-SRC/step.blood:1573, 1630`). Each `present` waits for the screen. Measured in a `ui`
-window on the screen, which reads its events in each turn, with `bind_external`:
+Before stage 1a a moving turn with an event showed two frames (read: a message makes the scene "Rebuild", so the first
+step of such a turn is never idle: `UI-SRC/step.blood:1573, 1630`). Each `present` waits for the screen. Measured in a
+`ui` window on the screen, which reads its events in each turn, with `bind_external`:
 
 | Order of one turn | 1,944 triangles, 1560 x 1412 px | 497,664 triangles, 1560 x 1412 px | 1,997,574 triangles, 2448 x 1484 px, 4 samples |
 |---|---|---|---|
-| Step, present the old picture, draw, step, present (as today) | 30.0 turns per second | 29.9 | 30.0 |
+| Step, present the old picture, draw, step, present (before stage 1a) | 30.0 turns per second | 29.9 | 30.0 |
 | Step, draw, step, present | 60.0 | 59.7 | 60.0 |
 
 The system counted 58.5 to 60.0 frames per second on the glass in each run, and at most 2 that were skipped. With the
-order of today every second frame is the old picture. With the new order at most 2 of 240 turns took more than 20 ms,
+old order every second frame is the old picture. With the new order at most 2 of 240 turns took more than 20 ms,
 and the longest took 32 ms. An earlier round, with other programs at work, gave 47 to 51 turns per second with the new
 order and 28 with the old one.
 
-This was measured in the test window, not in BloodCAD. BloodCAD has the same order in its code, so the same limit is
-expected there.
+BloodCAD itself had the same limit: 30 new pictures per second before stage 1a, 60 after it (4.3). A turn of a camera
+move without events had one frame already.
 
 So the new turn is:
 
@@ -512,7 +512,7 @@ So the new turn is:
  -----------                                                          --------
  1  poll: events go to shell_on
  2  step 1: the panels as the events left them. Do not present.
-    Only when a command waits (`shell_next_action`): present now, because a file panel can block the loop
+    Only when a file command runs in this turn (`shell_waits`): present now, because a file panel can block the loop
  3  command, geometry process, size of the view, move of the camera
  4  record the list                          0.2 to 0.4 ms
  5  gpu_mesh for each new body                3 to 6 ms for 500,000 triangles, once
@@ -520,7 +520,7 @@ So the new turn is:
  7  bind_external                             0.003 to 0.014 ms            |
  8  step 2 (only when something changed)      the panels                   |
  9  gpu_finish(2000)                          waits  <---------------------'
-10  present once, when a frame waits (`sh.has_pending_submit()`)
+10  present once, when a frame waits (`shell_show`)
 ```
 
 *   The panels and the chip work at the same time (steps 8 and 9).
@@ -530,12 +530,20 @@ So the new turn is:
     turn, after a step with the texture of the chip, the window shows the software picture with no differing pixel. With
     500,000 triangles such a turn takes 41 to 44 ms.
 *   When nothing changes, the loop draws nothing, as today.
-*   `sht_turn_one` in `shell_trace.blood` is a copy of this order, and says so. Steps 2 and 8 to 10 go into two
-    functions, `shell_turn_open` and `shell_turn_close`. Both loops call them, so the order that matters is written once.
+*   Step 2 is the function `shell_turn_open`, steps 8 and 10 are `shell_turn_close` (4.3). `shell_live` and `sht_turn_one`
+    of `shell_trace.blood` both call them, so the order that matters is written once. What stands between them is still a
+    copy in `sht_turn_one`, and it says so.
+*   Step 9 stands between the second step of the panels and the present. So stage 1b must add it inside
+    `shell_turn_close`, before `shell_show`. Code that runs between the two functions comes too early for it.
 *   A step without a present is allowed in `ui`. Each step writes the whole frame again, and the window keeps the kind of
     a frame that waits and joins it with the next one (read: `UI-SRC/window/core.blood:273-338`). So nothing of step 1
-    is lost, and step 10 also shows a frame when only a panel changed. `present` gets the kind of the last step, also when
-    that is `Idle`. Measured for the picture: the pixels are right.
+    is lost, and step 10 also shows a frame when only a panel changed. `present` gets the kind `Idle`, and the window
+    joins it with the kind that waits. Measured for the picture: the pixels are right.
+*   The window keeps two records of a frame that waits: one for the screen (`has_pending_submit`, `present`) and one for
+    a picture without a place on the screen (`has_pending_offscreen`, `present_offscreen`). Each step fills both, each
+    present empties its own. The loop of a script uses the second one, so the two functions take `offscreen: bool`.
+*   A change of a panel shows together with the picture of its turn. So it waits for that picture, and in Photo mode for
+    the step of the photo (at most 30 ms). Before stage 1a it showed first.
 
 **A window that nobody sees.** macOS shows a window only when the program reads its events. A window that is not shown
 takes about 120 frames per second and none comes to the glass (measured). `--shot` opens such a window. So a loop that
@@ -787,28 +795,73 @@ metalperftrace overview --predicate 'processName == "bloodcad_next"' out/glass_1
 This stage needs no Metal and helps both renderers. Without it the GPU view shows at most 30 new pictures per second on a
 screen of 60 (2.6).
 
-| File | Change | Why |
+| File | Change |
+|---|---|
+| `src/app/shell.blood` | `shell_turn_open(mut s, mut w, mut sh, offscreen, mut changed) -> u64`: step 1, a present only when a file command runs in this turn, then `shell_next_action`. It gives the command to run, or 0 |
+| | `shell_turn_close(mut s, mut w, mut sh, offscreen, changed) -> bool`: sync and step 2 when something changed, then one present when a frame waits. True when the window took it |
+| | `shell_show(mut s, mut w, mut sh, offscreen) -> bool`: the only place of these loops that presents, and the only one that counts |
+| | `Shell.n_frame`: the counter of shown frames, beside `n_img` |
+| | `shell_waits(s) -> u64`: the file command that would run now, or 0. It only reads. `shell_take_request` uses it too, so the condition is written once |
+| | `shell_live` calls the first two |
+| `src/app/shell_trace.blood` | `sht_turn_one` and the swipe of `--bench` call the same two |
+| `src/app/turn_bench.blood` | The scripted measure in the real window: `BLOODCAD_TURN_BENCH=1` |
+| `docs/app-spec.md` | "Shell duties": the new order. "Frame rate": what one frame is |
+
+**Decisions:**
+
+*   **`offscreen: bool`.** `shell_live` presents to the screen, the loop of a script does not. The window keeps a record of
+    the frame that waits for each of the two (2.6). `offscreen` picks the record and the present that belong together.
+*   **The condition is `shell_waits(s) != 0`,** not `s.todo != 0 || s.ses.request != 0`. The second one is also true in the
+    turn that only opens "Save changes?". Nothing holds the loop there, so that turn has one frame.
+*   **`n_frame` counts a frame that the window took** (`present` gives its time in microseconds, or 0). A frame that the
+    window refused does not count.
+*   **`run_present` of `ui` (`UI-SRC/window/run.blood:66-71`) does the same job, but it is `priv`** and knows only the frame
+    for the screen. So `shell_show` does it.
+*   **Photo mode has no present of its own.** A change of a panel waits for the step of the photo, at most 30 ms. To show
+    it first, the condition in `shell_turn_open` gets `|| (s.ses.photo_busy() && !s.ses.view_dirty)`.
+
+**Tests** (in `shell_trace.blood`; `frames/new pictures of the view` for one turn):
+
+| Test | Order before | Now |
 |---|---|---|
-| `src/app/shell.blood` | `shell_turn_open` (step 1, and a present only when a command waits) and `shell_turn_close` (sync and step 2 when something changed, then one present when a frame waits). `shell_live` calls both. `Shell` gets a counter of shown frames, beside `n_img` | One frame for each turn |
-| `src/app/shell_trace.blood` | `sht_turn_one` calls the same two functions | One order, no copy |
-| `docs/app-spec.md` | "Shell duties": the new order | |
+| A turn that changes the view: Fit, Zoom in, Check, a drag, a swipe, its coast, Photo mode | 2/1, fails | 1/1 |
+| A camera move, without events and while the pointer moves | 1/1 and 2/1, fails | 1/1 |
+| A turn that changes only a panel: a message, a tip, a question, a menu | 2/0 with a message or a tip, fails | 1/0 |
+| A turn without a change | 0/0 | 0/0 |
+| A file command: the frame of step 1, then the command, then the frame of its result | 2/0 | 2/0 |
 
-**Tests** (they fail first, because today a moving turn shows two frames):
+Two more tests hold what only the new functions have: the file is not there yet when the first frame shows, and the two
+records of a frame that waits do not mix. A test in `shell_tests.blood` holds that `shell_waits` changes nothing and names
+the command that `shell_take_request` gives.
 
-1.  A turn that changes the view shows one frame.
-2.  A turn that changes only a panel (the pointer goes over a button) shows one frame: the one of step 1.
-3.  A turn with a file command shows the frame of step 1 before the command runs, and one after it.
-4.  A turn without a change shows no frame.
-
-**Check commands:** the ones of the project, and by hand:
+**Check commands:** the ones of the project, and the script. It needs a screen that is on and about 25 seconds without a
+hand on the mouse:
 
 ```sh
-HOME="$PWD/out/home" out/bloodcad_next            # "Open example", "Show frame rate", then turn the view for 10 seconds
-metalperftrace collect --last 20s out/glass_a && metalperftrace overview --predicate 'processName == "bloodcad_next"' out/glass_a/*.atrc
+HOME="$PWD/out/home" BLOODCAD_TURN_BENCH=1 out/bloodcad_next
+metalperftrace collect --last 1m out/glass_a && metalperftrace overview --predicate 'processName == "bloodcad_next"' out/glass_a/*.atrc
 ```
 
-**Done when:** the tests pass; the software pictures are unchanged; with the demo model on a screen of 60 the readout
-says 55 or more while the view turns (expected today: 30), and the count on the glass says the same.
+**Measured** (the example with 15,000 triangles, picture of 780 x 706 px while it moves, screen of 60 Hz, load of the Mac
+4 to 5; three runs of each order in turn, lowest and highest):
+
+| New pictures of the view per second | Order before | Now |
+|---|---|---|
+| Drag | 30.0 | 59.9 |
+| Swipe | 30.4 to 30.6 | 60.8 to 61.0 |
+| Coast after a swipe | 30.3 | 60.0 to 60.5 |
+| Camera move without events | 62.6 to 64.2 | 62.6 to 63.8 |
+| Camera move while the pointer moves | 31.9 to 35.2 | 63.8 to 64.5 |
+
+*   The readout says "30 fps · 33 ms" before and "60 fps · 16 ms" or "17 ms" now.
+*   The glass shows a frame each 16.67 ms in both orders while the view turns. Before, every second one was the old picture.
+*   Before, a camera move ended after 4 pictures (84 to 91 ms) when the pointer moved, because its turns took more than
+    `MOT_SLOW_NS`. Now it has 17 to 20 pictures (244 to 293 ms).
+*   A camera move starts with two or three frames that do not wait for the screen. So it says a little more than 60.
+*   With other programs at work (load 10 to 16) one run of the new order gave 33 to 41 pictures per second.
+
+**Done when:** the tests pass; the software pictures are unchanged; the script says 55 or more new pictures per second for
+the drag, the swipe and the coast, and the glass says the same number of frames.
 
 ### 4.4 Stage 1b: the moving view
 
