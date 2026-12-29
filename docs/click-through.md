@@ -3,7 +3,7 @@
 Two passes drove the commands and wrote down what a person would see:
 
 - Live pass, on 2026-12-27: a test copy of the program (commit 3f214aa) in a real window, with its own home folder.
-- Trace pass, first on 2026-12-27 and again on 2026-12-29: the program of commit 560a706, without a window. Scripts go
+- Trace pass, first on 2026-12-27 and again on 2026-12-29: the program of commit b36bb9c, without a window. Scripts go
   through the real session and window code. After every action the program writes one line with all that the window
   shows (`--trace FILE`).
 
