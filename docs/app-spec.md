@@ -78,10 +78,11 @@ When another program comes to the front in the middle of a drag, no release come
 
 "Show frame rate" (149) shows a line such as `24 fps · 41 ms · 486k tri · 780x730` at the top right of the view (`shell_fps.blood`): the
 average rate of the last half second, the whole work for the last picture (event, drawing, upload, window), the triangles of the shown bodies
-("tri shown" when a body is hidden: the chip at the left counts all bodies) and the pixels of the picture. It goes below the box of a slow
-step. While the view rests there is no rate, only the last picture. Off at first; the choice stays in `settings.json` (`frame_rate`). It
-never asks for a picture of the view. A `--shot` and a `--trace` script have no clock: there the rate and the time are dashes. Photo mode
-does not show it.
+("tri shown" when a body is hidden: the chip at the left counts all bodies) and the pixels of the picture. One frame here is one new picture
+of the view that came to the window: a frame with new panels only does not count. The time has the wait for the screen in it, so on a screen
+of 60 Hz a quick picture says 17 ms. It goes below the box of a slow step. While the view rests there is no rate, only the last picture. Off
+at first; the choice stays in `settings.json` (`frame_rate`). It never asks for a picture of the view. A `--shot` and a `--trace` script have
+no clock: there the rate and the time are dashes. Photo mode does not show it.
 
 ## Tools = live steps
 
@@ -262,11 +263,13 @@ Quality, the flag Printed look, and the buttons Save photo and Back to model. `E
   the block is for while there is no value. A refused name or value stays in its fields, and the message gives the reason of the session.
 - Command palette: all `ses_commands()` filtered by a case-insensitive substring. The exact name comes first, then the names that start with the text, then the rest. Enter runs the first match.
 - Toast when `toast_seq` changes (2.5 s).
-- `request != 0`: run the file dialog / IO in the main loop (not in `on`), then call the matching session function and clear it. New, Open, Example and a recent file with unsaved changes ask "Save changes?" at the same press (`shell_next_action`; the live loop and `sht_turn_one` of the trace keep one order). Enter is Save, Esc is Cancel, and Discard needs a click.
+- `request != 0`: run the file dialog / IO in the main loop (not in `on`), then call the matching session function and clear it. New, Open, Example and a recent file with unsaved changes ask "Save changes?" at the same press (`shell_next_action`). Enter is Save, Esc is Cancel, and Discard needs a click.
 - File panels start in the folder of the project, else in the folder of the last file that a panel gave since the start of the program.
 - The Save panel shows the whole file name and gets no file type, because macOS adds the ending of a type that no program declares a second time. A missing ending is added. The panel did not ask about that file, so a file that is there already is not replaced: "lid.bloodcad is there already. Pick it in the panel to replace it, or type another name".
 - Save photo writes `NAME-photo-N.png` with the first free N beside the project. Without a project file, or when its folder is gone, it asks with a Save panel. It never writes to the working folder without a question.
 - Recovery: unsaved work is kept in a journal, and the next start offers it. See "The journal". (An old `~/.bloodcad/recover.bwproj` is still opened at the start: "Recovered unsaved work".)
+- One turn of the loop shows one frame. The order: the events; `shell_turn_open` (the panels as the events left them, then the file action that waits); that action; the answers of the geometry process; the size and the move of the view; its picture; the journal, the messages, the tips, the readout; `shell_turn_close` (the panels again when something changed, then the frame). Each frame waits for the screen, so a second one in a turn would halve the pictures in a second. Only a turn with a file action has two: the first one shows the answer to the press before a file panel, an import or an export holds the loop (`shell_waits` says if one runs). A change of a panel shows together with the picture of its turn, so it waits for that picture. A turn without a change shows no frame. `Shell.n_frame` counts the frames that the window took. The loop of a script (`sht_turn_one`) calls the same two functions.
+- `BLOODCAD_TURN_BENCH=1` measures this loop in the real window with events of its own, prints pictures, frames and turns in a second, and closes the window after 25 s. Give it another `HOME` (`src/app/turn_bench.blood`).
 - Rendering: after each event, `if ses.render(false)` upload with `replace_image` and invalidate. When nothing happened for 200 ms and `scale > 1`, `render(true)` once.
 - `BLOODCAD_LOG_A11Y=1` prints what assistive tools send and which command ran (`src/app/btn_log.blood`). Each turn of the window then first builds the list of all nodes: leave it off when you measure time. `--bench` does not read it.
 - `bloodcad --shot out.png [--demo] [--run "cmd,cmd,..."] [--size 1280x800]`: offscreen window, optional demo document, run command ids, write the PNG. This is how the app is checked without a person.
