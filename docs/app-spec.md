@@ -278,7 +278,9 @@ Quality, the flag Printed look, and the buttons Save photo and Back to model. `E
   Each empty field of the add row shows an example (`wall`, `2.4 or width / 2`) and has a tip until it has the focus. A line under the row says what
   the block is for while there is no value. A refused name or value stays in its fields, and the message gives the reason of the session.
 - Command palette: all `ses_commands()` filtered by a case-insensitive substring. The exact name comes first, then the names that start with the text, then the rest. Enter runs the first match.
-- Toast when `toast_seq` changes (2.5 s). One line, at most the window less 200 points. When a message is longer, the folders of its path give
+- Toast when `toast_seq` changes. It shows for 1 s and 60 ms for each letter, at least 2.5 s and at most 10 s, or until the x or the next
+  message. No message needs an answer: a question, an offer and "Working on ..." have a box that stays, and the error of a step or a field
+  stays at that step or field. One line, at most the window less 200 points. When a message is longer, the folders of its path give
   way, from the middle: "Saved photo: /Users/ann/…/out/look/lid-photo-1.png". So the name of the file always shows. A message that is too long
   without a path, or with a very long name, loses its middle (`shell_fit_message`).
 - `request != 0`: run the file dialog / IO in the main loop (not in `on`), then call the matching session function and clear it. New, Open, Example and a recent file with unsaved changes ask "Save changes?" at the same press (`shell_next_action`; the live loop and `sht_turn_one` of the trace keep one order). Enter is Save, Esc is Cancel, and Discard needs a click.
