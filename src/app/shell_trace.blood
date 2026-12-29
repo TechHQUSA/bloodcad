@@ -44,7 +44,8 @@
 ///                      window. When several have the name, N says which one, from 0
 ///   `hover:CMD`        the pointer on the button, without a press (its tip is in the next `look`)
 ///   `reply:save:PATH`  `reply:open:PATH`         the answer of the next file panel (without one: Cancel)
-///   `wait:MS`          time passes               `offered:DIR`   offer the unsaved work in the folder DIR
+///   `wait:MS`          time passes: one turn of the window's loop for each 100 ms. In Photo mode a turn traces 16 rows
+///   `offered:DIR`      offer the unsaved work in the folder DIR
 ///   `glide`            the view moves to a new view from now on, as in the window. Without it the view jumps
 ///   `turns:N:MS`       N turns of the window's loop, MS apart, and nothing before them. `shown` in the line is the
 ///                      picture after them: while the view moves, `view` is the end already
@@ -589,7 +590,7 @@ fn sht_theme(s: Shell, mut sh: ui.Window, mut r: ShtRun) -> bool needs { ui.Wind
 
 /// One turn: a frame, the file command that was asked for, the picture of the view, the message, the tip and the
 /// theme, then a second frame only when one of these changed. It is a copy of the order in `shell_live`, which
-/// needs a real window: a change there must come here too.
+/// needs a real window: a change there must come here too. Only the photo goes on by a fixed step here.
 fn sht_turn_one(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
     let _ = sht_present(s, mut w, mut sh)
     let changed = false
@@ -603,7 +604,7 @@ fn sht_turn_one(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut 
     if shell_fit_viewport(mut s, mut w, sh) { changed = true }
     let _ = s.ses.tick(r.now)
     if s.ses.photo_on() {
-        if s.ses.photo_step(1) {
+        if s.ses.photo_turn(r.now) {
             shell_upload(mut s, mut sh)
             changed = true
         }
@@ -2041,18 +2042,42 @@ test "trace: camera move, turns of the window's loop show the pictures between t
     }
 }
 
+/// The photo at the end of a script, and what the script did for it.
+struct ShtPhoto { rgba: Vec<u8>, passes: u64, row: u64, shows: u64 }
+
+priv fn sht_t_photo(script: str) -> ShtPhoto needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+    let s = shell_new(Session.new())
+    s.ses.set_viewport(240.0, 160.0, 1.0)
+    assert sht_run(mut s, mut w, mut sh, script, "")
+    ShtPhoto { rgba: s.ses.canvas.rgba.clone(), passes: s.ses.photo_passes(), row: s.ses.fx.film.next_row, shows: s.ses.fx.shows }
+}
+
+test "trace: a script makes the same photo with one thread and with many, as fast or slow as they are" {
+    provide { ui.WindowHost, std.sys.MemFs, std.sys.Stdio.Null } {
+        // A turn of 100 ms has 16 rows, the first one the preview. A picture is due after 125 ms, so in each second turn.
+        for (script, passes, row, shows) in [("10,113,$CMD_PHOTO,wait:500", 0u64, 64u64, 3u64), ("10,113,$CMD_PHOTO,wait:2300", 2, 32, 12)] {
+            let one = provide { std.tasks.Tasks.Deterministic } { sht_t_photo(script) }
+            let many = provide { std.tasks.PoolTasks } { sht_t_photo(script) }
+            assert one.passes == passes && one.row == row && one.shows == shows
+            assert many.passes == passes && many.row == row && many.shows == shows
+            assert many.rgba == one.rgba
+        }
+    }
+}
+
 test "trace: in Photo mode a turn draws a frame for a new picture, not for each pass" {
     provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
         let sh = ui.Window.headless(.Dark)
         let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
         let s = shell_new(Session.new())
-        // A pass of 160 rows takes ten turns, and up to eighty on a machine with few threads.
+        // A pass of 160 rows takes ten turns.
         s.ses.set_viewport(240.0, 160.0, 1.0)
         assert sht_run(mut s, mut w, mut sh, "10,113,$CMD_PHOTO,look", "")
         s.ses.photo_exact(9)
         while s.ses.photo_passes() < 1 { assert sht_run(mut s, mut w, mut sh, "turns:1:0", "") }
-        // No picture is due for an hour. The last pass gives one, whatever the time is.
-        s.ses.fx.next_show_ns = std.perf.now_ns() + 3600000000000
+        // The clock of the script stands still, so no picture is due. The last pass gives one, whatever the time is.
         let shows = s.ses.fx.shows
         let from = w.frames
         assert sht_run(mut s, mut w, mut sh, "turns:1000:0", "")

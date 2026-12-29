@@ -485,6 +485,18 @@ pub fn ses_photo_note(s: Session) -> str {
     "Photo pass $n of ${ses_photo_quality(s).passes}"
 }
 
+/// What a step of Photo mode knows of the time. The window has the clock of the machine. A script has a clock of its own,
+/// so its pictures do not depend on how fast the machine is.
+pub service SesClock { fn now_ns() -> u64 }
+
+pub layer SesClock.Live: SesClock { fn now_ns() -> u64 { std.perf.now_ns() } }
+
+/// The time `now` of a script: it stands still during a step.
+pub layer SesClock.Script(move now: u64): SesClock { fn now_ns() -> u64 { now } }
+
+/// The rows that one turn of a script traces, on every machine.
+pub const SES_PHOTO_TURN: u64 = 16
+
 /// The fewest rows of a slice on `width` threads: all of them need work, but on one slow thread 16 rows are a long time.
 pub fn ses_photo_least(width: u64) -> u64 { if width >= 8 { 16 } else if width > 1 { width * 2 } else { 2 } }
 
@@ -528,10 +540,11 @@ pub fn ses_photo_guess(mut cost: Vec<f32>, pre_h: u64, y0: u64, rows: u64, ns: f
     for y in y0 * cost.len() / pre_h..(y0 + rows) * cost.len() / pre_h { cost[y] = each }
 }
 
-pub fn ses_photo_step(mut s: Session, budget_ns: u64) -> bool needs { std.tasks.Tasks } {
+/// One step: slices for about `budget_ns`, or one slice of `turn` rows when `turn` is not 0. True when the canvas changed.
+pub fn ses_photo_step(mut s: Session, budget_ns: u64, turn: u64) -> bool needs { std.tasks.Tasks, SesClock } {
     if !s.fx.photo { return false }
     ses_meshes(mut s)
-    let t0 = std.perf.now_ns()
+    let t0 = SesClock.now_ns()
     let geo = ses_fx_geo_key(s)
     if s.fx.scene_key == "" || geo != s.fx.scene_key {
         if !ses_photo_scene(mut s) {
@@ -581,7 +594,7 @@ pub fn ses_photo_step(mut s: Session, budget_ns: u64) -> bool needs { std.tasks.
         let y0: u64 = 0
         while y0 < h {
             let rows = if h - y0 < SES_PHOTO_BAND { h - y0 } else { SES_PHOTO_BAND }
-            let r0 = std.perf.now_ns()
+            let r0 = SesClock.now_ns()
             rt_rows(s.fx.scene, cam, mut s.fx.pre, rows)
             ses_photo_guess(mut s.fx.row_cost, h, y0, rows, ses_since(r0).to_f64())
             y0 += rows
@@ -591,14 +604,15 @@ pub fn ses_photo_step(mut s: Session, budget_ns: u64) -> bool needs { std.tasks.
     } else {
         let least = ses_photo_least(std.tasks.Tasks.width())
         while ses_photo_end(s) == "" {
-            let r0 = std.perf.now_ns()
+            let r0 = SesClock.now_ns()
             let left = if t0 + budget > r0 { (t0 + budget - r0).to_f64() } else { 0.0 }
             // Never past the end of the pass in work: after each pass the picture can be done.
             let y0 = if s.fx.film.next_row < s.fx.film.h { s.fx.film.next_row } else { 0u64 }
-            let rows = ses_photo_rows(s.fx.row_cost, s.fx.film.h, y0, left, least, !worked)
+            let most = s.fx.film.h - y0
+            let rows = if turn == 0 { ses_photo_rows(s.fx.row_cost, s.fx.film.h, y0, left, least, !worked) } else if turn < most { turn } else { most }
             if rows == 0 { break }
             rt_rows(s.fx.scene, cam, mut s.fx.film, rows)
-            let r1 = std.perf.now_ns()
+            let r1 = SesClock.now_ns()
             let took = if r1 > r0 { r1 - r0 } else { 0u64 }
             ses_photo_took(mut s.fx.row_cost, y0, rows, took.to_f64())
             s.fx.trace_ns += took
@@ -607,14 +621,14 @@ pub fn ses_photo_step(mut s: Session, budget_ns: u64) -> bool needs { std.tasks.
             let r2 = r1
             if y0 + rows == s.fx.film.h {
                 rtn_feed(mut s.fx.meter, s.fx.film)
-                r2 = std.perf.now_ns()
+                r2 = SesClock.now_ns()
                 s.fx.meter_ns += if r2 > r1 { r2 - r1 } else { 0u64 }
             }
             // The first whole pass goes to the window at once, so the step ends here.
-            if r2 >= t0 + budget || (first && s.fx.film.passes > 0) { break }
+            if turn > 0 || r2 >= t0 + budget || (first && s.fx.film.passes > 0) { break }
         }
     }
-    let now = std.perf.now_ns()
+    let now = SesClock.now_ns()
     // The first whole pass takes the place of the rough preview at once.
     if first && s.fx.film.passes > 0 { fresh = true }
     if fresh || s.view_dirty || (worked && (now >= s.fx.next_show_ns || ses_photo_end(s) != "")) {
@@ -631,8 +645,8 @@ pub fn ses_photo_step(mut s: Session, budget_ns: u64) -> bool needs { std.tasks.
 }
 
 /// Nanoseconds since `t0`.
-priv fn ses_since(t0: u64) -> u64 {
-    let t = std.perf.now_ns()
+priv fn ses_since(t0: u64) -> u64 needs { SesClock } {
+    let t = SesClock.now_ns()
     if t > t0 { t - t0 } else { 0 }
 }
 

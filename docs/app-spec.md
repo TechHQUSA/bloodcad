@@ -237,6 +237,8 @@ Quality, the flag Printed look, and the buttons Save photo and Back to model. `E
 - The passes run on all threads, in steps of about 30 ms. Between two steps the window handles its events. A new picture goes to the window at
   most eight times a second. When a picture costs much, the next one waits 16 times as long as that cost, but not longer than two seconds. The
   preview, the first whole pass and the last picture always come at once.
+- A script (`--run`) has a clock of its own, and each turn of its loop traces 16 rows (`wait:1000` is ten turns). So its pictures are the
+  same on every machine.
 - The chip at the top of the view says "Photo preview", then "Photo pass 84 of 256", then "Photo done at pass 146 (clean)" or
   "Photo done at pass 256 (limit)". In Photo mode it does not say the time of the last replay.
 - A change of the view, the model, the colours, the studio, the finish or the printed look starts the picture again. A change of the quality
