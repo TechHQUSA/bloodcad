@@ -3,7 +3,7 @@
 Two passes drove the commands and wrote down what a person would see:
 
 - Live pass, on 2026-12-27: a test copy of the program (commit 3f214aa) in a real window, with its own home folder.
-- Trace pass, first on 2026-12-27 and again on 2026-12-29: the program of commit b36bb9c, without a window. Scripts go
+- Trace pass, first on 2026-12-27 and again on 2026-12-29: the program of commit 2ed9300, without a window. Scripts go
   through the real session and window code. After every action the program writes one line with all that the window
   shows (`--trace FILE`).
 
@@ -28,7 +28,7 @@ that the program does what it should. Every other fault is "open", also one that
 | not reachable without a window | 2 |
 | all | 164 |
 
-What works in all 2542 runs:
+What works in all 2544 runs:
 
 - There is no trap, and every body that a step makes is closed.
 - Cancel, Undo and Redo bring back the exact state.
@@ -57,7 +57,7 @@ python3 -B tools/check/pass/test_pass.py    # the tests of the runner, 20 second
 
 `out/pass/findings.txt` has the places to look at and the reason of each one, `summary.txt` the states, `texts.txt` every
 hint and message, `shots/` the pictures. The traces are `out/pass/GROUP_COMMAND_NAME.jsonl`. `SIZE=1000x640` runs the smallest
-window, `LAYOUT=` the top bar without the room for the macOS buttons.
+window (`--strict` holds in both sizes), `LAYOUT=` the top bar without the room for the macOS buttons.
 
 Each script of `tools/check/pass/faults.txt` has two expressions. The first one is true while the program has the fault.
 `fixed` is true only when the program does what the column "What should happen" says. So a fault can be gone and not
@@ -76,7 +76,7 @@ To change a row of the table, change `tools/check/pass/gen/flist.py`. Then run `
 `mkdoc.py`. Nobody writes "fixed" by hand: it comes from that run. `mkdoc.py` refuses a run that was not the whole one, a run
 with source or scripts that are in no commit, and one that is older than the program or a script.
 
-Today 2474 of 2542 runs have no finding, and 29 were skipped: they press the button of a command that has none on the screen.
+Today 2476 of 2544 runs have no finding, and 29 were skipped: they press the button of a command that has none on the screen.
 The other 39 have 41 findings. 0 of them come from an open fault of the table. 41 are no fault
 (the lines `right` of `faults.txt`):
 
@@ -189,7 +189,7 @@ These are choices, not faults:
 | | Live pass | Trace pass |
 |---|---|---|
 | Commands | 40 of 164 | 162 of 164 |
-| How | real clicks and keys. Each click was a drag of 1 pt, because the window ignored presses of assistive tools (F23) | 2542 scripts, 146 pictures. Each full run makes the pictures again; only those of the first pass were looked at |
+| How | real clicks and keys. Each click was a drag of 1 pt, because the window ignored presses of assistive tools (F23) | 2544 scripts, 146 pictures. Each full run makes the pictures again; only those of the first pass were looked at |
 | Window | one window in its first size | 1280 x 800, 1000 x 640, and the layout without the macOS buttons |
 | Files | through the real file panels | the answer of the file panel is in the script; the files are real |
 
@@ -197,11 +197,11 @@ Each tool ran from the state that it needs: panel, drag in the view, OK, Undo, R
 another tool after it, with a second press, by its button, its key and its name in the list. 71 commands take a click or a
 drag in the view. They also ran in Front, Right, Top and Iso, each in perspective and flat.
 
-**385 of the 828 extra scripts (the `--` lines of the group files) have only the generic checks.** 14 of the 385 also compare two
+**385 of the 830 extra scripts (the `--` lines of the group files) have only the generic checks.** 14 of the 385 also compare two
 states. The generic checks look for a trap, an open body, two bodies in one place, a body outside the view, a cut text, a
 wrong light on a button, a step with an error, a press that does nothing and says nothing, and an Undo that is not exact.
 They do not know what the tool must make: a wrong size or a wrong place in one of these scripts is not seen. The other
-443 extra scripts, and the main script of all but 6 commands, check the result too (volume, place, count, message).
+445 extra scripts, and the main script of all but 6 commands, check the result too (volume, place, count, message).
 
 In the first pass, the smallest window (1000 x 640) had the same faults. Its cut hints (F27, now fixed) and narrow faces
 (F25, now fixed) were worse.
@@ -328,7 +328,7 @@ the numbers. Faults of the whole window do not count here: open F23; fixed F15, 
 | Sketch | Polygon |  | fixed | fixed F44. 20 runs, 8 views |
 | Sketch | Slot |  | fixed | fixed F44. 18 runs, 8 views |
 | Sketch | Rounded rectangle |  | fixed | fixed F44. 18 runs, 8 views |
-| Sketch | Line path |  | fixed | fixed F18. 23 runs, 8 views |
+| Sketch | Line path |  | fixed | fixed F18. 25 runs, 8 views |
 | Sketch | Pick |  | pass | 20 runs, 8 views |
 | Sketch | Finish sketch |  | pass | 9 runs. live: goes on to Extrude |
 | Sketch | Edit sketch |  | fixed | fixed F1 F11. 9 runs |
