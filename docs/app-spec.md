@@ -273,7 +273,7 @@ Quality, the flag Printed look, and the buttons Save photo and Back to model. `E
   | Slow work | Rule |
   |---|---|
   | A file panel, an import, an export | `shell_waits` |
-  | Photo mode builds its scene, or can do it | `Session.photo_builds` |
+  | Photo mode builds its scene (or can do it), starts another look, or works on the passes, but not while only the view moves | `Session.photo_slow` |
   | The first picture of the window | `shell_slow` |
   | The sharp picture, 200 ms after the last change of the view | `shell_slow` |
   | An answer of the geometry process with more than 2.5 million bytes (about 90,000 triangles), but not while the hand pulls | `geo_heavy` |
