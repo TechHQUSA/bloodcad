@@ -1216,7 +1216,7 @@ screen of 60 (2.6).
 | | `shell_show(mut s, mut w, mut sh, offscreen) -> bool`: the only place of these loops that presents, and the only one that counts |
 | | `Shell.n_frame`: the counter of shown frames, beside `n_img` |
 | | `shell_waits(s) -> u64`: the file command that would run now, or 0. It only reads. `shell_take_request` uses it too, so the condition is written once |
-| | `shell_turn(mut l, mut s, mut w, mut sh, moved)`: one turn of the window, from step 2 to step 10. It calls the first two. `ShellLoop` holds what lives as long as the loop, and `shell_live` only opens, waits for events, calls `shell_turn` and closes |
+| | `shell_turn(mut l, mut s, mut w, mut sh, offscreen)`: one turn of the window, from step 2 to step 10. It calls the first two. `ShellLoop` holds what lives as long as the loop, and `shell_live` only opens, waits for events, calls `shell_turn` and closes |
 | | `shell_slow(s, rests) -> bool`: the first picture of the window, or the sharp picture, comes in this turn. It only reads |
 | `src/app/geo_link.blood` | `geo_heavy(mut l, ses) -> bool`: a whole answer with more than 2.5 million bytes is here, and the hand does not pull. It takes nothing from the answer |
 | `src/app/ses_fx.blood` | `Session.photo_builds(s) -> bool`: the next step of Photo mode builds its scene first. `Session.photo_slow(s) -> bool`: it does, or it works on the picture and not only the view moves. They only read |
@@ -1227,8 +1227,9 @@ screen of 60 (2.6).
 
 **Decisions:**
 
-*   **`offscreen: bool`.** `shell_turn` presents to the screen, the loop of a script does not. The window keeps a record of
-    the frame that waits for each of the two (2.6). `offscreen` picks the record and the present that belong together.
+*   **`offscreen: bool`.** `shell_live` presents to the screen, the loop of a script and the tests do not. The window
+    keeps a record of the frame that waits for each of the two (2.6). `offscreen` picks the record and the present that
+    belong together.
 *   **Step 1 shows first when slow work follows in the same turn**, so the light of a press does not wait for it:
 
     | Slow work | Time | Rule |
@@ -1248,8 +1249,11 @@ screen of 60 (2.6).
     does, so `photo_busy() && !view_dirty` does not find them.
 *   **The early frame in Photo mode costs no passes.** Three runs of three programs in turn, pointer over the top bar: 20.1
     passes per second with the rule, 20.1 without it, 19.2 with the old order.
-*   **An ordinary picture of the view does not show step 1 first** (20 to 35 ms with 473,344 triangles): then each picture
-    of a move would cost two frames again.
+*   **An ordinary picture of the view does not show step 1 first:** then each picture of a move would cost two frames
+    again. The price: a press that changes the view lights its button together with the picture. With 473,344 triangles
+    that is 27 to 43 ms after the press, not 1 to 2 ms as before ("Measured"). A rule for only the first picture after a
+    rest would give that back for one more frame at the start of a move: `l.soft_since == 0`, the view changed, and the
+    last picture took longer than `MOT_SLOW_NS`. It is not built.
 *   **The limit of 2.5 million bytes** is an answer of about 90,000 triangles. It takes 19 to 25 ms to read, and a pull of
     the hand has no early frame, so that it keeps one frame for each turn.
 *   **`n_frame` counts a frame that the window took** (`present` gives its time in microseconds, or 0). A frame that the
@@ -1314,16 +1318,13 @@ and highest of 3 runs with the example and of 2 runs with the large model):
 *   Before, a camera move ended after 4 pictures (84 to 91 ms) when the pointer moved, because its turns took more than
     `MOT_SLOW_NS`. Now it has 17 to 20 pictures (241 to 293 ms) with the example.
 *   A camera move starts with two or three frames that do not wait for the screen. So it says a little more than 60.
-*   The answer to a press that changes the view comes with the picture. With the large model a press on Fit shows after 23
-    ms, where the button lit up after 1 ms before. The picture itself comes at the same time as before (23 to 24 ms).
 *   The table is from the first version of this stage. The final program, merged with `main` 25d8732, gave for the first
-    five rows 59.8, 60.6, 60.0, 63.6 and 63.6 with the example, and 32.5, 29.8, 30.8, 35.2 and 35.5 with 473,344
-    triangles (one run each, load 10).
+    five rows 59.8, 60.6, 60.0, 63.6 and 63.6 with the example. A test build of the same code, which lets the script open
+    a project, gave 32.5, 29.8, 30.8, 35.2 and 35.5 with 473,344 triangles. (One run each, load 10.)
 *   The glass, one run of 21 seconds of the first version with the example, with its rests: 721 frames, 6 skipped.
 *   `BLOODCAD_TURN_BENCH=large` has another model, a ball, so its numbers do not compare with the table: 46.1, 45.4 and
     45.6 for the drag, the swipe and the coast in the quietest of seven runs (load 8). The software draws on all cores,
     so other programs count for much: the six other runs gave 17 to 38 at a load of 9 to 18.
-*   A press on Photo with the large model shows its light after 1 to 7 ms, and its first picture after 148 to 334 ms.
 
 **The first frame after an event**, in ms, when slow work is due in the same turn (8 to 13 events for each number).
 `c0cd9eb` is the first version, which showed first only before a file command and the scene of a photo. "Now" is
@@ -1340,8 +1341,29 @@ and highest of 3 runs with the example and of 2 runs with the large model):
 *   One event of nine in the first three rows changes nothing in the panels (an open menu covers the button). Its first
     frame is the one with the picture, in all three programs. The table leaves it out.
 *   The window opens with its panels first again: 57 to 60 ms after the start of the loop, the picture 7 to 22 ms later.
-*   An arrow key held in a field with 462,726 triangles has 1.11 frames for each turn, because the field shows before a
-    large answer: 25.7 new pictures per second, 26.7 without the rule. A pull of the arrow has one frame.
+*   An arrow key held in a field with 462,726 triangles has 1.11 frames for each turn (at most 2), because the field shows
+    before a large answer. One run gave 25.7 new pictures per second, one run without the rule 26.7. That proves no cost
+    and does not exclude one. A pull of the arrow has one frame.
+*   The end value of a pull does not change: 23 mm with a box, in two runs of each of the three programs. With 462,726
+    triangles the script gives 19 or 19.5 mm, and one program gave both. So there it decides nothing.
+
+**A press that itself makes the slow work**, with 473,344 triangles: the first frame, and in brackets the first frame with
+the new picture, in ms (one run of each program, load 9 to 11):
+
+| Press | Before stage 1a | `c0cd9eb` | Final code |
+|---|---|---|---|
+| Fit | 2 (33) | 39 (39) | 34 (34) |
+| Check on | 59 (95) | 92 (92) | 116 (116) |
+| Check off | 1 (30) | 27 (27) | 41 (41) |
+| Photo on, two presses | 6 and 2 (322 and 263) | 4 and 2 (190 and 260) | 7 and 2 (334 and 271) |
+| Photo off, two presses | 2 and 2 (43 and 43) | 43 and 39 (the same) | 43 and 43 (the same) |
+| Undo, two presses | 91 and 71 (119 and 91) | 128 and 93 (the same) | 129 and 176 (the same) |
+| Redo | 1 (6) | 8 (8) | 6 (6) |
+
+*   The old order showed a frame directly after the events. For "Check on" and Undo that was 59 to 91 ms after the press,
+    so their work is in the event itself. No order of the turn can show their light before that. Now it comes with the
+    picture.
+*   One run says little about the pictures: the two presses on Undo are 129 and 176 ms in the same run.
 
 **Frames that the window loses, and rest:**
 
