@@ -537,6 +537,22 @@ class Pass(unittest.TestCase):
         line.quick = []
         self.assertRaises(ValueError, m.covers, line, body)
 
+    def test_the_size_labels(self):
+        m = runner({"one": ONE}, tempfile.mkdtemp(prefix="pass-test-"))
+        plate = {"x": 550.0, "y": 372.0, "w": 98.0, "h": 74.0}
+        hole = {"x": 588.0, "y": 397.0, "w": 24.0, "h": 24.0}
+
+        def line(*labels):
+            return m.wrap({"seen": {"labels": [{"text": "1", "x": x, "y": y, "w": 40.0, "h": 17.0, "own": own} for x, y, own in labels]}})
+
+        self.assertTrue(m.apart(line((580, 450, plate), (580, 425, hole))))
+        self.assertTrue(m.apart(line((580, 446, plate), (580, 463, hole))))
+        # On its shape, on the other label, on both.
+        self.assertFalse(m.apart(line((580, 400, plate))))
+        self.assertFalse(m.apart(line((580, 450, plate), (600, 460, hole))))
+        self.assertFalse(m.apart(line((580, 400, plate), (590, 400, hole))))
+        self.assertRaises(ValueError, m.apart, line())
+
     def test_split_and_places(self):
         m = runner({"one": ONE}, tempfile.mkdtemp(prefix="pass-test-"))
         self.assertEqual(m.split("a,b\\,c,,d"), ["a", "b,c", "d"])

@@ -186,6 +186,9 @@ and hover/selection tints; feature edges (dark, 1 px; selected edges orange 3 px
 (plane grid, shapes in white, the shape being drawn in orange, closed areas with a faint fill, snap marker, size labels);
 tool handles (arrow for extrude / push-pull, axis lines for G/R/S, hole centre cross); view cube stand-in: a small XYZ triad
 bottom-left; print check overlay when on (triangles needing support tinted red from `pc_overhang_maps` with the same bed height as `pc_check`, kept in `Session.over`; bed-fit warning outline when the model is larger than the bed).
+Size labels of a sketch (`ses_size.blood`, up to 12 shapes): a label stands below its shape, else above, right or left of it, and inside only when
+the shape fills the view (`ses_size_place`). No two labels touch, the labels of constraints count too, and a label hides a line only when there is
+no other place. While a shape is drawn, its label is on the far side of the pointer. A text has the size of its letters. A trace lists the labels in `seen`.
 Labels use `Canvas.label2`. `set_viewport(w, h, scale)` gives the size in points and the pixel scale; `render(full)`
 draws at 1 x points while `full` is false and at `scale` when true. Coordinates in all pointer calls are points.
 `RenderMesh` per body is rebuilt only when `doc.rev` changes.

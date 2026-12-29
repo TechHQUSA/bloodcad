@@ -5,6 +5,9 @@ namespace bw
 /// All in viewport points.
 pub struct SesSizeMark { pub text: str, pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub own: SesRect }
 
+/// The lines of a shape on the screen as pairs of points, and the box around them.
+pub struct SesSizeLines { pub box: SesRect, pub pts: Vec<V2> }
+
 priv fn ses_size_box(box: (V2, V2)) -> str { "${ses_num(box.1.x - box.0.x)} x ${ses_num(box.1.y - box.0.y)}" }
 
 /// The size of a shape in words. A text has the size of its letters along its line, not that of the box that a click finds.
@@ -16,25 +19,197 @@ pub fn ses_size_text(sh: SkShape) -> str {
     ses_size_box(sk_shape_bbox(sh))
 }
 
-/// The size label of every shape. A shape with a dimension has the label of that, and a full sketch has none.
+/// The room between a label and what it stands beside, and the room at the lower end of the view for the hint.
+priv const SES_SIZE_GAP: f64 = 4.0
+priv const SES_SIZE_FOOT: f64 = 36.0
+
+priv fn ses_size_meet(a: SesRect, b: SesRect) -> bool { a.x0 < b.x1 && a.x1 > b.x0 && a.y0 < b.y1 && a.y1 > b.y0 }
+
+/// The box of a label with its middle at (x, y).
+priv fn ses_size_rect(x: f64, y: f64, w: f64, h: f64) -> SesRect { SesRect { x0: x - w * 0.5, y0: y - h * 0.5, x1: x + w * 0.5, y1: y + h * 0.5 } }
+
+/// True when box `b` hides a part of the line from `p` to `q`.
+priv fn ses_size_cross(b: SesRect, p: V2, q: V2) -> bool {
+    if maxf(p.x, q.x) < b.x0 || minf(p.x, q.x) > b.x1 || maxf(p.y, q.y) < b.y0 || minf(p.y, q.y) > b.y1 { return false }
+    // All corners on one side of the line: it passes the box.
+    let n = v2(p.y - q.y, q.x - p.x)
+    let lo: f64 = 1.0e300
+    let hi: f64 = 0.0 - 1.0e300
+    for c in [v2(b.x0, b.y0), v2(b.x1, b.y0), v2(b.x1, b.y1), v2(b.x0, b.y1)] {
+        let d = (c.x - p.x) * n.x + (c.y - p.y) * n.y
+        lo = minf(lo, d)
+        hi = maxf(hi, d)
+    }
+    lo <= 0.0 && hi >= 0.0
+}
+
+priv fn ses_size_hides(b: SesRect, lines: [SesSizeLines]) -> bool {
+    for i in 0..lines.len() {
+        if !ses_size_meet(b, lines[i].box) { continue }
+        for k in 0..lines[i].pts.len() / 2 { if ses_size_cross(b, lines[i].pts[k * 2], lines[i].pts[k * 2 + 1]) { return true } }
+    }
+    false
+}
+
+/// Where the label of a shape goes: the middle of a label of `w` x `h` points beside the box `own` of the shape, in a view
+/// of `vw` x `vh` points. It touches no box of `taken`. The order: below the shape, above, right, left, and inside at the
+/// lower end of a shape that fills the view. A place that hides one of the `lines` is taken only when there is no other.
+pub fn ses_size_place(own: SesRect, w: f64, h: f64, taken: [SesRect], lines: [SesSizeLines], vw: f64, vh: f64) -> V2 {
+    let g = SES_SIZE_GAP
+    let floor = maxf(vh - SES_SIZE_FOOT, 8.0 + h)
+    let cx = clampf((own.x0 + own.x1) * 0.5, 6.0 + w * 0.5, maxf(vw - 6.0 - w * 0.5, 6.0 + w * 0.5))
+    let cy = clampf((own.y0 + own.y1) * 0.5, 8.0 + h * 0.5, floor - h * 0.5)
+    let from: [V2; 5] = [v2(cx, own.y1 + g + h * 0.5), v2(cx, own.y0 - g - h * 0.5), v2(own.x1 + g + w * 0.5, cy), v2(own.x0 - g - w * 0.5, cy), v2(cx, minf(own.y1, floor) - g - h * 0.5)]
+    let way: [V2; 5] = [v2(0.0, 1.0), v2(0.0, 0.0 - 1.0), v2(1.0, 0.0), v2(0.0 - 1.0, 0.0), v2(0.0, 0.0 - 1.0)]
+    let best = from[0]
+    let best_cost: f64 = 1.0e300
+    for side in 0..5u64 {
+        let at = from[side]
+        // Away from the shape, until no label is there. Each label can be in the way once.
+        for step in 0..8u64 {
+            if step > 0 { at = at.add(way[side].scale(h * 0.5)) }
+            for _ in 0..taken.len() {
+                let hit = false
+                for t in taken {
+                    if !ses_size_meet(ses_size_rect(at.x, at.y, w, h), t) { continue }
+                    hit = true
+                    at = if side == 0 { v2(at.x, t.y1 + 2.0 + h * 0.5) } else if side == 2 { v2(t.x1 + g + w * 0.5, at.y) } else if side == 3 { v2(t.x0 - g - w * 0.5, at.y) } else { v2(at.x, t.y0 - 2.0 - h * 0.5) }
+                }
+                if !hit { break }
+            }
+            let r = ses_size_rect(at.x, at.y, w, h)
+            let far = maxf(absf(at.x - from[side].x), absf(at.y - from[side].y))
+            let cost = minf(far, 90.0) + (if side == 4 { 200.0 } else { 0.0 })
+            if ses_size_hides(r, lines) { cost += 100.0 }
+            if r.x0 < 5.999 || r.x1 > vw - 5.999 || r.y0 < 7.999 || r.y1 > floor + 0.001 { cost += 1000.0 }
+            if cost < best_cost {
+                best = at
+                best_cost = cost
+            }
+            if best_cost == 0.0 { return best }
+            // The next place on this side is no better.
+            if cost < 100.0 || cost >= 1000.0 { break }
+        }
+    }
+    best
+}
+
+/// The label beside the pointer while a shape is drawn: its size so far, or the typed digits. It stands on the far side of
+/// the pointer from the middle of the shape, so it hides nothing of it.
+pub fn ses_size_draft(s: Session) -> Option<SesSizeMark> {
+    if !s.sketching || !s.sk.have_cur || s.sk.tool == CMD_SK_PICK || s.sk.tool == CMD_SK_TRIM { return .None }
+    let f = s.sk.frame
+    let text = ""
+    // The lines that are being drawn, and the point that the label goes away from.
+    let line: Vec<V2> = []
+    let middle = s.sk.cur
+    if ses_preview_shape(s) is .Some(sh) {
+        text = ses_size_text(sh)
+        let l = sk_loop(sh)
+        for k in 0..l.pts.len() {
+            line.push(l.pts[k])
+            line.push(l.pts[(k + 1) % l.pts.len()])
+        }
+        let (lo, hi) = sk_shape_bbox(sh)
+        middle = lo.add(hi).scale(0.5)
+    }
+    let foil = ses_foil_preview(s)
+    if foil.len() > 0 {
+        text = "NACA ${s.sk.naca}"
+        for k in 0..foil.len() {
+            line.push(foil[k])
+            line.push(foil[(k + 1) % foil.len()])
+            middle = middle.add(foil[k].sub(s.sk.cur).scale(1.0 / foil.len().to_f64()))
+        }
+    }
+    if (ses_is_point_tool(s.sk.tool) || s.sk.tool == CMD_SK_ARC) && s.sk.pts.len() > 0 {
+        let last = s.sk.pts[s.sk.pts.len() - 1]
+        text = "${ses_num(s.sk.cur.dist(last))} mm"
+        line = [last, s.sk.cur]
+        middle = last
+        if ses_arc_shape(s) is .Some(sh) { text = ses_arc_label(sh) }
+    }
+    if s.typed != "" { text = "${s.typed}_" }
+    if text == "" { return .None }
+    let .Some(at) = ses_screen(s.cam, s.vw, s.vh, f.at2(s.sk.cur)) else { return .None }
+    let size = ses_tag_size(text, s.scale).scale(1.0 / s.scale)
+    let shown = ses_size_lines(s, line)
+    let own = if shown.pts.len() > 0 { shown.box } else { SesRect { x0: at.x, y0: at.y, x1: at.x, y1: at.y } }
+    let side = v2(1.0, 0.0 - 1.0)
+    if ses_screen(s.cam, s.vw, s.vh, f.at2(middle)) is .Some(m) {
+        if at.x < m.x - 0.5 { side = v2(0.0 - 1.0, side.y) }
+        if at.y > m.y + 0.5 { side = v2(side.x, 1.0) }
+    }
+    let to = v2(at.x + side.x * (13.0 + size.x * 0.5), at.y + side.y * (7.0 + size.y * 0.5))
+    // Typed digits can make the shape larger than the way of the pointer.
+    if ses_size_hides(ses_size_rect(to.x, to.y, size.x, size.y), [shown.clone()]) { to = ses_size_place(own, size.x, size.y, [], [], s.vw, s.vh) }
+    .Some(SesSizeMark { text, x: to.x, y: to.y, w: size.x, h: size.y, own })
+}
+
+/// How many lines of one shape count for the place of a label.
+priv const SES_SIZE_FINE: u64 = 150
+
+/// Lines of the sketch (pairs of points) on the screen, and the box around them. A line with an end behind the eye is
+/// left out. Several short lines of a fine curve count as one.
+priv fn ses_size_lines(s: Session, segs: [V2]) -> SesSizeLines {
+    let pts: Vec<V2> = []
+    let box = SesRect { x0: 1.0e300, y0: 1.0e300, x1: 0.0 - 1.0e300, y1: 0.0 - 1.0e300 }
+    let n = segs.len() / 2
+    let join = n / SES_SIZE_FINE + 1
+    let k: u64 = 0
+    while k < n {
+        let from = segs[k * 2]
+        let to = segs[(if k + join < n { k + join } else { n }) * 2 - 1]
+        k += join
+        let .Some(p) = ses_screen(s.cam, s.vw, s.vh, s.sk.frame.at2(from)) else { continue }
+        let .Some(q) = ses_screen(s.cam, s.vw, s.vh, s.sk.frame.at2(to)) else { continue }
+        pts.push(p)
+        pts.push(q)
+        box = SesRect { x0: minf(box.x0, minf(p.x, q.x)), y0: minf(box.y0, minf(p.y, q.y)), x1: maxf(box.x1, maxf(p.x, q.x)), y1: maxf(box.y1, maxf(p.y, q.y)) }
+    }
+    SesSizeLines { box, pts: move pts }
+}
+
+/// The size label of every shape that shows. A shape with a dimension has the label of that, and a full sketch has none.
 pub fn ses_size_marks(s: Session) -> Vec<SesSizeMark> {
     let out: Vec<SesSizeMark> = []
     if !s.sketching || s.sk.sk.shapes.len() > 12 { return out }
+    let f = s.sk.frame
     let cs = sk_cons(s.sk.sk)
+    // A shape that is not valid has no lines.
+    let lines: Vec<SesSizeLines> = []
+    for i in 0..s.sk.sk.shapes.len() { lines.push(ses_size_lines(s, ses_size_ink(s.sk.sk, i))) }
+    let taken: Vec<SesRect> = []
+    let marks = ses_con_marks(s)
+    for i in 0..marks.len() {
+        let size = ses_tag_size(marks[i].text, s.scale).scale(1.0 / s.scale)
+        taken.push(ses_size_rect(marks[i].x, marks[i].y, size.x, size.y))
+    }
     for i in 0..s.sk.sk.shapes.len() {
-        if !sk_valid(s.sk.sk.shapes[i]) { continue }
+        if lines[i].pts.len() == 0 { continue }
         let held = false
         for k in 0..cs.len() { if ses_con_has_value(cs[k].kind) && (cs[k].a.shape == i + 1 || cs[k].b.shape == i + 1) { held = true } }
-        if held { continue }
-        let (lo, hi) = ses_shape_box(s.sk.sk, i)
-        let f = s.sk.frame
-        let .Some(own) = ses_rect_of(s, [f.at2(lo), f.at(hi.x, lo.y, 0.0), f.at2(hi), f.at(lo.x, hi.y, 0.0)]) else { continue }
-        let .Some(at) = ses_screen(s.cam, s.vw, s.vh, f.at2(lo.add(hi).scale(0.5))) else { continue }
-        let text = if s.sk.sk.shapes[i].kind == SK_BRIDGE { ses_size_box((lo, hi)) } else { ses_size_text(s.sk.sk.shapes[i]) }
+        let own = lines[i].box
+        if held || own.x1 < 0.0 || own.y1 < 0.0 || own.x0 > s.vw || own.y0 > s.vh { continue }
+        let text = if s.sk.sk.shapes[i].kind == SK_BRIDGE { ses_size_box(ses_shape_box(s.sk.sk, i)) } else { ses_size_text(s.sk.sk.shapes[i]) }
         let size = ses_tag_size(text, s.scale).scale(1.0 / s.scale)
+        let at = ses_size_place(own, size.x, size.y, taken, lines, s.vw, s.vh)
+        taken.push(ses_size_rect(at.x, at.y, size.x, size.y))
         out.push(SesSizeMark { text, x: at.x, y: at.y, w: size.x, h: size.y, own })
     }
     out
+}
+
+/// What a label must not hide of shape `i`: its lines (pairs of points). For a text the box of its letters with a cross,
+/// because the outlines of the letters take long to make.
+priv fn ses_size_ink(sk: Sketch, i: u64) -> Vec<V2> {
+    if !sk_valid(sk.shapes[i]) { return [] }
+    if sk.shapes[i].kind != SK_TEXT { return sesc_sk_lines(sk, i) }
+    let sh = sk.shapes[i].clone()
+    let Some((lo, hi)) = skt_ink(sk_text_of(sh), sh.r, sk_text_weight(sh)) else { return [] }
+    let c: Vec<V2> = [lo, v2(hi.x, lo.y), hi, v2(lo.x, hi.y)]
+    for p in mut c { p = sh.a.add(v2(p.x * sh.rot.cos() - p.y * sh.rot.sin(), p.x * sh.rot.sin() + p.y * sh.rot.cos())) }
+    [c[0], c[1], c[1], c[2], c[2], c[3], c[3], c[0], c[0], c[2], c[1], c[3]]
 }
 
 test "size label: a text has the size of its letters, also when it stands at an angle" {
@@ -53,4 +228,147 @@ test "size label: a text has the size of its letters, also when it stands at an 
     assert ses_size_text(SkShape { rot: 0.7, ..text.clone() }) == "31.67 x 11.41"
     // Nothing is drawn for a space: the label has the box that a click finds.
     assert ses_size_text(sk_text(v2(0.0, 0.0), 10.0, 0.0, " ")) == ses_size_box(sk_shape_bbox(sk_text(v2(0.0, 0.0), 10.0, 0.0, " ")))
+}
+
+priv fn ses_size_t_rect(x: f64, y: f64, w: f64, h: f64) -> SesRect { SesRect { x0: x - w * 0.5, y0: y - h * 0.5, x1: x + w * 0.5, y1: y + h * 0.5 } }
+priv fn ses_size_t_touch(a: SesRect, b: SesRect) -> bool { a.x0 < b.x1 && a.x1 > b.x0 && a.y0 < b.y1 && a.y1 > b.y0 }
+
+/// Every label that shows stands beside its shape, no two of them touch, and none touches the label of a constraint.
+priv fn ses_size_t_apart(s: Session) -> bool {
+    let all = ses_size_marks(s)
+    if ses_size_draft(s) is .Some(m) { all.push(m.clone()) }
+    for i in 0..all.len() {
+        let a = ses_size_t_rect(all[i].x, all[i].y, all[i].w, all[i].h)
+        if ses_size_t_touch(a, all[i].own) { return false }
+        for k in 0..i { if ses_size_t_touch(a, ses_size_t_rect(all[k].x, all[k].y, all[k].w, all[k].h)) { return false } }
+        let cons = ses_con_marks(s)
+        for k in 0..cons.len() {
+            let size = ses_tag_size(cons[k].text, 1.0)
+            if ses_size_t_touch(a, ses_size_t_rect(cons[k].x, cons[k].y, size.x, size.y)) { return false }
+        }
+    }
+    all.len() > 0
+}
+
+/// An open sketch on the bed in the view from above, with these shapes and no snap.
+priv fn ses_size_t_new(move shapes: Vec<SkShape>) -> Session {
+    let s = Session.new()
+    s.set_viewport(780.0, 730.0, 2.0)
+    s.command(CMD_VIEW_TOP)
+    ses_sketch_on_bed(mut s)
+    s.snap_on = false
+    for i in 0..shapes.len() { let _ = s.sk.sk.add(shapes[i].clone()) }
+    s
+}
+
+test "size label: it stands below its shape, else above, else beside it, and touches no other label" {
+    let vw: f64 = 780.0
+    let vh: f64 = 730.0
+    let w: f64 = 55.0
+    let h: f64 = 17.0
+    let mid = SesRect { x0: 350.0, y0: 300.0, x1: 450.0, y1: 375.0 }
+    let p = ses_size_place(mid, w, h, [], [], vw, vh)
+    assert p.x == 400.0 && p.y - h * 0.5 > mid.y1 && p.y - h * 0.5 < mid.y1 + 10.0
+    // The label of another shape is there: one more below it.
+    let first = ses_size_t_rect(p.x, p.y, w, h)
+    p = ses_size_place(mid, w, h, [first], [], vw, vh)
+    assert !ses_size_t_touch(ses_size_t_rect(p.x, p.y, w, h), first) && !ses_size_t_touch(ses_size_t_rect(p.x, p.y, w, h), mid)
+    // At the lower end of the view it goes above, and in a corner beside the shape.
+    let low = SesRect { x0: 350.0, y0: 600.0, x1: 450.0, y1: 700.0 }
+    p = ses_size_place(low, w, h, [], [], vw, vh)
+    assert p.x == 400.0 && p.y + h * 0.5 < low.y0 && p.y > low.y0 - 30.0
+    let tall = SesRect { x0: 0.0 - 20.0, y0: 0.0 - 5.0, x1: 60.0, y1: 728.0 }
+    p = ses_size_place(tall, w, h, [], [], vw, vh)
+    assert p.x - w * 0.5 > tall.x1 && p.x < tall.x1 + 50.0
+    // A shape that fills the view: inside of it, at its lower end.
+    let full = SesRect { x0: 0.0 - 400.0, y0: 0.0 - 400.0, x1: 1200.0, y1: 1100.0 }
+    p = ses_size_place(full, w, h, [], [], vw, vh)
+    assert p.x == 400.0 && p.y > 640.0 && p.y + h * 0.5 <= vh - 36.0
+    // A line of another shape right below: the label goes to a side without a line.
+    let line = SesSizeLines { box: SesRect { x0: 0.0, y0: 388.0, x1: 780.0, y1: 389.0 }, pts: [v2(0.0, 388.0), v2(780.0, 389.0)] }
+    p = ses_size_place(mid, w, h, [], [line], vw, vh)
+    assert !ses_size_t_touch(ses_size_t_rect(p.x, p.y, w, h), mid) && (p.y + h * 0.5 < 388.0 || p.y - h * 0.5 > 389.0)
+    // Many labels around boxes of any size: never two that touch, and none on its shape while there is room beside it.
+    let seed: u64 = 5
+    for _ in 0..300u64 {
+        let taken: Vec<SesRect> = []
+        for _ in 0..12u64 {
+            let n: Vec<f64> = []
+            for _ in 0..5u64 {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                n.push((seed / 65536 % 1000).to_f64())
+            }
+            let own = SesRect { x0: 100.0 + n[0] * 0.3, y0: 100.0 + n[1] * 0.3, x1: 100.0 + n[0] * 0.3 + n[2] * 0.2, y1: 100.0 + n[1] * 0.3 + n[3] * 0.2 }
+            let long = 25.0 + n[4] * 0.06
+            let at = ses_size_place(own, long, h, taken, [], vw, vh)
+            let r = ses_size_t_rect(at.x, at.y, long, h)
+            assert !ses_size_t_touch(r, own) && r.x0 >= 6.0 && r.x1 <= vw - 6.0 && r.y0 >= 8.0 && r.y1 <= vh - 36.0
+            for t in taken { assert !ses_size_t_touch(r, t) }
+            taken.push(r)
+        }
+    }
+}
+
+test "size label: a plate with holes of any size, and a small shape, have their labels beside them" {
+    for r in [0.3f64, 1.0, 5.0, 14.0, 14.9] {
+        for view in [CMD_VIEW_TOP, CMD_VIEW_ISO] {
+            let s = ses_size_t_new([sk_rect(v2(0.0 - 20.0, 0.0 - 15.0), v2(20.0, 15.0)), sk_circle(v2(0.0, 0.0), r)])
+            s.command(view)
+            assert ses_size_marks(s).len() == 2 && ses_size_t_apart(s)
+        }
+    }
+    // Twelve shapes with one middle.
+    let many: Vec<SkShape> = []
+    for i in 0..12u64 { many.push(sk_circle(v2(10.0, 5.0), 2.0 + i.to_f64())) }
+    let s = ses_size_t_new(move many)
+    assert ses_size_marks(s).len() == 12 && ses_size_t_apart(s)
+    // A label hides no other shape when there is room: two small holes above each other.
+    s = ses_size_t_new([sk_circle(v2(0.0, 6.0), 1.0), sk_circle(v2(0.0, 0.0), 1.0)])
+    let all = ses_size_marks(s)
+    assert ses_size_t_apart(s)
+    for i in 0..2u64 { assert !ses_size_t_touch(ses_size_t_rect(all[i].x, all[i].y, all[i].w, all[i].h), all[1 - i].own) }
+    // The labels of constraints are there first.
+    s = ses_size_t_new([sk_rect(v2(0.0 - 20.0, 0.0 - 15.0), v2(20.0, 15.0)), sk_open_path([v2(0.0 - 30.0, 0.0 - 20.0), v2(30.0, 0.0 - 20.0)])])
+    ses_sk_select(mut s, skr(2, SKR_SIDE, 0), false)
+    s.command(ses_con_cmd(SKC_HORIZONTAL))
+    assert ses_con_marks(s).len() == 1 && ses_size_marks(s).len() == 2 && ses_size_t_apart(s)
+    // A shape that no part of shows has no label.
+    s = ses_size_t_new([sk_circle(v2(5000.0, 0.0), 3.0), sk_circle(v2(0.0, 0.0), 3.0)])
+    assert ses_size_marks(s).len() == 1
+}
+
+test "size label: while a shape is drawn its label stands on the far side of the pointer, for every tool and way" {
+    for tool in [CMD_SK_RECT, CMD_SK_CIRCLE, CMD_SK_POLYGON, CMD_SK_SLOT, CMD_SK_RRECT] {
+        for way in [v2(1.0, 0.8), v2(0.0 - 1.0, 0.8), v2(0.0 - 1.0, 0.0 - 0.8), v2(1.0, 0.0 - 0.8), v2(1.0, 0.02), v2(0.02, 1.0)] {
+            // The first one is only a little longer than the 4 points that make a drag.
+            for size in [3.0f64, 6.0, 30.0] {
+                let s = ses_size_t_new([])
+                s.command(tool)
+                let a = s.cam.project(zero3(), s.vw, s.vh)
+                let b = s.cam.project(v3(way.x * size, way.y * size, 0.0), s.vw, s.vh)
+                s.pointer_move(a.x, a.y)
+                s.pointer_down(a.x, a.y, SesMods.none(), 1)
+                s.pointer_move(a.x + (b.x - a.x) * 0.5, a.y + (b.y - a.y) * 0.5)
+                s.pointer_move(b.x, b.y)
+                let Some(m) = ses_size_draft(s) else { assert false }
+                let r = ses_size_t_rect(m.x, m.y, m.w, m.h)
+                // It hides no line of the shape, and it is near the pointer.
+                let Some(sh) = ses_preview_shape(s) else { assert false }
+                let sk = Sketch.new()
+                let _ = sk.add(sh.clone())
+                let segs = sesc_sk_lines(sk, 0)
+                for k in 0..segs.len() / 2 {
+                    let p = s.cam.project(s.sk.frame.at2(segs[k * 2]), s.vw, s.vh)
+                    let q = s.cam.project(s.sk.frame.at2(segs[k * 2 + 1]), s.vw, s.vh)
+                    for t in 0..9u64 {
+                        let f = t.to_f64() / 8.0
+                        let x = p.x + (q.x - p.x) * f
+                        let y = p.y + (q.y - p.y) * f
+                        assert x < r.x0 || x > r.x1 || y < r.y0 || y > r.y1
+                    }
+                }
+                assert absf(m.x - b.x) < m.w * 0.5 + 40.0 + size && absf(m.y - b.y) < 60.0 + size * 3.0
+            }
+        }
+    }
 }

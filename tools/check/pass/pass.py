@@ -606,6 +606,18 @@ def covers(line, body):
     return min(b.x for b in bar) < max(xs) and max(b.x + b.w for b in bar) > min(xs) and min(b.y for b in bar) < max(ys) and max(b.y + b.h for b in bar) > min(ys)
 
 
+def apart(line):
+    """Each size label of the open sketch stands beside its shape, and no two of them touch."""
+    if not line.seen.labels:
+        raise ValueError("no size label")
+
+    def touch(a, b):
+        return a.x < b.x + b.w and a.x + a.w > b.x and a.y < b.y + b.h and a.y + a.h > b.y
+
+    all_ = line.seen.labels
+    return not any(touch(a, a.own) or any(touch(a, b) for b in all_[:i]) for i, a in enumerate(all_))
+
+
 def reader(lines):
     """Gives the value of an expression of faults.txt for these lines, or why it has none: what it reads is not there."""
     L = wrap(lines)
@@ -623,7 +635,7 @@ def reader(lines):
         out = [x for line in L[a : b + 1] for x in [line.toast, line.panel.error] + [f.error for f in line.panel.fields] if x]
         return " / ".join(dict.fromkeys(out))
 
-    env = {f.__name__: f for f in (near, same, said, words, shows, shapes, num, straight, same_view, tells, covers, abs, all, any, len, max, min, round, set, sorted, str, sum)}
+    env = {f.__name__: f for f in (near, same, said, words, shows, shapes, num, straight, same_view, tells, covers, apart, abs, all, any, len, max, min, round, set, sorted, str, sum)}
     env.update(__builtins__={}, L=L)
 
     def value(text):
