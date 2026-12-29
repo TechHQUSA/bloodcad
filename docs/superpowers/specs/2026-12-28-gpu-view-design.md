@@ -688,7 +688,7 @@ as `bgx_finish(500)`. Step 9 and its fallback are the function `shg_done` (4.2).
 ### 2.6 One turn of the loop
 
 Before stage 1a a moving turn with an event showed two frames (read: a message makes the scene "Rebuild", so the first
-step of such a turn is never idle: `UI-SRC/step.blood:1573, 1630`). Each `present` waits for the screen. Measured in a
+step of such a turn is never idle: `UI-SRC/step.blood:1628-1630`). Each `present` waits for the screen. Measured in a
 `ui` window on the screen, which reads its events in each turn, with `bind_external`:
 
 | Order of one turn | 1,944 triangles, 1560 x 1412 px | 497,664 triangles, 1560 x 1412 px | 1,997,574 triangles, 2448 x 1484 px, 4 samples |
@@ -704,21 +704,22 @@ order and 28 with the old one.
 BloodCAD itself had the same limit: 30 new pictures per second before stage 1a, 60 after it (4.3). A turn of a camera
 move without events had one frame already.
 
-So the new turn is:
+So the new turn is (`shell_turn` in `shell.blood`):
 
 ```
  main thread                                                          the chip
  -----------                                                          --------
  1  poll: events go to shell_on
  2  step 1: the panels as the events left them. Do not present.
-    Only when the loop can stand for long now, present: a file command runs, or Photo mode builds its scene (4.3)
+    Only when slow work follows in this turn, present first: `shell_slow`, `shell_waits`, `photo_slow` (4.3)
  3  command, geometry process, size of the view, move of the camera
+    A long answer of the process waits to be read: present before it (`geo_heavy`, 4.3)
  4  record the list                          0.2 to 0.4 ms
- 5  gpu_mesh for each new body                3 to 6 ms for 500,000 triangles, once
- 6  gpu_draw: check, encode, commit           0.2 to 0.5 ms ------->  draws the picture
+ 5  bgx_mesh for each new body                3 to 6 ms for 500,000 triangles, once
+ 6  bgx_draw: check, encode, commit           0.2 to 0.5 ms ------->  draws the picture
  7  bind_external                             0.003 to 0.014 ms            |
  8  step 2 (only when something changed)      the panels                   |
- 9  gpu_finish(2000)                          waits  <---------------------'
+ 9  bgx_finish(500)                           waits  <---------------------'
 10  present once, when a frame waits (`shell_show`)
 ```
 
@@ -729,11 +730,15 @@ So the new turn is:
     turn, after a step with the texture of the chip, the window shows the software picture with no differing pixel. With
     500,000 triangles such a turn takes 41 to 44 ms.
 *   When nothing changes, the loop draws nothing, as today.
-*   Step 2 is the function `shell_turn_open`, steps 8 and 10 are `shell_turn_close` (4.3). `shell_live` and `sht_turn_one`
+*   Step 2 is the function `shell_turn_open`, steps 8 and 10 are `shell_turn_close` (4.3). `shell_turn` and `sht_turn_one`
     of `shell_trace.blood` both call them, so the order that matters is written once. What stands between them is still a
     copy in `sht_turn_one`, and it says so.
-*   Step 9 stands between the second step of the panels and the present. So stage 1b must add it inside
-    `shell_turn_close`, before `shell_show`. Code that runs between the two functions comes too early for it.
+*   `shell_live` opens the window and calls `shell_turn` until it closes. What lives as long as the loop (the geometry
+    process, the writer of the journal, the settings that are on the disk) is in `ShellLoop`. So a test can run the turn
+    of the real loop.
+*   Step 9 and its fallback are the function `shg_done`, which stage 0 adds (4.2). It stands between the second step of
+    the panels and the present, so `shell_turn_close` calls it, before `shell_show`. Code that runs between
+    `shell_turn_open` and `shell_turn_close` comes too early for it.
 *   A step without a present is allowed in `ui`. Each step writes the whole frame again, and the window keeps the kind of
     a frame that waits and joins it with the next one (read: `UI-SRC/window/core.blood:273-338`). So nothing of step 1
     is lost, and step 10 also shows a frame when only a panel changed. `present` gets the kind `Idle`, and the window
@@ -741,8 +746,12 @@ So the new turn is:
 *   The window keeps two records of a frame that waits: one for the screen (`has_pending_submit`, `present`) and one for
     a picture without a place on the screen (`has_pending_offscreen`, `present_offscreen`). Each step fills both, each
     present empties its own. The loop of a script uses the second one, so the two functions take `offscreen: bool`.
-*   A change of a panel shows together with the picture of its turn. So it waits for that picture, and in Photo mode for
-    the step of the photo (30 ms as a rule, 45 ms in 95 % of the turns). Before stage 1a it showed first.
+*   A change of a panel shows together with the picture of its turn, so it waits for that picture. Before stage 1a it
+    showed first. It still does when slow work follows in the same turn (4.3).
+*   The last frame shows again in two cases, both in `shell_show`. The system had no place for it (`present` gives 0 and
+    `ui` forgets the frame: `UI-SRC/window/shell.blood:1308-1322`): again after 0.5 s, until the window takes it. Or it
+    said that something still moves, and now nothing does: one more frame says so, because the screen wakes the loop at
+    each refresh until then. `ui` has the second rule in its own loop only (`UI-SRC/window/run.blood:66-71`).
 
 **A window that nobody sees.** macOS shows a window only when the program reads its events. A window that is not shown
 takes about 120 frames per second and none comes to the glass (measured). `--shot` opens such a window. So a loop that
@@ -1202,38 +1211,56 @@ screen of 60 (2.6).
 
 | File | Change |
 |---|---|
-| `src/app/shell.blood` | `shell_turn_open(mut s, mut w, mut sh, offscreen, mut changed) -> u64`: step 1, a present only when the loop can stand for long now, then `shell_next_action`. It gives the command to run, or 0 |
+| `src/app/shell.blood` | `shell_turn_open(mut s, mut w, mut sh, offscreen, slow, mut changed) -> u64`: step 1, a present only when slow work follows, then `shell_next_action`. It gives the command to run, or 0 |
 | | `shell_turn_close(mut s, mut w, mut sh, offscreen, changed) -> bool`: sync and step 2 when something changed, then one present when a frame waits. True when the window took it |
 | | `shell_show(mut s, mut w, mut sh, offscreen) -> bool`: the only place of these loops that presents, and the only one that counts |
 | | `Shell.n_frame`: the counter of shown frames, beside `n_img` |
 | | `shell_waits(s) -> u64`: the file command that would run now, or 0. It only reads. `shell_take_request` uses it too, so the condition is written once |
-| | `shell_live` calls the first two |
-| `src/app/ses_fx.blood` | `Session.photo_builds(s) -> bool`: the next step of Photo mode builds its scene first. It only reads |
-| `src/app/shell_trace.blood` | `sht_turn_one` and the swipe of `--bench` call the same two |
-| `src/app/turn_bench.blood` | The scripted measure in the real window: `BLOODCAD_TURN_BENCH=1` |
+| | `shell_turn(mut l, mut s, mut w, mut sh, moved)`: one turn of the window, from step 2 to step 10. It calls the first two. `ShellLoop` holds what lives as long as the loop, and `shell_live` only opens, waits for events, calls `shell_turn` and closes |
+| | `shell_slow(s, rests) -> bool`: the first picture of the window, or the sharp picture, comes in this turn. It only reads |
+| `src/app/geo_link.blood` | `geo_heavy(mut l, ses) -> bool`: a whole answer with more than 2.5 million bytes is here, and the hand does not pull. It takes nothing from the answer |
+| `src/app/ses_fx.blood` | `Session.photo_builds(s) -> bool`: the next step of Photo mode builds its scene first. `Session.photo_slow(s) -> bool`: it does, or it works on the picture and not only the view moves. They only read |
+| `src/app/shell_trace.blood` | `sht_turn_one` calls the same two |
+| `src/app/shell_turn_tests.blood` | The tests that run `shell_turn` itself, with a geometry process |
+| `src/app/turn_bench.blood` | The scripted measure in the real window: `BLOODCAD_TURN_BENCH=1` with the example, `=large` with 471,968 triangles |
 | `docs/app-spec.md` | "Shell duties": the new order. "Frame rate": what one frame is |
 
 **Decisions:**
 
-*   **`offscreen: bool`.** `shell_live` presents to the screen, the loop of a script does not. The window keeps a record of
+*   **`offscreen: bool`.** `shell_turn` presents to the screen, the loop of a script does not. The window keeps a record of
     the frame that waits for each of the two (2.6). `offscreen` picks the record and the present that belong together.
-*   **Step 1 shows first when `shell_waits(s) != 0 || s.ses.photo_builds()`.** A file panel stays open until the person
-    closes it, and the scene of a photo took up to 256 ms. The condition for a command is not
-    `s.todo != 0 || s.ses.request != 0`: that is also true in the turn that only opens "Save changes?", where nothing holds
-    the loop.
-*   **Photo mode builds its scene** when it starts, and when a body comes or goes. That takes 140 to 250 ms for 473,344
-    triangles, outside the limit of a step. Without the second part of the condition a press on Photo got no answer for so
-    long (measured). It is also true while the geometry process owes an answer: a body can then come in this turn, after
-    the condition was read. Another studio, finish or quality does not build the scene. In every other turn of Photo mode
-    a change of a panel waits for the step of the photo.
-*   **Other work without a limit does not show step 1 first:** the picture of the view (20 to 35 ms with 473,344
-    triangles), and the sharp picture 200 ms after the last move (40 to 65 ms). The turn shows their result.
+*   **Step 1 shows first when slow work follows in the same turn**, so the light of a press does not wait for it:
+
+    | Slow work | Time | Rule |
+    |---|---|---|
+    | A file command | Until the person closes the panel | `shell_waits(s) != 0` |
+    | Photo mode builds its scene | 140 to 250 ms (473,344 triangles) | `photo_slow` |
+    | Photo mode starts another look, or adds passes | 14 to 54 ms, 30 ms as a rule | `photo_slow` |
+    | The first picture of the window, the sharp picture 200 ms after the last move | 16 to 20 ms, 38 to 82 ms with 473,344 triangles | `shell_slow` |
+    | An answer of the geometry process | 66 to 75 ms for 219,126 triangles, 139 to 224 ms for 462,726 | `geo_heavy`, directly before the answer is read |
+
+*   **The rule for a command is not `s.todo != 0 || s.ses.request != 0`:** that is also true in the turn that only opens
+    "Save changes?", where nothing holds the loop.
+*   **Photo mode builds its scene** when it starts, and when a body comes or goes. `photo_builds` is also true while the
+    geometry process owes an answer: a body can then come in this turn, after the condition was read.
+*   **A moving view in Photo mode shows one frame.** `ses_fx` keeps the camera of the last film (`film_cam`), so
+    `photo_slow` can tell a new look from a new place of the camera. Studio, Finish and Quality set `view_dirty` as a move
+    does, so `photo_busy() && !view_dirty` does not find them.
+*   **The early frame in Photo mode costs no passes.** Three runs of three programs in turn, pointer over the top bar: 20.1
+    passes per second with the rule, 20.1 without it, 19.2 with the old order.
+*   **An ordinary picture of the view does not show step 1 first** (20 to 35 ms with 473,344 triangles): then each picture
+    of a move would cost two frames again.
+*   **The limit of 2.5 million bytes** is an answer of about 90,000 triangles. It takes 19 to 25 ms to read, and a pull of
+    the hand has no early frame, so that it keeps one frame for each turn.
 *   **`n_frame` counts a frame that the window took** (`present` gives its time in microseconds, or 0). A frame that the
-    window refused does not count.
+    window refused does not count, and shows again (2.6).
+*   **The script never touches a project of a person.** It drags in the window, so it has a model of its own. It refuses a
+    project on the command line, a missing `HOME`, and a `HOME` that holds anything but `.bloodcad`. Its window has no
+    folder, so it keeps no settings, no recent projects and no journal.
 *   **`run_present` of `ui` (`UI-SRC/window/run.blood:66-71`) does the same job, but it is `priv`** and knows only the frame
     for the screen. So `shell_show` does it.
 
-**Tests** (in `shell_trace.blood`; `frames/new pictures of the view` for one turn):
+**Tests** (in `shell_trace.blood` and `shell_turn_tests.blood`; `frames/new pictures of the view` for one turn):
 
 | Test | Order before | Now |
 |---|---|---|
@@ -1244,16 +1271,26 @@ screen of 60 (2.6).
 | A file command: the frame of step 1, then the command, then the frame of its result | 2/0 | 2/0 |
 | Photo mode: a press on Photo, on Undo or Redo of a step, on the eye of a body | 2/1 | 2/1 |
 | Photo mode: a swipe | 2/1, fails | 1/1 |
+| Photo mode: Studio, Finish, Quality, Printed look, a light in the panels | shows before the work | shows before the work |
+| `shell_turn`: an answer of the geometry process, and a light in the panels at the same time | 2/1, fails | 1/1 |
+| `shell_turn`: the same with a large answer, or in Photo mode | 2/1 | 2/1 |
+| `shell_turn`: a light in the panels in the turn of the first picture, or of the sharp picture | 2/1 | 2/1 |
 
-Two more tests hold what only the new functions have: the file is not there yet when the first frame shows, and the two
-records of a frame that waits do not mix. A test in `shell_tests.blood` holds that `shell_waits` changes nothing and names
-the command that `shell_take_request` gives.
+More tests hold what only the new functions have:
+
+*   The file is not there yet when the first frame shows, and the two records of a frame that waits do not mix.
+*   A frame that the window lost shows again, not in each turn, and once. The last frame of a move says that it is the
+    last.
+*   `shell_waits` changes nothing and names the command that then runs (`shell_tests.blood`).
+*   The script refuses the project and the home folder of a person, and keeps no file (`turn_bench.blood`).
 
 **Check commands:** the ones of the project, and the script. It needs a screen that is on and about 25 seconds without a
 hand on the mouse:
 
 ```sh
+mkdir -p out/home
 HOME="$PWD/out/home" BLOODCAD_TURN_BENCH=1 out/bloodcad_next
+HOME="$PWD/out/home" BLOODCAD_TURN_BENCH=large out/bloodcad_next
 metalperftrace collect --last 1m out/glass_a && metalperftrace overview --predicate 'processName == "bloodcad_next"' out/glass_a/*.atrc
 ```
 
