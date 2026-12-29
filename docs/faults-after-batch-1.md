@@ -182,7 +182,7 @@ Fixed, from the lists above:
 | A late "cannot work" of a pull bound the hand of a new press | `2dda72b` |
 | Undo while the button holds a shape of a sketch. A started line or shape is what Undo takes back first, and not the finished shape before it too | `ee9c30b`, `2f8685e` |
 | A test of a small model at 100000.003 mm: no shadow on its own flat face | `1dab66a` |
-| A project file that leaves out sizes stopped the program. It opens with the standard values, and the message names the steps | `3d7f442` |
+| A project file that leaves out sizes stopped the program. It opens with the standard values, and the message names the steps | `3d7f442`, `054f921` |
 
 Seen on the way, open:
 - In the smallest window (1000 x 640) the message "Saved photo: PATH" loses its end when the path is long.
