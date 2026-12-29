@@ -79,7 +79,7 @@ State: "open" unless a branch is named.
 - F29 limit: a plane in front of a face is taken only at its outline.
 
 ### Checks and documents
-- `docs/click-through.md` is not regenerated; line 113 (F34) still names "Move face".
+- `docs/click-through.md` was made again on 2026-12-28 from a full run. F34 is fixed, and its row does not name "Move face" any more.
 - `docs/app-spec.md` lacks the tools-branch behaviours (view turn, axis message, Undo/Redo with an open tool, OK with a field error, "changes nothing", joined Save message, list click, hidden body); the rule near line 101 (an edge within 6 px wins) is not what the code does.
 - `AGENTS.md` kernel map has no row for `src/kernel/meet.blood`, `shell_trace.blood`, `tools/check/pass`.
 - The speed check fails on five replay lines when the machine load is high; one run on a quiet machine is owed.
@@ -130,7 +130,7 @@ State: "open" unless a branch is named.
 
 ## After the last merge of batch 2 (main `00bbd7a`, 2026-12-28)
 
-51 of 63 faults of `docs/click-through.md` are closed. Open: F26, F27, F45, F46, F47, F58, F59, F62 (layout, with Quiet), F44 and F61 (size labels in a sketch, with Quiet), F11 (small win), F23 (one element per button, Quiet stage 1).
+53 of 63 faults of `docs/click-through.md` are closed: 51 with this merge, then F11 (small wins) and F26 (Quiet stage 1). Open: F27, F45, F46, F47, F58, F59, F62 (layout, with Quiet), F44 and F61 (size labels in a sketch, with Quiet), F23 (one element per button: Quiet stage 1 has the first one, and a press in a live window must prove it).
 
 Fixed by the last merge, from the lists above: the New body jump on a face of a placed body (`0da86db`); a sketch on a face that an update moves (`4f9b152`); the sketch of an existing step during an update (test in `2ace3ff`); Cancel in the update box beside a held edit (`d930e2b`). The speed check ran on a quiet machine: 0 failed.
 
@@ -143,7 +143,7 @@ Minor points of the last review, open:
 - Reverted fix `6e37e35` (a body at the first place when another tool starts while the model updates): take it again as its own item, with the checks on the present main.
 - A new Box on a face of a placed block, while an update waits after Undo of a Place: the undone place comes back as a Move step.
 - Add section on a Loft whose last section came with an update that Esc stops: leaving the empty sketch can lose that section (read only).
-- `docs/click-through.md` is not regenerated (`mkdoc.py` needs a run with `--shots`).
+- `docs/click-through.md` was made again on 2026-12-28 from a full run with `--shots`. `mkdoc.py` refuses a run that is not whole or that is older than the program.
 - `docs/app-spec.md` lacks three behaviours of the last tools round: Esc stops the update that runs before anything else; printer and material are a setting of the project, not a step (Undo keeps them); a new sketch goes along with its face or plane. It also lacks the tools-branch behaviours listed further up.
 - Fixed in tests and traces, not yet seen in the live window: F5, F48, F22 (the macOS Save panel), F6, F15, the view jump, Cancel in the update box, Esc that stops an update.
 
