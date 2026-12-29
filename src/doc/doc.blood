@@ -2643,9 +2643,9 @@ pub fn doc_asset_used(doc: Doc, key: str) -> bool {
 /// The most bytes of `manifest.json`.
 pub const DOC_MANIFEST_MOST: u64 = 1000
 
-/// Adds one entry to a project file.
-priv fn doc_put(mut a: zip.Archive, path: str, bytes: [u8], how: zip.Method) fails { DocError } {
-    a.put(path, bytes, how) catch { _ => fail DocError { msg: "Could not write the project file" } }
+/// Adds one entry to a project file. A picture is packed already.
+priv fn doc_put(mut a: zip.Archive, path: str, bytes: [u8]) fails { DocError } {
+    (if path == "thumb.png" { a.put(path, bytes, .Stored)? } else { zlim_put(mut a, path, bytes)? }) catch { _ => fail DocError { msg: "Could not write the project file" } }
 }
 
 /// The project file: a zip with `manifest.json`, `doc.json`, one mesh file per imported or baked
@@ -2653,21 +2653,23 @@ priv fn doc_put(mut a: zip.Archive, path: str, bytes: [u8], how: zip.Method) fai
 /// It fails, before any mesh is written, for a document that `doc_read_bytes` would refuse.
 pub fn doc_save_bytes_thumb(doc: Doc, thumb: [u8]) -> Vec<u8> fails { DocError } {
     let text = std.json.encode(doc.d)
-    let why = doc_text_problem(doc.d, text)
-    if why == "" { why = doc_file_problem(doc, text.len(), thumb.len()) }
+    // The reader takes no larger picture. A project without one is better than no project.
+    let pic = if thumb.len() <= DOC_MAX_THUMB { thumb.len() } else { 0u64 }
+    let why = doc_file_problem(doc, text, pic)
+    if why == "" { why = doc_text_problem(doc.d, text) }
     if why != "" { fail DocError { msg: move why } }
     let a = zip.Archive.new()
     let man = "{\"app\":\"BloodCAD\",\"format\":$DOC_FORMAT}"
-    doc_put(mut a, "manifest.json", std.bytes.of_str(man), .Deflated)?
-    doc_put(mut a, "doc.json", std.bytes.of_str(text), .Deflated)?
-    if thumb.len() > 0 { doc_put(mut a, "thumb.png", thumb, .Stored)? }
+    doc_put(mut a, "manifest.json", std.bytes.of_str(man))?
+    doc_put(mut a, "doc.json", std.bytes.of_str(text))?
+    if pic > 0 { doc_put(mut a, "thumb.png", thumb)? }
     for i in 0..doc.assets.len() {
         if !doc_asset_used(doc, doc.assets[i].key) { continue }
         let path = "assets/${doc_asset_key(doc.assets[i].key)}"
         if doc_asset_exact(doc.assets[i]) {
-            doc_put(mut a, "$path.bwm", doc_bwm_encode(doc.assets[i].solid), .Deflated)?
+            doc_put(mut a, "$path.bwm", doc_bwm_encode(doc.assets[i].solid))?
         } else {
-            doc_put(mut a, "$path.stl", stl_encode_one(doc.assets[i].solid), .Deflated)?
+            doc_put(mut a, "$path.stl", stl_encode_one(doc.assets[i].solid))?
         }
     }
     let out = a.to_bytes()
@@ -2697,13 +2699,21 @@ pub fn doc_thumb(data: [u8]) -> Vec<u8> {
     if a.find("thumb.png") is .Some(i) {
         let es = a.entries()
         // A picture is small: a huge entry is not one.
-        if i < es.len() && es[i].uncompressed_size <= DOC_MAX_THUMB { return a.bytes_at(i, opts) catch { _ => none } }
+        if es[i].uncompressed_size <= DOC_MAX_THUMB { return a.bytes_at(i, opts) catch { _ => none } }
     }
     none
 }
 
 /// The message for a project that is whole, but holds more than the program takes.
 priv fn doc_too_large() -> str { "The project file is larger than this BloodCAD can open" }
+
+/// Unpacks one entry. Its size is checked first, so a small file that says it holds very much costs no memory.
+priv fn doc_take(a: zip.Archive, at: u64, most: DocMost) -> Vec<u8> fails { DocError } {
+    let e: view zip.Entry = a.entries()[at]
+    if e.uncompressed_size > most.of(e.path) { fail DocError { msg: doc_too_large() } }
+    if !zlim_fair(e.uncompressed_size, e.raw_compressed.len()) { fail DocError { msg: "The project file is damaged: a part of it cannot be as large as it says" } }
+    a.bytes_at(at, most.zip()) catch { _ => fail DocError { msg: "The project file is damaged" } }
+}
 
 pub fn doc_load_bytes(data: [u8]) -> Doc fails { DocError } {
     let doc = doc_read_bytes(data)?
@@ -2723,8 +2733,10 @@ pub fn doc_read_bytes_most(data: [u8], most: DocMost) -> Doc fails { DocError } 
         zip.Error.AggregateTooLarge { .. } => fail DocError { msg: doc_too_large() }
         _ => fail DocError { msg: "This is not a BloodCAD project file" }
     }
-    let raw = a.bytes("doc.json", opts) catch { _ => fail DocError { msg: "This is not a BloodCAD project file" } }
+    let .Some(at) = a.find("doc.json") else { fail DocError { msg: "This is not a BloodCAD project file" } }
+    let raw = doc_take(a, at, most)?
     let text = std.text.from_utf8(raw) catch { _ => fail DocError { msg: "The project file is damaged" } }
+    if most.too_much(text) != "" { fail DocError { msg: doc_too_large() } }
     let d: DocData = std.json.decode(text) catch { _ => fail DocError { msg: "The project file is damaged or from a newer version" } }
     if d.format > DOC_FORMAT { fail DocError { msg: "This project was made by a newer BloodCAD" } }
     doc_check_data(mut d)?
@@ -2749,7 +2761,7 @@ pub fn doc_read_bytes_most(data: [u8], most: DocMost) -> Doc fails { DocError } 
         let held = false
         for k in 0..doc.assets.len() { if doc.assets[k].key == key { held = true } }
         if held { continue }
-        let bytes = a.bytes_at(i, opts) catch { _ => fail DocError { msg: "The project file is damaged" } }
+        let bytes = doc_take(a, i, most)?
         if bwm {
             let s = doc_bwm_decode(bytes)?
             doc.assets.push(doc_asset_new(key, move s, true))

@@ -102,7 +102,7 @@ test "most: a number that is not finite, or a list that is too long, is refused 
 fn dmt_need(mut doc: Doc) -> u64 {
     let lo: u64 = 0
     let hi: u64 = 100000000
-    let text = std.json.encode(doc.d).len()
+    let text = std.json.encode(doc.d)
     while hi - lo > 1 {
         let mid = (lo + hi) / 2
         doc.most.all = mid
@@ -118,14 +118,14 @@ test "most: a mesh just under, at and over the limit of one entry is saved and o
         let size = if baked { doc_bwm_encode(s).len() } else { stl_encode_one(s).len() }
         assert size == if baked { doc_bwm_size(s.pos.len(), s.ntri(), s.faces.len()) } else { stl_size(s.ntri()) }
         for most in [size - 1, size, size + 1] {
-            doc.most = DocMost { entry: most, all: DOC_FILE_MOST }
+            doc.most = DocMost { entry: most, ..DocMost.new() }
             if most < size {
                 let told = dmt_trip(doc)
                 assert told.starts_with("save: The mesh of step 1 ('Part') needs 1 MB") && told.ends_with("Remove the step, or import a simpler mesh")
                 // The reader has the same limit: it does not take the file for another kind of file.
                 doc.most = DocMost.new()
                 let why = ""
-                let _ = doc_read_bytes_most(doc_save_bytes(doc)?, DocMost { entry: most, all: DOC_FILE_MOST }) catch { DocError { msg } => {
+                let _ = doc_read_bytes_most(doc_save_bytes(doc)?, DocMost { entry: most, ..DocMost.new() }) catch { DocError { msg } => {
                     why = msg.clone()
                     Doc.new()
                 } }
@@ -148,7 +148,7 @@ test "most: a project just under, at and over the limit of all entries is saved 
     let _ = doc.push(move im)
     let need = dmt_need(mut doc)
     for all in [need - 1, need, need + 1] {
-        doc.most = DocMost { entry: DOC_ENTRY_MOST, all }
+        doc.most = DocMost { all, ..DocMost.new() }
         if all < need {
             let told = dmt_trip(doc)
             assert told.contains("a project file takes at most 1 MB. The largest mesh is that of step 1 ('Part')")
@@ -161,14 +161,14 @@ test "most: a project just under, at and over the limit of all entries is saved 
     let _ = doc.d.features.pop() ?? feat_new(FK_BOX)
     doc.d.cursor = 1
     doc.regen()
-    doc.most = DocMost { entry: DOC_ENTRY_MOST, all: need - 1 }
+    doc.most = DocMost { all: need - 1, ..DocMost.new() }
     assert dmt_trip(doc) == ""
 }
 
 test "most: the limits hold what the program can make, and the file needs no ZIP64" {
     // The largest mesh of each form, as a file: triangles that share no point and no face.
     assert doc_bwm_size(DOC_MAX_TRIS * 3, DOC_MAX_TRIS, DOC_MAX_TRIS) == DOC_ENTRY_MOST
-    assert stl_size(IO_MAX_TRIS) < DOC_ENTRY_MOST && DOC_ENTRY_MOST < DOC_FILE_MOST
+    assert stl_size(IO_MAX_TRIS) == DOC_STL_MOST && DOC_STL_MOST < DOC_ENTRY_MOST && DOC_ENTRY_MOST < DOC_FILE_MOST
     // All the bodies that a project may show at one time, each from its own file.
     assert stl_size(DOC_LIVE_TRIS) < DOC_FILE_MOST
     // Data that cannot be packed gets at most a little larger.
@@ -217,5 +217,87 @@ test "most: a project that an earlier version saved with such a mesh opens now, 
         doc_journal_write(doc, "jr")?
         let lost: Vec<str> = []
         assert doc_journal_recover("jr", mut lost)?.bodies.len() == 1 && lost.len() == 0
+    }
+}
+
+/// A zip entry of a crafted file: it says that it unpacks to `plain` bytes and has only as much data as that needs at least.
+fn dmt_bomb(path: str, plain: u64) -> zip.Entry {
+    zip.Entry { path: path.clone(), method: .Deflated, crc32: 0u32, uncompressed_size: plain, raw_compressed: Vec.filled<u8>(plain / 1032 + 1, 0u8) }
+}
+
+/// Why the reader refuses this project file, or "".
+fn dmt_why(data: [u8]) -> str {
+    let _ = doc_read_bytes(data) catch { DocError { msg } => return msg }
+    ""
+}
+
+test "most: a small crafted project cannot make the reader unpack more than its kind of entry can need" {
+    // 130 KB that say they are a document of 128 MB and one byte.
+    let a = zip.Archive.new()
+    a.put_entry(dmt_bomb("doc.json", 134217729))?
+    let small = a.to_bytes()
+    assert small.len() < 200000
+    assert dmt_why(small) == "The project file is larger than this BloodCAD can open"
+    // 800 KB that say they are the largest mesh. No real mesh packs so well.
+    let doc = dmt_doc(prim_box(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0)), true)
+    let b = zip.Archive.from_bytes(doc_save_bytes(doc)?)?
+    b.put_entry(dmt_bomb("assets/part.bwm", DOC_ENTRY_MOST))?
+    assert dmt_why(b.to_bytes()) == "The project file is damaged: a part of it cannot be as large as it says"
+    // An STL file has at most 5,000,000 triangles, so this one is not unpacked at all.
+    let c = zip.Archive.from_bytes(doc_save_bytes(dmt_doc(prim_box(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0)), false))?)?
+    c.put_entry(dmt_bomb("assets/part.stl", stl_size(IO_MAX_TRIS) + 1))?
+    assert dmt_why(c.to_bytes()) == "The project file is larger than this BloodCAD can open"
+    // The same entry under a name that no step uses is not read.
+    let d = zip.Archive.from_bytes(doc_save_bytes(doc)?)?
+    d.put_entry(dmt_bomb("assets/other.bwm", DOC_ENTRY_MOST))?
+    assert dmt_why(d.to_bytes()) == ""
+}
+
+test "most: a list of steps just under, at and over its limits is saved and opens again, or is refused before the write" {
+    let doc = Doc.new()
+    for i in 0..5u64 {
+        let f = feat_new(FK_EXTRUDE)
+        let _ = f.sketch.add(sk_rect(v2(20.0 * i.to_f64(), 0.0), v2(10.0, 5.0)))
+        let _ = doc.push(move f)
+    }
+    let text = std.json.encode(doc.d)
+    let size = text.len()
+    let values = std.bytes.count_byte(std.bytes.of_str(text), ',')
+    assert size > 1000 && values > 100
+    for d in [0u64, 1u64, 2u64] {
+        for by_size in [true, false] {
+            let most = if by_size { DocMost { text: size + d - 1, ..DocMost.new() } } else { DocMost { values: values + d - 1, ..DocMost.new() } }
+            doc.most = most
+            if d > 0 {
+                assert doc_read_bytes_most(doc_save_bytes(doc)?, most)?.d.features.len() == 5
+                continue
+            }
+            let told = dmt_trip(doc)
+            assert told.starts_with(if by_size { "save: The steps of this project need 1 MB" } else { "save: The steps of this project hold too many points" })
+            assert told.ends_with("Bake a body, then save")
+            // The reader has the same limits.
+            doc.most = DocMost.new()
+            let why = ""
+            let _ = doc_read_bytes_most(doc_save_bytes(doc)?, most) catch { DocError { msg } => {
+                why = msg.clone()
+                Doc.new()
+            } }
+            assert why == "The project file is larger than this BloodCAD can open"
+        }
+    }
+}
+
+test "most: the largest list of faces that a project may name fits, and a picture that is too large does not cost the save" {
+    // One face with all digits in each number, as text; `DOC_MAX_NAMES` of them leave 16 MB for the rest.
+    let x: f64 = 0.0 - 0.12345678901234567
+    let one = std.json.encode(FRef { body: 4294967295, feat: 4294967295, local: 4294967295, p: v3(x, x, x), n: v3(x, x, x) })
+    assert (one.len() + 1) * DOC_MAX_NAMES < DOC_TEXT_MOST - 16000000
+    assert (std.bytes.count_byte(std.bytes.of_str(one), ',') + 1) * DOC_MAX_NAMES < DOC_TEXT_VALUES / 2
+    let doc = Doc.new()
+    let _ = doc.push(feat_new(FK_BOX))
+    for over in [0u64, 1u64] {
+        let bytes = doc_save_bytes_thumb(doc, Vec.filled<u8>(DOC_MAX_THUMB + over, 7u8))?
+        assert doc_thumb(bytes).len() == if over == 0 { DOC_MAX_THUMB } else { 0u64 }
+        assert doc_load_bytes(bytes)?.bodies.len() == 1
     }
 }
