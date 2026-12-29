@@ -35,12 +35,14 @@ BOSS = "10,113,at:-:0:0:20,11,set:Diameter:16,set:Height:10,way:Result:Add,113,1
 F = []
 
 
-def f(key, weight, where, steps, happens, should, cause, fix, cmds, check, fixed, src="trace", more=(), explains=(), shot=None):
+def f(key, weight, where, steps, happens, should, cause, fix, cmds, check, fixed, src="trace", more=(), explains=(), shot=None, misses=""):
     """One fault. `cmds`: the commands that have it as a fault of their own. `check` is true while the program has the
     fault, `fixed` is true when it does what `should` says, or `? QUESTION` (both for the script `steps`).
+    `fixed` must also need an action: a tool that is open, a body that is there. The runner refuses the others.
     `more`: (part, steps, check) or (part, steps, check, fixed). `explains`: KIND | COMMANDS | PART.
-    `src`: where it was seen. `shot`: (name, steps) of a picture. {in} and {out} are the folders of the runner."""
-    F.append(dict(key=key, weight=weight, where=where, steps=steps, happens=happens, should=should, cause=cause, fix=fix, cmds=list(cmds), check=check, fixed=fixed, src=src, more=list(more), explains=list(explains), shot=shot))
+    `src`: where it was seen. `shot`: (name, steps) of a picture. {in} and {out} are the folders of the runner.
+    `misses`: the actions of the scripts that a right fix can make impossible."""
+    F.append(dict(key=key, weight=weight, where=where, steps=steps, happens=happens, should=should, cause=cause, fix=fix, cmds=list(cmds), check=check, fixed=fixed, src=src, more=list(more), explains=list(explains), shot=shot, misses=misses))
 
 
 f("sketch-cancel", "Blocker", "Sketch: Esc or Cancel with shapes drawn",
@@ -147,13 +149,13 @@ f("several", "Major", "15 tools with several bodies selected",
   "These tools ask `ses_target` (`src/app/ses_live.blood:564`), which gives one body. Combine: `src/app/ses_live.blood:755-760` takes the first two",
   "Say \"This tool takes one body: Box 1\" when more are selected, or make one step for each body",
   [25, 27, 34, 35, 36, 37, 45, 46, 115, 151, 162, 164, 175, 179, 30], "len(L[8].sel) == 2 and L[-1].doc.bodies[0].volume < 23000 and near(L[-1].doc.bodies[1].volume, 24000)" + _mute.format(n=9),
-  "all(b.volume < 23000 for b in L[-1].doc.bodies) or 'one body' in said(9, 10) + L[9].hint",
+  "len(L[8].sel) == 2 and (all(b.volume < 23000 for b in L[-1].doc.bodies) or 'one body' in said(9, 10) + L[9].hint)",
   more=[(str(c), f"{TILT},{c},look,113,look", "len(L[-5].sel) == 2 and same(L[-5].doc.bodies[1], L[-1]) and not same(L[-5].doc.bodies[0], L[-1])" + _mute.format(n=-4),
-         "not any(same(b, L[-1]) for b in L[-5].doc.bodies)" + _one.format(n=-4)) for c in (25, 27, 34, 35, 36, 37, 45, 46, 151)]
+         "len(L[-5].sel) == 2 and (not any(same(b, L[-1]) for b in L[-5].doc.bodies)" + _one.format(n=-4) + ")") for c in (25, 27, 34, 35, 36, 37, 45, 46, 151)]
   + [("115", TILT + ",115,113,look", "len(L[-1].doc.bodies) == 3" + _mute.format(n=-3), "len(L[-1].doc.bodies) == 4" + _one.format(n=-3)),
      ("162", "i:{in}/two.stl,i:{in}/two.stl,114,twice:-15:0:10,twice:35:0:10:s,162,look,113,look", "len(L[-5].sel) == 2 and len(L[-1].doc.bodies) == 3" + _mute.format(n=-4), "len(L[-1].doc.bodies) == 4" + _one.format(n=-4)),
      ("164", "i:{in}/open.stl,i:{in}/open.stl,114,tap:open:0,tap:open:1:s,look,164,look,113,look", "len(L[-5].sel) == 2 and sum(not b.reference for b in L[-1].doc.bodies) == 1" + _mute.format(n=-4), "sum(not b.reference for b in L[-1].doc.bodies) == 2" + _one.format(n=-4)),
-     ("175", TILT + ",175,set:Move Y:30,113,look", "len(L[-5].sel) == 2 and [b.placed for b in L[-1].doc.bodies] == [True, False]" + _mute.format(n=-4), "all(b.placed for b in L[-1].doc.bodies)" + _one.format(n=-4)),
+     ("175", TILT + ",175,set:Move Y:30,113,look", "len(L[-5].sel) == 2 and [b.placed for b in L[-1].doc.bodies] == [True, False]" + _mute.format(n=-4), "len(L[-5].sel) == 2 and (all(b.placed for b in L[-1].doc.bodies)" + _one.format(n=-4) + ")"),
      ("179", TILT + ",179,look", "len(L[-3].doc.steps) == 4 and len(L[-1].doc.steps) == 3" + _mute.format(n=-2), "len(L[-1].doc.steps) == 2" + _one.format(n=-2)),
      ("30 with three", "10,113,10,at:-:60:0:0,113,10,at:-:-60:0:0,113,114,twice:0:0:20,twice:60:0:20:s,twice:-60:0:20:s,30,look,113,look", "len(L[-5].sel) == 3 and len(L[-1].doc.bodies) == 2 and 'two bodies' not in said(-4, -1) + L[-4].hint",
       "len(L[-1].doc.bodies) == 1 or 'two bodies' in said(-4, -1) + L[-4].hint")],
@@ -170,7 +172,7 @@ f("again", "Major", "A second press on the button of the open tool",
   "`src/app/ses_live.blood:669-681` (`ses_start_tool`) calls `ses_accept` and does not test for the tool that is open",
   "Return at the top of `ses_start_tool` when a step is live and `s.tool == cmd`. Three starts are in other places: Duplicate (`ses_duplicate`, it opens Move), Plane and Axis (`ses_start_frame`), and the Top, Front and Side plane, which open the tool Plane",
   list(_again), "len(L[4].doc.steps) == 2 and len(L[5].doc.steps) == 3 and L[5].doc.steps[2].state == 'error'",
-  "L[-1].doc.data == L[-3].doc.data and L[-1].tool == L[-3].tool and L[-1].live == L[-3].live and 'not kept' not in said(-2)",
+  "L[-3].live > 0 and L[-1].doc.data == L[-3].doc.data and L[-1].tool == L[-3].tool and L[-1].live == L[-3].live and 'not kept' not in said(-2)",
   more=[(str(c), ",".join(x for x in (b, str(c), str(c), "look") if x), "len(L[-1].doc.steps) > len(L[-3].doc.steps) or L[-2].toast.startswith('Separate 1 was not kept')") for c, b in _again.items()],
   explains=["OFF SCREEN | 35 | / again", "SAME PLACE | 154,164 | / again"])
 
@@ -338,7 +340,7 @@ f("fit", "Minor", "Fit, and the view after Open and Recover",
   "`src/app/ses_cmds.blood:250-261` (`ses_fit`) frames the bodies only; it takes the bed only when there is no body",
   "Frame the bodies with about 100 mm of bed around them",
   [120, 101, 194], "near(L[3].view.dist, 134.3, 0.5) and near(L[0].view.dist, 470, 1)",
-  "200 <= L[-1].view.dist <= 700",
+  "near(L[-1].view.target.z, 10, 1) and 200 <= L[-1].view.dist <= 700",
   src="live, trace",
   more=[("after Open", "10,113,reply:save:{out}/fit.bloodcad,do:102,reply:open:{out}/fit.bloodcad,do:101,look", "near(L[-1].view.dist, 134.3, 0.5)")],
   explains=[r"WANT | 101,120,194 | view\.dist"])
@@ -387,7 +389,7 @@ f("no-steps", "Minor", "\"Unsaved work found\" for an empty document",
   "`src/app/shell_files.blood:125-139` (`shell_journal_due`) asks only for `doc.dirty`, and so does the end of the loop (`src/app/shell.blood:3080`); `src/app/shell_old.blood:75-83` (`shell_offer_left`) offers every copy",
   "Write no copy, and offer none, for a document without a step and without a file",
   [194], "L[-1].copy and len(L[-1].doc.steps) == 0",
-  "not L[-1].copy",
+  "L[-1].dirty and not L[-1].copy",
   src="live, trace",
   more=[("another printer", "131,tap:Generic 220,tap:Creality K1,look", "L[-1].copy and len(L[-1].doc.steps) == 0")])
 
@@ -571,7 +573,7 @@ f("wrong-words", "Minor", "Hints and titles of another tool",
   [153, 44, 203, 32, 33], "'screw size' in L[4].hint and 'agnet' in L[4].panel.title",
   "'agnet' in L[4].panel.title and L[4].hint != '' and 'screw' not in L[4].hint",
   more=[("Threaded hole", FACE + ",44,look", "'screw size' in L[4].hint", "'thread' in L[4].hint.lower() and 'screw size' not in L[4].hint"),
-        ("Mirror", SK + ",60,pull:-:5:5:0:15:15:0,203,look", "'Set the sizes' in L[-1].hint and len(L[-1].panel.fields) == 0", "L[-1].hint != '' and 'Set the sizes' not in L[-1].hint"),
+        ("Mirror", SK + ",60,pull:-:5:5:0:15:15:0,203,look", "'Set the sizes' in L[-1].hint and len(L[-1].panel.fields) == 0", "L[-1].panel.title == 'Mirror' and L[-1].hint != '' and 'Set the sizes' not in L[-1].hint"),
         ("Turn", "10,113,32,look", "L[-1].panel.title == 'Move' and L[-1].doc.steps[-1].title.startswith('Move')", "L[-1].panel.title == 'Turn' and L[-1].doc.steps[-1].title.startswith('Turn')"),
         ("Scale", "10,113,33,look", "L[-1].panel.title == 'Move'", "L[-1].panel.title == 'Scale' and L[-1].doc.steps[-1].title.startswith('Scale')")])
 
@@ -656,7 +658,7 @@ f("first-hint", "Minor", "The first hint",
   "`src/app/session.blood:291` (`Session.new`) starts with `ses_hint_idle()`",
   "Start with `ses_hint`",
   [], "L[1].hint.startswith('Click to select') and len(L[1].doc.bodies) == 0",
-  "L[1].hint == L[3].hint and 'Box' in L[1].hint")
+  "L[2].tool == 10 and L[1].hint == L[3].hint and 'Box' in L[1].hint")
 
 f("fixed-drag", "Minor", "Sketch: a drag of a line that is fixed",
   LINES + "," + PICK1 + ",230,pull:-:-10:-17:0:0:0:0",
@@ -674,7 +676,8 @@ f("scoops", "Minor", "Gridfinity bin: Finger scoops",
   "`src/doc/doc.blood:317` (`feat_flags`) lists the switch for every bin",
   "Leave the switch out while the bin has no pockets",
   [40, 186], "near(L[2].doc.bodies[0].volume, L[4].doc.bodies[0].volume, 0.001) and 'pocket' not in said(3, 4) + L[4].panel.hint",
-  "not any('scoops' in f.label for f in L[1].panel.flags) or 'pocket' in said(3, 4) + L[4].panel.hint")
+  "L[1].tool == 40 and (not any('scoops' in f.label for f in L[1].panel.flags) or 'pocket' in said(3, 4) + L[4].panel.hint)",
+  misses="flag:Finger scoops")
 
 f("photo-modes", "Minor", "Next photo studio, Next photo finish, Printed look without Photo mode",
   "10,113,143,look",
@@ -707,13 +710,13 @@ f("ask-enter", "Minor", "\"Save changes?\": Enter",
   "any(f.kind == 'save' for f in L[4].files)")
 
 f("three-dist", "Minor", "The distance of the view: start, New, Fit in a sketch",
-  "look,do:100,look,120,look",
+  "look,notch:-:300:300:5,do:100,look,notch:-:300:300:5,120,look",
   "The program starts at 470 mm. New, and Fit on the empty bed, give 776 mm. Fit in a sketch shows the bed, not the shapes.",
   "One distance for an empty bed. Fit in a sketch frames the shapes.",
   "`src/app/ses_cmds.blood:250-261` (`ses_fit`) and the start value in `src/render/camera.blood:19` (`Camera.default`)",
   "Use one distance for both, and add the box of the sketch in `ses_fit`",
-  [100, 120], "near(L[1].view.dist, 470, 1) and L[3].view.dist > 700",
-  "near(L[1].view.dist, L[3].view.dist, 1) and near(L[1].view.dist, L[5].view.dist, 1)",
+  [100, 120], "near(L[1].view.dist, 470, 1) and L[4].view.dist > 700",
+  "all(not near(L[n].view.dist, L[1].view.dist, 20) for n in (2, 5)) and all(near(L[n].view.dist, L[1].view.dist, 1) for n in (4, 7))",
   more=[("Fit in a sketch", SK + ",60,pull:-:50:50:0:70:70:0,120,look", "L[-1].view.dist > 700", "near(L[-1].view.target.x, 60, 5) and near(L[-1].view.target.y, 60, 5) and L[-1].view.dist < 700")],
   explains=["WANT | 100 | the view of the new document"])
 

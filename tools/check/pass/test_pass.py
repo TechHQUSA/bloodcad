@@ -427,18 +427,33 @@ class Pass(unittest.TestCase):
         for line in ("5", "-6", "1, 5"):
             self.assertRegex(self.go({"faults": f"== 1 says\nkind = fault\nfixed = said({line}) == ''\n-- it | 940,941,945,941 | False\n"}, "faults")[1], r"gone, but not fixed \(it: IndexError")
 
-    def test_a_right_fix_may_stop_the_script(self):
-        """The fix can take away the button or the field that the script uses: then the miss is no error."""
-        text = "== 1 less\nkind = fault\nfixed = %s\n-- it | 943 | False\n"
-        code, out = self.go({"faults": text % "True"}, "faults")
+    def test_a_script_that_misses_is_not_fixed(self):
+        """`fixed` can be true although an action did nothing. Only an action that the block names may miss."""
+        text = "== 1 less\nkind = fault\n%sfixed = len(L[1].doc.bodies) == %d\n-- it | 940,943 | False\n"
+        miss = r"F1 less: look at it: it: MISS: line 2: the panel has no field Width"
+        code, out = self.go({"faults": text % ("", 1)}, "faults")
+        self.assertEqual(code, 2, out)
+        self.assertRegex(out, miss)
+        # A right fix can take away the button or the field that the script uses.
+        code, out = self.go({"faults": text % ("misses = 943\n", 1)}, "faults")
         self.assertEqual(code, 0, out)
         self.assertRegex(out, r"F1 less: gone and fixed")
-        code, out = self.go({"faults": text % "False"}, "faults")
-        self.assertEqual(code, 2, out)
-        self.assertRegex(out, r"F1 less: look at it: it: MISS: line 1: the panel has no field Width")
+        # Not another action, and not in a script that is not fixed.
+        for line, bodies in (("misses = 94\n", 1), ("misses = 943\n", 7)):
+            code, out = self.go({"faults": text % (line, bodies)}, "faults")
+            self.assertEqual(code, 2, out)
+            self.assertRegex(out, miss)
         # The other expression can then read what is not there.
-        code, out = self.go({"faults": text.replace("| False", "| L[1].panel.fields[0].value == '5'") % "True"}, "faults")
+        code, out = self.go({"faults": (text % ("misses = 943\n", 1)).replace("| False", "| L[2].panel.fields[0].value == '5'")}, "faults")
         self.assertRegex(out, r"F1 less: gone and fixed")
+
+    def test_fixed_needs_an_action(self):
+        """An expression that is true when the program does nothing at all proves no fix."""
+        for fixed, state in (("L[-1].dialog == ''", "look at it: it: CHANGED: `fixed` is true when no action does anything"), ("len(L[-1].doc.bodies) < 2", "look at it"),
+                             ("len(L[1].doc.bodies) == 1 and L[-1].dialog == ''", "gone and fixed"), ("said(1) != ''", "gone and fixed")):
+            code, out = self.go({"faults": f"== 1 idle\nkind = fault\nfixed = {fixed}\n-- it | 940 | False\n"}, "faults")
+            self.assertEqual(code, 0, out)
+            self.assertIn(f"F1 idle: {state}", out)
 
     def test_the_helpers_of_the_expressions(self):
         m = runner({"one": ONE}, tempfile.mkdtemp(prefix="pass-test-"))

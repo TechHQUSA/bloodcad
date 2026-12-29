@@ -17,7 +17,8 @@ HEAD = """# Made by gen/mkfaults.py from gen/flist.py: change it there.
 #
 # The expression after a script is true while the program has the fault. `fixed` is true only when the program does what
 # the column "What should happen" says: the line before the scripts is for all of them, a line after a script for that
-# one. `fixed = ?` names a question that no trace can answer.
+# one. `fixed = ?` names a question that no trace can answer. `misses` names the actions that a right fix can make
+# impossible: they may have a `miss` when the script is fixed, no other one may.
 #
 # L is the trace: L[0] is the start and L[n] the state after action n. The expressions can use:
 #   said(n), said(n, m)  the messages and the errors in the panel, in line n or in the lines n to m
@@ -40,6 +41,8 @@ def text():
         out += f"right = {rule}\n"
     for x in flist.F:
         out += f"\n== {flist.NUM[x['key']]} {x['key']}\nkind = fault\nfixed = {x['fixed']}\n"
+        if x["misses"]:
+            out += f"misses = {x['misses']}\n"
         out += "".join(f"explains = {rule}\n" for rule in x["explains"])
         if x["shot"]:
             out += "shot = {} | {}\n".format(*x["shot"])

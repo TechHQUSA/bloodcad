@@ -211,7 +211,8 @@ window, `LAYOUT=` the top bar without the room for the macOS buttons.
 
 Each script of `tools/check/pass/faults.txt` has two expressions. The first one is true while the program has the fault.
 `fixed` is true only when the program does what the column "What should happen" says. So a fault can be gone and not
-fixed; the gate refuses that. {len(asks)} faults have a question there, because no trace can show them: {', '.join(asks)}.
+fixed; the gate refuses that. A script with an action that could not run is not fixed either (a line `misses` names the
+exceptions). {len(asks)} faults have a question there, because no trace can show them: {', '.join(asks)}.
 Look at these by hand: `--expect-gone` cannot hold when it names one of them. The LIST of the faults that are fixed today:
 
 ```

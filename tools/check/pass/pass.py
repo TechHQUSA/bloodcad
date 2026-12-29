@@ -54,7 +54,10 @@ expression after a script is true while the program has the fault. More lines of
 
     fixed = EXPRESSION          true only when the program does what the column "What should happen" says. Before the
                                 first script it is for all scripts of the block, after a script for this one.
-                                "gone" is not "fixed": the program can do another wrong thing now
+                                "gone" is not "fixed": the program can do another wrong thing now. It must need an
+                                action: the runner refuses one that is also true when the program does nothing
+    misses = ACTION,ACTION      these actions may have a `miss` when the script is fixed: a right fix takes away the
+                                button or the field that they use. Every other miss says that the script did not run
     fixed = ? QUESTION          nobody has decided what is right, or a trace cannot show it
     explains = KIND | COMMANDS | PART     the findings of the other groups that come from this fault: KIND as in
                                 findings.txt, COMMANDS 20,22 or *, PART a regular expression in "group command / scenario:
@@ -603,9 +606,9 @@ def covers(line, body):
     return min(b.x for b in bar) < max(xs) and max(b.x + b.w for b in bar) > min(xs) and min(b.y for b in bar) < max(ys) and max(b.y + b.h for b in bar) > min(ys)
 
 
-def check_fault(case):
-    """A script of faults.txt: its expression is true while the program has the fault, `fixed` when it does what it should."""
-    L = wrap(case.lines)
+def reader(lines):
+    """Gives the value of an expression of faults.txt for these lines, or why it has none: what it reads is not there."""
+    L = wrap(lines)
 
     def same(body, line):
         """The body is in that line too, in the same place."""
@@ -624,12 +627,17 @@ def check_fault(case):
     env.update(__builtins__={}, L=L)
 
     def value(text):
-        """The value of an expression, or why it has none: what it reads is not there."""
         try:
             return bool(eval(text, env)), ""
         except Exception as e:
             return False, f"{type(e).__name__}: {e}"
 
+    return value
+
+
+def check_fault(case):
+    """A script of faults.txt: its expression is true while the program has the fault, `fixed` when it does what it should."""
+    value = reader(case.lines)
     if case.fixed and not case.fixed.startswith("?"):
         case.is_fixed, case.why = value(case.fixed)
     there, why = value(case.want)
@@ -637,14 +645,15 @@ def check_fault(case):
         case.bad("FAULT", "still there")
         if case.is_fixed:
             case.bad("CHANGED", "the script is fixed and has the fault: one of the two expressions is wrong")
-    if case.is_fixed:
-        # A right fix can take away the button or the field that the script uses.
-        return
-    for i, line in enumerate(L):
-        if line.miss:
-            case.bad("MISS", f"line {i}: {line.miss}")
-    if why:
-        case.bad("CHANGED", why)
+    may = split(case.block.get("misses")) if case.is_fixed else []
+    for i, line in enumerate(case.lines):
+        if line["miss"] and line["act"] not in may:
+            case.bad("MISS", f"line {i}: {line['miss']}")
+    if not case.is_fixed:
+        if why:
+            case.bad("CHANGED", why)
+    elif reader(case.lines[:1] * len(case.lines))(case.fixed)[0]:
+        case.bad("CHANGED", "`fixed` is true when no action does anything, so it proves nothing")
 
 
 class Fault:
