@@ -3,28 +3,28 @@
 Two passes drove the commands and wrote down what a person would see:
 
 - Live pass, on 2026-12-27: a test copy of the program (commit 3f214aa) in a real window, with its own home folder.
-- Trace pass, first on 2026-12-27 and again on 2026-12-28: the program of commit 81f7d74, without a window. Scripts go
+- Trace pass, first on 2026-12-27 and again on 2026-12-29: the program of commit 560a706, without a window. Scripts go
   through the real session and window code. After every action the program writes one line with all that the window
   shows (`--trace FILE`).
 
 ## Result
 
-**63 faults were found, and 53 of them are fixed.** A fault is "fixed" when each of its scripts shows, in the last trace pass,
-that the program does what it should. Every other fault is "open", also one that no script can show (F23, F44, F61).
+**63 faults were found, and 62 of them are fixed.** A fault is "fixed" when each of its scripts shows, in the last trace pass,
+that the program does what it should. Every other fault is "open", also one that no script can show (F23).
 
 | Weight | Found | Fixed | Open |
 |---|---|---|---|
 | Blocker | 4 | 4 | 0 |
 | Major | 20 | 19 | 1: F23 |
-| Minor | 39 | 30 | 9: F27, F44, F45, F46, F47, F58, F59, F61, F62 |
+| Minor | 39 | 39 | 0 |
 
 | State | Commands |
 |---|---|
 | pass: no fault was found | 40 |
-| fixed: it had faults, and all of them are fixed | 110 |
+| fixed: it had faults, and all of them are fixed | 122 |
 | FAULT: a fault is open, the worst one is a Blocker | 0 |
 | FAULT, the worst one is Major | 0 |
-| FAULT, the worst one is Minor | 12 |
+| FAULT, the worst one is Minor | 0 |
 | not reachable without a window | 2 |
 | all | 164 |
 
@@ -62,11 +62,11 @@ window, `LAYOUT=` the top bar without the room for the macOS buttons.
 Each script of `tools/check/pass/faults.txt` has two expressions. The first one is true while the program has the fault.
 `fixed` is true only when the program does what the column "What should happen" says. So a fault can be gone and not
 fixed; the gate refuses that. A script with an action that could not run is not fixed either (a line `misses` names the
-exceptions). 3 faults have a question there, because no trace can show them: F23, F44, F61.
-Look at these by hand: `--expect-gone` cannot hold when it names one of them. The LIST of the faults that are fixed today:
+exceptions). 1 fault has a question there, because no trace can show it: F23.
+Look at it by hand: `--expect-gone` cannot hold when it names it. The LIST of the faults that are fixed today:
 
 ```
-1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,24,25,26,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,48,49,50,51,52,53,54,55,56,57,60,63
+1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59,60,61,62,63
 ```
 
 A script changes files only in the folder of its trace and below, whatever way it takes. It never changes `.bloodcad` or
@@ -76,8 +76,8 @@ To change a row of the table, change `tools/check/pass/gen/flist.py`. Then run `
 `mkdoc.py`. Nobody writes "fixed" by hand: it comes from that run. `mkdoc.py` refuses a run that was not the whole one, a run
 with source or scripts that are in no commit, and one that is older than the program or a script.
 
-Today 2468 of 2542 runs have no finding, and 29 were skipped: they press the button of a command that has none on the screen.
-The other 45 have 48 findings. 7 of them come from an open fault of the table. 41 are no fault
+Today 2474 of 2542 runs have no finding, and 29 were skipped: they press the button of a command that has none on the screen.
+The other 39 have 41 findings. 0 of them come from an open fault of the table. 41 are no fault
 (the lines `right` of `faults.txt`):
 
 - a second press of Extrude or Revolve keeps the tool
@@ -100,7 +100,7 @@ The other 45 have 48 findings. 7 of them come from an open fault of the table. 4
 The worst fault is first. Only F63 stands at the end: it was found when the numbers were in use. The row of a fixed fault
 tells what was wrong, and its lines of code are those of the day when it was found. "Steps" is the script
 for `--trace FILE --mac --run "STEPS"`; the head of `src/app/shell_trace.blood` explains the actions. A script that saves
-a file needs a FILE in `out/pass`. All 272 scripts that prove a fault are in `tools/check/pass/faults.txt`, under the same
+a file needs a FILE in `out/pass`. All 276 scripts that prove a fault are in `tools/check/pass/faults.txt`, under the same
 number. "Seen" says where: in the live window, in the trace, or in a picture (`--shot`).
 
 | # | Weight | State | Where | Steps | What happens | What should happen | Cause | Fix | Seen |
@@ -131,7 +131,7 @@ number. "Seen" says where: in the live window, in the trace, or in a picture (`-
 | F24 | Minor | fixed | Fit, and the view after Open and Recover | `10,113,120,look` | A box of 40 x 30 x 20 mm fills the view (distance 134 mm; a new window has 470 mm). The bed is mostly off the screen. | Some of the bed stays in sight, as in a new document. | `src/app/ses_cmds.blood:250-261` (`ses_fit`) frames the bodies only; it takes the bed only when there is no body | Frame the bodies with about 100 mm of bed around them | live, trace |
 | F25 | Minor | fixed | Select and Tilt face: a click on a narrow face | `10,set:Height:5,113,114,at:-:0:-15:2.5,look` | A click in the middle of the side of a 5 mm plate takes an edge, never the face, and Push/Pull then asks for a face again. In a new window it is so for each face of less than about 8 mm (11 mm in the smallest window). Tilt does nothing. It works after a zoom, or when Push/Pull, Hole or Sketch starts first. | The click takes the face that is under the pointer. The app spec (line 101) gives an edge 6 px. | `src/app/ses_core.blood:201` (`ses_pick_any`): an edge within 9 pt wins, so a face under 18 pt on the screen has no free point. Tilt: `src/app/ses_make.blood:394-395` | Limit the distance to a quarter of the width that the face has on the screen | trace |
 | F26 | Minor | fixed | Top bar in the macOS window: no tips | `10,113,hover:100,look` | No button of the top bar shows a tip. New, Open, Save, Import, Undo, Redo, Fit and the two zoom buttons are symbols only, so nothing names them. In the plain layout the tips show. | "New (Cmd+N)" shows under the button. | `src/app/shell.blood:918` (`shell_top_id`) names `root/top/b`, but on macOS the row is in `topc` (`:1124-1142`), so `shell_hover_tip` (`:2241-2281`) finds no button | Use the id with `topc` when `s.chrome_left > 0` | trace |
-| F27 | Minor | open | The hint in the view is cut | `10,113,at:-:0:0:20,182,look` | At 1280 wide 85 characters fit. Six hints are longer: Unfold (128), Open line and Spline (123), Loft guide (104), a selected edge (92), Photo mode (88). At 1000 wide 38 fit, so most hints are cut. The status line there cuts the long hints too, and the end of the size of a body with a long name. | Each hint is whole, on two lines when it must be. | `src/app/ses_scene.blood:500-509` (`ses_hud`) cuts the hint to one line (`ses_cut`); the status line: `src/app/shell.blood:1862, 1873` (`shell_draw_status`) | Break the hint into two lines and keep each hint under 76 characters: two lines of 38 in the smallest window. `sht_hint_room` (`src/app/shell_trace.blood`) has the same sum for the trace: change it too | trace |
+| F27 | Minor | fixed | The hint in the view is cut | `10,113,at:-:0:0:20,182,look` | At 1280 wide 85 characters fit. Six hints are longer: Unfold (128), Open line and Spline (123), Loft guide (104), a selected edge (92), Photo mode (88). At 1000 wide 38 fit, so most hints are cut. The status line there cuts the long hints too, and the end of the size of a body with a long name. | Each hint is whole, on two lines when it must be. | `src/app/ses_scene.blood:500-509` (`ses_hud`) cuts the hint to one line (`ses_cut`); the status line: `src/app/shell.blood:1862, 1873` (`shell_draw_status`) | Break the hint into two lines and keep each hint under 76 characters: two lines of 38 in the smallest window. `sht_hint_room` (`src/app/shell_trace.blood`) has the same sum for the trace: change it too | trace |
 | F28 | Minor | fixed | "Unsaved work found" for an empty document | `131,tap:PLA,tap:ABS,look` | Another printer or material in Print check marks an empty document as changed. A copy is written, and the next start asks about it. | No question when the document has no step, no named value and no file, and Undo and Redo bring none back. (Steps that were deleted or undone are work: the question comes, and the copy holds them.) | `src/app/shell_files.blood:125-139` (`shell_journal_due`) asks only for `doc.dirty`, and so does the end of the loop (`src/app/shell.blood:3080`); `src/app/shell_old.blood:75-83` (`shell_offer_left`) offers every copy | Write no copy, and offer none, for a document without a step and without a file | live, trace |
 | F29 | Minor | fixed | Sketch on a plane: a click near an edge of a body | `10,113,at:-:0:0:20,167,113,114,2,at:-:0:0:30,look` | The sketch opens on the bed, not on the plane at z 30. Nothing is said. | It opens on the plane that is under the pointer. | `src/app/ses_planes.blood:110-118` (`ses_pick_shown`): an edge within 9 pt comes first, and `src/app/ses_sketch.blood:177-196` (`ses_sketch_pick_plane`) then finds no plane | Leave edges out when Sketch asks for a plane | trace |
 | F30 | Minor | fixed | Sketch: a click exactly on an outer edge | `10,113,114,2,at:-:0:15:20,look` | The sketch opens on the hidden back face. | It opens on a face that is in sight. | `src/app/ses_core.blood:116-135` (`ses_pick_face`) takes the first triangle that the ray meets, also one that looks away | Leave out faces that look away from the eye | trace |
@@ -148,10 +148,10 @@ number. "Seen" says where: in the live window, in the trace, or in a picture (`-
 | F41 | Minor | fixed | Messages that do not say what to do | `10,113,180,27,look` | "This is a reference body. A step cannot change it.", "Needs a step that was deleted", "This tool cannot use what was selected.", "That size does not work", "The size is too large for this edge", "Could not open: Could not read ...". An import error has the whole path (up to 154 characters) and does not say "Use Open" for a project. Export says "there is no visible body" while a reference body shows, and "the outline of all bodies, from above has no lines" for an empty bed. Bake of one step says "1 steps became one". | Each message names the next action, for example "Press Cancel, double-click it and press Reference". An import error has the file name once. | `src/doc/doc.blood:1875, 2051`, `src/app/ses_steps.blood:128`, `src/app/ses_make.blood:371`, `src/app/ses_sketch.blood:969`, `src/app/shell.blood:2457`, `src/app/ses_export.blood:77, 86`, `src/app/ses_place.blood:353` | Write these texts again with the next action | trace |
 | F42 | Minor | fixed | Constraints: the message for a wrong selection | `2,at:-:-45:-45:0,200,at:-:-30:-20:0,at:-:10:-14:0,113,at:-:-30:10:0,at:-:4:24:0,113,66,at:-:-10:-17:0,224` | "Parallel does not fit what is selected. Pick points, lines or circles first (Shift+click adds)". It does not say that Parallel takes two lines. The same text shows when the constraint is there already. | "Parallel takes two lines", and "This line is horizontal already". | `src/app/ses_con.blood:426` (`ses_con_add`): one text for all kinds | One text for each kind, and one for a constraint that is there | trace |
 | F43 | Minor | fixed | Hints and titles of another tool | `10,113,at:-:0:0:20,153,look` | Magnet pocket and Threaded hole say "Click to move the hole. Pick a screw size in the panel". Mirror in a sketch says "Set the sizes" but has none. Turn and Scale open a panel with the title "Move" and make a step "Move 1". | Each tool has its own words. | `src/app/ses_panel.blood:342-343` (`ses_live_hint`) has one text for the three hole tools; `src/app/ses_sketch.blood:841`; Turn and Scale use the step of Move | Give Magnet pocket, Threaded hole and Mirror their own hint, and name the step after the command | trace |
-| F44 | Minor | open | Sketch: the size labels in the view | `2,at:-:-45:-45:0,60,pull:-:-20:-15:0:20:15:0,61,pull:-:0:0:0:5:0:0,look` | The label hides a small shape while it is drawn. Labels of shapes with one centre lie on each other: a plate with a hole reads "4⌀10 0". | The label stands beside the shape, and two labels do not touch. | `src/app/ses_overlay.blood:389-402` (`ses_draw_sketch`): each label stands in the middle of its shape | Put the label at the lower edge of the shape, and move it when it meets another one | picture |
-| F45 | Minor | open | The bar beside the selection (Move, Turn, Scale ...) | `10,113,125,look` | It covers a part of the body, or of the line that is selected. | It stands beside the body. | `src/app/shell.blood:2102-2107` (`shell_draw_quick`): a fixed distance of +18 and -52 pt from one point | Put it above the box that the selection has on the screen | picture, trace |
-| F46 | Minor | open | The step list: the text of an error | `152,set:Pitch (0 = auto):20,look` | The text ends after about 260 pt: "The pitch is too large for this diameter (at most …". It is whole only in the panel, while the step is open. | The text is whole, on two lines. | `src/app/shell.blood:1552` (`shell_draw_steps`): one line of 260 pt | Use `shell_wrapped` for the error | trace |
-| F47 | Minor | open | Lists in the panel: printer, screw size, thread size | `10,113,131,tap:Generic 220,look` | A list shows exactly 7 rows and no sign that there are more. The eighth printer (Voron 2.4 350) is found only by a scroll. | A part of the next row shows, or a mark. | `src/app/shell.blood:1585-1588` (`shell_draw_pick`): at most 7 whole rows | Show 7.5 rows | trace |
+| F44 | Minor | fixed | Sketch: the size labels in the view | `2,at:-:-45:-45:0,60,pull:-:-20:-15:0:20:15:0,61,pull:-:0:0:0:5:0:0,look` | The label hides a small shape while it is drawn. Labels of shapes with one centre lie on each other: a plate with a hole reads "4⌀10 0". | The label stands beside the shape, and two labels do not touch. | `src/app/ses_overlay.blood:389-402` (`ses_draw_sketch`): each label stands in the middle of its shape | Put the label at the lower edge of the shape, and move it when it meets another one | picture |
+| F45 | Minor | fixed | The bar beside the selection (Move, Turn, Scale ...) | `10,113,125,look` | It covers a part of the body, or of the line that is selected. | It stands beside the body. | `src/app/shell.blood:2102-2107` (`shell_draw_quick`): a fixed distance of +18 and -52 pt from one point | Put it above the box that the selection has on the screen | picture, trace |
+| F46 | Minor | fixed | The step list: the text of an error | `152,set:Pitch (0 = auto):20,look` | The text ends after about 260 pt: "The pitch is too large for this diameter (at most …". It is whole only in the panel, while the step is open. | The text is whole, on two lines. | `src/app/shell.blood:1552` (`shell_draw_steps`): one line of 260 pt | Use `shell_wrapped` for the error | trace |
+| F47 | Minor | fixed | Lists in the panel: printer, screw size, thread size | `10,113,131,tap:Generic 220,look` | A list shows exactly 7 rows and no sign that there are more. The eighth printer (Voron 2.4 350) is found only by a scroll. | A part of the next row shows, or a mark. | `src/app/shell.blood:1585-1588` (`shell_draw_pick`): at most 7 whole rows | Show 7.5 rows | trace |
 | F48 | Minor | fixed | Save, Open, Import, Export: the folder of the panel | `10,113,reply:save:out/pass/files/f.bloodcad,do:102,do:103` | The panel starts in Documents, not in the folder of the project. | It starts in the folder of the project, else in the last one that was used. | `src/app/shell.blood:2335` (`shell_ask_open`) and `:2350` (`shell_ask_save`) do not set `directory` (`pkg/ui/desktop/desktop.blood:46, 65`) | Set `directory` to the folder of `s.ses.path` | live, trace |
 | F49 | Minor | fixed | A reference body is selected | `10,113,180,look` | The hint offers "G moves, R turns, S scales", but no step can change this body. | The hint names Place and "Use as: Solid". | `src/app/ses_core.blood:431` (`ses_hint`): one text for each body | Ask `is_reference` in `ses_hint` | trace |
 | F50 | Minor | fixed | Sketch: the hint after SVG/DXF or Airfoil file | `2,at:-:-45:-45:0,reply:open:out/pass/in/plate.svg,do:208,look` | The status line keeps "Click and drag to draw a shape". The panel says that the shape can be moved. | Both say the same. | `src/app/ses_skedit.blood:638-676` (`import_outline`) and `src/app/ses_airfoil.blood:87-108` (`import_airfoil`) change the sketch without `ses_sync` | Call `ses_sync` at the end of both | trace |
@@ -162,11 +162,11 @@ number. "Seen" says where: in the live window, in the trace, or in a picture (`-
 | F55 | Minor | fixed | The key + without Shift (number block, some keyboards) | `10,113,key:+` | It does nothing. `=`, `-` and Shift with `+` work. | It zooms in. | `src/app/shell.blood:2181-2184` (`shell_keys`) binds `+` with Shift only | Bind `+` without Shift too | trace |
 | F56 | Minor | fixed | "Save changes?": Enter | `10,113,do:100,key:enter,look` | Enter does nothing, although Save is drawn as the main button. | Enter presses Save. | `src/app/shell.blood:2056-2067` (`shell_draw_confirm`): the dialog binds only Escape | Bind Enter to the main button | trace |
 | F57 | Minor | fixed | The distance of the view: start, New, Fit in a sketch | `look,notch:-:300:300:5,do:100,look,notch:-:300:300:5,120,look` | The program starts at 470 mm. New, and Fit on the empty bed, give 776 mm. Fit in a sketch shows the bed, not the shapes. | One distance for an empty bed. Fit in a sketch frames the shapes. | `src/app/ses_cmds.blood:250-261` (`ses_fit`) and the start value in `src/render/camera.blood:19` (`Camera.default`) | Use one distance for both, and add the box of the sketch in `ses_fit` | trace |
-| F58 | Minor | open | Top bar: the zoom buttons | `look,128,look` | They move 11 pt to the left when the label changes from Persp to Flat. | They stay where they are. | `src/app/shell.blood:1175` and `:1084` (`shell_top_button`): the button is as wide as its label | Give the button a fixed width | live, trace |
-| F59 | Minor | open | The command list: its last row | `key:k:c,look` | The last row in sight is cut to 6 pt. | The list ends with a whole or a half row. | `src/app/shell.blood:1976` (`shell_draw_palette`): a height of 336 pt for rows of 28 + 2 pt | Use 328 or 343 pt | live, trace |
+| F58 | Minor | fixed | Top bar: the zoom buttons | `look,128,look` | They move 11 pt to the left when the label changes from Persp to Flat. | They stay where they are. | `src/app/shell.blood:1175` and `:1084` (`shell_top_button`): the button is as wide as its label | Give the button a fixed width | live, trace |
+| F59 | Minor | fixed | The command list: its last row | `key:k:c,look` | The last row in sight is cut to 6 pt. | The list ends with a whole or a half row. | `src/app/shell.blood:1976` (`shell_draw_palette`): a height of 336 pt for rows of 28 + 2 pt | Use 328 or 343 pt | live, trace |
 | F60 | Minor | fixed | Loft: the field for the next section | `150,60,pull:-:-10:-10:0:10:10:0,67,look` | The label is cut: "Above the last se…". | The label is whole. | `src/app/ses_sketch.blood:878` (`ses_sketch_fields`): the text is wider than the 112 pt for a label (`src/app/shell.blood:1645`) | Name it "Height above" | trace |
-| F61 | Minor | open | Text in a sketch: its size label | `2,at:-:-45:-45:0,202,at:-:0:0:0,look` | The label shows the box of the font (32.67 x 17.25), not of the letters (31.65 x 11.4). | The size of the letters. | `src/app/ses_overlay.blood:241-246` (`ses_shape_size`) uses the box of `sk_text_box` (`src/doc/sketch.blood:425`) | Show the Height of the text | picture |
-| F62 | Minor | open | Small faults of the picture | `10,113,do:172,look` | The last text of the Export menu stands 8 pt left of its rows. The title line has the name two times ("BLOODCAD BloodCAD - not saved"). After Undo back to the saved state the title keeps its star. The button Lock X does not show that it is on. After Fit the green axis crosses the scale bar (only a picture shows that). | One left edge, one name, no star, a lit button, a free scale bar. | `src/app/shell.blood:2039` (menu text) and `:1132-1138` (title); `Doc.undo` sets `dirty` (`src/doc/doc.blood:606`); `src/app/ses_scene.blood:485-497` (scale bar) | One small change for each. Draw a lock that is on with `thm_lit`, as the top bar draws its button: the trace asks for that colour | trace, picture |
+| F61 | Minor | fixed | Text in a sketch: its size label | `2,at:-:-45:-45:0,202,at:-:0:0:0,look,67` | The label shows the box of the font (32.67 x 17.25), not of the letters (31.65 x 11.4). | The size of the letters. | `src/app/ses_overlay.blood:241-246` (`ses_shape_size`) uses the box of `sk_text_box` (`src/doc/sketch.blood:425`) | Show the Height of the text | picture |
+| F62 | Minor | fixed | Small faults of the picture | `10,113,do:172,look` | The last text of the Export menu stands 8 pt left of its rows. The title line has the name two times ("BLOODCAD BloodCAD - not saved"). After Undo back to the saved state the title keeps its star. The button Lock X does not show that it is on. After Fit the green axis crosses the scale bar (only a picture shows that). | One left edge, one name, no star, a lit button, a free scale bar. | `src/app/shell.blood:2039` (menu text) and `:1132-1138` (title); `Doc.undo` sets `dirty` (`src/doc/doc.blood:606`); `src/app/ses_scene.blood:485-497` (scale bar) | One small change for each. Draw a lock that is on with `thm_lit`, as the top bar draws its button: the trace asks for that colour | trace, picture |
 | F63 | Major | fixed | Reference on a body that a step changed | `10,113,31,set:Move X:30,113,180,look` | The body goes back to what its first step made: the box jumps back 30 mm, a hole is gone. These steps get the error "This is a reference body. A step cannot change it." The message says only "Reference body: shown, but not printed, checked or exported". The same command again brings the steps back. | The body stays as it is, or the program refuses and says why. | `src/doc/doc.blood:1873-1877, 2051`: the replay refuses every step on a reference body, also one that is older than the choice | Refuse only new steps, where a tool starts, and let the replay make the old ones | trace |
 
 The first list of the live pass had other numbers. 1 is F23, 2 and 8 are F7, 3 is F58, 4 is F28, 5 is F11, 6 is F5,
@@ -203,7 +203,7 @@ wrong light on a button, a step with an error, a press that does nothing and say
 They do not know what the tool must make: a wrong size or a wrong place in one of these scripts is not seen. The other
 443 extra scripts, and the main script of all but 6 commands, check the result too (volume, place, count, message).
 
-In the first pass, the smallest window (1000 x 640) had the same faults. Its cut hints (F27) and narrow faces
+In the first pass, the smallest window (1000 x 640) had the same faults. Its cut hints (F27, now fixed) and narrow faces
 (F25, now fixed) were worse.
 
 Check of the method: the trace agrees with the live window on all 35 rows of the first live pass. The width of the texts is
@@ -222,7 +222,7 @@ macOS sends no right mouse button to the program, so a right click does nothing.
 ## Commands
 
 FAULT: an open fault of the table belongs to this command. "fixed": it had faults, and all of them are fixed. The note has
-the numbers. Faults of the whole window do not count here: open F23, F27, F45, F46, F59, F62; fixed F15, F32, F48, F51.
+the numbers. Faults of the whole window do not count here: open F23; fixed F15, F27, F32, F45, F46, F48, F51, F59, F62.
 "8 views": also in Front, Right, Top and Iso, in perspective and flat. "live": seen in the real window too. The last
 10 rows have no name in the command list.
 
@@ -241,7 +241,7 @@ the numbers. Faults of the whole window do not count here: open F23, F27, F45, F
 | Change | Round edge |  | fixed | fixed F10 F38 F41. 32 runs, 8 views. live: by a drag of an edge; stops at the largest radius with a message |
 | Change | Chamfer |  | fixed | fixed F10 F38. 21 runs, 8 views |
 | Change | Shell |  | fixed | fixed F9 F10. 24 runs, 8 views. live: works |
-| Change | Hole | H | FAULT | Minor F47; fixed F10 F34 F38. 28 runs, 8 views |
+| Change | Hole | H | fixed | fixed F10 F34 F38 F47. 28 runs, 8 views |
 | Change | Move | G | fixed | fixed F12 F40 F41. 29 runs, 8 views |
 | Change | Turn | R | fixed | fixed F40 F41 F43. 22 runs, 8 views |
 | Change | Scale | S | fixed | fixed F20 F40 F41 F43. 22 runs, 8 views |
@@ -255,9 +255,9 @@ the numbers. Faults of the whole window do not count here: open F23, F27, F45, F
 | Change | Delete | Delete | fixed | fixed F41. 14 runs |
 | Maker | Gridfinity bin |  | fixed | fixed F10 F13 F35 F53. 29 runs, 8 views. live: works |
 | Maker | Gridfinity baseplate |  | fixed | fixed F10 F13 F35. 21 runs, 8 views. live: stands beside the bin |
-| Maker | Bolt |  | FAULT | Minor F47; fixed F10 F13. 24 runs, 8 views. live: works |
-| Maker | Nut |  | FAULT | Minor F47; fixed F10 F13. 21 runs, 8 views. live: works |
-| Maker | Threaded hole |  | FAULT | Minor F47; fixed F10 F38 F43. 23 runs, 8 views |
+| Maker | Bolt |  | fixed | fixed F10 F13 F47. 24 runs, 8 views. live: works |
+| Maker | Nut |  | fixed | fixed F10 F13 F47. 21 runs, 8 views. live: works |
+| Maker | Threaded hole |  | fixed | fixed F10 F38 F43 F47. 23 runs, 8 views |
 | Maker | Threaded rod |  | fixed | fixed F10 F13. 23 runs, 8 views |
 | Maker | Magnet pocket |  | fixed | fixed F10 F38 F43. 23 runs, 8 views |
 | Maker | Magnet |  | fixed | fixed F10 F31 F38. 18 runs, 8 views |
@@ -267,7 +267,7 @@ the numbers. Faults of the whole window do not count here: open F23, F27, F45, F
 | Change | Loft guide |  | fixed | fixed F14. 19 runs, 8 views |
 | Sketch | Edit sweep path |  | pass | 7 runs |
 | Sketch | Open line |  | fixed | fixed F39. 19 runs, 8 views |
-| Sketch | Text |  | FAULT | Minor F61; fixed F33 F41. 22 runs, 8 views |
+| Sketch | Text |  | fixed | fixed F33 F41 F61. 22 runs, 8 views |
 | Sketch | Arc |  | pass | 19 runs, 8 views |
 | Sketch | Round corner |  | fixed | fixed F39. 24 runs, 8 views |
 | Sketch | Airfoil |  | pass | 19 runs, 8 views |
@@ -323,11 +323,11 @@ the numbers. Faults of the whole window do not count here: open F23, F27, F45, F
 | Body | Reference body on/off |  | fixed | fixed F63 F49. 16 runs |
 | Maker | Drop to bed |  | fixed | fixed F9. 9 runs |
 | Maker | Lay flat for printing |  | fixed | fixed F9 F34. 10 runs |
-| Sketch | Rectangle |  | FAULT | Minor F44. 34 runs, 8 views. live: works |
-| Sketch | Circle |  | FAULT | Minor F44; fixed F31. 19 runs, 8 views |
-| Sketch | Polygon |  | FAULT | Minor F44. 20 runs, 8 views |
-| Sketch | Slot |  | FAULT | Minor F44. 18 runs, 8 views |
-| Sketch | Rounded rectangle |  | FAULT | Minor F44. 18 runs, 8 views |
+| Sketch | Rectangle |  | fixed | fixed F44. 34 runs, 8 views. live: works |
+| Sketch | Circle |  | fixed | fixed F31 F44. 19 runs, 8 views |
+| Sketch | Polygon |  | fixed | fixed F44. 20 runs, 8 views |
+| Sketch | Slot |  | fixed | fixed F44. 18 runs, 8 views |
+| Sketch | Rounded rectangle |  | fixed | fixed F44. 18 runs, 8 views |
 | Sketch | Line path |  | fixed | fixed F18. 23 runs, 8 views |
 | Sketch | Pick |  | pass | 20 runs, 8 views |
 | Sketch | Finish sketch |  | pass | 9 runs. live: goes on to Extrude |
@@ -366,10 +366,10 @@ the numbers. Faults of the whole window do not count here: open F23, F27, F45, F
 | View | Top view | 7 | pass | 8 runs. live: works |
 | View | Bottom view |  | pass | 5 runs |
 | View | Iso view | 0 | pass | 7 runs. live: key 0 |
-| View | Flat view (no perspective) | 5 | FAULT | Minor F58. 15 runs. live: key 5; the model stays in its place |
+| View | Flat view (no perspective) | 5 | fixed | fixed F58. 15 runs. live: key 5; the model stays in its place |
 | View | Zoom in | = | fixed | fixed F26 F55. 16 runs |
 | View | Zoom out | - | fixed | fixed F26. 10 runs |
-| View | Print check |  | FAULT | Minor F47. 18 runs. live: works |
+| View | Print check |  | fixed | fixed F47. 18 runs. live: works |
 | View | Show edges |  | fixed | fixed F39. 7 runs |
 | View | Snap to grid |  | pass | 9 runs |
 | View | Touch pad: two fingers |  | pass | 14 runs |
