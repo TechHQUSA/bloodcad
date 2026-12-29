@@ -138,7 +138,7 @@ def cell(s):
 ftable = "\n".join(f"| F{i} | {x['weight']} | {'open' if i in OPEN else 'fixed'} | {cell(x['where'])} | `{cell(x['steps'])}` | {cell(x['happens'])} | {cell(x['should'])} | {cell(x['cause'])} | {cell(x['fix'])} | {cell(x['src'])} |" for i, x in enumerate(F, 1))
 asks = [f"F{i}" for i, x in enumerate(F, 1) if x["fixed"].startswith("?")]
 proofs = sum(1 + len(x["more"]) for x in F if x["check"])
-reasons = "\n".join("- " + x.split("|", 3)[2].strip() for x in flist.RIGHT)
+reasons = "\n".join(dict.fromkeys("- " + x.split("|", 3)[2].strip() for x in flist.RIGHT))
 
 
 def k(*keys):
