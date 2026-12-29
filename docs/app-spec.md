@@ -59,7 +59,7 @@ Left 210 pt, right 290 pt, top bar 44 pt, status 26 pt. Dark theme. Minimum wind
 
 Modifiers arrive only on `pointer_down` and `wheel`; the session latches them for the drag.
 
-When another program comes to the front in the middle of a drag, no release comes. The window calls `pointer_leave`, and the drag ends where it is (`ses_let_go`). A press that did not move is no click then.
+When another program comes to the front in the middle of a drag, no release comes. The window calls `pointer_leave`, and the drag ends where it is (`ses_let_go`). A press that did not move is no click then. The same when a release gets lost in another way: a pointer that leaves the window or the view with no button down ends the drag.
 
 ### Touch pad
 
@@ -280,8 +280,9 @@ nowhere else, and it does not change the project file format.
   Printer and material are a setting, not a step: the copy has the ones of now, as after Undo.
 - **All shapes of the open sketch were deleted or undone:** the copy holds the last ones, by the same rule. But when the document has them,
   because it is the sketch of a step, the copy holds the sketch as it is. A change that was undone stays undone.
-- **Write:** 250 ms after the last change, on a thread, and never while the button is held. The window writes it once more when it closes,
-  because there is no question then. Save, New and a discarded sketch take the journal away.
+- **Write:** 250 ms after the last change, on a thread, and not while the button is held. But a change waits 15 s at most: a longer drag is
+  written while it goes on, and so is work after a release that got lost. The window writes it once more when it closes, because there is no
+  question then. Save, New and a discarded sketch take the journal away.
 - **Recover** opens the document and then the sketch, with its plane, its tool and the points of a line that was not finished. Not kept: the
   undo lists, the selection, the numbers of the tools, an open Offset, Mirror or Row, and the open Extrude that the sketch came from.
 - **The question** "Unsaved work found": Enter presses Recover. Esc and a click outside are "Ask next time". Only a click on Discard deletes
