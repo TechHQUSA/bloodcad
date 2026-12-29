@@ -190,6 +190,6 @@ Seen on the way or found in the review of it, and fixed:
 |---|---|
 | A start with such a repaired project did not offer the work that a crashed window left. The repair counted as a change of the person. It does not now: no star, no question, no recovery copy | `8d46d6e` |
 | Undo with an unfinished sketch line took all its points, and Redo did not bring them back. Undo takes one point now, as `Backspace` does, and Redo puts it back. The points that Redo can bring back count as unsaved work, and the recovery copy holds them | `3ec06f9` |
-| In the smallest window (1000 x 640) the message "Saved photo: PATH" lost the name of the file. The folders of the path give way now, in every message | `ce6d875` |
-| A message showed for 2.5 s, also one of 100 letters. It shows from 2.5 s to 10 s now, by its length | `6f2e04f` |
+| In the smallest window (1000 x 640) a long message lost its end, and each message showed for 2.5 s. A long one has more lines now and stays as long as it takes to read | `5a2563e` |
+| A path without spaces that is wider than a line still lost the name of the file. The folders in its middle give way now | `2fddbc5` |
 | Five scripts of `tools/check/pass` were right only at 1280 x 800. `--strict` ends with 0 not explained in both sizes now | `e798316` |
