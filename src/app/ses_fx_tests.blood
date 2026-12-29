@@ -318,40 +318,150 @@ test "photo: a picture goes to the window when it is due, the first whole pass a
     }
 }
 
-/// The time of row `y`, ns: the backdrop, a fine model, the floor. A whole pass of 1460 rows takes 127 ms.
-priv fn ses_fx_t_row(y: u64) -> f64 { if y < 500 { 5000.0 } else if y < 1000 { 240000.0 } else { 10000.0 } }
+/// The times of the rows of a film, ns: the backdrop, the model, the floor.
+priv fn ses_fx_t_rows(parts: [(u64, f64)]) -> Vec<f64> {
+    let rows: Vec<f64> = []
+    for (n, ns) in parts { for k in 0..n { rows.push(ns) } }
+    rows
+}
+
+/// What the steps of the live loop come to when row `y` takes `row[y]` ns: the longest step that begins in the first
+/// pass and the longest later one, in parts of the budget of 30 ms, and the most slices of a pass.
+@derive(Copy)
+struct SesFxSteps { first: f64, later: f64, slices: u64 }
+
+priv fn ses_fx_t_steps(row: [f64], least: u64) -> SesFxSteps {
+    let h = row.len()
+    let step: f64 = 30000000.0
+    let cost: Vec<f32> = Vec.filled<f32>(h, 0.0)
+    // The preview: a third of the rows, with a third of the pixels.
+    let pre = h / 3
+    let p: u64 = 0
+    while p < pre {
+        let n = if pre - p < 32 { pre - p } else { 32u64 }
+        let took: f64 = 0.0
+        for y in p..p + n { took += row[y * 3] / 3.0 }
+        ses_photo_guess(mut cost, pre, p, n, took)
+        p += n
+    }
+    let out = SesFxSteps { first: 0.0, later: 0.0, slices: 0 }
+    let y0: u64 = 0
+    let pass: u64 = 0
+    let slices: u64 = 0
+    while pass < 40 {
+        let used: f64 = 0.0
+        let from = pass
+        while pass < 40 && used < step {
+            let rows = ses_photo_rows(cost, h, y0, step - used, least, used == 0.0)
+            if rows == 0 { break }
+            assert rows >= least || y0 + rows == h
+            let took: f64 = 0.0
+            for y in y0..y0 + rows { took += row[y] }
+            ses_photo_took(mut cost, y0, rows, took)
+            y0 += rows
+            used += took
+            slices += 1
+            if y0 == h {
+                out.slices = if slices > out.slices { slices } else { out.slices }
+                slices = 0
+                y0 = 0
+                pass += 1
+                // The first whole pass goes to the window at once.
+                if pass == 1 { break }
+            }
+        }
+        assert used > 0.0
+        if from == 0 { out.first = maxf(out.first, used / step) } else { out.later = maxf(out.later, used / step) }
+    }
+    out
+}
 
 test "photo: a step ends near its time, also when a few rows take most of a pass" {
-    let h: u64 = 1460
-    let step: f64 = 30000000.0
-    let all: f64 = 0.0
-    for y in 0..h { all += ses_fx_t_row(y) }
-    // The preview knows only the mean of all rows.
-    let cost: Vec<f32> = Vec.filled<f32>(h, (all / h.to_f64() * 2.0).to_f32())
-    for pass in 0..4u64 {
-        let y0: u64 = 0
-        let slices: u64 = 0
-        let longest: f64 = 0.0
-        while y0 < h {
-            let used: f64 = 0.0
-            while y0 < h && used < step {
-                let rows = ses_photo_rows(cost, h, y0, step - used)
-                assert rows >= 16 || y0 + rows == h
-                let took: f64 = 0.0
-                for y in y0..y0 + rows { took += ses_fx_t_row(y) }
-                ses_photo_took(mut cost, y0, rows, took)
-                y0 += rows
-                used += took
-                slices += 1
-            }
-            longest = maxf(longest, used)
-        }
-        // The first pass has only the guess. Few slices: at the end of each one the threads wait for the last row.
-        assert y0 == h && slices <= 12
-        assert longest < step * (if pass == 0 { 2.0 } else { 1.3 })
+    // A fine model, and a thin one on a floor (42 of 1460 rows take a third of the pass).
+    let fine = ses_fx_t_rows([(500, 5000.0), (500, 240000.0), (460, 10000.0)])
+    let thin = ses_fx_t_rows([(709, 4000.0), (42, 250000.0), (709, 31000.0)])
+    for row in [fine, thin] {
+        let r = ses_fx_t_steps(row, 16)
+        // Few slices: at the end of each one the threads wait for the last row.
+        assert r.first < 1.15 && r.later < 1.15 && r.slices <= 8
     }
-    // Without a time for the rows, and at the end of the film.
-    assert ses_photo_rows([], h, 0, step) == 16 && ses_photo_rows([], h, h - 5, step) == 5 && ses_photo_rows(cost, h, h, step) == 0
+    // One slow thread: a row of the model takes 2 ms. A part of the preview stands for 96 rows, so the first pass cannot
+    // see such a thin model well.
+    let slow = ses_fx_t_steps(ses_fx_t_rows([(709, 31000.0), (42, 2000000.0), (709, 250000.0)]), ses_photo_least(1))
+    assert slow.first < 2.5 && slow.later < 1.25
+}
+
+test "photo: the rows of a slice" {
+    let cost: Vec<f32> = [10.0f32, 10.0, 10.0, 10.0, 90.0, 90.0]
+    // As many as fit. When the fewest do not fit: none, or the fewest if the step has no other work.
+    assert ses_photo_rows(cost, 6, 0, 40.0, 2, false) == 4 && ses_photo_rows(cost, 6, 0, 39.0, 2, false) == 3
+    assert ses_photo_rows(cost, 6, 0, 19.0, 2, false) == 0 && ses_photo_rows(cost, 6, 0, 19.0, 2, true) == 2
+    assert ses_photo_rows(cost, 6, 0, 0.0, 16, true) == 6 && ses_photo_rows(cost, 6, 5, 90.0, 2, false) == 1
+    assert ses_photo_rows(cost, 6, 6, 90.0, 2, true) == 0
+    // Without a time for the rows.
+    assert ses_photo_rows([], 100, 0, 90.0, 16, true) == 16 && ses_photo_rows([], 100, 95, 90.0, 16, true) == 5
+    // Each row keeps its share of the time of its slice. Rows without a time get the mean.
+    ses_photo_took(mut cost, 2, 4, 400.0)
+    assert cost == [10.0, 10.0, 20.0, 20.0, 180.0, 180.0]
+    cost = Vec.filled<f32>(4, 0.0)
+    ses_photo_took(mut cost, 1, 9, 27.0)
+    assert cost == [0.0, 3.0, 3.0, 3.0]
+    // The preview gives a time to every row of the film.
+    cost = Vec.filled<f32>(8, 0.0)
+    ses_photo_guess(mut cost, 2, 0, 1, 5.0)
+    ses_photo_guess(mut cost, 2, 1, 1, 7.0)
+    assert cost == [15.0, 15.0, 15.0, 15.0, 21.0, 21.0, 21.0, 21.0]
+    assert ses_photo_least(0) == 2 && ses_photo_least(1) == 2 && ses_photo_least(4) == 8 && ses_photo_least(8) == 16 && ses_photo_least(64) == 16
+}
+
+test "photo: the preview says which rows of the film take long" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let s = ses_fx_t_photo()
+        // A high and narrow picture: the box fills the width of the rows in the middle.
+        s.set_viewport(300.0, 1200.0, 1.0)
+        s.cam.dist = s.cam.dist * 3.0
+        assert s.photo_step(1) && s.fx.film.w == 300 && s.fx.film.h == 1200
+        // The guess for 96 rows of the backdrop, and for 96 rows of the box, against a real slice of the same rows. (Not
+        // the first 96 rows: their part of the preview also fills the new film.) The least time of a few tries counts,
+        // because other programs run too.
+        for y0 in [96u64, 576] {
+            let film = rt_film(300, 1200)
+            let guess: f64 = 1.0e18
+            let took: f64 = 1.0e18
+            let near = false
+            for k in 0..20u64 {
+                if k >= 3 && near { break }
+                s.fx.film_key = ""
+                assert s.photo_step(1) && s.fx.pre.passes == 1 && s.photo_passes() == 0
+                let sum: f64 = 0.0
+                for y in y0..y0 + 96 { sum += s.fx.row_cost[y].to_f64() }
+                guess = minf(guess, sum)
+                film.passes = 1
+                film.next_row = y0
+                let t0 = std.perf.now_ns()
+                rt_rows(s.fx.scene, s.cam, mut film, 96)
+                took = minf(took, (std.perf.now_ns() - t0).to_f64())
+                near = guess > took * 0.6 && guess < took * 1.7
+            }
+            assert near
+        }
+    }
+}
+
+test "photo: a step on one thread is short, and it does not begin a slice that takes longer than its rest" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let s = ses_fx_t_photo()
+        assert s.photo_step(1) && s.fx.film.h == 64
+        let _ = s.photo_step(1)
+        assert s.fx.film.next_row == 2
+        // Thirty quick rows, then rows that take a second each.
+        for y in 0..64u64 { s.fx.row_cost[y] = if y < 32 { 1.0 } else { 1.0e9 } }
+        let _ = s.photo_step(500000000)
+        assert s.fx.film.next_row == 32
+        // The next step has no other work, so it traces the fewest rows.
+        let _ = s.photo_step(500000000)
+        assert s.fx.film.next_row == 34
+    }
 }
 
 test "photo: a fixed number of passes does not look at the grain or the quality" {

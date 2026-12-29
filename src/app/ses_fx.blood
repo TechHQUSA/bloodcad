@@ -76,7 +76,8 @@ pub struct SesFx {
     pub film_key: str
     /// When the next picture may go to the window.
     pub next_show_ns: u64
-    /// Time that each row of the film took in the last pass, ns. Before the first pass: a guess from the preview.
+    /// Time that each row of the film took in the last pass, ns: the share of the row in the time of its slice. Before
+    /// the first pass: a guess from the preview.
     pub row_cost: Vec<f32>
     /// Time spent on the film since it started, and the rows that made.
     pub trace_ns: u64
@@ -484,24 +485,47 @@ pub fn ses_photo_note(s: Session) -> str {
     "Photo pass $n of ${ses_photo_quality(s).passes}"
 }
 
+/// The fewest rows of a slice on `width` threads: all of them need work, but on one slow thread 16 rows are a long time.
+pub fn ses_photo_least(width: u64) -> u64 { if width >= 8 { 16 } else if width > 1 { width * 2 } else { 2 } }
+
 /// How many rows of a film of `h` rows, from row `y0` on, fit in `left` ns. Each row counts with the time in `cost`
 /// (`SesFx.row_cost`). A row with the model takes 9 to 18 times as long as one with the backdrop alone (scenes of the
-/// bench), so the time of the last slice says nothing about the next one. At least 16 rows: the threads need work.
-pub fn ses_photo_rows(cost: [f32], h: u64, y0: u64, left: f64) -> u64 {
+/// bench), so the time of the last slice says nothing about the next one. When not even `least` rows fit: 0, or `least`
+/// if the step `must` do something.
+pub fn ses_photo_rows(cost: [f32], h: u64, y0: u64, left: f64, least: u64, must: bool) -> u64 {
     let sum: f64 = 0.0
     let y = y0
     while y < h {
         if y < cost.len() { sum += cost[y].to_f64() }
-        if y >= y0 + 16 && (y >= cost.len() || sum > left) { break }
+        if y >= cost.len() || sum > left {
+            if y >= y0 + least { break }
+            if !must { return 0 }
+        }
         y += 1
     }
     y - y0
 }
 
-/// Keeps what a slice of `rows` rows from row `y0` took.
+/// Keeps what a slice of `rows` rows from row `y0` took. Each row keeps its share: a slice can hold rows of the backdrop
+/// and rows of the model, and the next pass can cut between them.
 pub fn ses_photo_took(mut cost: Vec<f32>, y0: u64, rows: u64, ns: f64) {
-    let each = (ns / maxf(rows.to_f64(), 1.0)).to_f32()
-    for y in y0..y0 + rows { if y < cost.len() { cost[y] = each } }
+    let end = if y0 + rows < cost.len() { y0 + rows } else { cost.len() }
+    let sum: f64 = 0.0
+    for y in y0..end { sum += cost[y].to_f64() }
+    let each = ns / maxf(rows.to_f64(), 1.0)
+    for y in y0..end { cost[y] = (if sum > 0.0 { cost[y].to_f64() * (ns / sum) } else { each }).to_f32() }
+}
+
+/// Rows in a slice of the preview.
+priv const SES_PHOTO_BAND: u64 = 32
+
+/// The first guess: `rows` rows of a preview of `pre_h` rows, from row `y0` on, took `ns`. A row of the film has three
+/// times the pixels of a row of the preview. (The first slice of a new film also fills it with the backdrop, so the guess
+/// for the top rows is high: the first step is a little shorter.)
+pub fn ses_photo_guess(mut cost: Vec<f32>, pre_h: u64, y0: u64, rows: u64, ns: f64) {
+    if rows == 0 || y0 + rows > pre_h { return }
+    let each = (ns / rows.to_f64() * 3.0).to_f32()
+    for y in y0 * cost.len() / pre_h..(y0 + rows) * cost.len() / pre_h { cost[y] = each }
 }
 
 pub fn ses_photo_step(mut s: Session, budget_ns: u64) -> bool needs { std.tasks.Tasks } {
@@ -552,20 +576,26 @@ pub fn ses_photo_step(mut s: Session, budget_ns: u64) -> bool needs { std.tasks.
     let worked = false
     let first = s.fx.film.passes == 0
     if s.fx.pre.passes == 0 {
-        let r0 = std.perf.now_ns()
-        rt_pass(s.fx.scene, cam, mut s.fx.pre)
-        // A row of the film has three times the pixels, and the rows with the model take longer than the mean row.
-        let each = ses_since(r0).to_f64() / maxf(s.fx.pre.h.to_f64(), 1.0) * 6.0
-        s.fx.row_cost = Vec.filled<f32>(s.fx.film.h, each.to_f32())
+        let h = s.fx.pre.h
+        s.fx.row_cost = Vec.filled<f32>(s.fx.film.h, 0.0)
+        let y0: u64 = 0
+        while y0 < h {
+            let rows = if h - y0 < SES_PHOTO_BAND { h - y0 } else { SES_PHOTO_BAND }
+            let r0 = std.perf.now_ns()
+            rt_rows(s.fx.scene, cam, mut s.fx.pre, rows)
+            ses_photo_guess(mut s.fx.row_cost, h, y0, rows, ses_since(r0).to_f64())
+            y0 += rows
+        }
         rt_show_rows(s.fx.pre, mut s.fx.pre_rgba, 0, s.fx.pre.h)
         fresh = true
     } else {
+        let least = ses_photo_least(std.tasks.Tasks.width())
         while ses_photo_end(s) == "" {
             let r0 = std.perf.now_ns()
             let left = if t0 + budget > r0 { (t0 + budget - r0).to_f64() } else { 0.0 }
             // Never past the end of the pass in work: after each pass the picture can be done.
             let y0 = if s.fx.film.next_row < s.fx.film.h { s.fx.film.next_row } else { 0u64 }
-            let rows = ses_photo_rows(s.fx.row_cost, s.fx.film.h, y0, left)
+            let rows = ses_photo_rows(s.fx.row_cost, s.fx.film.h, y0, left, least, !worked)
             if rows == 0 { break }
             rt_rows(s.fx.scene, cam, mut s.fx.film, rows)
             let r1 = std.perf.now_ns()
