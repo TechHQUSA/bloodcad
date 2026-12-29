@@ -3208,6 +3208,98 @@ fn shell_turn_close(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, 
     shell_show(mut s, mut w, mut sh, offscreen)
 }
 
+/// What the loop of the window keeps from one turn to the next.
+linear struct ShellLoop {
+    /// The second process, which runs the heavy steps (`geo_link.blood`), and the thread that writes the journal.
+    link: GeoLink
+    writer: ShellWriter
+    /// The folder of the settings ("" = none are kept), and the recovery copy of an older version ("" = none).
+    dir: str
+    recovery: str
+    /// The settings as the folder has them.
+    theme: str
+    quality: str
+    pad: PadSet
+    rate: bool
+    /// The title that the window has.
+    title: str = ""
+    /// The view moves by itself.
+    moving: bool = false
+    /// When the last low-resolution picture was drawn; 0 = the picture is sharp.
+    soft_since: u64 = 0
+}
+
+/// One turn of the window's loop, after the events of the hand. `offscreen`: as in `shell_show`.
+fn shell_turn(mut l: ShellLoop, mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, offscreen: bool) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
+    let from = std.perf.now_ns()
+    let changed = false
+    let action = shell_turn_open(mut s, mut w, mut sh, offscreen, mut changed)
+    if action != 0 {
+        let _ = shell_writer_end(mut l.writer, mut s, true)
+        shell_run_action(mut s, action, l.recovery)
+        changed = true
+    }
+    if geo_pump(mut l.link, mut s.ses) { changed = true }
+    if shell_fit_viewport(mut s, mut w, sh) { changed = true }
+    let now = std.perf.now_ns()
+    l.moving = s.ses.tick(now)
+    if s.ses.photo_on() {
+        // One slice of the photo, then events again. The session limits how often the picture changes. The
+        // panels do not show the pass: only a new picture, which has it in its chip, is worth a frame.
+        l.soft_since = 0
+        if s.ses.photo_step(SES_PHOTO_STEP_NS) {
+            shell_upload(mut s, mut sh)
+            changed = true
+        }
+        if !s.ses.photo_on() { changed = true }
+    } else if s.ses.render(false) {
+        shell_upload(mut s, mut sh)
+        l.soft_since = now
+        s.fps.drew = FPS_MOVE
+        changed = true
+    } else if l.soft_since != 0 && now - l.soft_since >= 200_000_000 {
+        // The view rests: the sharp picture with shadow, occlusion and smoothing.
+        l.soft_since = 0
+        if s.ses.settle() {
+            shell_upload(mut s, mut sh)
+            s.fps.drew = FPS_SHARP
+            changed = true
+        }
+    }
+    // Unsaved work goes to the journal after each change, when the hand rests.
+    if shell_writer_end(mut l.writer, mut s, false) { shell_recovery_delete(l.recovery) }
+    shell_writer_tick(mut l.writer, mut s, now)
+    if shell_recent_step(mut s, mut sh) { changed = true }
+    if shell_tick_toast(mut s, now) { changed = true }
+    if shell_hover_tip(mut s, w) { changed = true }
+    // A new photo quality and a new theme are kept for the next start.
+    shell_quality_keep(s.ses, l.dir, mut l.quality)
+    shp_keep(s.ses, l.dir, mut l.pad)
+    fps_keep(s.ses, l.dir, mut l.rate)
+    if fps_tick(mut s, now) { changed = true }
+    if s.ses.theme.name != l.theme {
+        l.theme = s.ses.theme.name.clone()
+        thm_settings_save(l.dir, l.theme)
+        let _ = sh.set_theme(shell_token(s.ses.theme))
+        changed = true
+    }
+    let t = s.ses.title()
+    if t != l.title {
+        let _ = sh.set_title(t)
+        l.title = move t
+        changed = true
+    }
+    let _ = shell_turn_close(mut s, mut w, mut sh, offscreen, changed)
+    fps_end(mut s.fps, from, std.perf.now_ns())
+}
+
+/// Ends the second process and waits for the writer.
+fn shell_loop_close(move l: ShellLoop) needs { std.sys.Fs, std.sys.Process } {
+    let ShellLoop { link, writer, dir: _, recovery: _, theme: _, quality: _, pad: _, rate: _, title: _, moving: _, soft_since: _ } = move l
+    geo_link_close(move link)
+    shell_writer_close(move writer)
+}
+
 /// Gives the session the photo quality of the last run. Returns the one it has now.
 fn shell_quality_load(mut s: Session, dir: str) -> str needs { std.sys.Fs } {
     s.set_quality(thm_quality_load(dir))
@@ -3250,7 +3342,6 @@ fn shell_live(file: str, own: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host
     // Heavy steps run in a second process (`geo_link.blood`), and the journal is written on a thread.
     s.ses.doc.geo.away = !own
     let link = geo_link_open(s.jdir)
-    let writer = shell_writer_new()
     // An older version kept one copy in this file. With a project to open it waits for the next start.
     let recovery = if dir.is_empty() || !file.is_empty() { "" } else { "$dir/recover.bwproj" }
     if file.is_empty() { shell_recover(mut s, recovery) } else {
@@ -3263,10 +3354,7 @@ fn shell_live(file: str, own: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host
     let w = ui.Scene.open<ShellMsg>(2048, 1280.0, 800.0)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let unused = ui.OutlineText {}
-    let title = ""
     let open = true
-    // When the last low-resolution picture was drawn; 0 = the picture is sharp.
-    let soft_since: u64 = 0
     // What assistive tools send, for fault F23 (`btn_log.blood`).
     let told = btn_log_on()
     if told { std.sys.Stdio.eprintln("a11y: the log is on") }
@@ -3275,11 +3363,11 @@ fn shell_live(file: str, own: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host
     s.ses.glide = mot_wanted()
     // A script that measures this loop (`turn_bench.blood`).
     let bench = TubRun { on: tub_wanted() }
-    let moving = false
+    let l = ShellLoop { link: move link, writer: shell_writer_new(), dir, recovery, theme: theme_name, quality, pad, rate }
     w.invalidate()
     while open {
         // Photo mode works between the events: no wait while passes remain. The same while the view moves.
-        let idle: u64 = if s.todo != 0 || moving || s.ses.photo_busy() { 0 } else if geo_busy(link, s.ses) { 8 } else { 100 }
+        let idle: u64 = if s.todo != 0 || l.moving || s.ses.photo_busy() { 0 } else if geo_busy(l.link, s.ses) { 8 } else { 100 }
         let wait = shell_wait_ms(w, w.now_ns, idle)
         open = if told {
             let on = btn_log_poll(wait, mut ev, mut w, mut sh, mut s, mut said)
@@ -3294,71 +3382,12 @@ fn shell_live(file: str, own: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host
         }
         for i in 0..said.len() { std.sys.Stdio.eprintln(said[i]) }
         if !open { break }
-        let from = std.perf.now_ns()
-        let changed = false
-        let action = shell_turn_open(mut s, mut w, mut sh, false, mut changed)
-        if action != 0 {
-            let _ = shell_writer_end(mut writer, mut s, true)
-            shell_run_action(mut s, action, recovery)
-            changed = true
-        }
-        if geo_pump(mut link, mut s.ses) { changed = true }
-        if shell_fit_viewport(mut s, mut w, sh) { changed = true }
-        let now = std.perf.now_ns()
-        moving = s.ses.tick(now)
-        if s.ses.photo_on() {
-            // One slice of the photo, then events again. The session limits how often the picture changes. The
-            // panels do not show the pass: only a new picture, which has it in its chip, is worth a frame.
-            soft_since = 0
-            if s.ses.photo_step(SES_PHOTO_STEP_NS) {
-                shell_upload(mut s, mut sh)
-                changed = true
-            }
-            if !s.ses.photo_on() { changed = true }
-        } else if s.ses.render(false) {
-            shell_upload(mut s, mut sh)
-            soft_since = now
-            s.fps.drew = FPS_MOVE
-            changed = true
-        } else if soft_since != 0 && now - soft_since >= 200_000_000 {
-            // The view rests: the sharp picture with shadow, occlusion and smoothing.
-            soft_since = 0
-            if s.ses.settle() {
-                shell_upload(mut s, mut sh)
-                s.fps.drew = FPS_SHARP
-                changed = true
-            }
-        }
-        // Unsaved work goes to the journal after each change, when the hand rests.
-        if shell_writer_end(mut writer, mut s, false) { shell_recovery_delete(recovery) }
-        shell_writer_tick(mut writer, mut s, now)
-        if shell_recent_step(mut s, mut sh) { changed = true }
-        if shell_tick_toast(mut s, now) { changed = true }
-        if shell_hover_tip(mut s, w) { changed = true }
-        // A new photo quality and a new theme are kept for the next start.
-        shell_quality_keep(s.ses, dir, mut quality)
-        shp_keep(s.ses, dir, mut pad)
-        fps_keep(s.ses, dir, mut rate)
-        if fps_tick(mut s, now) { changed = true }
-        if s.ses.theme.name != theme_name {
-            theme_name = s.ses.theme.name.clone()
-            thm_settings_save(dir, theme_name)
-            let _ = sh.set_theme(shell_token(s.ses.theme))
-            changed = true
-        }
-        let t = s.ses.title()
-        if t != title {
-            let _ = sh.set_title(t)
-            title = move t
-            changed = true
-        }
-        let _ = shell_turn_close(mut s, mut w, mut sh, false, changed)
-        fps_end(mut s.fps, from, std.perf.now_ns())
+        shell_turn(mut l, mut s, mut w, mut sh, false)
         if bench.on && !tub_turn(mut bench, mut s, w, sh) { break }
     }
-    geo_link_close(move link)
-    shell_writer_close(move writer)
-    shell_leave(mut s, recovery)
+    let old = l.recovery.clone()
+    shell_loop_close(move l)
+    shell_leave(mut s, old)
     shell_journals_close(move journals)
     sh.close()
     0u8
