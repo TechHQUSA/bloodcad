@@ -291,20 +291,25 @@ service SesFxTimes {
     fn next(ns: f64)
     /// From now on each look at the clock takes `ns`: so a picture takes that long.
     fn look(ns: f64)
+    /// The machine sleeps for `ns` before look number `n` at the clock, counted from now (0 = the next one).
+    fn sleep(n: u64, ns: f64)
+    /// True when that look came.
+    fn slept() -> bool
     /// The most slices that one pass of the film had.
     fn slices() -> u64
 }
 
 @derive(Copy)
-struct SesFxTime { now: f64, next: f64, look: f64, slices: u64, most: u64 }
+struct SesFxTime { now: f64, next: f64, look: f64, slices: u64, most: u64, looks: u64, sleep_at: u64, sleep: f64 }
 
 /// A clock that goes on only while rows are traced: row `y` of the film takes `row[y]` ns on any machine. A row of the
 /// preview has a third of the pixels, so it takes a third of the time of its row in the film.
 layer SesClock.Given(move row: Vec<f64>): SesClock, SesFxTimes {
-    let time: std.sync.Shared<std.sync.Mutex<SesFxTime>> = std.sync.Shared.new_mutex<SesFxTime>(SesFxTime { now: 1.0e9, next: -1.0, look: 0.0, slices: 0, most: 0 })
+    let time: std.sync.Shared<std.sync.Mutex<SesFxTime>> = std.sync.Shared.new_mutex<SesFxTime>(SesFxTime { now: 1.0e9, next: -1.0, look: 0.0, slices: 0, most: 0, looks: 0, sleep_at: NONE, sleep: 0.0 })
     fn now_ns() -> u64 {
         std.sync.Shared.with_mutex<SesFxTime, u64>(time, |mut k: SesFxTime| -> u64 {
-            k.now += k.look
+            k.now += k.look + (if k.looks == k.sleep_at { k.sleep } else { 0.0 })
+            k.looks += 1
             k.now.to_u64()
         })
     }
@@ -324,6 +329,13 @@ layer SesClock.Given(move row: Vec<f64>): SesClock, SesFxTimes {
     fn next(ns: f64) { std.sync.Shared.with_mutex<SesFxTime, ()>(time, |mut k: SesFxTime| { k.next = ns }) }
     fn look(ns: f64) { std.sync.Shared.with_mutex<SesFxTime, ()>(time, |mut k: SesFxTime| { k.look = ns }) }
     fn slices() -> u64 { std.sync.Shared.with_mutex<SesFxTime, u64>(time, |mut k: SesFxTime| -> u64 { k.most }) }
+    fn sleep(n: u64, ns: f64) {
+        std.sync.Shared.with_mutex<SesFxTime, ()>(time, |mut k: SesFxTime| {
+            k.sleep_at = k.looks + n
+            k.sleep = ns
+        })
+    }
+    fn slept() -> bool { std.sync.Shared.with_mutex<SesFxTime, bool>(time, |mut k: SesFxTime| -> bool { k.looks > k.sleep_at }) }
 }
 
 test "photo: a picture goes to the window when it is due, the first whole pass and the last one always" {
@@ -474,6 +486,29 @@ test "photo: one wrong time, from a sleep of the machine or a clock that stood s
     }
 }
 
+test "photo: a sleep of the machine does not count in the times of the bench" {
+    // A pass takes 127 ms on one thread, the meter and the pictures nothing.
+    let row = ses_fx_t_rows([(500, 5000.0), (500, 240000.0), (460, 10000.0)])
+    let slept = true
+    let n: u64 = 0
+    while slept {
+        provide { std.tasks.Tasks.Deterministic, SesClock.Given(row.clone()) } {
+            let s = ses_fx_t_high(row.len())
+            let _ = ses_photo_step(mut s, SES_PHOTO_STEP_NS, 0)
+            let _ = ses_fx_t_pass(mut s)
+            assert absf(ses_photo_pass_ms(s) - 127.1) < 0.1 && ses_photo_meter_ms(s) == 0.0 && s.fx.show_ns == 0
+            // Eight hours, before each look at the clock in the second pass and the picture after it.
+            SesFxTimes.sleep(n, 2.88e13)
+            let _ = ses_fx_t_pass(mut s)
+            slept = SesFxTimes.slept()
+            // One slice counts for 120 ms more at most.
+            assert ses_photo_pass_ms(s) < 200.0 && ses_photo_meter_ms(s) < 70.0 && s.fx.show_ns.to_f64() / s.fx.shows.to_f64() < 70000000.0
+        }
+        n += 1
+    }
+    assert n > 10
+}
+
 test "photo: the rows of a slice" {
     let cost: Vec<f32> = [10.0f32, 10.0, 10.0, 10.0, 90.0, 90.0]
     // As many as fit. When the fewest do not fit: none, or the fewest if the step has no other work.
@@ -484,10 +519,10 @@ test "photo: the rows of a slice" {
     // Without a time for the rows.
     assert ses_photo_rows([], 100, 0, 90.0, 16, true) == 16 && ses_photo_rows([], 100, 95, 90.0, 16, true) == 5
     // Each row keeps its share of the time of its slice. Rows without a time get the mean.
-    ses_photo_took(mut cost, 2, 4, 400.0)
+    assert ses_photo_took(mut cost, 2, 4, 400.0) == 400.0
     assert cost == [10.0, 10.0, 20.0, 20.0, 180.0, 180.0]
     cost = Vec.filled<f32>(4, 0.0)
-    ses_photo_took(mut cost, 1, 9, 27.0)
+    assert ses_photo_took(mut cost, 1, 9, 27.0) == 27.0
     assert cost == [0.0, 3.0, 3.0, 3.0]
     // The preview gives a time to every row of the film.
     cost = Vec.filled<f32>(8, 0.0)
