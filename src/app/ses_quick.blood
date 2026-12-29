@@ -1,10 +1,121 @@
 /// The actions offered at the selection: what the person most likely wants to do with it next.
 namespace bw
 
+/// A box on the screen, in viewport points.
+@derive(Copy)
+pub struct SesRect { pub x0: f64, pub y0: f64, pub x1: f64, pub y1: f64 }
+
 /// A short row of tools shown beside the selection. `x`, `y` are viewport points.
-pub struct SesQuick { pub on: bool, pub x: f64, pub y: f64, pub tools: Vec<SesTool> }
+pub struct SesQuick {
+    pub on: bool
+    pub x: f64
+    pub y: f64
+    pub tools: Vec<SesTool>
+    /// What the row must not hide, the first one first: when a box leaves no room beside it, the next one counts.
+    pub keep: Vec<SesRect> = []
+}
 
 pub fn ses_quick_none() -> SesQuick { SesQuick { on: false, x: 0.0, y: 0.0, tools: [] } }
+
+/// The height of the row, and the room between it and what it stands beside.
+pub const SES_QUICK_H: f64 = 34.0
+priv const SES_QUICK_GAP: f64 = 10.0
+
+/// Where the left top corner of a row of width `w` goes in a viewport of `vw` x `vh` points: above what it belongs to,
+/// else below it, else right or left of it. When no box of `keep` leaves room, it goes near the point (x, y).
+pub fn ses_quick_place(x: f64, y: f64, keep: [SesRect], w: f64, vw: f64, vh: f64) -> V2 {
+    let right = maxf(vw - 6.0 - w, 6.0)
+    // The hint stands at the bottom of the view.
+    let low = maxf(vh - 40.0 - SES_QUICK_H, 8.0)
+    let middle = clampf(x - w * 0.5, 6.0, right)
+    let level = clampf(y - SES_QUICK_H * 0.5, 8.0, low)
+    for b in keep {
+        let above = b.y0 - SES_QUICK_GAP - SES_QUICK_H
+        if above >= 8.0 { return v2(middle, minf(above, low)) }
+        let below = b.y1 + SES_QUICK_GAP
+        if below <= low { return v2(middle, maxf(below, 8.0)) }
+        if b.x1 + SES_QUICK_GAP <= right { return v2(maxf(b.x1 + SES_QUICK_GAP, 6.0), level) }
+        if b.x0 - SES_QUICK_GAP - w >= 6.0 { return v2(minf(b.x0 - SES_QUICK_GAP - w, right), level) }
+    }
+    v2(clampf(x + 18.0, 6.0, right), clampf(if y - 52.0 < 8.0 { y + 22.0 } else { y - 52.0 }, 8.0, low))
+}
+
+/// The box around world points on the screen. `.None` when one of them is behind the eye.
+priv fn ses_rect_of(s: Session, pts: [V3]) -> Option<SesRect> {
+    if pts.len() == 0 { return .None }
+    let out = SesRect { x0: 1.0e300, y0: 1.0e300, x1: 0.0 - 1.0e300, y1: 0.0 - 1.0e300 }
+    for p in pts {
+        let .Some(q) = ses_screen(s.cam, s.vw, s.vh, p) else { return .None }
+        out = SesRect { x0: minf(out.x0, q.x), y0: minf(out.y0, q.y), x1: maxf(out.x1, q.x), y1: maxf(out.y1, q.y) }
+    }
+    .Some(out)
+}
+
+priv fn ses_box_corners(b: Aabb) -> Vec<V3> {
+    let out: Vec<V3> = []
+    if b.is_empty() { return out }
+    for i in 0..8u64 { out.push(v3(if i & 1 == 0 { b.lo.x } else { b.hi.x }, if i & 2 == 0 { b.lo.y } else { b.hi.y }, if i & 4 == 0 { b.lo.z } else { b.hi.z })) }
+    out
+}
+
+/// What the row beside the selection must not hide: all selected bodies, else the body of the last part `last`, else
+/// only that part.
+priv fn ses_quick_keep(s: Session, last: SesSel) -> Vec<SesRect> {
+    let all = Aabb.empty()
+    let own = Aabb.empty()
+    for id in ses_selected_bodies(s) {
+        let .Some(bi) = ses_find_body(s.doc.bodies, id) else { continue }
+        // The mesh of the view knows the box already.
+        let box = if bi < s.meshes.len() { s.doc.bodies[bi].bbox_from(s.meshes[bi].mesh.bbox) } else { s.doc.bodies[bi].bbox() }
+        all = all.join(box)
+        if id == last.body { own = box }
+    }
+    let part: Vec<V3> = []
+    if last.kind == SES_EDGE {
+        if ses_resolve_edge(s.doc.bodies, s.meshes, last.er) is .Some(r) {
+            for p in s.meshes[r.0].curves[r.1].pts { part.push(s.doc.bodies[r.0].to_shown(p)) }
+        }
+    } else if last.kind == SES_FACE {
+        if ses_resolve_face(s.doc.bodies, last.fr) is .Some(r) {
+            if r.0 < s.meshes.len() {
+                for c in 0..s.meshes[r.0].curves.len() {
+                    if s.meshes[r.0].curves[c].f != r.1 && s.meshes[r.0].curves[c].g != r.1 { continue }
+                    for p in s.meshes[r.0].curves[c].pts { part.push(s.doc.bodies[r.0].to_shown(p)) }
+                }
+            }
+        }
+    }
+    let out: Vec<SesRect> = []
+    for pts in [ses_box_corners(all), ses_box_corners(own), part] { if ses_rect_of(s, pts) is .Some(r) { out.push(r) } }
+    out
+}
+
+/// The room around a part of a sketch for its labels.
+priv const SES_QUICK_LABELS: f64 = 24.0
+
+/// The same in an open sketch: the shapes with a selected part, else the selected parts, else the last one.
+priv fn ses_sk_keep(s: Session) -> Vec<SesRect> {
+    let shapes: Vec<V3> = []
+    let parts: Vec<V3> = []
+    let last: Vec<V3> = []
+    for r in s.sk.sel {
+        if r.shape == 0 || r.shape > s.sk.sk.shapes.len() { continue }
+        let (lo, hi) = ses_shape_box(s.sk.sk, r.shape - 1)
+        for p in [lo, hi, v2(lo.x, hi.y), v2(hi.x, lo.y)] { shapes.push(s.sk.frame.at2(p)) }
+        if sks_point(s.sk.sk, r) is .Some(p) {
+            last = [s.sk.frame.at2(p)]
+        } else if sks_line(s.sk.sk, r) is .Some(l) {
+            last = [s.sk.frame.at2(l.a), s.sk.frame.at2(l.b)]
+        } else {
+            last = [s.sk.frame.at2(lo), s.sk.frame.at2(hi), s.sk.frame.at(lo.x, hi.y, 0.0), s.sk.frame.at(hi.x, lo.y, 0.0)]
+        }
+        for p in last { parts.push(p) }
+    }
+    let out: Vec<SesRect> = []
+    let d = SES_QUICK_LABELS
+    for pts in [shapes, parts, last] { if ses_rect_of(s, pts) is .Some(r) { out.push(SesRect { x0: r.x0 - d, y0: r.y0 - d, x1: r.x1 + d, y1: r.y1 + d }) } }
+    out
+}
 
 priv fn ses_quick_tool(all: [SesCmd], id: u64, label: str) -> SesTool {
     let icon = ""
@@ -198,7 +309,7 @@ priv fn ses_sk_quick(s: Session) -> SesQuick {
     let tools: Vec<SesTool> = []
     for id in offer.first { tools.push(ses_quick_tool(all, id, ses_sk_label(s, id))) }
     // Higher than the labels of the constraints.
-    SesQuick { on: true, x: q.x, y: q.y - 24.0, tools: move tools }
+    SesQuick { on: true, x: q.x, y: q.y - 24.0, tools: move tools, keep: ses_sk_keep(s) }
 }
 
 /// Short names for the bar. The distance of one line is its length.
@@ -240,7 +351,133 @@ pub fn ses_quick(s: Session) -> SesQuick {
     if tools.len() == 0 { return ses_quick_none() }
     let q = s.cam.project(at, s.vw, s.vh)
     if q.z <= 0.1 { return ses_quick_none() }
-    SesQuick { on: true, x: q.x, y: q.y, tools: move tools }
+    SesQuick { on: true, x: q.x, y: q.y, tools: move tools, keep: ses_quick_keep(s, last) }
 }
 
 pub fn Session.quick(s: Session) -> SesQuick { ses_quick(s) }
+
+/// True when a row of width `w` at `p` hides a part of box `b`.
+priv fn ses_t_hides(p: V2, w: f64, b: SesRect) -> bool { p.x < b.x1 && p.x + w > b.x0 && p.y < b.y1 && p.y + SES_QUICK_H > b.y0 }
+
+test "quick bar: it stands above what is selected, else below, else beside it, and always in the view" {
+    let vw: f64 = 780.0
+    let vh: f64 = 730.0
+    let w: f64 = 400.0
+    let mid = SesRect { x0: 300.0, y0: 250.0, x1: 480.0, y1: 450.0 }
+    let p = ses_quick_place(390.0, 300.0, [mid], w, vw, vh)
+    assert !ses_t_hides(p, w, mid) && p.y + SES_QUICK_H < mid.y0 && p.y > 100.0 && absf(p.x + w * 0.5 - 390.0) < 0.001
+    // No room above.
+    let top = SesRect { x0: 300.0, y0: 20.0, x1: 480.0, y1: 300.0 }
+    p = ses_quick_place(390.0, 100.0, [top], w, vw, vh)
+    assert !ses_t_hides(p, w, top) && p.y > top.y1 && p.y < top.y1 + 30.0
+    // A tall body on one side of the view, then on the other side.
+    let left = SesRect { x0: 40.0, y0: 0.0 - 50.0, x1: 200.0, y1: 900.0 }
+    p = ses_quick_place(120.0, 300.0, [left], w, vw, vh)
+    assert !ses_t_hides(p, w, left) && p.x > left.x1 && absf(p.y + SES_QUICK_H * 0.5 - 300.0) < 0.001
+    let far = SesRect { x0: 560.0, y0: 0.0, x1: 760.0, y1: 730.0 }
+    p = ses_quick_place(700.0, 300.0, [far], w, vw, vh)
+    assert !ses_t_hides(p, w, far) && p.x + w < far.x0
+    // A body that fills the view: then only the selected edge stays free.
+    let full = SesRect { x0: 0.0 - 300.0, y0: 0.0 - 300.0, x1: 1200.0, y1: 1100.0 }
+    let edge = SesRect { x0: 100.0, y0: 400.0, x1: 700.0, y1: 420.0 }
+    p = ses_quick_place(400.0, 410.0, [full, edge], w, vw, vh)
+    assert !ses_t_hides(p, w, edge) && p.y + SES_QUICK_H < edge.y0
+    // Boxes of any size, also outside of the view: the row stays in the view, and hides the box only when there is no room.
+    let seed: u64 = 11
+    let free: u64 = 0
+    for _ in 0..4000u64 {
+        let n: Vec<f64> = []
+        for _ in 0..5u64 {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            n.push((seed / 65536 % 1000).to_f64())
+        }
+        let x0 = n[0] * 1.6 - 400.0
+        let y0 = n[1] * 1.6 - 400.0
+        let b = SesRect { x0, y0, x1: x0 + n[2], y1: y0 + n[3] }
+        let long = 60.0 + n[4] * 0.6
+        let at = ses_quick_place((b.x0 + b.x1) * 0.5, b.y0, [b], long, vw, vh)
+        assert at.x >= 6.0 && at.x + long <= vw - 6.0 + 0.001 && at.y >= 8.0 && at.y + SES_QUICK_H <= vh - 36.0
+        let room = b.y0 >= 60.0 || b.y1 <= vh - 90.0 || b.x0 >= long + 20.0 || b.x1 <= vw - long - 20.0
+        if room {
+            assert !ses_t_hides(at, long, b)
+            free += 1
+        }
+    }
+    assert free > 2000
+    // A view that is too small for the row.
+    p = ses_quick_place(50.0, 50.0, [mid], w, 200.0, 60.0)
+    assert p.x == 6.0 && p.y == 8.0
+}
+
+/// The row beside the selection of `s`, 380 points wide.
+priv fn ses_t_row(s: Session) -> V2 {
+    let q = s.quick()
+    ses_quick_place(q.x, q.y, q.keep, 380.0, s.vw, s.vh)
+}
+
+/// True when the row hides one of these world points or the box around them.
+priv fn ses_t_over(s: Session, pts: [V3]) -> bool {
+    let box = SesRect { x0: 1.0e9, y0: 1.0e9, x1: 0.0 - 1.0e9, y1: 0.0 - 1.0e9 }
+    for p in pts {
+        let q = s.cam.project(p, s.vw, s.vh)
+        box = SesRect { x0: minf(box.x0, q.x), y0: minf(box.y0, q.y), x1: maxf(box.x1, q.x), y1: maxf(box.y1, q.y) }
+    }
+    ses_t_hides(ses_t_row(s), 380.0, box)
+}
+
+test "quick bar: it does not hide the body, in any view, for a body, a face and an edge" {
+    let s = Session.new()
+    s.set_viewport(780.0, 730.0, 1.0)
+    s.command(CMD_BOX)
+    s.command(CMD_ACCEPT)
+    let _ = s.render(false)
+    let id = s.doc.bodies[0].id
+    for view in [CMD_VIEW_ISO, CMD_VIEW_FRONT, CMD_VIEW_RIGHT, CMD_VIEW_TOP] {
+        s.command(view)
+        let _ = s.render(false)
+        for kind in 0..3u64 {
+            if kind == 0 {
+                s.sel = [ses_sel_body(id)]
+            } else {
+                // The top face, or the front edge of it, as a click finds them.
+                let p = s.cam.project(if kind == 1 { v3(5.0, 3.0, 20.0) } else { v3(0.0, 0.0 - 15.0, 20.0) }, s.vw, s.vh)
+                s.pointer_move(p.x, p.y)
+                s.pointer_down(p.x, p.y, SesMods.none(), 1)
+                s.pointer_up(p.x, p.y)
+            }
+            assert s.quick().on && !ses_t_over(s, ses_box_corners(s.doc.bodies[0].bbox()))
+        }
+    }
+    // So near that the body fills the view: the edge stays free.
+    s.command(CMD_VIEW_ISO)
+    s.cam.dist = 25.0
+    s.cam.target = v3(0.0, 0.0 - 15.0, 20.0)
+    let _ = s.render(false)
+    s.sel.clear()
+    let p = s.cam.project(v3(0.0, 0.0 - 15.0, 20.0), s.vw, s.vh)
+    s.pointer_move(p.x, p.y)
+    s.pointer_down(p.x, p.y, SesMods.none(), 1)
+    s.pointer_up(p.x, p.y)
+    assert s.sel.len() == 1 && s.sel[0].kind == SES_EDGE && ses_t_over(s, ses_box_corners(s.doc.bodies[0].bbox()))
+    let row = ses_t_row(s)
+    assert row.y + SES_QUICK_H < p.y || row.y > p.y
+}
+
+test "quick bar: in a sketch it does not hide the selected line, nor its shape when there is room" {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    s.command(CMD_VIEW_TOP)
+    ses_sketch_on_bed(mut s)
+    let _ = s.sk.sk.add(sk_rect(v2(0.0 - 20.0, 0.0 - 15.0), v2(20.0, 15.0)))
+    s.command(CMD_SK_PICK)
+    let box: Vec<V3> = [v3(0.0 - 20.0, 0.0 - 15.0, 0.0), v3(20.0, 15.0, 0.0)]
+    for side in 0..4u64 {
+        ses_sk_select(mut s, skr(1, SKR_SIDE, side), false)
+        assert s.quick().on && !ses_t_over(s, box)
+    }
+    // The shape fills the view: the line alone counts.
+    s.sk.sk.shapes[0].a = v2(0.0 - 2000.0, 0.0 - 2000.0)
+    s.sk.sk.shapes[0].b = v2(2000.0, 0.0)
+    ses_sk_select(mut s, skr(1, SKR_SIDE, 2), false)
+    assert s.quick().on && !ses_t_over(s, [v3(0.0 - 2000.0, 0.0, 0.0), v3(2000.0, 0.0, 0.0)])
+}
