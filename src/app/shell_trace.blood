@@ -1483,21 +1483,24 @@ fn sht_bench(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window) -> f64 
 }
 
 /// The time in ms until the window handled a burst of `n` parts of a swipe with two fingers that wait in its queue:
-/// events, pictures and the window, as `shell_live` does it. 0 = the window has no queue.
+/// events, pictures and the window, as `shell_live` does it. The view and the queue are then as they were.
+/// 0 = the window did not take or did not handle all parts, so there is no such time.
 fn sht_bench_swipe(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, n: u64) -> f64 needs { ui.WindowHost } {
     provide { ui.desktop.Host.Memory } {
         let .Some(v) = w.rect_of(shell_vp_id()) else { return 0.0 }
         let cam = s.ses.cam
+        let swipe = s.ses.swipe
         let x = sht_fx(v.x.to_f64() + 40.0)
         let y = sht_fx(v.y.to_f64() + 100.0)
         let bits = ui.engine.pack_wheel_mods(ui.Mods {}, .Changed, .None, true)
         // The Mac sends a move with each part.
-        for i in 0..n { if !sh.post_event(ui.engine.EV_MOVE, 0u32, x, y) || !sh.post_event(ui.engine.EV_SCROLL, bits, 32, 0) { return 0.0 } }
+        let sent: u64 = 0
+        while sent < n && sh.post_event(ui.engine.EV_MOVE, 0u32, x, y) && sh.post_event(ui.engine.EV_SCROLL, bits, 32, 0) { sent += 1 }
         let ev = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
         let before = s.n_wheel
         let turns: u64 = 0
         let from = std.perf.now_ns()
-        while s.n_wheel < before + n && turns < n * 2 {
+        while sent == n && s.n_wheel < before + n && turns < n * 2 {
             turns += 1
             let all: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 64u64)
             let _ = sh.poll_inputs_with(0, mut all, mut w, mut s, ui.OutlineText {}, shell_draw, shell_on)
@@ -1512,10 +1515,19 @@ fn sht_bench_swipe(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, n
         }
         let ms = (std.perf.now_ns() - from).to_f64() / 1000000.0
         let all_came = s.n_wheel == before + n && s.ses.cam.yaw != cam.yaw
+        // What still waits would go to the next one who asks the window.
+        let rest: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 64u64)
+        while sh.poll(0, mut rest) > 0 {}
         s.ses.cam = cam
+        s.ses.swipe = swipe
         s.ses.view_dirty = true
-        if all_came { ms } else { 0.0 }
+        if sent == n && all_came { ms } else { 0.0 }
     }
+}
+
+/// What `--bench` says about a swipe of `n` parts.
+fn sht_swipe_line(n: u64, ms: f64) -> str {
+    if ms > 0.0 { "swipe of $n parts ${ses_num(ms)} ms" } else { "no time of a swipe: the window did not take or did not handle all its events" }
 }
 
 // ---- tests -------------------------------------------------------------------
@@ -1712,6 +1724,33 @@ test "trace: a turn whose picture does not show has no time" {
             assert s.n_move == moves + 45 && s.ses.cam.yaw == cam
         }
     }
+}
+
+test "trace: a swipe that does not fit in the queue of the window has no time, and leaves no event there" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        let sh = sht_t_open(1000.0, 640.0)
+        defer sh.close()
+        assert sh.is_open()
+        let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+        let s = shell_new(Session.new())
+        s.win_w = 1000.0
+        s.win_h = 640.0
+        s.ses.open_doc(ses_demo_doc(), "")
+        w.invalidate()
+        assert sht_present(s, mut w, mut sh)
+        let cam = s.ses.cam
+        let swipe = s.ses.swipe
+        let wheel = s.n_wheel
+        let ev = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        let all: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 64u64)
+        assert sht_bench_swipe(mut s, mut w, mut sh, 1000000) == 0.0
+        assert sh.poll(0, mut all) == 0 && s.n_wheel == wheel
+        assert sht_bench_swipe(mut s, mut w, mut sh, 12) > 0.0
+        assert sh.poll(0, mut all) == 0 && s.n_wheel == wheel + 12
+        assert s.ses.cam.yaw == cam.yaw && s.ses.cam.pitch == cam.pitch && s.ses.swipe.stage == swipe.stage && s.ses.swipe.what == swipe.what
+    }
+    assert sht_swipe_line(100, 0.0) == "no time of a swipe: the window did not take or did not handle all its events"
+    assert sht_swipe_line(100, 41.5) == "swipe of 100 parts 41.5 ms"
 }
 
 test "trace: the time of a turn comes from a drag that turns the view, and leaves everything as it was" {

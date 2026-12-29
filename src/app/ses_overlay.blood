@@ -168,6 +168,12 @@ priv fn ses_draw_selected_edges(mut s: Session, outlined: [bool], q: f64) {
 /// The width of the outline of a selected body, in points. The dark edges are 1 wide: `ses_draw_edges` counts on it.
 priv const SES_OUTLINE: f64 = 1.5
 
+/// The picture as it was when each body got its dark edges, also below an outline.
+priv fn ses_t_twice(mut s: Session, q: f64) -> Vec<u8> {
+    ses_draw_skipping(mut s, q, [])
+    s.canvas.rgba.clone()
+}
+
 test "session: the outline of a selected body leaves no pixel of its dark edges" {
     let s = Session.new()
     s.set_viewport(330.0, 250.0, 1.0)
@@ -178,10 +184,12 @@ test "session: the outline of a selected body leaves no pixel of its dark edges"
     s.command(CMD_BOLT)
     s.command(CMD_ACCEPT)
     assert s.doc.bodies.len() == 3
+    // One selected body stands and leans at another place than its steps made it.
+    s.doc.bodies[2].place = Frame.from_normal(v3(18.0, 0.0 - 12.0, 6.0), v3(0.3, 0.5, 0.8))
     s.sel = [ses_sel_body(s.doc.bodies[0].id), ses_sel_body(s.doc.bodies[2].id)]
-    ses_sync(mut s)
-    let on = ses_outlined(s)
-    assert on == [true, false, true]
+    ses_meshes(mut s)
+    assert ses_outlined(s) == [true, false, true]
+    let start = s.cam
     let seen: u64 = 0
     for k in 0..36u64 {
         s.cam.ortho = k % 3 == 0
@@ -189,24 +197,35 @@ test "session: the outline of a selected body leaves no pixel of its dark edges"
         // Now and then so near that the bodies go through the edge of the picture and behind the eye.
         s.cam.dist = if k % 4 == 0 { 25.0 } else { 160.0 }
         let q = 1.0 + (k % 5).to_f64() * 0.25
-        let twice = Canvas.new((330.0 * q).to_u64(), (250.0 * q).to_u64())
-        let once = Canvas.new(twice.w, twice.h)
-        ses_draw_bodies(mut twice, s.cam, s.doc.bodies, s.meshes, [], false, q, s.theme)
-        ses_draw_bodies(mut once, s.cam, s.doc.bodies, s.meshes, [], false, q, s.theme)
-        ses_draw_edges(mut twice, s.cam, s.doc.bodies, s.meshes, [], q, s.theme)
-        ses_draw_edges(mut once, s.cam, s.doc.bodies, s.meshes, on, q, s.theme)
-        // The bodies can be beside the picture.
-        if once.rgba != twice.rgba { seen += 1 }
-        for i in [0u64, 2u64] {
-            twice.draw_edges(s.meshes[i].mesh, s.doc.bodies[i].place.matrix(), s.cam, s.theme.pick_select, SES_OUTLINE * q)
-            once.draw_edges(s.meshes[i].mesh, s.doc.bodies[i].place.matrix(), s.cam, s.theme.pick_select, SES_OUTLINE * q)
-        }
-        assert once.rgba == twice.rgba
+        let twice = ses_t_twice(mut s, q)
+        ses_draw(mut s, q)
+        assert s.canvas.rgba == twice
+        // The bodies can be beside the picture, so count the views in which the outline shows.
+        let sel = std.mem.replace(mut s.sel, [])
+        ses_draw(mut s, q)
+        if s.canvas.rgba != twice { seen += 1 }
+        s.sel = move sel
     }
     assert seen > 10
-    // A tool and a sketch draw no outline, so the dark edges stay.
-    s.command(CMD_BOX)
-    assert ses_outlined(s).len() == 0
+    // A tool and a sketch draw no outline, so the dark edges of a selected body stay.
+    s.cam = start
+    let sel = s.sel.clone()
+    for sketch in [true, false] {
+        s.command(if sketch { CMD_SKETCH } else { CMD_BOX })
+        if sketch {
+            s.pointer_down(20.0, 230.0, SesMods.none(), 1)
+            s.pointer_up(20.0, 230.0)
+        }
+        assert s.sketching == sketch && s.live.on != sketch
+        s.sel = sel.clone()
+        ses_meshes(mut s)
+        assert ses_outlined(s).len() == 0
+        ses_draw(mut s, 1.0)
+        let shown = s.canvas.rgba.clone()
+        ses_draw_skipping(mut s, 1.0, [true, false, true])
+        assert s.canvas.rgba != shown && ses_t_twice(mut s, 1.0) == shown
+        s.command(CMD_CANCEL)
+    }
 }
 
 /// The warning colour over the triangles that need support: the same ones the check adds up.
@@ -609,6 +628,12 @@ pub fn ses_hud_info(s: Session) -> SesHud {
 /// Draws the whole viewport at `q` pixels per point.
 /// Order: floor, bodies, masks and smoothing, edges, marks of the tool, gizmo, HUD, vignette.
 pub fn ses_draw(mut s: Session, q: f64) {
+    let outlined = ses_outlined(s)
+    ses_draw_skipping(mut s, q, outlined)
+}
+
+/// `skip`: the bodies whose dark edges are not drawn, because their outline covers them.
+priv fn ses_draw_skipping(mut s: Session, q: f64, skip: [bool]) {
     let w = (s.vw * q).round().to_u64()
     let h = (s.vh * q).round().to_u64()
     if s.canvas.w != w || s.canvas.h != h { s.canvas.resize(w, h) }
@@ -619,8 +644,7 @@ pub fn ses_draw(mut s: Session, q: f64) {
     ses_draw_bodies(mut s.canvas, s.cam, s.doc.bodies, s.meshes, tints, false, q, s.theme)
     // Shadow, occlusion and smoothing of the still view.
     ses_fx_passes(mut s, q)
-    let outlined = ses_outlined(s)
-    if s.show_edges { ses_draw_edges(mut s.canvas, s.cam, s.doc.bodies, s.meshes, outlined, q, s.theme) }
+    if s.show_edges { ses_draw_edges(mut s.canvas, s.cam, s.doc.bodies, s.meshes, skip, q, s.theme) }
     if s.check_on {
         ses_draw_overhang(mut s)
         ses_draw_bed_warning(mut s, q)
@@ -634,6 +658,7 @@ pub fn ses_draw(mut s: Session, q: f64) {
         ses_draw_gizmo(mut s, q)
         ses_draw_arrow(mut s, q)
     } else {
+        let outlined = ses_outlined(s)
         ses_draw_selected_edges(mut s, outlined, q)
     }
     ses_draw_triad(mut s.canvas, s.cam, q, s.theme)
