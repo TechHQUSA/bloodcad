@@ -120,8 +120,10 @@ out/bloodcad_next --exact-check out/xc     # speed and curves against the baseli
 | `src/kernel/geo.blood` | `V2`, `V3`, `M4`, `Frame`, `Aabb`, `PI`, `TAU`, `EPS`, `deg`, `minf`, `maxf`, `absf`, `clampf` |
 | `src/kernel/mesh.blood` | `Solid` (closed triangle mesh + face table), `Face`, `face_plane/cyl/free`, `Welder`, `FEdge`, `NONE` |
 | `src/kernel/poly.blood` | `poly_area`, `poly_contains`, `poly_triangulate` (holes), `circle_segments`, `arc_points` |
+| `src/kernel/meet.blood` | Where outlines touch or cross, within `MEET_TOL`: `meet_loops` (every two outlines of a profile that meet), `meet_split` (the profile in parts that can be solids), `meet_inside`, `meet_crosses` (an outline that crosses itself). Searches take `mut left` (work budget, `MEET_MAX_WORK`): at 0 the answer does not count |
 | `src/kernel/prim.blood` | `Loop2`, `Profile`, `PEdge`, `loop_rect/circle/rounded_rect/polygon/slot/points`, `prim_box/extrude/revolve/cylinder/cone/sphere/torus/loft`, `Solid.add_ring/add_band/add_cap`, `CHORD_TOL` |
 | `src/render/*.blood` | `Camera`, `Canvas` (software rasterizer), `RenderMesh`, `RsTint` |
+| `src/render/rt_lanes.blood`, `rt_plain.blood` | The paths of Photo mode (`rt.blood` calls them). `rl_frame`, `rl_row`: one sample for each pixel of a row, four paths at once in single precision. `rt_plain.blood` does the same with one path in double precision, only for the tests: a change of the light, the surfaces or the samples belongs in both |
 | `src/io/*.blood` | `stl_encode/decode`, `obj_encode`, `tmf_encode/decode` (3MF), `png_encode_rgba`, `infer_faces`, `IoError` |
 | `src/doc/expr.blood` | `expr_eval`, `Env`, `expr_fmt`, `expr_eval_params`, `ExprError` |
 | `src/kernel/brl.blood` | The boundary model of the exact kernel and of the STEP, BREP and IGES readers: `BrlModel`, `BrlCurve` (`BRL_LINE/ELLIPSE/BSPLINE/POLYLINE`), `BrlSurf`, `brl_curve_at`, `brl_surf_at`, `brl_bspline`, `brl_bsurf`, `brl_model_check`, `brl_spend` |
@@ -136,11 +138,16 @@ out/bloodcad_next --exact-check out/xc     # speed and curves against the baseli
 | `src/render/font.blood` | `Canvas.text2`, `Canvas.label2`, `font_width` |
 | `src/app/session.blood`, `ses_*.blood` | `Session`: tools as live steps, selection, sketch mode, picking, viewport drawing (see `docs/app-spec.md`) |
 | `src/app/ses_curve.blood` | `sesc_*`: the curve tools in the window: 3D curve and 3D bridge, sketch curve and bridge, control polygon, comb, Raise degree, Rebuild, the path of a sweep |
+| `src/app/ses_size.blood` | `ses_size_*`: the size labels of an open sketch: `ses_size_text` (what a label says), `ses_size_place` (where it hides nothing), `ses_size_marks` (all of them), `ses_size_draft` (the one beside the pointer) |
 | `src/app/btn.blood`, `btn_log.blood` | `btn_at`, `btn_drag_at`, `btn_wide`, `btn_id`: a button with one named node. A new button uses `btn_at`: a row with `on_click` is two nodes for an assistive tool. `btn_nodes`: the list that such a tool reads; `BLOODCAD_LOG_A11Y=1` prints what it sends |
 | `src/app/shell_old.blood` | the first start after the rename: takes the settings from `~/.bendwright` and offers its unsaved work; only reads that folder |
 | `src/app/shell.blood` | the window: panels, hotkeys, dialogs, main loop, `--shot` screenshots (`app_run`) |
+| `src/app/shell_trace.blood` | `--run SCRIPT --trace FILE`: one JSON line after each action with the state that a person sees (`ShtLine`), the actions that work as a hand does (`click`, `drag`, `press`, `key`, `look` and more: the list is at the top of the file), and the files that a script may change (`sht_why`) |
+| `src/app/shell_fps.blood` | `fps_*`, `FpsMeter`: the frame rate line in the 3D view (`CMD_FPS`). `shell_live` measures; a `--shot` or a trace shows dashes |
+| `src/app/photo_bench.blood` | `phb_*`: `--photo-bench FOLDER`: the time of Photo mode in fixed scenes, its error against a true picture (`--ref N`), and a sum of the bits of the film: a change that is only for speed must keep it |
 | `src/cli/cli.blood` | `cli_run(args)`, `cli_exec(args, mut out)`: the command line |
 | `src/maker/printcheck.blood` | `pc_check`, `PrinterProfile`, `MaterialProfile`, `pc_auto_orient`, `pc_raycast`, `pc_overhang_map_at` (bridges up to `PC_BRIDGE` and ledges up to `PC_LEDGE` need no support), `pc_min_wall` |
+| `tools/check/pass` | The trace runner: `run.sh [group[:cmd,cmd]] [--strict] [--shots] [--expect-gone LIST]` runs the scripts of the `*.txt` files without a window and checks the traces (`pass.py`, `test_pass.py`). The proofs of the faults come from `gen/flist.py`: `gen/mkfaults.py` writes `faults.txt`, `gen/mkdoc.py` writes `docs/click-through.md`. `gate.sh` is the speed gate |
 
 A solid from a primitive passes `s.problem() == ""`; a boolean result passes the looser `s.is_closed()`.
 A valid solid passes `s.problem() == ""`: triangles counter-clockwise seen from outside, every edge shared by

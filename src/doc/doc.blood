@@ -536,7 +536,15 @@ pub struct Doc {
     pub param_error: str
     /// Goes up at every replay, so views know when to rebuild.
     pub rev: u64
+    /// The document is not like its project file.
     pub dirty: bool
+    /// What the project file has: the text of `d` when it was written or opened. "" = there is no file, or it is not
+    /// known what it has (after a recovery).
+    pub file: str
+    /// How many states of the redo list were there when `file` was written. The person saved without them.
+    pub file_redo: u64
+    /// What the program had to put into the document when it opened the file, a sentence for the person. "" = nothing.
+    pub mended: str
     pub assets: Vec<DocAsset>
     pub undo_stack: Vec<DocData>
     pub redo_stack: Vec<DocData>
@@ -586,6 +594,9 @@ pub fn Doc.new() -> Doc {
         param_error: "",
         rev: 0,
         dirty: false,
+        file: "",
+        file_redo: 0,
+        mended: "",
         assets: [],
         undo_stack: [],
         redo_stack: [],
@@ -657,6 +668,27 @@ pub fn doc_come_back(now: DocData, move d: DocData) -> DocData {
     out
 }
 
+/// The project file has the document as it is now.
+pub fn Doc.mark_file(mut doc: Doc) {
+    doc.file = std.json.encode(doc.d)
+    doc.file_redo = doc.redo_stack.len()
+    doc.dirty = false
+}
+
+/// The document has work that its project file does not have, as after a recovery.
+pub fn Doc.mark_work(mut doc: Doc) {
+    doc.file = ""
+    doc.file_redo = 0
+    doc.dirty = true
+}
+
+/// True when the project file has all of the document. It compares the text of the file: a shorter mark could leave out
+/// something that a person made.
+priv fn Doc.like_file(doc: Doc) -> bool { doc.file != "" && std.json.encode(doc.d) == doc.file }
+
+/// True when the document is like its file, but Redo can bring back work from after the file was written.
+pub fn Doc.has_undone(doc: Doc) -> bool { doc.file != "" && !doc.dirty && doc.redo_stack.len() > doc.file_redo }
+
 pub fn Doc.can_undo(doc: Doc) -> bool { doc.undo_stack.len() > 0 }
 pub fn Doc.can_redo(doc: Doc) -> bool { doc.redo_stack.len() > 0 }
 
@@ -666,8 +698,10 @@ pub fn Doc.undo(mut doc: Doc) -> bool {
     geo_keep_undo(mut doc, doc.undo_stack.len() - 1)
     let prev = doc.undo_stack.pop() ?? doc.d.clone()
     let cur = std.mem.replace(mut doc.d, doc_come_back(doc.d, move prev))
+    // A new redo list: all of it is from after the file.
+    if doc.redo_stack.len() == 0 { doc.file_redo = 0 }
     doc.redo_stack.push(move cur)
-    doc.dirty = true
+    doc.dirty = !doc.like_file()
     doc.geo.moves -= 1
     doc.regen()
     true
@@ -680,7 +714,7 @@ pub fn Doc.redo(mut doc: Doc) -> bool {
     let next = doc.redo_stack.pop() ?? doc.d.clone()
     let cur = std.mem.replace(mut doc.d, doc_come_back(doc.d, move next))
     doc.undo_stack.push(move cur)
-    doc.dirty = true
+    doc.dirty = !doc.like_file()
     doc.geo.moves += 1
     doc.regen()
     true
@@ -1468,6 +1502,45 @@ pub fn doc_check_data(mut d: DocData) fails { DocError } {
         }
     }
     if d.next_id <= top { d.next_id = top + 1 }
+}
+
+/// How many sizes a step of this kind had in the first program that knew it. A project from then can leave out the later
+/// ones: they keep the value with which the step was made.
+priv fn doc_first_sizes(kind: u64) -> u64 {
+    let later: u64 = if kind == FK_MOVE || kind == FK_GF_BIN {
+        4
+    } else if kind == FK_EXTRUDE || kind == FK_BOLT || kind == FK_NUT || kind == FK_THREAD_HOLE {
+        1
+    } else {
+        0
+    }
+    feat_slots(kind).len() - later
+}
+
+/// Puts in the sizes that a step must have and that the file leaves out, as when somebody changed it by hand: the values
+/// that the replay takes for them. The tools read and write these sizes. "", or a sentence for the person that names the
+/// steps. A missing switch stays missing: it has a meaning in an old project.
+pub fn doc_fill_sizes(mut d: DocData) -> str {
+    let names: Vec<str> = []
+    for i in 0..d.features.len() {
+        let n = doc_first_sizes(d.features[i].kind)
+        if d.features[i].x.len() >= n { continue }
+        let defs = feat_slots(d.features[i].kind)
+        while d.features[i].x.len() < n {
+            let v = defs[d.features[i].x.len()].def.clone()
+            d.features[i].x.push(move v)
+        }
+        names.push(if d.features[i].name.trim() == "" { "Step ${i + 1}" } else { d.features[i].name.clone() })
+    }
+    if names.len() == 0 { return "" }
+    let who = if names.len() == 1 {
+        "${names[0]} has"
+    } else if names.len() == 2 {
+        "${names[0]} and ${names[1]} have"
+    } else {
+        "${names[0]} and ${names.len() - 1} more steps have"
+    }
+    "$who standard values for sizes that the file leaves out"
 }
 
 /// True when a sketch of the step has a constraint.
@@ -2665,10 +2738,12 @@ pub fn doc_read_bytes(data: [u8]) -> Doc fails { DocError } {
     let d: DocData = std.json.decode(text) catch { _ => fail DocError { msg: "The project file is damaged or from a newer version" } }
     if d.format > DOC_FORMAT { fail DocError { msg: "This project was made by a newer BloodCAD" } }
     doc_check_data(mut d)?
+    let mended = doc_fill_sizes(mut d)
     // What is saved from here on has the format of this program.
     d.format = DOC_FORMAT
     let used = doc_use_safe_keys(mut d)
     let doc = Doc.new()
+    doc.mended = move mended
     doc.d = move d
     let es = a.entries()
     for i in 0..es.len() {

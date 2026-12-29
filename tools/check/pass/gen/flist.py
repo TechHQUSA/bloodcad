@@ -377,7 +377,8 @@ f("hint-long", "Minor", "The hint in the view is cut",
   "`src/app/ses_scene.blood:500-509` (`ses_hud`) cuts the hint to one line (`ses_cut`); the status line: `src/app/shell.blood:1862, 1873` (`shell_draw_status`)",
   "Break the hint into two lines and keep each hint under 76 characters: two lines of 38 in the smallest window. `sht_hint_room` (`src/app/shell_trace.blood`) has the same sum for the trace: change it too",
   [], "L[-1].hint_len > L[-1].hint_room[0]",
-  "L[-1].hint != L[-3].hint and L[-1].hint_len <= min(L[-1].hint_room)",
+  # The view (at three widths) and the status line, which is below the view.
+  "L[-1].hint != L[-3].hint and L[-1].hint_len <= min(L[-1].hint_room) and any(t.text == L[-1].hint and t.cut == '' and t.y > 44 + L[-1].view.h for t in L[-1].seen.texts)",
   more=[(n, s + ",look", "L[-1].hint_len > L[-1].hint_room[0]") for n, s in (("Open line", SK + ",200"), ("Spline", SK + ",201"),
         ("Loft guide", "150," + R20 + ",67,60,pull:-:-5:-5:20:5:5:20,67,181"), ("an edge", "10,113,114,at:-:0:-15:20"), ("Photo mode", "10,113,141"))],
   explains=[r"CUT | * |  at \d+ 62[01], "])
@@ -583,9 +584,12 @@ f("size-label", "Minor", "Sketch: the size labels in the view",
   "The label stands beside the shape, and two labels do not touch.",
   "`src/app/ses_overlay.blood:389-402` (`ses_draw_sketch`): each label stands in the middle of its shape",
   "Put the label at the lower edge of the shape, and move it when it meets another one",
-  [60, 61, 62, 63, 64], "",
-  "? Only a picture shows it: does each label stand beside its shape, and does no label touch another one?",
+  [60, 61, 62, 63, 64], "len(L[-1].seen.labels) == 2 and not apart(L[-1])",
+  "[x.text for x in L[-1].seen.labels] == ['40 x 30', '⌀10'] and apart(L[-1])",
   src="picture",
+  more=[("a small shape", SK + ",60,pull:-:0:0:0:5:5:0,look", "len(L[-1].seen.labels) == 1 and not apart(L[-1])", "[x.text for x in L[-1].seen.labels] == ['5 x 5'] and apart(L[-1])"),
+        ("while it is drawn", SK + ",60,down:-:20:20:0,to:-:5:5:0,look", "shapes(L[-1]) == 0 and len(L[-1].seen.labels) == 1 and not apart(L[-1])",
+         "shapes(L[-1]) == 0 and [x.text for x in L[-1].seen.labels] == ['15 x 15'] and apart(L[-1])")],
   shot=("a plate with a hole", SK + ",60,pull:-:-20:-15:0:20:15:0,61,pull:-:0:0:0:5:0:0"))
 
 f("quick-bar", "Minor", "The bar beside the selection (Move, Turn, Scale ...)",
@@ -752,13 +756,13 @@ f("loft-label", "Minor", "Loft: the field for the next section",
   explains=["CUT | 150 | Above the last"])
 
 f("text-size", "Minor", "Text in a sketch: its size label",
-  SK + ",202,at:-:0:0:0,look",
+  SK + ",202,at:-:0:0:0,look,67",
   "The label shows the box of the font (32.67 x 17.25), not of the letters (31.65 x 11.4).",
   "The size of the letters.",
   "`src/app/ses_overlay.blood:241-246` (`ses_shape_size`) uses the box of `sk_text_box` (`src/doc/sketch.blood:425`)",
   "Show the Height of the text",
-  [202], "",
-  "? Only a picture shows it: does the label give the size of the letters?",
+  [202], "[x.text for x in L[-2].seen.labels] == ['32.67 x 17.25']",
+  "[x.text for x in L[-2].seen.labels] == ['31.67 x 11.41'] and abs(L[-1].doc.bodies[0].hi.x - L[-1].doc.bodies[0].lo.x - 31.67) < 0.03 and abs(L[-1].doc.bodies[0].hi.y - L[-1].doc.bodies[0].lo.y - 11.41) < 0.03",
   src="picture",
   shot=("a text", SK + ",202,at:-:0:0:0"))
 

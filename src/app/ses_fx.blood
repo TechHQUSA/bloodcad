@@ -559,25 +559,45 @@ priv fn ses_photo_sane(ns: f64, plan: f64) -> f64 {
 }
 
 /// Keeps what a slice of `rows` rows from row `y0` took. Each row keeps its share: a slice can hold rows of the backdrop
-/// and rows of the model, and the next pass can cut between them.
-pub fn ses_photo_took(mut cost: Vec<f32>, y0: u64, rows: u64, clock_ns: f64) {
+/// and rows of the model, and the next pass can cut between them. Gives the time that counts.
+pub fn ses_photo_took(mut cost: Vec<f32>, y0: u64, rows: u64, clock_ns: f64) -> f64 {
     let end = if y0 + rows < cost.len() { y0 + rows } else { cost.len() }
     let sum: f64 = 0.0
     for y in y0..end { sum += cost[y].to_f64() }
     let ns = ses_photo_sane(clock_ns, sum)
     let each = ns / maxf(rows.to_f64(), 1.0)
     for y in y0..end { cost[y] = (if sum > 0.0 { cost[y].to_f64() * (ns / sum) } else { each }).to_f32() }
+    ns
+}
+
+/// One more time for a sum of `n` times, as far as it counts: the mean of the others is the plan.
+priv fn ses_photo_more(sum: u64, n: u64, clock_ns: u64) -> u64 {
+    if clock_ns == 0 { return 0 }
+    ses_photo_sane(clock_ns.to_f64(), if n == 0 { 0.0 } else { sum.to_f64() / n.to_f64() }).to_u64()
 }
 
 /// Rows in a slice of the preview.
 priv const SES_PHOTO_BAND: u64 = 32
 
-/// The first guess: `rows` rows of a preview of `pre_h` rows, from row `y0` on, took `ns`. A row of the film has three
-/// times the pixels of a row of the preview.
-pub fn ses_photo_guess(mut cost: Vec<f32>, pre_h: u64, y0: u64, rows: u64, clock_ns: f64) {
-    if rows == 0 || y0 + rows > pre_h { return }
-    let each = (ses_photo_sane(clock_ns, 0.0) / rows.to_f64() * 3.0).to_f32()
-    for y in y0 * cost.len() / pre_h..(y0 + rows) * cost.len() / pre_h { cost[y] = each }
+/// The first guess: the slices of `band` rows of a preview of `pre_h` rows took `clock_ns`, one time for each. A row of the
+/// film has three times the pixels of a row of the preview. There is no plan yet, so the second longest slice is the
+/// plan for all: on a slow machine more than one takes long, and a sleep of the machine is in one.
+pub fn ses_photo_guess(mut cost: Vec<f32>, pre_h: u64, band: u64, clock_ns: [f64]) {
+    let most: f64 = 0.0
+    let plan: f64 = 0.0
+    for ns in clock_ns {
+        if ns > most {
+            plan = most
+            most = ns
+        } else if ns > plan { plan = ns }
+    }
+    for i in 0..clock_ns.len() {
+        let y0 = i * band
+        if y0 >= pre_h { return }
+        let rows = if pre_h - y0 < band { pre_h - y0 } else { band }
+        let each = (ses_photo_sane(clock_ns[i], plan) / rows.to_f64() * 3.0).to_f32()
+        for y in y0 * cost.len() / pre_h..(y0 + rows) * cost.len() / pre_h { cost[y] = each }
+    }
 }
 
 /// One step: slices for about `budget_ns`, or one slice of `turn` rows when `turn` is not 0. True when the canvas changed.
@@ -633,15 +653,17 @@ pub fn ses_photo_step(mut s: Session, budget_ns: u64, turn: u64) -> bool needs {
     if s.fx.pre.passes == 0 {
         let h = s.fx.pre.h
         s.fx.row_cost = Vec.filled<f32>(s.fx.film.h, 0.0)
+        let times: Vec<f64> = []
         let y0: u64 = 0
         while y0 < h {
             let rows = if h - y0 < SES_PHOTO_BAND { h - y0 } else { SES_PHOTO_BAND }
             let r0 = SesClock.now_ns()
             rt_rows(s.fx.scene, cam, mut s.fx.pre, rows)
             SesClock.traced(h, y0, rows)
-            ses_photo_guess(mut s.fx.row_cost, h, y0, rows, ses_since(r0).to_f64())
+            times.push(ses_since(r0).to_f64())
             y0 += rows
         }
+        ses_photo_guess(mut s.fx.row_cost, h, SES_PHOTO_BAND, times)
         rt_show_rows(s.fx.pre, mut s.fx.pre_rgba, 0, s.fx.pre.h)
         fresh = true
     } else {
@@ -658,15 +680,14 @@ pub fn ses_photo_step(mut s: Session, budget_ns: u64, turn: u64) -> bool needs {
             SesClock.traced(s.fx.film.h, y0, rows)
             let r1 = SesClock.now_ns()
             let took = if r1 > r0 { r1 - r0 } else { 0u64 }
-            ses_photo_took(mut s.fx.row_cost, y0, rows, took.to_f64())
-            s.fx.trace_ns += took
+            s.fx.trace_ns += ses_photo_took(mut s.fx.row_cost, y0, rows, took.to_f64()).to_u64()
             s.fx.trace_rows += rows
             worked = true
             let r2 = r1
             if y0 + rows == s.fx.film.h {
                 rtn_feed(mut s.fx.meter, s.fx.film)
                 r2 = SesClock.now_ns()
-                s.fx.meter_ns += if r2 > r1 { r2 - r1 } else { 0u64 }
+                s.fx.meter_ns += ses_photo_more(s.fx.meter_ns, s.fx.film.passes - 1, if r2 > r1 { r2 - r1 } else { 0u64 })
             }
             // The first whole pass goes to the window at once, so the step ends here.
             if turn > 0 || r2 >= t0 + budget || (first && s.fx.film.passes > 0) { break }
@@ -679,7 +700,7 @@ pub fn ses_photo_step(mut s: Session, budget_ns: u64, turn: u64) -> bool needs {
         ses_photo_show(mut s)
         let took = ses_since(now)
         let rest = if took < SES_PHOTO_SHOW_NS { took * SES_PHOTO_SHOW_PART } else { SES_PHOTO_SHOW_NS * SES_PHOTO_SHOW_PART }
-        s.fx.show_ns += took
+        s.fx.show_ns += ses_photo_more(s.fx.show_ns, s.fx.shows, took)
         s.fx.shows += 1
         s.fx.next_show_ns = now + (if rest > SES_PHOTO_SHOW_NS { rest } else { SES_PHOTO_SHOW_NS })
         s.view_dirty = false
@@ -706,8 +727,15 @@ pub fn ses_photo_meter_ms(s: Session) -> f64 {
     s.fx.meter_ns.to_f64() / s.fx.film.passes.to_f64() / 1000000.0
 }
 
+/// True when the film is of the model, the look and the view of now. After a change it is not, until the next step of the
+/// tracer starts the picture again.
+priv fn ses_photo_now(s: Session) -> bool {
+    let (w, h) = ses_photo_size(s)
+    s.mesh_rev == s.doc.rev && s.fx.scene_key == ses_fx_geo_key(s) && s.fx.film_key == ses_photo_key(s, w, h) && s.fx.film_cam == ses_photo_cam(s)
+}
+
 pub fn ses_photo_png(s: Session) -> Vec<u8> {
-    if !s.fx.photo { return [] }
+    if !s.fx.photo || !ses_photo_now(s) { return [] }
     let rgba: Vec<u8> = []
     if s.fx.film.passes > 0 {
         rt_resolve(s.fx.film, mut rgba)

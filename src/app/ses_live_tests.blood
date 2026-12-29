@@ -63,11 +63,11 @@ priv fn ses_lv_to(mut s: Session, x: f64, y: f64) {
     s.pointer_move(x, y)
 }
 
-/// The same for an axis lock. It replays twice: the body goes back first, and that time decides about the second replay.
+/// The same for an axis lock with a typed number. It replays one time, at once.
 priv fn ses_lv_lock(mut s: Session, cmd: u64) {
     s.doc.regen_ms = 0.0
     s.command(cmd)
-    if s.live.pending { s.doc.regen() }
+    assert !s.live.pending
 }
 
 priv fn ses_lv_good(s: Session) -> bool {
@@ -821,6 +821,50 @@ test "live: Scale with a locked axis scales along that axis only" {
         s.command(CMD_CANCEL)
         assert s.doc.d.features.len() == 1 && ses_lv_is_size(s, 0, 40.0, 30.0, 20.0)
     }
+}
+
+test "live: a lock with a typed number replays one time" {
+    // Move and Turn, 2 mm or 2 degrees along or about the next axis, and Scale by 2.
+    for cmd in [CMD_MOVE, CMD_ROTATE, CMD_SCALE] {
+        let s = ses_lv_small()
+        s.command(cmd)
+        s.command(CMD_AXIS_X)
+        ses_lv_digit(mut s, '2')
+        for axis in [1u64, 2, 0] {
+            // The same number with this axis from the start.
+            let twin = ses_lv_small()
+            twin.command(cmd)
+            twin.command(CMD_AXIS_X + axis)
+            ses_lv_digit(mut twin, '2')
+            let ran = s.doc.rev
+            s.doc.regen_ms = 0.0
+            s.command(CMD_AXIS_X + axis)
+            assert s.doc.rev == ran + 1 && !s.live.pending && s.typed == "2"
+            let here = ses_shown_box(s.doc.bodies[0])
+            let there = ses_shown_box(twin.doc.bodies[0])
+            assert here.lo.sub(there.lo).len() < 0.000001 && here.hi.sub(there.hi).len() < 0.000001
+        }
+        // On a slow model the lock waits for OK, as the number does.
+        let ran = s.doc.rev
+        s.doc.regen_ms = 100.0
+        s.command(CMD_AXIS_Y)
+        assert s.doc.rev == ran && s.live.pending
+        s.doc.regen_ms = 0.0
+        s.command(CMD_ACCEPT)
+        assert s.doc.rev == ran + 1 && s.doc.d.features.len() == 2
+    }
+    // A sign alone is no number yet: the body is at its start.
+    let s = ses_lv_small()
+    s.command(CMD_MOVE)
+    s.command(CMD_AXIS_X)
+    ses_lv_digit(mut s, '-')
+    ses_lv_digit(mut s, '2')
+    s.doc.regen_ms = 0.0
+    s.command(CMD_DELETE)
+    assert s.typed == "-"
+    s.doc.regen_ms = 0.0
+    s.command(CMD_AXIS_Y)
+    assert ses_shown_box(s.doc.bodies[0]).lo.sub(v3(0.0 - 20.0, 0.0 - 15.0, 0.0)).len() < 0.000001
 }
 
 /// The pixels round the place where `p` shows.
@@ -2594,7 +2638,8 @@ priv fn ses_lv_choice(way: u64, away: bool, pick: u64) -> str {
             was = std.json.encode(s.doc.d.features)
             s.command(CMD_UNDO)
         }
-        s.doc.dirty = false
+        // Save.
+        s.doc.mark_file()
     } else if way == 2 {
         s.command(CMD_SPHERE)
     } else if way == 3 {
@@ -2659,7 +2704,8 @@ priv fn ses_lv_choice(way: u64, away: bool, pick: u64) -> str {
     if s.doc.d.material != (if other { "ABS" } else { "PLA" }) { out.push(" material ${s.doc.d.material}") }
     let wide = ses_lv_size(s, 0).x
     if absf(wide - if other { 90.0 } else { 50.0 }) > 0.000001 { out.push(" $wide wide") }
-    // The file has the old choice. Undo and Redo are changes themselves, and so is a step that goes away below another.
+    // The file has the old choice, and Undo and Redo leave the state of the file. A step that goes away below another is
+    // a change itself.
     // The old step was changed after the choice.
     if s.doc.dirty != (other || way < 2 || way == 6 || (way == 3 && pick == 2)) { out.push(if s.doc.dirty { " not saved" } else { " saved" }) }
     out
@@ -4163,6 +4209,36 @@ test "live: an edge that takes no size stays in the hand, and the next move trie
             assert !s.live.on && std.json.encode(s.doc.d) == was && ses_holding(s)
         }
         s.pointer_up(s.ptr.x, s.ptr.y)
+        assert !s.live.on && std.json.encode(s.doc.d) == was
+    }
+}
+
+test "live: a pull that cannot work leaves a new press alone when its answer comes late" {
+    // While the step waits, the next press turns the view, moves it, or is a click so far.
+    for mode in [2u8, 3, 1] {
+        let s = ses_lv_plate("0.01")
+        s.command(CMD_VIEW_TOP)
+        let was = std.json.encode(s.doc.d)
+        s.doc.geo.away = true
+        let q = s.cam.project(v3(0.0, 0.0 - 15.0, 0.01), s.vw, s.vh)
+        s.pointer_move(q.x, q.y)
+        s.pointer_down(q.x, q.y, SesMods.none(), 1)
+        s.pointer_move(q.x + s.ptr.pull.x * 30.0, q.y + s.ptr.pull.y * 30.0)
+        s.pointer_up(s.ptr.x, s.ptr.y)
+        let step = s.live.step
+        assert s.live.on && step != 0 && s.doc.geo.waiting
+        s.pointer_move(30.0, 30.0)
+        s.pointer_down(30.0, 30.0, SesMods { shift: mode == 3, ..SesMods.none() }, 1)
+        if mode != 1 { s.pointer_move(50.0, 40.0) }
+        assert s.ptr.mode == mode && s.ptr.step == step
+        for _ in 0..24u64 { if s.doc.geo.waiting { ses_lv_results(mut s) } }
+        assert !s.live.on && std.json.encode(s.doc.d) == was && s.toast == "This edge is too short to round or chamfer"
+        // This press took hold of no handle, so the hand gets none now.
+        assert s.ptr.mode == mode && s.ptr.step == step && !ses_holding(s)
+        let cam = s.cam
+        s.pointer_move(90.0, 60.0)
+        assert (s.cam.yaw != cam.yaw) == (mode != 3) && (s.cam.target.sub(cam.target).len() > 0.1) == (mode == 3)
+        s.pointer_up(90.0, 60.0)
         assert !s.live.on && std.json.encode(s.doc.d) == was
     }
 }

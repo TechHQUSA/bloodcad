@@ -435,11 +435,15 @@ test "confirm: Discard runs the action, Save saves first, clean documents do not
 }
 
 /// The file action that a look names and the one that then runs, the question that opens, and what still waits after it.
-/// "LOOK" in the place of all when the look changed something.
-priv fn shell_t_asked(request: u64, todo: u64, dirty: bool) -> str {
+/// "LOOK" in the place of all when the look changed something. `work`: "kept" = the file has all of it, "new" = some is
+/// not saved, "undone" = only Redo can bring some back.
+priv fn shell_t_asked(request: u64, todo: u64, work: str) -> str {
     let s = shell_new(Session.new())
     let _ = s.ses.doc.push(feat_new(FK_BOX))
-    s.ses.doc.dirty = dirty
+    s.ses.saved("/lid.bloodcad")
+    if work != "kept" { let _ = s.ses.set_param("wall", "2") }
+    if work == "undone" { s.ses.command(CMD_UNDO) }
+    if s.ses.unsaved() != (work == "new") { return "UNSAVED" }
     s.ses.request = request
     s.todo = todo
     let look = shell_waits(s)
@@ -449,20 +453,21 @@ priv fn shell_t_asked(request: u64, todo: u64, dirty: bool) -> str {
 }
 
 test "requests: a look names the action that runs, and changes nothing" {
-    assert shell_t_asked(0, 0, true) == "0 0 0 0"
-    // These throw the document away: with unsaved work the question comes, and nothing runs.
+    assert shell_t_asked(0, 0, "new") == "0 0 0 0"
+    // These throw the document away: with work that would be lost the question comes, and nothing runs.
     for c in [CMD_NEW, CMD_OPEN, CMD_EXAMPLE, CMD_RECENT] {
-        assert shell_t_asked(c, 0, false) == "$c $c 0 0"
-        assert shell_t_asked(c, 0, true) == "0 0 $c 0"
+        assert shell_t_asked(c, 0, "kept") == "$c $c 0 0"
+        assert shell_t_asked(c, 0, "new") == "0 0 $c 0"
+        assert shell_t_asked(c, 0, "undone") == "0 0 $c 0"
     }
     // These keep it.
     for c in [CMD_SAVE, CMD_SAVE_AS, CMD_IMPORT, CMD_EXPORT_STL, CMD_SCREENSHOT, CMD_PHOTO_SAVE, CMD_RECOVER] {
-        for dirty in [false, true] { assert shell_t_asked(c, 0, dirty) == "$c $c 0 0" }
+        for work in ["kept", "new", "undone"] { assert shell_t_asked(c, 0, work) == "$c $c 0 0" }
     }
     // An answered question goes first, and the request behind it still waits.
-    for dirty in [false, true] {
-        assert shell_t_asked(0, CMD_NEW, dirty) == "$CMD_NEW $CMD_NEW 0 0"
-        assert shell_t_asked(CMD_OPEN, CMD_SAVE, dirty) == "$CMD_SAVE $CMD_SAVE 0 $CMD_OPEN"
+    for work in ["kept", "new", "undone"] {
+        assert shell_t_asked(0, CMD_NEW, work) == "$CMD_NEW $CMD_NEW 0 0"
+        assert shell_t_asked(CMD_OPEN, CMD_SAVE, work) == "$CMD_SAVE $CMD_SAVE 0 $CMD_OPEN"
     }
 }
 
@@ -521,9 +526,22 @@ test "Cancel in a sketch with shapes asks: Enter and Esc keep drawing, Discard d
         shell_t_key(mut sh, mut w, mut s, ui.engine.HOST_KEY_ESCAPE, 0u32)
         assert s.confirm == 0 && shell_take_request(mut s) == 0 && sht_dialog(s) == ""
         // The question of a file command keeps its name.
+        let _ = s.ses.doc.push(feat_new(FK_BOX))
         s.confirm = CMD_NEW
         shell_t_step(mut sh, mut w, mut s)
         assert sht_dialog(s) == "Save changes?" && sht_texts(w, sht_dialog(s)).len() == 1
+        assert shell_t_rect(w, panel.child("buttons").child("save")).w > 20.0
+        // Only Redo has work that the file does not have. Save is no help there, and Enter keeps the work.
+        s.confirm = 0
+        s.ses.saved("/work/a.bloodcad")
+        assert s.ses.set_param("wall", "2")
+        s.ses.command(CMD_UNDO)
+        s.confirm = CMD_NEW
+        shell_t_step(mut sh, mut w, mut s)
+        assert sht_dialog(s) == "Discard the undone work?" && sht_texts(w, sht_dialog(s)).len() == 1
+        assert w.rect_of(panel.child("buttons").child("save")) is .None && shell_t_rect(w, panel.child("buttons").child("discard")).w > 20.0
+        shell_t_key(mut sh, mut w, mut s, ui.engine.HOST_KEY_ENTER, 0u32)
+        assert s.confirm == 0 && shell_take_request(mut s) == 0 && s.ses.doc.redo_stack.len() == 1
     }
 }
 
@@ -633,20 +651,86 @@ test "recovery: a written copy is opened and stays unsaved" {
 }
 
 test "recovery: a long drag, or a button that only seems to be down, holds the copy back for 15 seconds at most" {
-    for row in [false, true] {
+    for row in 0..3u64 {
         let s = shell_new(Session.new())
         s.jdir = "/j/a"
         s.ses.command(CMD_BOX)
-        if row { s.drag = SHELL_DRAG_STEP } else { s.held = true }
+        if row == 1 { s.drag = SHELL_DRAG_STEP } else { s.held = true }
+        if row == 2 {
+            s.ses.command(CMD_ACCEPT)
+            s.ses.pointer_move(400.0, 300.0)
+            s.ses.command(CMD_MOVE)
+            assert shell_journal_due(mut s, 0) == false && shell_journal_due(mut s, SHELL_JOURNAL_MOST_NS)
+        }
         // A change every two seconds, until 38 seconds. The loop turns ten times a second.
         let wrote: Vec<u64> = []
         for k in 0..900u64 {
-            if k % 20 == 0 && k < 400 { s.ses.set_field(0, "${30 + k / 20}") }
+            if k % 20 == 0 && k < 400 {
+                if row == 2 {
+                    // The model is slow: each place of the body waits for the release.
+                    s.ses.doc.regen_ms = 1000.0
+                    s.ses.pointer_move(400.0 + (k + 20).to_f64(), 300.0)
+                    assert s.ses.live.pending
+                } else { s.ses.set_field(0, "${30 + k / 20}") }
+            }
             if shell_journal_due(mut s, 1_000_000_000 + k * 100_000_000) { wrote.push(k) }
         }
         // 15 seconds after the first change that has no copy. Without a new change there is no new copy.
         assert wrote.len() == 3 && wrote[0] == 150 && wrote[1] == 310 && wrote[2] == 470
     }
+}
+
+/// One of nine changes that do not replay the model, or not yet.
+priv fn shell_t_change(mut s: Session, i: u64) {
+    let id = s.doc.bodies[0].id
+    if i == 0 {
+        s.rename_body(id, "Lid")
+    } else if i == 1 {
+        s.set_body_color(id, 0x00FF00u32)
+    } else if i == 2 {
+        s.toggle_body_hidden(id)
+    } else if i == 3 {
+        s.toggle_body_hidden(id)
+    } else if i == 4 {
+        // A placement, and then another one with the same tool.
+        s.click_body(id, false)
+        s.command(CMD_PLACE)
+        s.set_field(0, "7")
+    } else if i == 5 {
+        s.set_field(0, "9")
+    } else {
+        // The hand moves the body of a slow model: the replay waits for the release.
+        if i == 6 {
+            s.command(CMD_ACCEPT)
+            s.command(CMD_MOVE)
+        }
+        s.doc.regen_ms = 1000.0
+        s.type_char('1' + (i - 6).to_u32())
+        assert s.live.pending
+    }
+}
+
+test "recovery: each change gets a copy, also a second one with the same tool, and with a full undo list" {
+    let lost = ""
+    for full in [false, true] {
+        let s = shell_new(Session.new())
+        s.jdir = "/j/a"
+        s.ses.command(CMD_BOX)
+        s.ses.command(CMD_ACCEPT)
+        if full { for k in 0..101u64 { s.ses.set_body_color(s.ses.doc.bodies[0].id, k.to_u32()) } }
+        let now: u64 = 1_000_000_000
+        assert !shell_journal_due(mut s, now) && shell_journal_due(mut s, now + 1_000_000_000)
+        for i in 0..9u64 {
+            now += 10_000_000_000
+            // Nothing new: no copy.
+            assert !shell_journal_due(mut s, now)
+            shell_t_change(mut s.ses, i)
+            let soon = shell_journal_due(mut s, now)
+            if soon || !shell_journal_due(mut s, now + 1_000_000_000) { lost.push("${if full { "full" } else { "short" }} $i, ") }
+        }
+        if full { assert s.ses.doc.undo_stack.len() >= 100 }
+    }
+    assert lost == ""
 }
 
 test "recovery: an unreadable copy is kept aside" {
@@ -795,7 +879,7 @@ fn shell_fake(mut s: Shell) {
     lines.push(SesLine { text: "Thinnest wall 0.3 mm is below the 0.4 mm nozzle", level: 3u8 })
 
     s.view = ShellView {
-        title: "lid.bloodcad - edited",
+        doc_title: "lid.bloodcad *",
         groups: move groups,
         panel: SesPanel { title: "Hole", hint: "Click a flat face to place the hole. Click again to move it.", error: "", fields: move fields, flags: move flags, choices: move choices, buttons: move buttons },
         bodies: move bodies,
@@ -920,6 +1004,54 @@ test "steps list: drag a row to reorder, drag the bar to roll back, a click stil
         shell_t_at(mut sh, mut w, mut s, ui.engine.EV_DOWN, again.x + 40.0, again.y + 14.0, 5000)
         shell_t_at(mut sh, mut w, mut s, ui.engine.EV_UP, again.x + 40.0, again.y + 14.0, 5050)
         assert s.ses.live.on && s.ses.live.step == id
+    }
+}
+
+test "steps list: a row is as high as its error, and a drag lands in the gap under the pointer" {
+    provide { ui.WindowHost } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+        let s = shell_new(Session.new())
+        let doc = Doc.new()
+        for k in 0..4u64 {
+            let f = feat_new(FK_BOX)
+            f.op = FOP_NEW
+            f.frame.o = v3(60.0 * k.to_f64(), 0.0, 0.0)
+            // The second step has an error of several lines, the third one of one line.
+            if k == 1 { f.x[0] = "wall + a_name_that_is_long + another_name_that_is_long + the_last_name_of_them" }
+            if k == 2 { f.x[0] = "wall" }
+            let _ = doc.push(move f)
+        }
+        s.ses.open_doc(move doc, "")
+        shell_sync(mut s)
+        shell_t_step(mut sh, mut w, mut s)
+        s.view.steps[1].error = "The pitch is too large for this diameter (at most 3.5 mm). Use a smaller one, or a larger diameter"
+        let steps = ui.key("app").child("root").child("mid").child("right").child("steps")
+        shell_t_step(mut sh, mut w, mut s)
+        let high: Vec<f32> = []
+        for k in 0..4u64 {
+            let r = shell_t_rect(w, steps.child("s").index(s.view.steps[k].id))
+            assert r.h == shell_step_height(s.view.steps[k])
+            high.push(r.h)
+        }
+        assert high[0] == 28.0 && high[2] == 44.0 && high[1] > high[2] && high[3] == 28.0
+        // From the middle of the first row to the middle of each gap.
+        let row = shell_t_rect(w, steps.child("s").index(s.view.steps[0].id))
+        for k in 1..5u64 {
+            let gap = shell_t_rect(w, steps.child("m").index(k))
+            shell_drag_start(mut s, SHELL_DRAG_STEP, 0, row.y + 14.0)
+            shell_drag_move(mut s, gap.y + gap.h / 2.0)
+            assert s.drag_on && s.drag_slot == k
+            // Nearer to this gap than to the next: still this one.
+            if k < 4 {
+                let next = shell_t_rect(w, steps.child("m").index(k + 1))
+                let mid = (gap.y + gap.h / 2.0 + next.y + next.h / 2.0) / 2.0
+                shell_drag_move(mut s, mid - 2.0)
+                assert s.drag_slot == k
+                shell_drag_move(mut s, mid + 2.0)
+                assert s.drag_slot == k + 1
+            }
+        }
     }
 }
 
