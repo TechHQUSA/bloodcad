@@ -123,9 +123,19 @@ priv fn tmf_put(mut a: zip.Archive, path: str, plain: [u8]) fails { IoError } {
     a.put(path, plain, .Deflated) catch { _ => fail IoError { msg: "3MF: could not add $path" } }
 }
 
-/// A 3MF package. The same input always gives the same bytes.
-pub fn tmf_encode(parts: [TmfPart], title: str) -> Vec<u8> fails { IoError } {
+/// The most bytes of the text of a 3MF model, for the writer and the reader. A model of closed bodies with 5,000,000
+/// triangles needs about 430 MB.
+priv const TMF_MOST: u64 = 1073741824
+
+/// A 3MF package. The same input always gives the same bytes. It fails for a model that `tmf_decode` would refuse.
+pub fn tmf_encode(parts: [TmfPart], title: str) -> Vec<u8> fails { IoError } { tmf_encode_most(parts, title, TMF_MOST)? }
+
+priv fn tmf_encode_most(parts: [TmfPart], title: str, most: u64) -> Vec<u8> fails { IoError } {
+    let tris: u64 = 0
+    for i in 0..parts.len() { tris += parts[i].solid.ntri() }
+    xlim_check(tris, "3MF")?
     let model = tmf_model(parts, title)?
+    if model.len() > most { fail IoError { msg: "The model is too large for a 3MF file that BloodCAD can read again. Export fewer bodies at a time, or export STL" } }
     let a = zip.Archive.new()
     tmf_put(mut a, "[Content_Types].xml", std.bytes.of_str(TMF_TYPES))?
     tmf_put(mut a, "_rels/.rels", std.bytes.of_str(TMF_RELS))?
@@ -365,12 +375,16 @@ priv fn tmf_parse(data: [u8]) -> Vec<Solid> fails { IoError } {
 }
 
 /// The XML of the root model part.
-priv fn tmf_model_bytes(data: [u8]) -> Vec<u8> fails { IoError } {
-    // The model part may be 128 MB of text (about 1.2 million triangles). A small file that
-    // unpacks to more is refused before it fills the memory.
-    let big: u64 = 134217728
-    let opts = zip.Options { max_entry_bytes: big, max_inflated_bytes: big, max_inflate_bytes: big, ..zip.Options.default() }
-    let a = zip.Archive.from_bytes_with(data, opts) catch { _ => fail IoError { msg: "3MF: not a readable zip package" } }
+priv fn tmf_model_bytes(data: [u8], most: u64) -> Vec<u8> fails { IoError } {
+    // The other parts of a package (pictures, settings of a slicer) count too. A small file that unpacks to more is
+    // refused before it fills the memory.
+    let opts = zip.Options { max_archive_bytes: most * 2, max_entry_bytes: most, max_inflated_bytes: most * 2, max_inflate_bytes: most, ..zip.Options.default() }
+    let a = zip.Archive.from_bytes_with(data, opts) catch {
+        zip.Error.EntryTooLarge { .. } => fail IoError { msg: tmf_too_large() }
+        zip.Error.AggregateTooLarge { .. } => fail IoError { msg: tmf_too_large() }
+        zip.Error.ArchiveTooLarge { .. } => fail IoError { msg: tmf_too_large() }
+        _ => fail IoError { msg: "3MF: not a readable zip package" }
+    }
     let at: u64 = a.find("3D/3dmodel.model") ?? NONE
     if at == NONE {
         let entries = a.entries()
@@ -379,13 +393,17 @@ priv fn tmf_model_bytes(data: [u8]) -> Vec<u8> fails { IoError } {
         }
     }
     if at == NONE { fail IoError { msg: "3MF: no model part" } }
-    a.bytes_at(at, opts) catch { _ => fail IoError { msg: "3MF: the model part is damaged or larger than 128 MB" } }
+    a.bytes_at(at, opts) catch { _ => fail IoError { msg: "3MF: the model part is damaged" } }
 }
+
+priv fn tmf_too_large() -> str { "3MF: the file is larger than BloodCAD can read (1 GB of text)" }
 
 /// Every object with a mesh, in file order, placed by its first build item and converted to mm.
 /// Components are ignored.
-pub fn tmf_decode(data: [u8]) -> Vec<Solid> fails { IoError } {
-    let model = tmf_model_bytes(data)?
+pub fn tmf_decode(data: [u8]) -> Vec<Solid> fails { IoError } { tmf_decode_most(data, TMF_MOST)? }
+
+priv fn tmf_decode_most(data: [u8], most: u64) -> Vec<Solid> fails { IoError } {
+    let model = tmf_model_bytes(data, most)?
     let out = tmf_parse(model)?
     if out.len() == 0 { fail IoError { msg: "3MF: no meshes found" } }
     out
@@ -426,6 +444,31 @@ test "3MF is deterministic and holds the three entries" {
     assert text.contains("displaycolor=\"#FF8000\"")
     assert text.contains("displaycolor=\"#000A0B\"")
     assert text.contains("id=\"3\" pid=\"1\" pindex=\"1\"")
+}
+
+test "3MF: a model just under, at and over the limit is read again, or it is not written" {
+    let parts = tmf_test_parts()
+    let size = tmf_model(parts, "t")?.len()
+    for most in [size - 1, size, size + 1] {
+        let why = ""
+        let none: Vec<u8> = []
+        let data = tmf_encode_most(parts, "t", most) catch { IoError { msg } => {
+            why = msg.clone()
+            none
+        } }
+        if most < size {
+            assert why.contains("Export fewer bodies at a time") && data.len() == 0
+            // The reader has the same limit.
+            let left: Vec<Solid> = []
+            let got = tmf_decode_most(tmf_encode(parts, "t")?, most) catch { IoError { msg } => {
+                why = msg.clone()
+                left
+            } }
+            assert got.len() == 0 && why.contains("larger than BloodCAD can read")
+        } else {
+            assert why == "" && tmf_decode_most(data, most)?.len() == 2
+        }
+    }
 }
 
 test "3MF round trip of two parts" {
