@@ -252,6 +252,7 @@ Quality, the flag Printed look, and the buttons Save photo and Back to model. `E
   "Photo done at pass 256 (limit)". In Photo mode it does not say the time of the last replay.
 - A change of the view, the model, the colours, the studio, the finish or the printed look starts the picture again. A change of the quality
   does not: the picture goes on, or it is done at once.
+- Save photo never writes the picture from before a change. Until the tracer had its next step it says "The photo is not ready yet".
 - `Shift+L`, `Shift+F` and `Shift+Q` go to the next studio, finish and quality. The quality is kept in `settings.json` as `photo_quality`
   (no field = Normal).
 - `--shot out.png --photo N` makes a picture of exactly N passes. The grain and the quality do not count there, so the same command gives
