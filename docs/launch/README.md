@@ -50,8 +50,8 @@ grep -nE '<!-- LINK|\[(\.\.\.|owner|link)\]|elease: soon|(released|public) yet' 
 
 The program:
 
-- [ ] Fix F1 to F4 in `docs/click-through.md`. They lose work or make a wrong shape without a message.
-- [ ] Run the command pass again (`tools/check/pass/`) and write the new counts in `docs/click-through.md`.
+- [x] Fix F1 to F4 in `docs/click-through.md`. They lose work or make a wrong shape without a message. (Fixed, 2026-12-28.)
+- [x] Run the command pass again (`tools/check/pass/`) and write the new counts in `docs/click-through.md`. (2026-12-28. After a later change of the program, run it again.)
 - [ ] Finish the new window layout. All pictures of the window show the old one.
 
 The material:
@@ -93,7 +93,7 @@ The colours of the page are the Blood theme of today. The layout design gives th
 
 ## Where each claim comes from
 
-Line numbers are from commit `a61d0a4`. To read one: `git show a61d0a4:README.md | sed -n 8p`.
+Line numbers are from commit `a61d0a4`. To read one: `git show a61d0a4:README.md | sed -n 8p`. The numbers of the command pass on the page and in the posts (63 faults, 36, 158 of 160, 2,382, 71, 399 of 693) are those of the first pass, so read `docs/click-through.md` in that commit too. The file of today has the numbers of the last run.
 
 Short names: **layout** is `docs/superpowers/specs/2026-12-27-quiet-layout-design.md`, **exact** is `docs/superpowers/specs/2026-12-27-exact-kernel-design.md`, **first** is `docs/superpowers/specs/2026-12-26-bendwright-blood-design.md`.
 
@@ -136,7 +136,10 @@ Short names: **layout** is `docs/superpowers/specs/2026-12-27-quiet-layout-desig
 | 158 of 160 commands, 2,382 runs | `docs/click-through.md:163-164`. The 160 are the 150 of the command list and 10 buttons outside it, such as Draw pockets and Recover. |
 | 71 commands in eight views | `docs/click-through.md:169-170` |
 | 399 of 693 extra scripts have only general checks | `docs/click-through.md:172` |
-| The first five lines of "Does not work yet" | `docs/click-through.md:80-83`, `docs/click-through.md:102` |
+| 53 of the 63 faults are fixed since then | The section "Result" of `docs/click-through.md`, the file of today. `mkdoc.py` counts them in a run. |
+| "Does not work yet": screen readers can press only one button | F23 in `docs/click-through.md`, the file of today: it is open. The one button is Front (`src/app/btn.blood`). Only a press in a live window can prove that it works. |
+| "Does not work yet": slow with more than 500,000 triangles | The processor draws the view: `README.md:5`. No measurement in this repository gives the number. |
+| "Does not work yet": STEP export of an assembly, a settings window | `docs/roadmap.md`, parts 4 and 5, the file of today |
 | Same volume within 0.05 % after save and open | `docs/click-through.md:29` |
 | FreeCAD read 600 files, volume within 1 % | `docs/exact-status.md:25-26` |
 | A fault closes the program; recovery file | first:48, `README.md:135` |

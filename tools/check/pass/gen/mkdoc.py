@@ -2,16 +2,18 @@
 """Writes docs/click-through.md from flist.py, the command table of the source, the group files and out/pass. Use:
     tools/check/pass/run.sh --strict --shots --expect-gone LIST && python3 -B tools/check/pass/gen/mkdoc.py
 LIST: the faults that are fixed (the last document has the list). The numbers of the runs and the state of each fault are
-those of the last run (out/pass/totals.json): a fault is "fixed" only when all its scripts showed that in this run."""
+those of the last run (out/pass/totals.json): a fault is "fixed" only when all its scripts showed that in this run. It
+writes nothing, and says why, when that run was not the whole one, when its source or scripts are in no commit, or when the
+program, the runner or a script changed since then. The document names the commit: it stays true after a merge."""
 import importlib.util
 import json
 import os
 import re
 import sys
-import time
 
 sys.dont_write_bytecode = True
 import flist
+import mkfaults
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location("passrun", os.path.join(HERE, "..", "pass.py"))
@@ -55,20 +57,23 @@ def table():
 
 
 # ---- the numbers of the last full run ----
+WHY = P.stale()
+if P.read(os.path.join(P.HERE, "faults.txt")) != mkfaults.text():
+    WHY.append("faults.txt is not what flist.py says: run mkfaults.py")
+if WHY:
+    P.stop("no document: " + "\n             ".join(WHY))
 T = json.loads(P.read(os.path.join(OUT, "totals.json")))
 FINDINGS = P.read(os.path.join(OUT, "findings.txt"))
-DAY = time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(os.path.join(OUT, "totals.json"))))
-assert T["commands"] > 150 and T["pictures"], "make a full run with --shots first"
-assert "TRAP" not in T["kinds"], "the program stopped in the last full run, and this document says that it does not"
+DAY = T["run"].split()[0]
 OPEN = flist.open_faults(T)
 LOST = flist.unexplained(FINDINGS, OPEN)
 assert not LOST, "\n".join(["these findings have no reason, and this document says that each one has (see run.sh --strict):"] + LOST)
 OTHER = flist.other_state(FINDINGS, T["kinds"])
 
 pieces, blocks, lines = {}, {}, []
-for name in sorted(os.listdir(os.path.join(HERE, ".."))):
+for name in sorted(os.listdir(P.HERE)):
     if name.endswith(".txt") and name != "faults.txt":
-        for b in P.load(os.path.join(HERE, "..", name), pieces):
+        for b in P.load(os.path.join(P.HERE, name), pieces):
             blocks[b.cmd] = b
             lines += b.more
 bare = [x for x in lines if not x[2]]
@@ -150,9 +155,9 @@ doc = f"""# Click-through of the window
 Two passes drove the commands and wrote down what a person would see:
 
 - Live pass, on 2026-12-27: a test copy of the program (commit 3f214aa) in a real window, with its own home folder.
-- Trace pass, first on 2026-12-27 and again on {DAY}: the program of this commit, without a window. Scripts go through the
-  real session and window code. After every action the program writes one line with all that the window shows
-  (`--trace FILE`).
+- Trace pass, first on 2026-12-27 and again on {DAY}: the program of commit {T['commit']}, without a window. Scripts go
+  through the real session and window code. After every action the program writes one line with all that the window
+  shows (`--trace FILE`).
 
 ## Result
 
@@ -206,7 +211,8 @@ window, `LAYOUT=` the top bar without the room for the macOS buttons.
 
 Each script of `tools/check/pass/faults.txt` has two expressions. The first one is true while the program has the fault.
 `fixed` is true only when the program does what the column "What should happen" says. So a fault can be gone and not
-fixed; the gate refuses that. {len(asks)} faults have a question there, because no trace can show them: {', '.join(asks)}.
+fixed; the gate refuses that. A script with an action that could not run is not fixed either (a line `misses` names the
+exceptions). {len(asks)} faults have a question there, because no trace can show them: {', '.join(asks)}.
 Look at these by hand: `--expect-gone` cannot hold when it names one of them. The LIST of the faults that are fixed today:
 
 ```
@@ -217,7 +223,8 @@ A script changes files only in the folder of its trace and below, whatever way i
 `.bendwright`, the folders where the program keeps its unsaved work. An action that is refused says so in `miss`.
 
 To change a row of the table, change `tools/check/pass/gen/flist.py`. Then run `mkfaults.py`, the pass with everything, and
-`mkdoc.py`. Nobody writes "fixed" by hand: it comes from that run.
+`mkdoc.py`. Nobody writes "fixed" by hand: it comes from that run. `mkdoc.py` refuses a run that was not the whole one, a run
+with source or scripts that are in no commit, and one that is older than the program or a script.
 
 Today {T['clean']} of {T['scenarios']} runs have no finding, and {T['skipped']} were skipped: they press the button of a command that has none on the screen.
 The other {T['scenarios'] - T['clean'] - T['skipped']} have {T['findings']} findings. {T['findings'] - T['right']} of them come from an open fault of the table. {T['right']} are no fault
