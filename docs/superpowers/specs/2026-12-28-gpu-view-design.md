@@ -1,10 +1,12 @@
 # The GPU view on macOS: design
 
 *   **Author:** BloodCAD owner, with Claude
-*   **Status:** Draft. Before any code: the plan review (reviewers and the owner's own reviewer), then the owner's
-    sign-off.
-*   **Date:** 2026-12-28
-*   **Base:** commit `3b07cb6`. Line numbers are of this commit. The toolchain is Blood 0.0.23.
+*   **Status:** Second draft, for review. The first draft is commit `fa6300e`. This text was revised after four reviews
+    (section 7). Stage 1a is built on its own branch and not merged. Nothing else of this document is built. Before the
+    code of stage 0: the owner's own reviewer, then the owner's sign-off.
+*   **Date:** 2026-12-28, revised on 2026-12-29
+*   **Base:** commit `db7ce2b`. Its code is the code of `746d552`. Line numbers are of this commit, so without the
+    changes of stage 1a. The toolchain is Blood 0.0.23.
 
 Three words tell how sure a fact is:
 
@@ -28,17 +30,19 @@ package cache: `~/.cache/blood/v1/pkgs/2d8c5fc9a8c72a319e504cd822a4dd6c45770d2f3
     a Metal texture. It showed the texture in a `ui` window on the screen with `bind_external`. With 2 million triangles
     at 2448 x 1484 px, 60 pictures per second came to the glass. That is all that this screen can show. BloodCAD's own
     window is not tested yet: that is stage 0.
-2.  **The pictures are the same (measured).** In the worst of 96 views, 0.08 % of the pixels differ from the software
-    picture by more than 2 of 255 levels.
+2.  **The two pictures are nearly the same (measured).** By the rule of 1.4, none of 1,000 random views has a fault. In
+    the worst view 0.032 % of the pixels differ from the software picture by more than 2 of 255 levels.
 3.  **The change in our code is small.** All drawing goes through about 12 functions of `Canvas`. `Canvas` gets a
     second mode that writes a list. The graphics chip draws the list. The session does not change its drawing code.
-4.  **The window loop halves the speed today (measured in the test window).** Each turn of a moving view shows two
-    frames: first the old picture, then the new one. Each frame takes one refresh of the screen. So the view moves at
-    most 30 times per second on a screen of 60, also with a small model and also with a fast chip. One frame for each
-    turn gives 60. This repair is small, needs no Metal, and is the first merge after the proof (stage 1a).
-5.  **The stages.** Stage 0 is the proof in BloodCAD's own window. Stage 1a repairs the loop. Stage 1b is the GPU view.
-    Stages 2 and 3 are better pictures and slow machines. Each merge can ship.
-6.  **Not measured: every Intel Mac.** No Intel build of BloodCAD exists. This document gives no Intel number.
+4.  **The window loop halved the speed.** Each turn with an event showed two frames: first the old picture, then the new
+    one. Each frame takes one refresh of the screen. So a drag moved the view at most 30 times per second on a screen of
+    60, also with a small model and also with a fast chip. Stage 1a repairs this. Its builder measured 30 new pictures
+    per second before and 60 after, in BloodCAD's own window (commit `e8b535b` of that branch).
+5.  **The order of the work is 1a, 0, 1b, 2, 3.** Stage 1a repairs the loop: it is built on its branch, not merged. Stage
+    0 is the proof in BloodCAD's own window. Stage 1b is the GPU view while the view moves, and the setting. Stage 2 is
+    the view at rest. Stage 3 is the speed gate and the public numbers. Each merge can ship.
+6.  **Not measured: every Intel Mac.** No Intel build of BloodCAD exists. A chip that is not from Apple gets the software
+    renderer. This document gives no Intel number.
 
 --------------------------------------------------------------------------------
 
@@ -64,7 +68,7 @@ measures it again.
 
 The two large models are STL files with one round body, which is selected after the import.
 
-A hover with the view at rest draws two pictures (read: `shell.blood:3281-3296`): the soft one at once, and 200 ms
+A hover with the view at rest draws two pictures (read: `shell.blood:3280-3293`): the soft one at once, and 200 ms
 later the sharp one again.
 
 ### 1.2 Goals
@@ -74,23 +78,32 @@ The renderer "GPU" on this Mac, unless a line says something else:
 | # | Goal | Number | How to check it |
 |---|---|---|---|
 | G1 | The moving picture has all pixels of the screen | 1 pixel of the picture for each pixel of the screen; today 1 for 4 | The line `view` of `--bench` |
-| G2 | 500,000 triangles, view 780x706 points | A turn takes at most 16.7 ms (median). Expected: 8 to 14 ms; today 31 to 32 ms, with a quarter of the pixels | `--bench --renderer gpu` |
-| G3 | 2 million triangles, the same view | A turn takes at most 25 ms (median). Expected: 13 to 21 ms | The same, with a file of 2 million triangles |
-| G4 | The person sees what the chip draws | At 500,000 triangles, at least 54 new pictures per second on a screen of 60. Today: at most 30 (expected, 2.6) | `--bench --window`, counted on the glass (4.4) |
+| G2 | 500,000 triangles, view 780x706 points | A turn takes at most 16.7 ms (median). Expected: 8 to 14 ms; today 31 to 32 ms, with a quarter of the pixels | `--bench --renderer gpu`, line `turn` |
+| G3 | 2 million triangles, the same view | A turn takes at most 25 ms (median). Expected: 13 to 21 ms. The ray of a hover is not in this number | The same, with a file of 2 million triangles |
+| G4 | The person sees what the chip draws | At 500,000 triangles, at least 55 new pictures per second on a screen of 60, for a drag, a swipe and its coast | The window script of stage 1a with `--renderer gpu` (4.4) |
 | G5 | The larger "Quiet" view on slow cores | `gate.sh` with `RENDERER=gpu` prints PASS | `tools/check/pass/gate.sh` |
-| G6 | A hover on 500,000 triangles, the view at rest | The first picture takes at most 16.7 ms; today 22.9 ms, and it is soft | The bench line `redraw` (stage 1b) |
-| G7 | The start does not get slower | The first picture comes at most 20 ms later than with the renderer "Software" | `--bench` (stage 1b) |
-| G8 | The software pictures do not change | Byte for byte the same | See 1.4 |
-| G9 | A fault of the chip costs no work | The view is back in at most 2.5 s, drawn by the processor. The document does not change | The tests of 2.8 |
+| G6 | A hover on 500,000 triangles, the view at rest | The first picture takes at most 16.7 ms; today 22.9 ms, and it is soft. The ray of the hover is not in this number | The bench line `redraw` (stage 1b) |
+| G7 | The start does not get slower | The first picture of the view comes at most 20 ms later than with the renderer "Software" | The bench line `first picture` (stage 1b) |
+| G8 | The software pictures do not change | Byte for byte the same | The commands in section 4 |
+| G9 | A fault of the chip costs no work | The view is back in at most 0.6 s, drawn by the processor. The document does not change | The tests of 4.2 and 4.4 |
 
-Why G2 and G3 have these numbers: measured in three rounds, one picture each 16.7 ms, 1560 x 1412 px, 1 sample, with the
-demo scene in the same picture. From the first call to the complete picture, 500,000 triangles take 5.5 to 6.1 ms and 2
-million take 12.8 to 13.1 ms. The rest of a turn (events, panels, window) takes 5 to 8 ms today (turn less view), and
+**What G3 and G6 leave out: the ray of a hover.** Before it draws, the processor looks for the face under the pointer
+(2.7). That costs about 2.8 ms at 500,000 triangles and 14 to 17 ms at 2 million (computed from measured parts). So a
+hover on 2 million triangles takes 27 to 38 ms in all (computed), on both renderers more than one refresh. This design
+does not change that. Stage 3 measures it.
+
+**Why G2 and G3 have these numbers.** Measured with one picture each 16.7 ms, 1560 x 1412 px, 1 sample, with the demo
+scene in the same picture. From the first call to the complete picture, 500,000 triangles take 4.6 to 6.1 ms and 2
+million take 7.7 to 13.1 ms. The rest of a turn (events, panels, window) takes 5 to 8 ms today (turn less view), and
 partly runs while the chip draws.
 
-G2 and G3 hold for the round body of the table above. It has no edges to draw. The other end is a body of 42,875 small
-boxes: 514,500 triangles and one edge for each. Measured at the same pace: 8 to 13 ms for the picture, and 15 ms with 2.1
-million triangles and edges. The software needs 66 ms and 195 ms for this body, with a quarter of the pixels.
+G2 and G3 are for the round body of the table above. It has no edges to draw. The other end is a body of 42,875 small
+boxes: 514,500 triangles and one edge for each. Measured at the same pace: 13.5 to 15.2 ms for the picture, and 17 to 19
+ms with 2.1 million triangles and edges. So a turn with such a body can take longer than G2 and G3 say. The software
+needs 66 ms and 195 ms for it, with a quarter of the pixels.
+
+**Why G9 has its number.** The wait for the chip ends after 500 ms. Measured: 501 to 510 ms for the wait, 2 to 3 ms to
+change back to the software picture (5 ms at load 15), and 23 ms to draw it with 500,000 triangles.
 
 **The pace matters.** With no pause between the pictures the round body takes 2.2 ms and 3.9 ms, because the chip then
 raises its clock. The 1.6 ms of the roadmap study is a number of this second kind. Every speed number of this work
@@ -103,7 +116,8 @@ says its pace.
 *   Photo mode on the chip. It is the next item. Section 2.9 says what this design leaves ready.
 *   Picking on the chip (2.7).
 *   Shadow and occlusion on the chip. The processor computes their mask, as today.
-*   Linux, Windows, iPad.
+*   Linux, Windows, iPad, and chips that are not from Apple (1.5).
+*   A rule for slow chips, or a picture with fewer pixels.
 *   New view styles. There is no x-ray, no section view and no view cube today (read: no code for them exists).
 *   A settings window.
 
@@ -123,69 +137,89 @@ says its pace.
 | Pictures of the command line, thumbnails in project files | Software | Byte-exact, as today |
 | The command "Save picture..." | Software | Byte-exact, as today. It calls `render(true)` itself (`shell.blood:2692-2694`) |
 | Photo mode | Its own tracer, on the processor | Byte-exact, as today |
-| The view in the window | GPU, when it is on | Nearly the same: the two limits below |
+| The view in the window | GPU, when it is on | Nearly the same: the four limits below |
 
-**The two limits.** They hold for one picture, drawn by both renderers with the same list, the same size, 1 sample for
-each pixel, and no smoothing:
+**The four limits.** They compare one view, drawn by both renderers at the same size, with 1 sample for each pixel and
+no smoothing. A level is 1 of 255.
 
-| Limit | What it counts | Limit | Worst view measured |
+| Limit | What it counts | At most | Largest in 1,000 random views |
 |---|---|---|---|
-| **L1** | Pixels where a channel differs by more than 2 levels of 255 | 0.15 % of the pixels, for pictures of 500,000 pixels and more | 0.076 % |
-| **L2** | **Lone** pixels: the difference is more than 8 levels, and no pixel in the 3 x 3 around that place in the other picture has such a colour (4 levels of play) | 30 pixels, at any size | 12 pixels |
+| **L1** | Pixels where a channel differs by more than 2 levels | 0.04 % of the picture | 0.032 % |
+| **L2** | **Lone** pixels: the difference is more than 8 levels, and no pixel in the 3 x 3 around that place in the other picture has such a colour (4 levels of play) | 40 pixels | 32 |
+| **L3** | A small region: the largest part of a tile of about 16 x 16 px that L1 counts | 0.15 of the tile | 0.12 |
+| **L4** | A region: the largest difference of the mean of a channel in a tile of about 32 x 32 px | 2.0 levels | 1.3 |
 
-The numbers come from 24 views at 780 x 706 px and 24 at 1560 x 1412 px, with and without perspective, near and far.
-Each had the bed, the grid, 8 bodies (flat, round, moved, turned, stretched, mirrored, ghost), tints, edges, an
-outline, sketch lines, rings, text, the shadow mask and the dark corners. 48 more views had tints by face and by map
-(2.4).
+The tiles cut no pixel row: `nx = w / size` and `ny = h / size` in whole numbers, and pixel `x` is in the tile
+`x * nx / w`. Outside the view no pixel of the window may differ.
 
-Why the pictures are not equal byte for byte:
+**The rule for a view:**
+
+1.  Compare the two pictures. No limit is over: the view is good.
+2.  Else draw the view two times more, with the camera moved by a part of a pixel: `Camera.pan` by (0.37, 0.41) px, and
+    by (-0.29, -0.33) px.
+3.  The view has a fault when **one and the same limit** is over in all three pictures.
+
+Measured with 1,000 random views (500 to 1,799 px wide, 400 to 1,499 px high, scale 1 and 2, with and without
+perspective, 60 to 959 mm away): 22 are over a limit in the first picture, and none has a fault. The column "largest" of
+the table is the smallest value of the three pictures, for the worst view.
+
+A good view can be over a limit once, for three reasons that were found:
+
+*   The chip rounds corners to 1/256 px. The side of a cylinder that stands exactly between two pixel columns can be one
+    column wider.
+*   An edge lies exactly in a face, and the camera looks along that face. Then rounding decides which of the two wins.
+*   Many thin layers of the floor grid lie over each other, and each one rounds.
+
+A small move of the camera changes all three. It does not change a fault.
+
+**Why the pictures are not equal byte for byte:**
 
 | Difference | Size | Reason |
 |---|---|---|
 | Shaded bodies | 0.8 % of the pixels by 1 or 2 levels | The two round the colour between corners in another way |
 | Dark corners and shadow mask | 14 % of the pixels by 1 level | The software cuts, the chip rounds |
-| Lines and edges of bodies | Up to 0.08 % of the pixels, each moved by 1 pixel | The chip works with 1/256 pixel, the software with 64-bit numbers. Ties fall to the other side |
+| Lines and edges of bodies | At most 0.011 % of the pixels by more than 2 levels, in 24 views | The chip works with 32-bit numbers, the software with 64-bit numbers |
 
-**The limits see real faults (measured).** Faults were put into the GPU list on purpose. The worst of the 24 views:
+**Each fault on purpose breaks a limit (measured).** 24 views, each at 780 x 706 and at 1560 x 1412 px, by the rule
+above. A fault must show in a view to be seen, so a check always uses many views.
 
-| Fault on purpose | L1 at 780x706 | L2 at 780x706 | L2 at 1560x1412 |
-|---|---|---|---|
-| None | 0.072 % | 8 | 5 |
-| No outline of the selected body | 0.462 % | 2,523 | 8,305 |
-| No edges of one body | 0.445 % | 2,350 | 9,425 |
-| One grid line is missing | 0.139 % | 429 | 2,684 |
-| One line of text is missing | 0.126 % | 306 | 1,197 |
-| One body is missing | 2.928 % | 15,840 | 63,371 |
-| Edges without their depth allowance (2.5) | 0.153 % | 278 | 213 |
-| Two faces without their tint | 22.859 % | 125,775 | 502,938 |
+| Kind | Fault on purpose | Seen in views of 24, at the least |
+|---|---|---|
+| Missing | The outline of the selected body; the edges of one body; one grid line; one line of text; one body; the tint of two faces; the shadow mask; the dark corners | 18 |
+| Depth | Edges without their depth allowance (2.5) | 12 |
+| Colour | Red and blue of the outline changed; text 10 % darker; one body 4 levels brighter; one grid line 16 levels brighter | 18 |
+| Order | A tag after its text; the tint of a face before the bodies; the dark corners before the text; dark edges over the outline | 12 |
+| Place | All 1 px to the right; all 1 px down; bodies 1 px to the right; bodies half a pixel; text 1 px down; lines 1 px too wide; the tint also for the wrong value of the map | 19 |
+| Region | One handle missing; one word of a text missing; a square of 16 points that is 4 levels off | 24 |
+| Hook | The texture without its sRGB view; the picture before this one; a picture that is one pixel too small | All four limits, in each of 4 views |
 
-L1 alone does not see two of the seven faults. L2 sees all seven. A fault must show in a view to be seen, so a check
-always uses many views.
+*   L1 or L2 sees each of these faults in some views. L3 and L4 see some of them in more views: at 1560 x 1412 px the
+    edges without their depth allowance show in 14 views, but in only 7 of them to L1 and L2. L3 and L4 also count more in
+    larger pictures. The square of 16 points is 0.05 % of 1560 x 1412 px, and 0.03 % of 2448 x 1484 px.
+*   The views 6, 16 and 22 of the 24 show every fault at both sizes, with the largest margins. At 1560 x 1412 px each
+    fault is at least 2 times over a limit there. A good picture has at most half of a limit. Test 8 of 4.2 uses these
+    three.
+*   The faults are made in tests only. The program has no switch for them.
 
-With 4 samples (stage 2) both limits do not hold, because smoothing changes the pixels at each edge. The check then
-still runs with 1 sample. A person looks at the smooth pictures.
+**When a limit may change.** Only when all of this stays true: each fault of the table is seen in as many views as the
+table says, 1,000 random views have no fault, and the commit gives the reason. That a picture of the pass is over a limit
+is no reason.
+
+With 4 samples (stage 2) the limits do not hold, because smoothing changes the pixels at each edge. The check then still
+runs with 1 sample. A person looks at the smooth pictures.
 
 ### 1.5 Intel Macs and the iPad 6
 
-What is known about Intel Macs with integrated graphics:
-
-| Fact | How sure |
+| Fact about Intel Macs with integrated graphics | How sure |
 |---|---|
 | The program needs macOS 15 (`minos 15.0` in `out/bloodcad`; the `ui` shaders are built for macOS 15) | read |
-| So the oldest Intel Macs that can start it are from about 2018 to 2020 | from memory, not checked |
-| No Intel build exists. The program is for Apple chips only. The toolchain calls Intel macOS "a cross-compilation target only" (its `SKILL.md`, line 206) | read |
-| Tile memory without main memory (`MTLStorageModeMemoryless`) is for "TBDR devices" (`MTLResource.h:76-80`), so for Apple chips | read |
-| Without it, 4 samples for each pixel take 122 MB in place of 49 MB at 1560 x 1412 px, with 500,000 triangles | measured, on the M4 |
+| So the oldest ones that can start it are from about 2018 to 2020 | from memory, not checked |
+| No Intel build exists. The toolchain calls Intel macOS "a cross-compilation target only" (its `SKILL.md`, line 206) | read |
 
-**So this document promises no Intel speed.** It gives four rules that keep an unknown chip safe:
-
-1.  The software renderer stays complete.
-2.  A small test picture runs at the start. When it is wrong, the view stays with the software (2.8).
-3.  Chips that are not from Apple use 1 sample, so they need no tile memory.
-4.  Auto measures the time of the pictures. It uses fewer pixels first and then the software (stage 3).
-
-A person with such a Mac can measure it with one command, when an Intel build exists:
-`bloodcad --shot out.png --demo --bench --renderer gpu`.
+**A chip that is not from Apple gets the software renderer.** `bgx_start` asks `supportsFamily:MTLGPUFamilyApple7` (M1 and
+later). When the answer is no, it gives 0 with the reason. So there is one drawing path, and it is the one that was
+measured. Whoever makes an Intel build measures first and removes that line then. (The refusal is not in the test
+program. It only asks the question, and this Mac says yes.)
 
 The iPad 6 (2 GB, an A10 chip) comes later. The shaders use no function that is known to be missing there: no
 primitive number in the pixel shader, no mesh shader, no ray tracing. The hook has no iOS side in 0.0.23 (read, in the
@@ -200,8 +234,8 @@ roadmap study), so the iPad needs its own way to the screen.
 ```
   SESSION  (pure Blood: no window, no Metal)
   ses_draw ----- the same calls as today -----> Canvas
-                                                  |-- paints:  rgba, depth, id      (software, as today)
-                                                  '-- records: DrawList             (new)
+                                                  |-- s.canvas paints:   rgba, depth, id      (software, as today)
+                                                  '-- s.sheet records:   DrawList             (new)
                                                             |
   ----------------------------------------------------------|-----------------------------------------
   SHELL  (the window)                                       v
@@ -211,7 +245,7 @@ roadmap study), so the iPad needs its own way to the screen.
        |                                                                                        |
        |   bind_external(slot, texture)  <------------- texture 1 of 4 -------------------------'
        v
-  v.image("img", size, s.img)      s.img = the external slot   OR   the uploaded software picture
+  v.image("img", size, s.img)      s.img = the external slot   OR   s.own, the uploaded software picture
   panels, frame rate, tips         ui nodes above the image, as today
 ```
 
@@ -223,14 +257,18 @@ New and changed files are in section 4.
 
 ### 2.2 The hook: `bind_external` in 0.0.23
 
-**The signature** (read: `UI-SRC/window/shell.blood:1056-1067`):
+**The signature** (the real text of `UI-SRC/window/shell.blood:1056-1067`):
 
 ```blood
 /// Binds a raw native texture handle to external slot `slot` (`MacUnsafeHost`, costs `Cap.Unsafe`).
 @budget(max_heap_allocs: 0)
 pub fn Window.bind_external(mut sh: ui.Window, slot: ui.ExternalSlot, source: ui.ExternalSource, object: u64, premultiplied: bool) -> bool needs { ui.WindowHost, ui.MacUnsafeHost } {
     if sh.core.host_handle() == 0u64 || !sh.caps.has(ui.CAP_EXTERNAL_TEX) { return false }
-    let kind: u64 = match source { MetalTexture => 0u64, PixelBuffer => 1u64, Surface => 2u64 }
+    let kind: u64 = match source {
+        ui.ExternalSource.MetalTexture => 0u64
+        ui.ExternalSource.PixelBuffer => 1u64
+        ui.ExternalSource.Surface => 2u64
+    }
     ui.MacUnsafeHost.set_external_texture(sh.core.host_handle(), slot.raw.to_u64(), kind, object, ui.engine.shell_flag(premultiplied)) == 1u64
         && sh.replace_slot(slot, true)
 }
@@ -254,29 +292,55 @@ measured inside `blood test`.
 |---|---|---|
 | What is `object` | The address of an `id<MTLTexture>`, as a number | measured |
 | Who owns the texture | We make it. The window holds a strong reference until the next bind or `clear_external` (`UI-SRC/mac/metal_mac.m:1947-1988`, `ui_abi.h:26-29`). A frame that samples it holds it until the frame is complete (`metal_mac.m:6479`) | read; memory after 40 new sizes: 22 MB, before 17 MB (measured) |
-| When is a bind refused | `object` 0; another device than the window's; no `ShaderRead` usage; not a plain 2D texture; no window (`metal_mac.m:1947-1988`) | read; `object` 0 is measured |
+| When is a bind refused | No window. Slot 0 or above 64. `object` 0, or not a Metal texture. Another device than the window's. No `ShaderRead` usage. Not a plain 2D texture (`metal_mac.m:1947-1957`) | read; `object` 0 is measured |
 | Which device | The window has a rule of its own: the only built-in chip from the list of devices, else the default device (`metal_mac.m:5272-5286`). Our file has a copy of this rule, so both have the same device | measured on this Mac. `MTLCreateSystemDefaultDevice()` gives the same one, but takes 26 to 38 ms |
 | Cost of a bind | 0.003 to 0.014 ms | measured |
 | Which format | Draw into `RGBA8Unorm`. Bind a view of the same texture with `RGBA8Unorm_sRGB` (`MTLTextureUsagePixelFormatView`), `premultiplied: true`. All 256 values of each channel then arrive unchanged. Without the view the colours are wrong by up to 73 levels | measured |
-| New content in the texture that is bound | The next frame shows it. Without a new frame the old picture stays | measured |
+| New content in the texture that is bound | The next frame shows it, when the drawing is complete before the present. Without a new frame the old picture stays | measured |
 | An empty slot | Draws nothing | measured |
-| Do two queues wait for each other | Yes on this Mac: the window's frame waited for our drawing. No document that was read promises it. **The plan does not use it**: we wait ourselves (2.6) | measured, on one Mac |
+| Does a frame of the window wait for our drawing | **No, not always.** When the present comes before the wait, a frame now and then shows a wrong view: in 23 of 1,500 turns an old picture, and with a new texture in each turn a black view in 6 of 1,500. The picture on the chip was right each time. In the order of 2.6 (step, wait, present) 0 of 6,000 frames were wrong. So step 9 is needed for each picture, not only to find a failure | measured with `present_offscreen` in a window that is not shown; expected for `present` to the screen |
 
-**A trap in today's code.** `shell_upload` gives `s.img` to `replace_image`. For an external slot `replace_image` gives
-back "no image" (`UI-SRC/window/shell.blood:940-946`, read), so the view would be empty after a fallback. The shell must
-keep the id of its uploaded picture in a field of its own, and set `s.img` to one of the two.
+**Two image ids, so no trap.** `shell_upload` gives `s.img` to `replace_image` today (`shell.blood:2409-2416`). For an
+external slot `replace_image` gives back "no image" (`UI-SRC/window/shell.blood:940-946`, read). With one field the view
+would be empty after a fallback. So `Shell` gets a second field:
+
+| Field of `Shell` | What it is | Who writes it |
+|---|---|---|
+| `own` (new) | The id of the uploaded software picture | Only `shell_upload`: `s.own = sh.replace_image(s.own, ...)`, then `s.img = s.own` |
+| `img` | What the view shows: `s.own`, or `ui.ImageId.external(slot)` | `shell_upload` and `shg_view` (4.2) |
+
+**Why the software picture does not go through the slot too.** `Window.upload_external`
+(`UI-SRC/window/shell.blood:1046-1054`) copies pixels into the slot, so one id would do. But it makes a new texture for
+each picture (`mac/metal_mac.m:1990-2014`), and `replace_image` takes a free one from its ring (`:1870-1916`). Measured,
+both ways in turn, at load 4; the pixels in the window are the same:
+
+| Size | `replace_image` | `upload_external` | More with the frame around it |
+|---|---|---|---|
+| 780 x 706 px | 0.06 to 0.07 ms | 0.20 to 0.21 ms | 0.3 ms |
+| 1560 x 1412 px | 0.33 to 0.34 ms | 0.85 to 0.87 ms | 0.7 ms |
+| 2448 x 1484 px | 0.77 ms | 1.34 to 1.37 ms | 0.8 ms |
+
+Everybody who uses the software would pay this for each picture. A second field costs nothing.
+
+**Back to the software.** In one turn and in this order: the software draws, `shell_upload`, `ShgChip.hide`, `bgx_stop`,
+the step of the panels. `hide` calls `Window.clear_external` (`UI-SRC/window/shell.blood:1069-1077`), so the window
+drops its reference to our texture. Measured: upload, `hide` and `stop` take 2.0 to 3.4 ms (5.0 ms at load 15), and the
+window shows the bytes of the software.
 
 **Size and Retina.** The texture has exactly the pixels of the view: points times `scale`, as `Session.set_viewport`
 gives them (`shell.blood:2419-2434`). The window samples with a linear filter, so only a picture of exactly this size
 stays sharp (`shaders.metal.inc:922-973`, read). A new size makes a new texture at the next picture. While a person
-drags the window edge, the loop waits inside the poll and the old picture is stretched, as today.
+drags the window edge, the loop waits inside the poll and the old picture is stretched, as today. Measured with
+`Window.set_logical_size`: 24 sizes in one window hold the limits of 1.4, no pixel outside the view differs, and the
+chip holds 59 MB at the end. A window that is not shown sends no event of its size. So a test gives the scene
+`ui.Input.Resize` itself.
 
 **The order rule.** Bind **before** the `step_host_with` that makes the frame. A bind between the step and `present`
 makes the frame old: "submission rechecks the exact generation" (`UI-SRC/gpu/render_queue.blood:1-3`, read).
 
-**Threads.** Everything runs on the main thread: events, recording, `gpu_*` calls, bind, step, present. Two things run on
+**Threads.** Everything runs on the main thread: events, recording, `bgx_*` calls, bind, step, present. Two things run on
 other threads: the shader compiler, and the notice that a picture is complete. The compiler stores the finished
-pipelines under a lock. The notice signals a semaphore, and `gpu_finish` waits for it with a limit. No thread calls
+pipelines under a lock. The notice signals a semaphore, and `bgx_finish` waits for it with a limit. No thread calls
 Blood, so our block needs no `allow_callbacks`.
 
 **A ring of 4 textures.** The window has at most 3 frames in work (`metal_mac.m:45-49`, read). We draw into the
@@ -290,54 +354,61 @@ fourth, so we never draw into a texture that a frame still shows.
 | Service | Kind | Who uses it |
 |---|---|---|
 | `ShgMetal` | `extern service`: the C functions of the table below | Only the layer `ShgChip.Live` |
-| `ShgChip` | A Blood `service` with the same steps in Blood types, and `show` for the bind | The shell. A test gives its own layer, for example one whose `finish` fails |
+| `ShgChip` | A Blood `service` with the same steps in Blood types, and `show` and `hide` for the slot | The shell. A test gives its own layer, for example one whose `finish` fails |
 
 ```blood
 pub service ShgChip {
     fn start() -> bool
     fn state() -> u64
     fn mesh(m: RenderMesh) -> bool
-    fn keep(keys: [u64]) -> u64
-    fn mask(px: [u8], w: u64, h: u64) -> bool
     fn draw(l: DrawList, w: u64, h: u64, samples: u64) -> u64              // the texture, 0 = no
     fn show(mut sh: ui.Window, slot: ui.ExternalSlot, texture: u64) -> bool
+    fn hide(mut sh: ui.Window, slot: ui.ExternalSlot)
     fn finish(limit_ms: u64) -> bool
-    fn read(mut px: Vec<u8>) -> u64
-    fn number(what: u64) -> u64
     fn text() -> str
     fn stop()
+    // From stage 1b on:
+    fn keep(keys: [u64]) -> u64
+    fn mask(px: [u8], w: u64, h: u64) -> bool
+    fn read(mut px: Vec<u8>) -> u64
+    fn number(what: u64) -> u64
 }
 pub layer ShgChip.Live: ShgChip needs { ShgMetal, ui.WindowHost, ui.MacUnsafeHost } { ... }
 pub layer ShgChip.Off: ShgChip { ... }                                      // no chip: every call says no
 ```
 
-Measured: both services with all their functions, the layers `Live` and `Off`, and a scripted layer in a test. A function
-that draws needs only `ShgChip` in its `needs` row, not the right of `ui.MacUnsafeHost`.
+Measured: both services, the layers `Live` and `Off`, and a scripted layer in a test. Only `hide` was not a function of
+the service there: the test program called `clear_external` itself. A function that draws needs only `ShgChip` in its
+`needs` row, not the right of `ui.MacUnsafeHost`.
 
-These are all functions of `ShgMetal`:
+**The names start with `bgx_`** (classes of Objective-C with `Bgx`). The language has a package `gpu` already
+(`gpu.Gpu`, read), so C names with `gpu_` could meet its names later. These are all functions of `ShgMetal`:
 
-| Function | Arguments | Gives | What it does |
-|---|---|---|---|
-| `gpu_start` | - | 1, or 0 without a device | Makes the device and the queue. Starts the shader compiler on another thread. With an open window it returns after 0.2 ms |
-| `gpu_state` | - | 0 off, 1 compiles, 2 ready, 3 failed | A look at one number. The loop asks once each turn while it is 1 |
-| `gpu_mesh` | `key: u64, pos: [f32], nrm: [f32], face: [u32], ends: [f32]` | 1, or 0 without room | Copies the draw data of one body. Called once for each key |
-| `gpu_keep` | `keys: [u64]` | bytes still held | Frees every body that is not in `keys` |
-| `gpu_mask` | `px: [u8], w: u64, h: u64` | 1 or 0 | Copies the mask of shadow and occlusion. It must have the size of the picture |
-| `gpu_draw` | `w: u64, h: u64, samples: u64, cmds: [u32], items: [f32], draws: [f32], states: [u8], keys: [u64]` | the texture for `bind_external`, or 0 | Checks the list, encodes one pass, commits. Does not wait |
-| `gpu_finish` | `limit_ms: u64` | 1 complete, 0 error or too late | Waits for the last `gpu_draw` |
-| `gpu_read` | `mut px: [u8]` | bytes, 0 = none | Reads the last picture. Only for the start test and the compare tool |
-| `gpu_number` | `what: u64` | a number | 0 microseconds on the chip, 1 microseconds of the call, 2 bytes of this process on the chip, 3 limit for the draw data, 4 = 1 for an Apple chip |
-| `gpu_text` | `mut out: [u8]` | length | The last error, or the name of the chip |
-| `gpu_stop` | - | - | Frees everything. The shell calls it after a fallback. `gpu_start` works again after it |
+| Function | Stage | Arguments | Gives | What it does |
+|---|---|---|---|---|
+| `bgx_start` | 0 | - | 1, or 0 with a reason | Makes the device and the queue. 0 without a device, and for a chip that is not from Apple. Starts the shader compiler on another thread. With an open window it returns after 0.2 ms |
+| `bgx_state` | 0 | - | 0 off, 1 compiles, 2 ready, 3 failed | A look at one number. The loop asks once each turn while it is 1 |
+| `bgx_mesh` | 0 | `key: u64, pos: [f32], nrm: [f32], face: [u32], ends: [f32]` | 1, or 0 without room | Copies the draw data of one body. Called once for each key |
+| `bgx_draw` | 0 | `w: u64, h: u64, samples: u64, cmds: [u32], items: [f32], draws: [f32], states: [u8], keys: [u64]` | the texture for `bind_external`, or 0 | Checks the list, encodes one pass, commits. Does not wait |
+| `bgx_finish` | 0 | `limit_ms: u64` | 1 complete, 0 error or too late | Waits for the last `bgx_draw`, at most this long |
+| `bgx_text` | 0 | `mut out: [u8]` | length | The last error, or the name of the chip |
+| `bgx_stop` | 0 | - | - | Lets go of everything and never waits. `bgx_start` works again after it |
+| `bgx_keep` | 1b | `keys: [u64]` | bytes still held | Frees every body that is not in `keys` |
+| `bgx_mask` | 1b | `px: [u8], w: u64, h: u64` | 1 or 0 | Copies the mask of shadow and occlusion |
+| `bgx_read` | 1b | `mut px: [u8]` | bytes, 0 = none | Reads the last picture. Only for the start test |
+| `bgx_number` | 1b | `what: u64` | a number | For the bench: 0 microseconds on the chip, 1 microseconds of the call, 2 bytes of this process on the chip, 3 limit for the draw data |
 
 A Blood slice arrives in C as a pointer and a length (measured for `[u8]`, `[u32]`, `[u64]` and `[f32]`). C must copy
 the data before it returns, because Blood frees a buffer after its last use (`blood guide ffi`).
 
-**`gpu_draw` trusts no number of the list.** It checks each range, each mesh key and each offset against the sizes of
+**`bgx_draw` trusts no number of the list.** It checks each range, each mesh key and each offset against the sizes of
 the slices before it encodes. A wrong list gives 0 and a text, and the view falls back. Measured: 15 lists with one wrong
-number each, a list with a part of a command, and a mask of another size all give 0. The next right list draws.
+number each, a list with a part of a command, and a mask mark without a mask all give 0. The next right list draws.
 
-**`gpu_finish` has a limit.** Measured: a picture that takes much longer gives 0 after its limit of 20 ms.
+**No call can hold the window.** `bgx_finish` has its limit. `bgx_stop` waits for nothing: a picture in work holds what it
+uses, and its memory goes when the chip is done. Measured with a picture that takes much too long: `bgx_finish(500)`
+gives 0 after 501 to 510 ms, `bgx_stop` returns after 0.1 to 0.3 ms, a new `bgx_start` works at once, and its first
+picture is complete after 5 to 31 ms (load 5 to 15).
 
 **Two traps in the start.** Metal accepts a pipeline whose pixel function is missing. It then draws nothing and says
 nothing (measured). So the start checks each function by name. And the call of the compiler blocks, so it must not run
@@ -345,7 +416,7 @@ on the main thread.
 
 **The list.** `cmds` has 6 numbers for each command, in drawing order:
 
-| Number | Marks | Body | Edges of a body | Tint of a body |
+| Number | Marks | Body | Edges of a body | Tint of a body (stage 1b) |
 |---|---|---|---|---|
 | 0 kind | 0 | 1 | 2 | 3 |
 | 1 first | first mark in `items` | place in `draws` | place in `draws` | place in `draws` |
@@ -354,18 +425,17 @@ on the main thread.
 | 4 flags | - | 1 = ghost, 2 = mirrored | - | 0 = the triangles of one face, 1 = the triangles whose byte in `states` is 1 |
 | 5 states | - | first byte in `states`, a multiple of 256: one byte for each face | - | the same, with one byte for each triangle |
 
-All four kinds are in the test program.
-
 `items` has 16 numbers for each mark: kind, colour, alpha, run width, then 12 for the kind:
 
 | Kind | From | The 12 numbers |
 |---|---|---|
 | 0 triangle, 1 light | `tri3`, `glow3` | 3 times (x, y, depth), then the part of the light at each corner |
-| 2 stroke | `line2`, `line3`, `draw_edge_pair` | first and last pixel along the line, middle at both ends, depth at both ends, steep or not, exact width |
+| 2 stroke | `line2`, `line3` | first pixel and last pixel + 1 along the line, middle at both ends, depth at both ends, steep or not, exact width, then the line itself: `m0`, `major`, `n0`, `minor` (2.5) |
 | 3 ring | `disc2`, `ring2` | centre, inner and outer radius |
 | 4 rectangle | `rect2`, all text | first and last pixel in x and y |
 | 5 sky | `clear` | the lower colour |
-| 6 mask, 7 corners | `post_apply`, `post_vignette` | the strength |
+| 6 mask (stage 1b) | `ses_fx_passes` | - |
+| 7 corners | `post_vignette` | the strength |
 
 `draws` has 48 numbers for each body or its edges: the 3 x 4 matrix from the body to the view, the 3 x 3 matrix of the
 normals, scale, width, height, perspective or not, the three depth numbers (2.5), colour, then for a body the look
@@ -373,16 +443,49 @@ normals, scale, width, height, perspective or not, the three depth numbers (2.5)
 width and their three depth numbers. A tint has the alpha, its three depth numbers and the
 face number (-1 = the map in `states`).
 
-The processor computes the matrices in 64-bit numbers and sends them in 32-bit numbers.
+The processor computes the matrices in 64-bit numbers and sends them in 32-bit numbers. All kinds of commands and marks
+are in the test program.
 
-**Meshes stay in the graphics memory.** Today `ses_meshes` keeps the draw data of each body by the tag of its geometry
-(`ses_core.blood:586-612`). A copy of a body shares the tag, and a tag of 0 means "not known". So the tag is no safe
-key. Instead `RenderMesh` gets a field `key`. The session gives each new `RenderMesh` the next number, from 1. A clone
-keeps the number, because its data is the same. No code changes a `RenderMesh` after it is built (read).
+**Meshes stay in the graphics memory, by a key of their content.** `RenderMesh` gets the field `key: u64 = 0`; 0 means
+"not computed". `record()` (2.4) computes it for each mesh without one, in `s.meshes` and in `s.live.base_meshes`. All
+bodies and edges of the window come from these two (read: `ses_scene.blood:379-392`, `ses_overlay.blood:164, 545`). A
+clone keeps the key. No code changes a `RenderMesh` after it is built (read). The key covers exactly what `bgx_mesh`
+sends:
 
-Before each `gpu_draw` the shell looks through `keys`. It sends the ones that are not there yet. When the document
-changed, it calls `gpu_keep` with the keys of all bodies, hidden ones too, and of the bodies that a live tool starts
-from (`s.live.base_meshes`).
+```blood
+/// Equal draw data, equal key. Never 0.
+@overflow(wrap)
+pub fn rs_mesh_key(m: RenderMesh) -> u64 {
+    let h: u64 = 0x9E3779B97F4A7C15 ^ m.face.len()
+    let k: u64 = 0xA0761D6478BD642F
+    // Two numbers in each step. `pos` and `nrm` have 9 for each triangle, so the count can be odd.
+    for i in 0..m.pos.len() / 2 { h = std.hash.wymix(h ^ (m.pos[i * 2].to_bits().to_u64() | (m.pos[i * 2 + 1].to_bits().to_u64() << 32)), k) }
+    if m.pos.len() % 2 == 1 { h = std.hash.wymix(h ^ m.pos[m.pos.len() - 1].to_bits().to_u64(), k) }
+    // The same two lines for `m.nrm`, then:
+    for i in 0..m.face.len() { h = std.hash.wymix(h ^ m.face[i].to_u64(), k) }
+    for i in 0..m.edges.len() / 2 { h = std.hash.wymix(h ^ (m.edges[i * 2].to_bits().to_u64() | (m.edges[i * 2 + 1].to_bits().to_u64() << 32)), k) }
+    h = h ^ (m.edges.len() * 0x100000001B3)
+    if h == 0 { 1 } else { h }
+}
+```
+
+| Other key | Why not |
+|---|---|
+| A new number for each new `RenderMesh` | A tool that opens builds the draw data of the same bodies again (`ses_build_meshes`, `ses_scene.blood:15-19`, called at `ses_live.blood:274, 318, 334` and `geo_session.blood:69`). The chip would get and hold each body two times |
+| The tag of `ses_meshes` (`ses_core.blood:586-612`) | 0 means "not known", the base bodies have none, and a body without its mesh has the same tag as with it |
+
+*   The normals are in the key. `RenderMesh.build` smooths by the kind of a face, so equal corners can have other normals.
+*   Measured: 6.5 ms for 500,000 triangles and 26 ms for 2 million. To build the draw data takes 37 ms and 750 ms. Two
+    builds of one solid give one key. 5,887 meshes that differ by one or two signs have 5,887 keys.
+*   Only `record()` computes keys. Who uses the software pays nothing.
+
+**Which bodies are on the chip.** `shg_view` sends a mesh when the list names a key that the chip does not have.
+
+*   Stage 0 frees no single mesh. When the memory limit is reached, `bgx_mesh` gives 0 and the software draws. For a
+    hidden switch that is enough.
+*   Stage 1b must free. A live tool makes new draw data at each move of the pointer (read: `ses_meshes` runs for each new
+    `doc.rev`). So in each turn that draws, `shg_view` makes the list of the keys that are needed: all bodies, hidden ones
+    too, and `s.live.base_meshes`. When it is not the list of the last call, it calls `bgx_keep`.
 
 **Memory:**
 
@@ -401,7 +504,7 @@ software and the picking need it.
 ### 2.4 Everything the view draws, and who draws it
 
 The order is the one of `ses_draw` (`ses_overlay.blood:630-668`). "List" means: `Canvas` records it and the chip draws
-it, at the same place in the order.
+it, at the same place in the order. The column "View moves" is stage 0 and stage 1b.
 
 | # | What | Code | Canvas call | View moves | View at rest, stage 1b | Stage 2 |
 |---|---|---|---|---|---|---|
@@ -409,13 +512,13 @@ it, at the same place in the order.
 | 2 | Bed, grid, outline, corner marks, axes, bed label | `ses_scene.blood:321-371` | `tri3`, `line3`, `text2` | List | Software | List |
 | 3 | Light on the floor | `ses_fx_floor_light` | `glow3` | List | Software | List |
 | 4 | Bodies: hover, selection, tinted faces, ghosts, mirrored ones | `ses_draw_bodies`, `ses_tints` | `draw_mesh` | List, from kept meshes | Software | List |
-| 5 | Shadow and occlusion | `ses_fx_passes` | `post_apply` | None, as today | Software | Mask from the processor, multiplied by the chip |
-| 6 | Smoothing of edges | `ses_fx_passes` | `post_smooth` | None, as today | Software | 4 samples (Apple chips) |
+| 5 | Shadow and occlusion | `ses_fx_passes` | `post_apply`; for a mask of another size `ses_fx_apply_scaled` (`ses_fx.blood:150-168, 214`), which writes `rgba` itself | None while the camera moves, as today. See the note | Software | Mask from the processor, multiplied by the chip |
+| 6 | Smoothing of edges | `ses_fx_passes` | `post_smooth` | None, as today | Software | 4 samples |
 | 7 | Edges of the bodies | `ses_draw_edges` | `draw_edges` | List, from kept meshes | Software | List |
 | 8 | Outline of selected bodies | `ses_draw_selected_edges` | `draw_edges` | List | Software | List |
-| 9 | Hovered and selected edges | the same | `draw_edge_pair`, `line3` | List | Software | List |
-| 10 | Hovered face | the same | one `tri3` for each triangle | List, as a tint. See the note | Software | List |
-| 11 | Print check: overhangs; warning at the bed | `ses_draw_overhang` | one `tri3` for each triangle; `line3` | List, as a tint. See the note | Software | List |
+| 9 | Hovered and selected edges | `ses_draw_curve`, `ses_stroke3` | `line3` | List | Software | List |
+| 10 | Tinted faces: the hovered face, the faces of the open step | `ses_overlay.blood:155`; `:99` and `:104` through `ses_tint_base_face` | one `tri3` for each triangle | List. See the note | Software | List |
+| 11 | Print check: overhangs; warning at the bed | `ses_draw_overhang` (`ses_overlay.blood:232-248`) | one `tri3` for each triangle; `line3` | List. See the note | Software | List |
 | 12 | Planes and axes, 3D curves, comb, control points | `ses_planes.blood`, `ses_curve.blood` | `tri3`, `line3`, `disc2`, `ring2` | List | Software | List |
 | 13 | Sketch: grid, fills, outlines, points, snaps | `ses_draw_sketch` | `line3`, `tri3`, `disc2` | List | Software | List |
 | 14 | Sizes and names on tags | `ses_tag` | `rect2`, `text2` | List | Software | List |
@@ -427,24 +530,92 @@ it, at the same place in the order.
 | 20 | Photo mode | `ses_photo_show` | writes `rgba` itself | Software, as today | Software | Software |
 | - | X-ray, section view, view cube | do not exist | - | When they come they must use `Canvas` calls. Then both renderers have them | | |
 
-*   **A redraw while the camera stands still** (a hover, an open tool) counts as "moves" in stage 1b. The kept mask then
-    multiplies the GPU picture, as today for the soft picture. Without that the shadow would vanish at each hover.
-*   **The note to lines 10 and 11.** Today these two add one `tri3` for each triangle. As single marks this is slow
-    (measured): 100,000 triangles take 9.0 ms to write into the list, 500,000 take 45 ms. An imported mesh can have one
-    face with all its triangles. So the list has the command "Tint". It draws the kept mesh of the body again, in one
-    colour: only the triangles of one face, or the triangles whose byte in a map is 1. The map of the print check also has
-    the value 2, for a triangle that rests on the bed (`printcheck.blood:80`): it gets no tint. The draw data keeps the
-    order of the triangles of the solid (read: `raster.blood:349`), so the map of today fits.
+**How the session records.** `Session` gets a second canvas, `sheet: Canvas`, with `rec = true` from the start. The
+software canvas never records, so it keeps its size and its pixels.
 
-    | Whole picture at 1560 x 1412 px (measured) | 100,000 triangles | 500,000 | 2 million |
-    |---|---|---|---|
-    | Each triangle as a mark | 11.4 ms | 55 ms | - |
-    | One tint of a face that has all triangles | 4.6 to 4.7 ms | 6.4 to 9.3 ms | 14 to 15 ms |
-    | One tint with a map | 4.6 to 4.9 ms | 7.7 to 8.1 ms | 19 to 21 ms |
+```blood
+/// Writes the view as a list for the chip into `s.sheet.dl`. False when there is nothing new to draw.
+pub fn Session.record(mut s: Session) -> bool {
+    if s.fx.photo || !s.view_dirty { return false }
+    ses_meshes(mut s)
+    ses_keys(mut s)                                    // `rs_mesh_key` for each mesh without a key
+    let cam = s.cam
+    s.cam = ses_shown(s)
+    std.mem.swap(mut s.canvas, mut s.sheet)
+    ses_draw(mut s, s.scale)
+    std.mem.swap(mut s.canvas, mut s.sheet)
+    s.cam = cam
+    s.drawn_q = 0.0                                    // the software canvas is old now
+    s.view_dirty = false
+    true
+}
+```
 
-    The pixels hold both limits of 1.4: at most 0.071 % and 12 lone pixels in 24 views. The call is `Canvas.tint_tris`.
-    `ses_overlay.blood` asks `canvas.rec` at these two places. When the canvas paints, today's loop runs, so the
-    software pictures stay byte-exact.
+(Measured: two canvases that are fields of one struct change places in this way.)
+
+| State | What `record()` does | Why |
+|---|---|---|
+| `view_dirty` | Needs `true`, leaves `false` | The change is drawn, as after `render` |
+| `drawn_q` | Sets 0.0 | "The software canvas shows nothing of now." `ses_settle` already draws again when `drawn_q < s.scale` (`ses_fx.blood:231`) |
+| `s.fx.smoothed`, `s.fx.mask`, `s.fx.mask_key` | Nothing | They belong to the software canvas and to the last settle. The branch below returns before `ses_fx.blood:189` |
+| `s.canvas` | Nothing | It was not there during the drawing |
+
+`Session.render` (`session.blood:384-398`) needs one more condition, or it would call an old canvas fresh:
+
+```blood
+    if !s.view_dirty && s.drawn_q > 0.0 && !(full && s.drawn_q < s.scale) { return false }
+```
+
+With the software nothing changes: `drawn_q` is 0 there only at the start and after Photo mode, and `view_dirty` is true
+in both cases (read: `session.blood:343`, `ses_fx.blood:318-320`).
+
+**Save picture after a turn of the chip** draws with `render(true)`, so its bytes are right. But it also sets
+`view_dirty = false`, and then the chip would miss a change of the same turn. So `shell_export` keeps the old value of
+`view_dirty` and puts it back, only when the chip draws the view.
+
+**Shadow and smoothing on a recording canvas.** `ses_fx_passes` gets a branch as its first lines:
+
+```blood
+    if s.canvas.rec {
+        // Stage 1b: the kept mask as one mark. Stage 0 has only the `return`.
+        if ses_fx_settle_key(s) == s.fx.mask_key { dl_mask(mut s.canvas.dl) }
+        return
+    }
+```
+
+*   So a list never computes a mask, never smooths, and never calls `post_apply`, `ses_fx_apply_scaled` or `post_smooth`.
+    (Read: all three return at once on a canvas without pixels. So a call by mistake loses the shadow but breaks nothing.)
+*   The one mark stands for both software functions. The shader takes the nearest pixel of the mask, `x * mw / w` and
+    `y * mh / h` in whole numbers. With a mask of the size of the picture this is `post_apply`, else
+    `ses_fx_apply_scaled`. Measured with masks of another size, by the rule of 1.4: 96 views and no fault.
+*   `post_vignette` gets its own record branch, before its test of the size of `rgba`.
+
+**A redraw while the camera stands still** (a hover, an open tool) counts as "moves" in stage 1b. The kept mask then
+multiplies the GPU picture, as today for the soft picture. Without that the shadow would vanish at each hover. Stage 0
+has no mask, so there the shadow does vanish until the settle.
+
+**The note to lines 10 and 11.** Today four places add one `tri3` for each triangle. As single marks this is slow
+(measured): 100,000 triangles take 9.0 ms to write into the list, 500,000 take 45 ms. An imported mesh can have one face
+with all its triangles. So stage 1b adds the command "Tint". It draws the kept mesh of the body again, in one colour:
+only the triangles of one face, or the triangles whose byte in a map is 1. The map of the print check also has the value
+2, for a triangle that rests on the bed (`printcheck.blood:80`): it gets no tint. The draw data keeps the order of the
+triangles of the solid (read: `raster.blood:349`), so the map of today fits.
+
+| Whole picture at 1560 x 1412 px (measured) | 100,000 triangles | 500,000 | 2 million |
+|---|---|---|---|
+| Each triangle as a mark | 11.4 ms | 55 ms | - |
+| One tint of a face that has all triangles | 4.6 to 4.7 ms | 6.4 to 9.3 ms | 14 to 15 ms |
+| One tint with a map | 4.6 to 4.9 ms | 7.7 to 8.1 ms | 19 to 21 ms |
+
+The call is `Canvas.tint_tris`. The four places ask `canvas.rec`. When the canvas paints, today's loop runs, so the
+software pictures stay byte-exact.
+
+| Place | Body and mesh of the tint | Colour, alpha |
+|---|---|---|
+| `ses_overlay.blood:155`, hovered face | `s.doc.bodies[i]`, `s.meshes[i].mesh` | `pick_hover`, 60 |
+| `ses_overlay.blood:99`, faces of the open step | `s.live.base[i]`, `s.live.base_meshes[i].mesh` | `pick_select`, 80 |
+| `ses_overlay.blood:104`, hovered face while a tool is open | the same | `pick_hover`, 70 |
+| `ses_overlay.blood:232-248`, overhangs | `s.doc.bodies[i]`, `s.meshes[i].mesh`, with the map | `bad`, 160 |
 
 ### 2.5 The drawing rules
 
@@ -458,33 +629,61 @@ distance 1.
 | Position with perspective | `clip = (2 * scale / w * lx, 2 * scale / h * ly, near, lz)`. The chip then cuts at `near`, exactly where the software cuts |
 | Position without perspective | `depth = a - b * lz`, with `b = 1 / (far - near)` and `a = 1 + near * b`. `far` is the farthest corner of the box of all bodies, and 1 mm more |
 | Depth of a body | Reversed: 1 is near, 0 is far, cleared to 0. Test `Greater`, writes. So of two equal depths the first one wins, as in the software |
-| Depth of a mark | Test `GreaterEqual`, does not write. The software lets a mark win when it is a little behind (`rs_put` tests with the factor 1.0005 and an addition). The mark gets this allowance in its depth: with perspective `near / z * 1.0005 / (1 - k)`, without `a - b * (z - k) / 1.0005`. `k` is `max(width, 1) / scale` for lines and `1 / scale` for triangles and light |
+| Depth of a mark | Test `GreaterEqual`, does not write. The software lets a mark win when it is a little behind: `rs_fill` (`raster.blood:223-230`) and `rs_stroke` (`:749`) test with the factor 1.0005 and an addition. The mark gets this allowance in its depth: with perspective `near / z * 1.0005 / (1 - k)`, without `a - b * (z - k) / 1.0005`. `k` is `max(width, 1) / scale` for lines and `1 / scale` for triangles and light |
 | Marks without a depth test | Depth 1 |
 | Depth clip | `Clip` for bodies, `Clamp` for marks and edges |
 | Which side shows | Counter-clockwise in front, back faces culled. A mirrored body swaps the winding |
-| Light | `rs_shade` (`raster.blood:451-486`) for each corner, in the vertex shader. The colour between the corners is linear on the screen: `center_no_perspective` |
+| Light | `rs_shade` (`raster.blood:451-486`) for each corner, in the vertex shader. Its colour depends only on the normal. So a flat triangle, which the software lights once (`:582-592`), gets one colour here too. The colour between the corners is linear on the screen: `center_no_perspective` |
 | Tint | The byte of the face, or the byte of the body when it is 0. Hover mixes 0.25, selection 0.55, as `rs_shade` |
 | Ghost | Alpha 128/255, blends, and writes its depth |
 | Blending | In the sRGB numbers, as the software: the target is plain `RGBA8Unorm` |
-| A line | Two triangles. Its ends are whole pixels along the long axis: `floor(min)` and `floor(max) + 1`. Its width across is `max(1, floor(width * stretch + 0.5))` |
-| **The middle of a line** | Take it from the line itself at the centres of the first and last pixel, **also outside the ends of the line**. Only the depth stops at the ends. The first test program stopped both, and all long lines were tilted: ten times more wrong pixels |
-| The tie of a line | Move the middle by +1/256 pixel. The software gives a tie to the upper pixel |
+| A line | Two triangles. Its ends are whole pixels along the long axis: `floor(min)` and `floor(max) + 1`. Its width across is `max(1, floor(width * stretch + 0.5))`, and the two triangles are 2 px wider |
+| **The pixels of a line** | The pixel shader decides, with the rule of `rs_stroke`: see below the table |
+| The depth of a line | Taken at the centres of the first and last pixel. It stops at the ends of the line. The middle of the two triangles does **not** stop there: it follows the line itself. (The first test program stopped both, and all long lines were tilted.) |
 | Ring and disc | A square around it. The pixel shader computes the same cover as `rs_annulus`, from the pixel centre |
 | Text and rectangles | Whole pixels, computed on the processor as today |
 | Light on the floor | Added, not blended. `floor(colour * part + 0.5 + noise)` with the 4 x 4 table of `raster.blood` |
-| Mask | One pair of triangles over the picture, drawn with blending. `m` is the byte of the mask at this pixel. The picture is multiplied by `(m + 1) / 256`; 255 changes nothing |
+| Mask | One pair of triangles over the picture, drawn with blending. `m` is the byte of the nearest mask pixel. The picture is multiplied by `(m + 1) / 256`; 255 changes nothing |
 | Corners | The same pair. The picture is multiplied by `floor(256 - 256 * strength * s + 0.5) / 256` with the ramp `s` of `post_vignette`. Then `max(0, noise / 256 - 0.5) / 255` is added, with the 4 x 4 table of `post.blood:876` |
 | Shader text | Stored as text in the program (2.8, "The start") |
+
+**The pixels of a line.** The chip rounds the corners of a triangle to 1/256 px. So two triangles alone can put a line
+into the next row of pixels, for its whole length. The pixel shader computes the row again, from the same numbers as the
+software (`raster.blood:738-745`):
+
+```metal
+// `line`: m0, major, n0, minor. `run`: the width in whole pixels.
+static bool on_stroke(float2 px, float4 line, float run, bool steep) {
+    float k = steep ? px.y : px.x, n = floor(steep ? px.x : px.y);
+    float t = line.y == 0.0 ? 0.0 : clamp((k - line.x) / line.y, 0.0, 1.0);
+    float first = floor(line.z + line.w * t - run * 0.5 + 0.5);
+    return n >= first && n < first + run;
+}
+```
+
+*   A pixel that is not on the line shows nothing. The shader for marks gives colour and alpha 0. The shader for edges
+    calls `discard_fragment()`, because edges do not blend.
+*   Measured in 24 views: with this rule the clean pictures have at most 0.011 % of the pixels over 2 levels and 4 lone
+    pixels. Without it 0.072 % and, in one view of a larger set, 57 lone pixels.
+*   The price (measured at 1560 x 1412 px, at the pace of a window): with 514,500 edges the picture takes 13.5 to 15.2 ms,
+    and 6.9 to 11.3 ms without the rule. A body without edges has no price. Three other forms did not help:
+    `[[early_fragment_tests]]`, blending in place of `discard_fragment()`, and narrower triangles.
+*   With 4 samples the rule does not count. The lines have their true width there. That needs a second pixel function
+    without `discard_fragment()`: 14.7 to 15.4 ms in place of 17.8 to 18.8 ms with 2.1 million edges (measured).
 
 Three rules for the code that the test program broke. Metal's own checks found the first two:
 
 1.  A buffer offset must be smaller than the buffer. A body without face states uses offset 0.
 2.  Each texture that a shader names must be set. A list without a mask gets a white one of 1 x 1.
-3.  That small texture is only there for rule 2. A read outside it gives 0, so the picture becomes black. A list without
-    a mask must not have a mask mark: `post_apply` records nothing when its mask is empty or has another size.
+3.  That small texture is only there for rule 2. A list without a mask must not have a mask mark, or the picture is not
+    multiplied by the right mask. `bgx_draw` refuses a mask mark when no mask was sent.
 
 The kind "Tint" uses the vertices of a body, both sides, the depth clip `Clip`, the depth allowance of a triangle mark,
 no depth write, and the blending of a mark. The vertex shader puts all other triangles outside the picture.
+
+**A note to section 2.6.** Sections 2.6 and 4.3 belong to the builder of stage 1a, so this revision did not change them.
+2.6 still has names of the first draft: read `gpu_mesh` as `bgx_mesh`, `gpu_draw` as `bgx_draw`, and `gpu_finish(2000)`
+as `bgx_finish(500)`. Step 9 and its fallback are the function `shg_done` (4.2). Stage 0 adds it, not stage 1b.
 
 ### 2.6 One turn of the loop
 
@@ -559,92 +758,161 @@ counts its own frames proves nothing. Only the count on the glass does (4.4).
 2.  The ray gives a point on the exact plane, and it finds the edge under a pointer that is a little beside it. An id
     buffer gives only the triangle.
 3.  Both renderers then select the same thing, and the tests need no chip.
-4.  Reading an id back costs a wait of one picture, and a second target that some chips do not store cheaply.
+4.  Reading an id back costs a wait of one picture, and a second target in the graphics memory.
 
 **The cost (measured):** one ray through all triangles takes 1.4 ms at 500,000 triangles and 6.8 to 8.7 ms at 2 million.
 A hover needs one ray for the face, and one for each edge near the pointer until one shows, mostly one
-(`ses_pick_any`, `ses_core.blood:234-248`). So a hover near an edge costs about 2.8 ms and 14 to 17 ms (computed). The
-picture is not the limit there: the ray is. A tree of boxes makes it short; Photo mode has one (`rt_bvh.blood`). That
-is a separate item. Stage 3 measures if it is needed.
+(`ses_pick_any`, `ses_core.blood:234-248`). So a hover near an edge costs about 2.8 ms and 14 to 17 ms (computed). At 2
+million triangles the ray takes longer than the picture. A tree of boxes makes it short; Photo mode has one
+(`rt_bvh.blood`). That is a separate item. Stage 3 measures whether it is needed.
 
 ### 2.8 Which renderer draws, and what happens when it fails
 
 **The setting.** `settings.json` gets the field `renderer`: `"auto"`, `"gpu"` or `"software"`. Like the others, the
-field is there only after the person changed it (`theme.blood:223-241`). Without it: Auto. The command "Next renderer"
-(number 135, group View) goes from Auto to GPU to Software. It works like "Next photo quality" and says what draws now:
-`Renderer: Auto. The graphics chip draws the view`.
+field is there only after the person changed it (`theme.blood:223-241`). Without it: Auto. **Auto equals GPU on a Mac
+whose start test passes.** They differ in one point. When the chip cannot draw from the start, GPU says the reason in the
+window, and Auto writes it only to the error stream.
 
-**The rule.** One pure function, `shg_choose`, has the whole rule, so a test can check every line:
+**The rule** is three pure functions in `shell_gpu.blood`, so a test checks each line of it without a chip:
 
-| Condition | Auto | GPU | Software |
-|---|---|---|---|
-| `--shot`, `--trace`, `blood test`, the command line, the geometry process | Software | Software | Software |
-| The same with `--renderer gpu` in the arguments | GPU | GPU | GPU |
-| Not macOS | Software | Software | Software |
-| `gpu_state` is 1 (the compiler works) | Software until it is ready | the same | Software |
-| `gpu_state` is 3 (no device, or the compiler failed) | Software | Software, and a message | Software |
-| The start test is wrong | Software | Software, and a message | Software |
-| `bind_external` gives false | Software | Software, and a message | Software |
-| The draw data is over the limit | Software, and a message | the same | Software |
-| A picture failed in this run | Software, and a message | the same | Software |
-| The pictures are too slow (stage 3) | Fewer pixels, then Software | GPU | Software |
-| Else | **GPU** | **GPU** | **Software** |
+```blood
+// The setting, and the value of `--renderer`.
+pub const SHG_AUTO: u8 = 0
+pub const SHG_GPU: u8 = 1
+pub const SHG_SOFT: u8 = 2
+// What the window knows about the chip.
+pub const SHG_OFF: u8 = 0       // not started
+pub const SHG_STARTS: u8 = 1    // the shader compiler works
+pub const SHG_GOOD: u8 = 2      // the start test passed
+pub const SHG_NONE: u8 = 3      // no chip, a chip that is not from Apple, refused shaders, or a wrong test picture
+pub const SHG_LOST: u8 = 4      // failed once. A second try comes
+pub const SHG_GONE: u8 = 5      // failed twice
+
+/// The setting of this run: the argument, else the software for a script, else the saved setting.
+pub fn shg_set(saved: u8, arg: Option<u8>, script: bool) -> u8
+
+/// True when the chip draws the view. `room`: the draw data of all bodies is under the limit of 2.3.
+pub fn shg_choose(set: u8, chip: u8, room: bool) -> bool { set != SHG_SOFT && chip == SHG_GOOD && room }
+
+/// What the window says when one of these changes, "" = nothing. `asked`: the person just used "Next renderer".
+pub fn shg_note(set: u8, chip: u8, room: bool, asked: bool, why: str) -> str
+```
+
+| Where | Renderer |
+|---|---|
+| The window | The saved setting |
+| `--shot` and `--trace`, so all checks with scripts | Software |
+| `blood test`, the command line, the geometry process | Software |
+| `--renderer auto`, `gpu` or `software` in the arguments | That one, for this run. It is not saved. Another name gives an error and the exit code 2 |
 
 *   **No Metal device.** The `ui` window itself needs Metal, so such a Mac has no window at all today (read:
     `ui_metal_create` gives NULL). The command line works there. This design changes nothing about it.
 *   **A remote session.** With Screen Sharing the program runs on its Mac and uses the chip there. So there is no
-    special rule. If that is slow, the rule about slow pictures holds. Over SSH there is no window. Not measured.
-*   **A virtual Mac.** The start test and the time rule decide. Not measured.
+    special rule. Over SSH there is no window. Not measured.
+*   **A virtual Mac.** `bgx_start` and the start test decide. Not measured.
+
+**"Next renderer"** (command 135, group View) goes through three states:
+
+| From | To | Saved as | What happens |
+|---|---|---|---|
+| Auto | GPU | `"gpu"` | The chip goes on to draw. When it does not draw, it starts again |
+| GPU | Software | `"software"` | The software draws. The chip stops and its memory is free |
+| Software | Auto | `"auto"` | The chip starts. The software draws until the start test is good |
+
+*   Each change forgets an earlier failure. So the command is the way out of each state, also of `SHG_GONE`.
+*   The command is newer than the argument `--renderer`. After it the argument does not count any more.
+*   The session only changes its field `renderer`. The shell sees that in the same turn, starts or stops the chip, says
+    the message, and (only in `shell_live`) saves the setting.
 
 **The start.** The shader text is compiled on the person's Mac, because this Mac has no Metal compiler to do it before
 (`xcrun -f metal`: "not a developer tool or in PATH", measured). The first start took up to 0.74 s. Later ones took 1 to 3
-ms, because macOS keeps the result (measured). The software draws until `gpu_state` is 2. Expected: the person sees no
-difference, because the first pictures are the same. Measured: a mistake in the shader text and a missing function both
-give `gpu_state` 3 and the reason in `gpu_text`.
+ms, because macOS keeps the result (measured). The software draws until `bgx_state` is 2. The person sees no difference,
+because the pictures are the same. Measured: a mistake in the shader text and a missing function both give the state 3
+and the reason in `bgx_text`.
 
-**The start test.** When the state is 2, and before the first real picture, both renderers draw a small scene of
-160 x 120 px: a box, a round body, edges, a line, a ring and a text. The program reads the picture back and compares.
-Measured with 24 views of the demo scene at this size: 1.5 ms for one view, up to 5.8 ms for the first one; at most 102
-pixels (0.53 %) over 2 levels and at most 7 lone pixels. Lines are a larger part of a small picture, so L1 does not fit
+**The start test (stage 1b).** When the state is 2, and before the first real picture, both renderers draw a small scene
+of 160 x 120 px: a box, a round body, edges, a line, a ring and a text. The program reads the picture back and compares.
+Measured with 24 views of the test scene at this size: 1.5 ms for one view, up to 5.8 ms for the first one; at most 0.53 %
+of the pixels over 2 levels and at most 7 lone pixels. Lines are a larger part of a small picture, so L1 does not fit
 here. The limits of the start test are 2 % over 2 levels and 30 lone pixels. It protects against a driver that draws
-wrong pictures, on the chips that nobody could test.
+wrong pictures.
+
+**The marker (stage 1b).** A fault in the driver can stop the program itself. Then the next start would do the same
+again, and a person who only has the window has no way out. So a small file marks the two moments with the most risk: the
+start test, and the first picture of the view.
+
+1.  `shell_live` takes the lock `~/.bloodcad/chip_test.lock` (as `shell_journals` does, `shell_files.blood:60-109`) and
+    writes the file `~/.bloodcad/chip_test`.
+2.  It starts the chip and makes the start test. Then it removes the file.
+3.  It writes the file again before the first picture of the view, and removes it when that picture is complete. Then it
+    gives the lock back. A normal end of the program also removes the file.
+
+| At the start, with the setting Auto or GPU | What happens |
+|---|---|
+| There is no marker | The three steps |
+| There is a marker, and its lock is free. So a program stopped there | The chip does not start. The setting is saved as Software, the marker is removed, and the window says message 5 |
+| The lock is taken. So another window makes its start test now | The chip starts, without a marker |
+| `--renderer gpu` or `--renderer auto` is in the arguments | An old marker does not count. The three steps |
+
+*   Only `shell_live` writes the marker and the setting. Scripts, tests and `--compare` never do.
+*   With the setting Software nobody looks at the marker.
+*   Measured in the test program: the file and the lock, also after `kill -9`.
+*   The marker does not see a program that stops in a later picture. When the same model opens again at the next start,
+    its first picture has the marker. Else the way out is `bloodcad --renderer software`.
 
 **Failures at run time:**
 
 | What fails | How the program knows | What happens |
 |---|---|---|
-| A picture takes too long | `gpu_finish` gives 0 after 2 s | Software for this run |
-| An error of the chip (no memory, a hang, a removed device) | The status of the command buffer | Software for this run |
-| A bind is refused | `bind_external` gives false | Software for this run |
-| The list is wrong (our fault) | `gpu_draw` gives 0 | Software for this run; the text of the error goes to stderr |
-| No room for a mesh | `gpu_mesh` gives 0 | Software until the document needs less |
-| The program itself stops in the driver | It cannot know | The journal has the work, as after any crash. `bloodcad --renderer software` starts without the chip |
+| A picture takes too long | `bgx_finish(500)` gives 0 after 500 ms | A failure |
+| An error of the chip (no memory, a hang) | `bgx_finish` gives 0, from the status of the command buffer | A failure |
+| The list is wrong (our fault), or a mesh does not get its memory | `bgx_draw` or `bgx_mesh` gives 0 | A failure |
+| The window refuses the bind | `ShgChip.show` gives false | A failure, with message 2 |
+| The model is over the limit | The sum of the draw data, before anything is sent | No failure. The software draws until the document needs less |
+| The program itself stops in the driver | The marker, at the next start | See above |
 
-No failure can lose work. The document is in the session, the chip has only copies, and the journal does not depend on
-the renderer. The turn that fails draws the same view with the software and shows that. The person sees one message:
+*   **The first failure of a run.** The software draws the same view in the same turn (2.2, "Back to the software"). The
+    chip stops. The state is `SHG_LOST`. 30 seconds later, when the view rests, the chip starts again with the marker and
+    the start test. When that is good, the chip draws from the next change on. After 1,000 good pictures the first
+    failure is forgotten. So a late picture now and then has no lasting effect.
+*   **The second failure.** The state is `SHG_GONE`: no more tries until "Next renderer" or the next start. So a chip that
+    hangs holds the window two times, for half a second each.
+*   **Why 500 ms.** The three time files of `review/` (section 6) hold 9,120 pictures, with each form of the shader that
+    was tried. One took 262 ms (a form that is not used, 4 samples, 2.1 million edges) and one 92 ms. All others took less
+    than 52 ms (measured). The cause of the late one is not known. A shorter wait would call a late picture a fault.
+*   **No failure can lose work.** The document is in the session, the chip has only copies, and the journal does not
+    depend on the renderer.
+*   A failure does not change the setting. Only the marker does.
 
-> The graphics chip did not answer. The processor draws the view now.
+**The messages.** Each is one line and shows for 2.5 s, like all others (`shell.blood:580-592`). Messages 1 to 5 come with
+Auto and with GPU:
 
-After a failure the setting does not change. The next start tries again. "Next renderer" tries again at once.
+| # | When | Text |
+|---|---|---|
+| 1 | The first failure | `The graphics chip could not draw the view. The processor draws it now` |
+| 2 | The first failure, when the window refused the bind | `The window did not take the picture of the chip. The processor draws the view now` |
+| 3 | The second failure | `The graphics chip failed again. The processor draws the view. "Next renderer" tries the chip` |
+| 4 | The model is over the limit | `This model is too large for the graphics chip. The processor draws the view` |
+| 5 | A marker was there at the start | `The program stopped while it tested the graphics chip. The processor draws now. "Next renderer" tries again` |
+| 6 | "Next renderer", and the chip draws | `Renderer: GPU. The graphics chip draws the view` |
+| 7 | "Next renderer", and the chip starts | `Renderer: Auto. The graphics chip starts now` (or `GPU`) |
+| 8 | "Next renderer" to Software | `Renderer: Software. The processor draws the view` |
+| 9 | The chip cannot draw: after "Next renderer", and at each start with GPU | `Renderer: GPU. The processor draws the view: REASON` (or `Auto`) |
 
-**What the person sees.** The frame rate readout gets one word at its end, `GPU` or `CPU`:
-`60 fps · 9.1 ms · 497,664 tri · 1560x1412 · GPU`.
+REASON is one of these: `this Mac shows no graphics chip`, `this view needs a chip from Apple`,
+`macOS refused the drawing program`, `the test picture of the chip was wrong`, `this model is too large for the chip`,
+`a script runs`. The technical text of `bgx_text` goes to the error stream, in a line that begins with `chip:`.
+
+**What the person sees all the time.** The frame rate readout gets one word at its end, `GPU` or `CPU`:
+`60 fps · 9.1 ms · 498k tri · 1560x1412 · GPU`. In scripts the readout has no numbers
+(`shell_fps.blood`: `fps_text`). It gets no word there, so their pictures do not change.
 
 ### 2.9 What stays ready for Photo mode on the GPU
 
-| Ready | Use for Photo mode |
-|---|---|
-| The device, the queue, the start, the fallback, the setting | The same |
-| `gpu_mesh`: positions, normals and face numbers of each body in the graphics memory, by key | The input for the ray tracing structures |
-| The ring of 4 textures, the sRGB view, the bind, `shg_turn` | A photo picture goes the same way to the window |
-| The list | The HUD of the photo is a list too, drawn over the film |
-| The compare code, `gpu_read` | Compare with the software tracer |
-
-Two rules keep it open. Mesh buffers keep three corners for each triangle, without an index. And nothing in
-`gpu_mac.m` assumes that each picture has a list: the device, the meshes and the ring are separate from `gpu_draw`.
-
-Until then Photo mode works as today. It writes `Canvas.rgba` and calls `shell_upload`. `shg_turn` sees that Photo mode
-is on and gives the window the uploaded picture.
+The device, the kept meshes, the ring of textures, the bind, the setting and the fallback do not depend on `bgx_draw`, so
+Photo mode can use them. The meshes keep three corners for each triangle, without an index, and that is the input that
+the ray tracing of Metal takes (expected). Until then Photo mode works as today: it writes `Canvas.rgba`,
+`shell_upload` shows it, and the chip does not draw.
 
 --------------------------------------------------------------------------------
 
@@ -652,13 +920,13 @@ is on and gives the window the uploaded picture.
 
 | Alternative | Good | Why not, or when |
 |---|---|---|
-| **A. Wait for the `gpu` package of Blood** | No Objective-C; all systems | It has no backend in 0.0.23 and 0.0.25, only a simulator (roadmap study). Nobody knows when it comes. The list and the shader rules can move to it later, so nothing is lost |
+| **A. Wait for the `gpu` package of Blood** | No Objective-C; all systems | It has no backend in 0.0.23 and 0.0.25, only a simulator (roadmap study). Nobody knows when it comes. The list and the drawing rules can move to it later, so nothing is lost |
 | **B. Our own Metal layer beside the `ui` window** | Full control of the display | Two layers must change size and appear together. `ui` nodes over the view (frame rate, tips, messages) then lie under or over a foreign layer. A window with a native view turns off the live layout while a person drags its edge (`UI-SRC/window/shell.blood:471-476`, read). The hook works, so this costs more and gives less |
 | **C. The post pass of `ui`** (`blood_mac_set_post_pass`) | One command buffer | It draws after all panels, so it covers them (read). Only C code can reach it |
-| **D. More threads for the software rasterizer** | Every system; byte-exact is possible with bands | It helps by the number of cores: at most 4 to 6 times on this Mac (expected), less on an old Mac with 2 or 4 cores. A Retina picture needs 4 times the pixels, so the gain is gone. It makes the machine hot. **Kept as a separate item**: it helps `--shot`, Linux, and Macs where Auto takes the software |
+| **D. More threads for the software rasterizer** | Every system; byte-exact is possible with bands | It helps by the number of cores: at most 4 to 6 times on this Mac (expected), less on an old Mac with 2 or 4 cores. A Retina picture needs 4 times the pixels, so the gain is gone. It makes the machine hot. **Kept as a separate item**: it helps `--shot`, other systems, and Macs without a chip from Apple |
 | **E. The chip draws the bodies only; the processor draws the rest on a clear picture above** | A small Metal file | The upper picture needs a clear, a draw and a copy of 9 to 15 MB for each frame. Grid lines, sketch lines and tints test against the depth of the bodies, so the depth must come back from the chip. The full list costs 7 more kinds of marks in one shader, and those are written and measured |
 | **F. Draw on the chip, read back, `replace_image`** | Needs no hook | One wait and two copies for each picture. **Kept as plan B of stage 0** |
-| **G. An IOSurface in place of a Metal texture** | Not tied to the device of the window (read) | One more object and no gain here. **Kept** for a Mac with two chips where the bind is refused |
+| **G. An IOSurface in place of a Metal texture** | Not tied to the device of the window (read) | One more object and no gain here. **Kept as the first try when stage 0 finds that the bind is refused** |
 | **H. Light for each pixel in place of each corner** | Smoother round bodies | Another picture than the software's: the compare tool would be blind |
 | **I. A shader library that is compiled before** | No compiler at the start | The compiler comes with Xcode, which this Mac does not have. The start in the background costs nothing |
 
@@ -666,9 +934,18 @@ is on and gives the window the uploaded picture.
 
 ## 4. Stages
 
-Each stage (0, 1a, 1b, 2, 3) is a branch from `main` and ends with one merge. Stage 1a does not depend on stage 0: it
-can go first. After each merge the program is complete and can ship. All
-tests and checks of the project must pass at each merge:
+Each stage is a branch from `main` and ends with one merge. **The order is 1a, 0, 1b, 2, 3.** The section numbers are
+older than this order. After each merge the program is complete and can ship.
+
+| Stage | What the person gets | Setting | Done when |
+|---|---|---|---|
+| **1a. One frame for each turn** (4.3; built, not merged) | The view moves up to twice as often, with the software too | none | A moving view makes one frame for each turn |
+| **0. Proof** (4.2) | Nothing. A hidden switch, `--renderer gpu` | none | Six rules with numbers, all by script. Go or no-go |
+| **1b. The moving view** (4.4) | A sharp and fast view while it moves; the setting | Auto = GPU | The checks of 4.4 |
+| **2. The view at rest** (4.5) | Smooth edges, no change of the picture when the view stops | Auto = GPU | The checks of 4.5 |
+| **3. The gate and the public numbers** (4.6) | True numbers | Auto = GPU | The checks of 4.6 |
+
+All tests and checks of the project must pass at each merge:
 
 ```sh
 export PATH="$HOME/.blood/toolchains/v0.0.23:$PATH"
@@ -679,115 +956,243 @@ tools/check/pass/run.sh --shots --strict            # ends with 0
 out/bloodcad_next --exact-check out/xc              # speed and curves against the baselines
 ```
 
-**"The software pictures are unchanged"** in a done-when means: two runs of `run.sh --shots`, one with the program
-before the stage and one after it, give the same pictures byte for byte. The pictures of Photo mode count too: since
-`746d552` a script traces by a clock of its own (read).
+**"The software pictures are unchanged"** in a done-when means that these commands end with that sentence:
 
-| Stage | What the person gets | Setting | Done when |
-|---|---|---|---|
-| **0. Proof** | Nothing. A hidden switch, `--renderer gpu` | none | A triangle and then the demo model show in BloodCAD's own window. Go or no-go |
-| **1a. One frame for each turn** | The view moves up to twice as often, with the software too | none | A moving view makes one frame for each turn |
-| **1b. The moving view** | A sharp and fast view while it moves; the setting | Auto = GPU | The checks of stage 1b |
-| **2. The view at rest** | Smooth edges, no change of the picture when the view stops | Auto = GPU | The checks of stage 2 |
-| **3. Slow chips** | A safe Auto on unknown chips; the speed gate; the public numbers | Auto = GPU | The checks of stage 3 |
+```sh
+# With the program of the commit before the stage. The folder out/shots_before must not exist yet.
+tools/check/pass/run.sh --shots && cp -R out/pass/shots out/shots_before
+# With the program of the stage.
+tools/check/pass/run.sh --shots && diff -r out/shots_before out/pass/shots && echo "the software pictures are unchanged"
+```
+
+The picture of Photo mode counts too: since `746d552` a script traces by a clock of its own (read). Stage 1b adds a
+command. A picture that shows the command list can change then, and the commit names it.
+
+An **owner checkpoint** needs a person at the screen. It is never a condition for a merge.
 
 ### 4.1 The block for `package.blood`
 
-This is the one change that the owner allowed. It goes before the closing brace:
+House rule 6 of `AGENTS.md` says: do not edit `package.blood`. **This block is the one exception, and the owner approved
+it on 2026-12-28.** It goes before the closing brace:
 
 ```blood
     ffi: .Some { value: Ffi {
-        symbols: ["gpu_*"]
+        symbols: ["bgx_*"]
         macos: Link {
             c_sources: ["src/render/gpu_mac.m"]
             c_flags: ["-std=gnu23", "-fobjc-arc", "-O2"]
             frameworks: ["Metal", "Foundation"]
         }
-        linux: Link { c_sources: ["src/render/gpu_none.c"] }
-        windows: Link { c_sources: ["src/render/gpu_none.c"] }
     } }
 ```
 
-*   Measured: this block, with these three paths, checks, tests and builds in a test package on macOS, together with
-    `ui`.
+*   Measured: this block checks, tests and builds in a test package on macOS, together with `ui`.
 *   The shader is its own file, `src/render/gpu_view.metal`. `gpu_mac.m` takes it with `#embed "gpu_view.metal"`, which
     needs `-std=gnu23`. Measured: a change of the shader file alone gets into the next build.
-*   `gpu_none.c` has the same functions and gives 0 for all. It is for Linux and Windows. Measured: it compiles on this
-    Mac (`clang -std=c99 -Wall`) and has the same 11 names. On Linux and Windows it is not measured.
-*   `package.lock` does not change: no new package.
+*   There is no entry for Linux and Windows, because `package.blood` has no such targets today. Whoever adds one also adds
+    a file whose functions give 0.
+*   No other line changes. `package.lock` stays the same, because there is no new package.
 
 ### 4.2 Stage 0: the proof
 
 **The question:** does the hook work in BloodCAD's window, with its panels, its sizes and its loop? The test programs
 answered it for a window with one image only.
 
-**Start from the test package `final/`** (section 6). It has the finished `gpu_mac.m`, `gpu_view.metal`, `gpu_none.c`, the
-record mode of `raster.blood` and `post.blood`, the two services, and tests. The names must get the prefixes of this
-project (`DlList` there is `DrawList` here).
+**Before the start:**
+
+1.  Stage 1a is merged. This stage uses its `shell_turn_close`.
+2.  The sources of the last test program are in the archive: `tar -tzf docs/superpowers/specs/gpu-view-probe.tar.gz` lists
+    a folder `review/`. Start from that folder and not from `final/`: the line rule of `final/` cannot hold the limits
+    of 1.4. Section 6 says what is in it.
+
+**Not in this stage:** the setting, the messages, the start test, the marker, the second try, the mask, the command
+"Tint", `bgx_keep`, `bgx_mask`, `bgx_read` and `bgx_number`. The hidden switch works without them: all tints are single
+marks, the shadow goes away while the view moves or a hover changes it, and a failure ends the use of the chip for this
+run.
 
 | File | Change | Why |
 |---|---|---|
 | `package.blood` | The block of 4.1 | The Metal file |
-| `src/render/gpu_mac.m` (new) | `gpu_start`, `gpu_state`, `gpu_mesh`, `gpu_draw`, `gpu_finish`, `gpu_read`, `gpu_number`, `gpu_text`, `gpu_stop`. First show one triangle, then the list | The drawing |
-| `src/render/gpu_view.metal` (new) | The shaders, by the rules of 2.5 | |
-| `src/render/gpu_none.c` (new) | The same names, all give 0 | Other systems still link |
-| `src/render/draw_list.blood` (new) | `DrawList`, `dl_new`, `dl_mark`, `dl_mesh`, `dl_edges`, the layout of 2.3, tests | The list |
-| `src/render/raster.blood` | `Canvas` gets `rec: bool` and `dl: DrawList`; `RenderMesh` gets `key: u64`. The branch "record" in `resize`, `clear`, `draw_mesh`, `draw_edges`, `rs_tri`, `rs_stroke`, `rs_annulus`, `rect2`, `glow3` | The one place where drawing splits |
-| `src/render/post.blood` | The same branch in `post_apply` and `post_vignette` | |
-| `src/app/session.blood` | `Session.record()`: like `render(true)`, but into the list. It swaps `s.canvas` with a second `Canvas` that records, and swaps back. So the software canvas keeps its sizes and its pixels | The session gives a list |
-| `src/app/ses_core.blood` | Each new `RenderMesh` gets the next `key` | 2.3 |
-| `src/app/shell_gpu.blood` (new) | The services `ShgMetal` and `ShgChip`, the layers `ShgChip.Live` and `ShgChip.Off`, `shg_*`: send meshes, draw, bind, show | The window side |
-| `src/app/shell.blood` | `app_run` takes `--renderer NAME` before the project file, as it takes `--no-worker`. With `gpu` the live loop calls `shg_*` in place of `render(false)` and `shell_upload`. The uploaded picture gets a field of its own (2.2, the trap) | Behind the switch only |
-| `src/main.blood` | `ui.MacUnsafeHost`, `ShgMetal` and `ShgChip.Live` in `provide`. Line 16 lets `--renderer` through to `app_run`: today each unknown word goes to the command line and gives an error | The rights and the switch |
+| `src/render/gpu_mac.m` (new) | The 7 functions of 2.3 that have a 0 in the column "Stage" | The drawing |
+| `src/render/gpu_view.metal` (new) | The shaders for bodies, edges and marks, by the rules of 2.5 | |
+| `src/render/draw_list.blood` (new) | `DrawList`, `dl_new`, `dl_mark`, `dl_mesh`, `dl_edges`, the layout of 2.3 | The list |
+| `src/render/raster.blood` | `Canvas` gets `rec: bool` and `dl: DrawList`. `RenderMesh` gets `key: u64 = 0`. `rs_mesh_key` (2.3). The branch "record" in `resize`, `clear`, `draw_mesh`, `draw_edges`, `rs_tri`, `rs_stroke`, `rs_annulus`, `rect2`, `glow3` | The one place where drawing splits |
+| `src/render/post.blood` | The record branch in `post_vignette` | |
+| `src/app/session.blood` | The canvas `sheet`, `Session.record()`, `ses_keys`, one more condition in `render` (2.4) | The session gives a list |
+| `src/app/ses_fx.blood` | `if s.canvas.rec { return }` as the first line of `ses_fx_passes` | 2.4 |
+| `src/app/shell_gpu.blood` (new) | The services `ShgMetal` and `ShgChip` with the functions of this stage, the layers `Live` and `Off`, `ShgView`, `shg_start`, `shg_view`, `shg_done` | The window side |
+| `src/app/gpu_check.blood` (new) | `gck_compare` (the four limits), `gck_fault` (the rule of 1.4), `--compare`. In its tests: the scene and the faults on purpose | The compare tool |
+| `src/app/shell.blood` | The fields `own` (2.2) and `chip: ShgView`. `app_opts`. `shell_live` calls `shg_view` in place of `render(false)` and `shell_upload`. `shell_turn_close` calls `shg_done`. `--renderer` and `--compare` in `shell_shot_args`. `shell_export` keeps `view_dirty` (2.4) | |
+| `src/app/shell_trace.blood` | `sht_turn_one` and `sht_bench_swipe` call `shg_view` in the same way | The scripts take the same path |
+| `src/app/shell_fps.blood` | While the chip draws the view, a readout with numbers shows the size of `sheet` and ends with ` · GPU`. In scripts it has no numbers, so nothing changes there | Rule 4 and the owner checkpoint see who draws |
+| The tests that run a turn (`shell_trace`, `shell_tests`, `shell_b2_tests`, `shell_nudge` and others) | `ShgChip.Off` in their `provide`. `blood check` names each place | A new service in a `needs` row |
+| `src/main.blood` | `ui.MacUnsafeHost`, `ShgMetal` and `ShgChip.Live` in `provide`. The line that sends unknown words to the command line lets `--renderer` through | The rights and the switch |
+| `AGENTS.md` | The kernel map: the new files. House rule 6: its exception. A new house rule: a new drawing call goes through `Canvas`, so the list has it | |
+
+**The two functions of the shell.** They are the only places that know both renderers:
+
+```blood
+/// What the window knows about the chip: the field `chip` of `Shell`.
+pub struct ShgView {
+    /// The chip draws the view.
+    pub on: bool = false
+    /// The keys of the meshes on the chip.
+    pub sent: Vec<u64> = []
+    /// The picture of this turn is not complete yet.
+    pub waits: bool = false
+    /// Why the chip failed, for the error stream. "" = it did not.
+    pub why: str = ""
+}
+
+/// The view, by the renderer of this run. True when `s.img` is a new picture.
+pub fn shg_view(mut s: Shell, mut sh: ui.Window) -> bool needs { ShgChip, ui.WindowHost } {
+    if !s.chip.on {
+        if !s.ses.render(false) { return false }          // the software, as today
+        shell_upload(mut s, mut sh)
+        return true
+    }
+    if !s.ses.record() { return false }
+    if shg_send(mut s, mut sh) {                          // the new meshes, `draw`, `show`
+        s.img = ui.ImageId.external(shg_slot())
+        s.has_img = true
+        s.n_img += 1
+        s.chip.waits = true
+    } else {
+        shg_fall(mut s, mut sh)
+    }
+    true
+}
+
+/// Waits for the picture of this turn. True when it failed: the software picture is in `s.img` then, and the panels need
+/// one more step. `shell_turn_close` calls it after its step and before `shell_show`.
+pub fn shg_done(mut s: Shell, mut sh: ui.Window) -> bool needs { ShgChip, ui.WindowHost } {
+    if !s.chip.waits { return false }
+    s.chip.waits = false
+    if ShgChip.finish(SHG_WAIT_MS) { return false }       // 500
+    shg_fall(mut s, mut sh)
+    true
+}
+
+/// Back to the software in the same turn (2.2).
+priv fn shg_fall(mut s: Shell, mut sh: ui.Window) needs { ShgChip, ui.WindowHost } {
+    s.chip.why = ShgChip.text()
+    s.chip.on = false
+    s.chip.sent.clear()
+    s.ses.view_dirty = true
+    let _ = s.ses.render(false)
+    shell_upload(mut s, mut sh)
+    ShgChip.hide(mut sh, shg_slot())
+    ShgChip.stop()
+}
+```
+
+In `shell_turn_close`, between its step and `shell_show`:
+
+```blood
+    // The window does not always wait for the chip. A frame before this line can show an old view, or a black one.
+    if shg_done(mut s, mut sh) {
+        w.invalidate()
+        let _ = w.step_host_with(s, mut sh, shell_draw)
+    }
+```
+
+**Nothing shows a frame while `s.chip.waits` is true.** The order alone gives this (read, in the code of stage 1a):
+`shg_view` runs only between `shell_turn_open` and `shell_turn_close`, and nothing between them presents. All other
+frames (the early one of `shell_turn_open`, `shell_frame`, `sht_present`) come before `shg_view` or after `shg_done`. New
+code that calls `shg_view` calls `shg_done` before the next present. The compare tool does this too.
+
+`shell_live` and `shell_shot` write `why` to the error stream, in one line that begins with `chip:`. (A test cannot give
+`std.sys.Stdio`, so these functions do not use it.) The software path has no new upload, no new frame and no new count.
+
+**The switch.** `app_run` looks only at `args[0]` today (`shell.blood:3334-3340`). The new pure function `app_opts(args)`
+takes the options in front of the project file, in any order:
+
+| Arguments | Result |
+|---|---|
+| none, or one project file | The window, as today |
+| `--no-worker`, `--renderer gpu`, or both in any order, then at most one project file | Both options count. `--no-worker` decides about the geometry process, `--renderer` about the view. Neither changes the other |
+| `--renderer software` | The software |
+| `--renderer` without a name, or with another one | An error, `--renderer needs gpu or software`, and the exit code 2. Stage 1b adds `auto` |
+| `--shot` or `--trace` first | `--renderer NAME` is an option there too, at any place |
+
+With `--renderer gpu` the window starts the chip and draws with the software until `bgx_state` is 2. In `--shot` and
+`--trace` the program waits for that before the script, at most 5 seconds.
+
+**The compare tool.** `--compare` is an option of `--shot PATH`. It uses the window, so it tests the whole way of the
+picture: list, chip, sRGB view, bind, sampling, frame.
+
+1.  The script runs, and the PNG of `--shot` is written as always. `shell_frame` makes that picture with `settle()`
+    (`shell.blood:2888`), so the software draws it. The file is byte-exact, also with `--renderer gpu` and `--compare`.
+2.  The software draws the view without mask and smoothing: `mask_key = ""`, then `render(true)`. The picture goes through
+    `shell_upload`, a step and `present_offscreen` into the window. `Window.read_pixels`
+    (`UI-SRC/window/shell.blood:973-980`) gives the pixels of the whole window, in the order BGRA.
+3.  The chip draws the same view through `shg_view` and `shg_done`. Step and `read_pixels` as before.
+4.  Inside the view the four limits of 1.4 count, with their rule: over a limit, two more pictures of each renderer with
+    the camera moved by a part of a pixel. Outside the view no pixel may differ.
+
+```
+compare 1560 x 1412 px: over 2 levels 0.008 %, lone 3, tile 0.03, mean 0.6, outside 0: ok
+```
+
+*   It ends with 1 when there is a fault, and names the limit. It ends with 2 when there is no chip.
+*   Measured with the test program, in windows of the mode `Headless` and `Standard`, with and without
+    `--headless-daemon`: the window shows the software picture with 0 changed pixels, and the picture of the chip holds
+    the limits. `--shot PATH` opens the mode `Standard`.
+*   A panel that lies over the view hides that part in both pictures. So the tool says nothing about that part.
+*   When the script ends in Photo mode, the tool prints `compare: Photo mode has no GPU picture` and ends with 0.
 
 **Tests** (they fail first, because the names do not exist):
 
-1.  A recording `Canvas` gives the expected marks for each of its functions: number, kind, colour, order.
-2.  Recording writes nothing to `rgba`, `depth` and `id`.
-3.  After `Session.record()`, `render(true)` gives the same bytes as without it.
-4.  Two `RenderMesh` of different bodies have different keys. A clone has the key of its source.
-5.  A point that is not a number, or infinite, adds no mark.
-6.  The five tests of `final/src/app/chip.blood`. They pass in the test package, where `blood test` runs the C code too:
-    *   `start` does not wait for the compiler. A draw before the state is 2 gives 0. `stop` frees everything.
-    *   A wrong list gives 0 and a reason, and the next right list draws. `keep` frees the other bodies.
-    *   A picture that takes too long gives 0 after the limit.
-    *   The chip draws into a window that is not shown, and `read` gives the right pixels.
-    *   Each of `draw`, `show` and `finish` that says no gives the software picture. A scripted layer does this without a
-        chip.
+1.  A recording `Canvas` gives the expected marks for each of its functions: number, kind, colour, order. It writes
+    nothing to `rgba`, `depth` and `id`. A point that is not a number, or is infinite, adds no mark.
+2.  **"Render after record with a moved camera is fresh":** `record()`, move the camera, `render(false)`: the bytes of a
+    session that never recorded. The same with `render(true)`, and with `settle()` directly after `record()`.
+3.  **"Save picture after a GPU turn is byte-exact":** a turn with a layer that says yes to everything, a move of the
+    camera, then the picture of `shell_export`: the bytes of the same script with `ShgChip.Off`. `view_dirty` is then
+    still true, so the next turn draws the move.
+4.  `rs_mesh_key`: two builds of one solid give one key. One changed sign in a position or in a normal gives another key.
+    A clone has the key of its source. After turns with the software all keys are 0.
+5.  `app_opts`: one assert for each line of the table above.
+6.  **A layer that says no:** once for each of `mesh`, `draw`, `show` and `finish`. The turn ends with the software
+    picture, `s.img` is `s.own` and not "no image", `hide` and `stop` were called, the document and the undo list are
+    unchanged, and the next turn uses the software. **For `finish` also the place of the wait:** the turn shows one frame
+    (`n_frame`), and a square in the middle of the view has the pixels of `canvas.rgba` in it (`read_pixels`). The layer
+    binds no texture. So with the present before the wait this fails each time (expected). A test with the real chip
+    would find it in about 1 of 100 turns.
+7.  The chip itself (these end early when `start` gives false):
+    *   Sky and **one triangle**, in the window of BloodCAD with all its panels, in the mode `Headless`: the rule of 1.4,
+        and 0 changed pixels outside the view.
+    *   **20 sizes** of that window with the demo model, by `set_logical_size` and `ui.Input.Resize`: the same, for each.
+    *   A wrong list gives 0 and a reason, and the next right list draws. The 15 wrong lists are in the archive.
+    *   A picture that takes too long: `finish` gives false after its limit, `stop` returns, and a new start draws. No
+        special function is needed: 120,000 discs with a radius of 2,000 px on 4096 x 4096 px (`wv_stop` in the archive).
+8.  **The faults on purpose:** the 25 of 1.4 that need no mask and no map, in the views 6, 16 and 22 at 1560 x 1412 px.
+    Each breaks a limit in each of the three views, by the rule. The same views without a fault break none. (Measured
+    with this scene: a fault is at least 2.0 times over a limit, a good picture has at most 0.42 of one.) The picture
+    of the chip comes back through a small window with only the image: draw, bind, `finish`, then the frame and
+    `read_pixels`, as `wv_hook` in the archive does. (`bgx_read` comes in stage 1b.) The software draws each of the 9
+    cameras once, so the test stays short.
 
-    The first four end early on a machine where `start` gives false.
+**Go when all six are true.** Each is a command, and no person needs to look:
 
-**Check commands.** The normal window writes its settings into `HOME`. Give it another folder:
+| # | Command | Number |
+|---|---|---|
+| 1 | `blood test` | All pass, with the triangle, the 20 sizes and the faults (tests 7 and 8), on a Mac where `start` gives true |
+| 2 | `out/bloodcad_next --shot out/s0.png --demo --compare --renderer gpu --headless-daemon` | Ends with 0 |
+| 3 | The same with `--size 1000x640`, `1444x676` and `1724x836` | Each ends with 0 |
+| 4 | `HOME="$PWD/out/home" BLOODCAD_TURN_BENCH=1 out/bloodcad_next --renderer gpu` (4.3: a screen that is on, 25 seconds, no hand on the mouse) | At least 55 new pictures per second for the drag, the swipe and the coast. The readout in each of these three lines ends with `GPU`: without it the software drew. No line begins with `chip:` |
+| 5 | Command 2 with `MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1` in front | Metal prints its two lines "Validation Enabled" and no other |
+| 6 | The checks at the head of section 4 | All pass without the switch, and the software pictures are unchanged |
 
-```sh
-mkdir -p out/home
-HOME="$PWD/out/home" out/bloodcad_next --renderer gpu                      # the triangle; later: the command "Open example"
-HOME="$PWD/out/home" MTL_DEBUG_LAYER=1 out/bloodcad_next --renderer gpu    # Metal checks each call
-metalperftrace collect --last 30s out/glass_1                              # right after turning the view for 20 seconds
-metalperftrace overview --predicate 'processName == "bloodcad_next"' out/glass_1/*.atrc   # FPS and Skipped
-```
-
-*   The program reads `HOME` and puts its folder `.bloodcad` there (read: `shell.blood:2523-2526`). So these commands do
-    not touch the settings of the person.
-*   Take a new folder for each `collect` (`out/glass_2`, ...). Each run adds a file, and `overview` counts all files that
-    it gets. The form with `--last` is measured.
-
-**Go when all are true:**
-
-1.  The triangle shows at the place of the view, with the panels around it and over it.
-2.  The demo model shows. Turn it by hand for 60 seconds: 0 failed pictures, and `metalperftrace` counts frames on the
-    glass.
-3.  Change the size of the window 20 times, and move it to a second screen if there is one: the picture stays right.
-4.  The pixels of the window (`read_pixels`) inside the view hold L1 and L2 against the software.
-5.  `MTL_DEBUG_LAYER=1` prints no message.
-6.  Without the switch nothing changed: the software pictures are unchanged, and `blood test` passes.
+**Owner checkpoint** (no condition for the merge): `HOME="$PWD/out/home" out/bloodcad_next --renderer gpu`, then "Open
+example". Turn the view, drag the edge of the window, move the window to a second screen.
 
 **No-go**, in this order:
 
 | If | Then |
 |---|---|
 | `bind_external` gives false | Try the source `Surface` with an IOSurface (alternative G) |
-| The picture is wrong, or late by a frame | Check the order of 2.6 first. Then plan B: read the picture back and use `replace_image` (alternative F). Measure it: go only if a turn with 500,000 triangles takes at most 16.7 ms |
+| The picture is wrong, or late by a frame | Check the order of 2.6 first. Then plan B: read the picture back and use `replace_image` (alternative F). Go only if a turn with 500,000 triangles takes at most 16.7 ms |
 | Plan B is too slow | Stop. Tell the owner. The software stays, and alternative D (more threads) is next. Remove the `ffi` block |
 
 ### 4.3 Stage 1a: one frame for each turn
@@ -887,104 +1292,122 @@ the drag, the swipe and the coast, and the glass says the same number of frames.
 
 | File | Change | Why |
 |---|---|---|
-| `src/app/shell_gpu.blood` | `shg_choose` (2.8), the start test, the fallback, `shg_turn` (steps 4 to 9 of 2.6), `gpu_keep`, `gpu_mask` | The whole rule in one file |
-| `src/app/shell.blood` | `shell_live` uses `shg_turn` between the two functions of stage 1a. `--compare`, `--compare-out`, `--compare-fault`, `--renderer` and `--window` in `shell_shot_args`. The new lines of `shell_bench` | |
-| `src/app/shell_trace.blood` | `sht_turn_one` calls `shg_turn` too, with the layer `ShgChip.Off` | The trace stays on the software |
-| `src/app/session.blood` | `CMD_RENDERER: u64 = 135`; the field `renderer`; `record()` takes the kept mask when the camera stands still | The setting; 2.4 |
-| `src/app/ses_cmds.blood` | The command "Next renderer", group View, and its message | |
-| `src/app/ses_fx.blood` | `ses_fx_passes` records the kept mask (one mark), and never computes a mask for a list | No flicker of the shadow |
-| `src/app/theme.blood` | The field `renderer: Option<str>`, `thm_renderer_load`, `thm_renderer_save` | The file |
-| `src/app/shell_fps.blood` | `GPU` or `CPU` at the end of the readout; the size of the recorded picture | |
-| `src/render/draw_list.blood`, `gpu_view.metal`, `gpu_mac.m` | The command "Tint" (2.3) | A face or an overhang with many triangles |
-| `src/app/ses_overlay.blood` | The hovered face and the overhangs: a tint when `canvas.rec`, else today's loop | The same |
-| `src/app/gpu_check.blood` (new) | `gck_compare` (L1 and L2), `gck_report`, the faults on purpose, the picture of the differences | The compare tool |
-| `tools/check/pass/pass.py` | The option `--gpu`: each picture of `--shots` also runs with `--compare`. A line over a limit is a finding | All 146 pictures of the pass check the GPU view, except the ones of Photo mode |
-| `tools/check/pass/view.txt` | The block for command 135 | Each command has a script |
-| `tools/check/pass/test_pass.py` | A test of `--gpu` with a report that is over the limit | |
-| `docs/app-spec.md` | "Viewport drawing", "Shell duties", "Frame rate" and the third goal: the two renderers | |
-| `AGENTS.md` | The kernel map: `draw_list.blood`, `gpu_mac.m`, `shell_gpu.blood`, `gpu_check.blood`. House rule: a new drawing call goes through `Canvas`, so the list has it. The `ffi` block | |
+| `src/render/gpu_mac.m`, `gpu_view.metal`, `draw_list.blood` | `bgx_keep`, `bgx_mask`, `bgx_read`, `bgx_number`; the command "Tint"; the mark "Mask" | 2.3 |
+| `src/render/raster.blood` | `Canvas.tint_tris`: one command when `rec`, else the loop of today | A face or an overhang with many triangles |
+| `src/app/shell_gpu.blood` | `shg_set`, `shg_choose`, `shg_note` (2.8). `shg_tick(now)`: once each turn, before the view is drawn, it looks at the setting, the compiler, the start test and the second try. The marker. The memory limit and the list of needed meshes (2.3) | The whole rule in one file |
+| `src/app/shell.blood` | `shell_live`: loads and saves the setting, writes the marker, calls `shg_tick`. The new lines of `shell_bench`. `--compare-out`. `app_opts` takes `auto` | |
+| `src/app/shell_trace.blood` | `sht_turn_one` calls `shg_tick` | The scripts take the same path |
+| `src/app/session.blood` | `CMD_RENDERER: u64 = 135` (free today), the field `renderer` | The setting |
+| `src/app/ses_cmds.blood` | The command "Next renderer", group View. It changes the field and nothing else | |
+| `src/app/ses_fx.blood` | The record branch adds the mask mark (2.4). The field `plain`: no smoothing, for the compare tool | No flicker of the shadow |
+| `src/app/ses_overlay.blood` | `Canvas.tint_tris` at the four places of 2.4 | |
+| `src/app/theme.blood` | `ThmSettings.renderer: Option<str>`, `thm_renderer_load`, `thm_renderer_save` | The file |
+| `src/app/shell_fps.blood` | `CPU` at the end of a readout with numbers when the processor draws (2.8) | |
+| `src/app/gpu_check.blood` | The scene and the limits of the start test. `--compare` with the mask. The faults that need a mask or a map | |
+| `tools/check/pass/pass.py`, `run.sh` | The option `--gpu`: each picture of `--shots` runs with `--renderer gpu --compare` too. An exit code that is not 0 is a finding | The scripts of all 146 pictures check the GPU view |
+| `tools/check/pass/view.txt`, `test_pass.py` | The block for command 135; a test of `--gpu` with a report over a limit | Each command has a script |
+| `tools/check/pass/gen/mkmesh.py` (new) | The generator of the two test models | No file in the repository has 500,000 triangles |
+| `docs/app-spec.md` | "Viewport drawing", "Shell duties", "Frame rate" and the third goal: the two renderers, the setting | |
+| `AGENTS.md` | The kernel map: the setting and `run.sh --shots --gpu` | |
 | `docs/click-through.md` | Made again with `tools/check/pass/gen/mkdoc.py` from a whole run: 165 commands | The total changes |
 | `site/index.html:91, 276, 286` | The totals "164 commands" | The same |
 | `site/index.html:250, 310`, `README.md:5`, `docs/launch/README.md:133, 141` | "The processor draws the view" and "Software renderer, no GPU needed" become: the graphics chip draws the view when it can; else the processor draws the same view. The number of 25 frames per second stays until stage 3, with the words "on the processor" | These sentences are false from this merge on |
 
-**The compare tool.** `--compare` is an option of `--shot`. After the script of `--run`, the program draws the view at
-full size with both renderers, without smoothing, and prints one line. It ends with 1 when a limit is over:
+**The compare tool gets the mask.** The software draws with `fx.plain = true`: with the mask that the PNG has just
+computed, but without smoothing. The list has the mask mark then, because the camera stands still. `--compare-out DIR`
+writes the two pictures and their difference.
+
+**The test models.** The generator makes a closed ring with waves, as a binary STL file. It is in the archive
+(`review/mkmesh.py`):
+
+```sh
+python3 -I tools/check/pass/gen/mkmesh.py 500000 out/t500k.stl         # 497,664 triangles, 25 MB
+python3 -I tools/check/pass/gen/mkmesh.py 2000000 out/t2m.stl          # 1,997,574 triangles, 100 MB
+```
+
+**The bench lines.** `--bench` prints these. The first line and `turn` come with both renderers, the lines with `gpu` only
+with `--renderer gpu`. Each time names its pace:
 
 ```
-compare 1560 x 1412 px: over 2 levels 0.021 %, lone pixels 3, largest 226: ok
-```
-
-With `--compare-out DIR` it writes the two pictures and their difference. With `--compare-fault N` it leaves out one
-thing of the list (the 7 faults of 1.4) and must then end with 1. The tool uses its own texture and `gpu_read`. It needs
-no window on the screen. When the script ends in Photo mode, the tool prints `compare: Photo mode has no GPU picture` and
-ends with 0.
-
-**The bench lines.** `--bench --renderer gpu` prints these. Each time names its pace:
-
-```
-renderer gpu: Apple M4, 1 sample
+first picture 96 ms
+gpu: Apple M4, start 0.2 ms, ready after 3 ms, start test 5.8 ms
 turn 9.1 ms
-view 1560 x 1412 px, scale 2
+view 1560 x 1412 px, scale 2.0
 gpu picture 6.0 ms at one each 16.7 ms: list 0.2 ms, call 0.4 ms, chip 4.3 ms (497664 triangles, 1601 marks)
 gpu picture 2.2 ms without a pause
 gpu redraw 6.0 ms with the kept mask
 gpu upload 3.3 ms for 37 MB; memory 59 MB
 ```
 
-(The numbers are examples from the test program. `turn` is an example too.)
-
-`--shot` opens a window that macOS does not show, because it reads no events. `--bench --window` reads them, so the
-window comes to the screen. It turns the view for 5 seconds and adds the line below. The count on the glass must say
-the same:
-
-```
-window 60 turns per second (300 turns, longest 24.1 ms)
-```
+(The numbers are examples.) `first picture` is the time from the start of `app_run` to the first frame that has a picture
+of the view. The chip starts before that frame, as in the window. For G7 run it five times with each renderer in turn and
+compare the medians. `turn` stays before `view`, because `gate.sh` stops the program at `view`.
 
 **Tests** (each fails first):
 
-1.  `shg_choose`: one assert for each line of the table in 2.8.
-2.  A layer of `ShgChip` whose `finish` says no: the turn shows the software picture, one message comes, the document and
-    the undo list are unchanged, and the next turn uses the software.
-3.  The same for `draw`, `mesh` and `show`.
-4.  After a fallback `s.img` is the uploaded picture and not "no image" (2.2, the trap).
-5.  `renderer` in `settings.json`: load, save, a wrong value costs only this setting, the other settings stay.
-6.  `gck_compare` finds each of the 7 faults and accepts the picture without a fault. It needs the chip, so it ends early
-    where `gpu_start` gives 0. The check commands below do the same work and do not end early.
-7.  A hover with the camera at rest records the mask mark. A move does not. A canvas without a mask records none.
-8.  The software pictures of a hovered face and of overhangs have the same bytes as before.
+1.  `shg_set`, `shg_choose`, `shg_note`: one assert for each line of the tables in 2.8, and for each text.
+2.  The states, with a layer that follows a script and a clock of the test: the first failure gives the software and
+    message 1. A refused bind gives message 2, also with Auto. After 30 s at rest the chip starts and draws again. A
+    second failure gives message 3 and no third try. After 1,000 good pictures the first failure is forgotten. "Next
+    renderer" leaves each state.
+3.  The marker, with real files in a folder of the test: the four lines of the table in 2.8.
+4.  `renderer` in `settings.json`: load and save. A wrong value costs only this setting. An argument is not saved.
+5.  A model over the limit: message 4, and nothing was sent. The body is deleted: the chip draws again.
+6.  **A tool that opens sends no mesh again.** A step whose value changes 20 times: the chip has only the meshes of now.
+7.  A hover with the camera at rest records the mask mark. A move records none. Without a mask there is none. A mask of
+    another size than the picture holds the limits.
+8.  Each of the four tints of 2.4 is one command, and holds the limits. A triangle with the value 2 in the map gets no
+    tint. The software pictures of the four have the same bytes as before.
+9.  The faults of 1.4 that need the mask or the map, as test 8 of stage 0.
 
 **Check commands:**
 
 ```sh
-tools/check/pass/run.sh --shots --gpu                                              # L1 and L2 for all pictures
-for n in 1 2 3 4 5 6 7; do out/bloodcad_next --shot out/f.png --demo --compare --compare-fault $n && echo "fault $n not seen"; done
-out/bloodcad_next --shot out/b.png --run "FILE" --bench --renderer gpu --headless-daemon
-out/bloodcad_next --shot out/b.png --demo --bench --window --renderer gpu           # do not cover this window
-metalperftrace collect --last 20s out/glass_b && metalperftrace overview --predicate 'processName == "bloodcad_next"' out/glass_b/*.atrc
-MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1 out/bloodcad_next --shot out/v.png --demo --compare      # no message of Metal
+# The four limits for each picture, and the PNG files are the ones of the software.
+tools/check/pass/run.sh --shots --gpu && diff -r out/shots_before out/pass/shots
+# G1, G2, G3, G6, G7. The line "view" must say 1560 x 1412 px.
+out/bloodcad_next --shot out/b.png --mac --size 1280x800 --run "i:out/t500k.stl" --bench --renderer gpu --headless-daemon
+out/bloodcad_next --shot out/b.png --mac --size 1280x800 --run "i:out/t2m.stl" --bench --renderer gpu --headless-daemon
+# G4: a project with 500,000 triangles in the real window. A screen that is on, 25 seconds, no hand on the mouse.
+mkdir -p out/m out/home
+out/bloodcad_next --trace out/m/t.jsonl --run "i:out/t500k.stl,reply:save:out/m/t500k.bloodcad,do:102" --headless-daemon
+HOME="$PWD/out/home" BLOODCAD_TURN_BENCH=1 out/bloodcad_next --renderer gpu out/m/t500k.bloodcad
+metalperftrace collect --last 1m out/glass_b
+metalperftrace overview --predicate 'processName == "bloodcad_next"' out/glass_b/*.atrc
 ```
+
+*   `--run` takes a script (`shell.blood:2828`): `i:FILE` imports a file, `reply:save:FILE` answers the next file panel,
+    and `do:102` is Save. Measured with a program of today: the first model prints the line
+    `view 1560 x 1412 px, scale 2.0`, both models import, and the project file has 10 MB.
+*   The project file must be in the folder of the trace file. A script writes to no other folder (read).
+*   Take a new folder for each `collect`. `overview` counts all files that it gets.
+*   A speed number counts only on a calm machine: a load under 6, and the pace beside it.
 
 **Done when:**
 
-1.  G1, G2, G3, G4, G6, G7 and G9 hold. The numbers go into the commit message.
-2.  `run.sh --shots --gpu` has no picture over L1 or L2, and each of the 7 faults is seen.
-3.  The software pictures are unchanged (G8).
-4.  A person turned, selected and sketched for 10 minutes in the window, with Auto and with Software.
+1.  G1 to G4, G6, G7 and G9 hold. The numbers go into the commit message.
+2.  `run.sh --shots --gpu` has no finding, and its PNG files are the ones of the software.
+3.  The software pictures are unchanged (G8), except the ones that show the command list.
+
+**Owner checkpoint** (no condition for the merge): work for 10 minutes with Auto. Turn, select, sketch, and use "Next
+renderer".
 
 ### 4.5 Stage 2: the view at rest
 
-**Not measured: head of the stage.** The first task measures two things before other work. (a) The time of the masks
-when the software draws only the bodies. (b) Two pictures side by side, today's still picture and the GPU's with 4
-samples, for the owner. Go when (a) is under 45 ms at 500,000 triangles, on a calm machine.
+**First, before other work:**
+
+1.  Measure the time of the masks when the software draws only the bodies. Go on when it is under 45 ms at 500,000
+    triangles, on a calm machine.
+2.  Make two pictures side by side: today's still picture, and the picture of the chip with 4 samples. **The owner says
+    here whether the new look is right** (section 5, question 2). The merge does not ask again.
 
 | File | Change | Why |
 |---|---|---|
 | `src/app/ses_fx.blood` | `ses_settle_masks`: the software draws only the bodies (depth and id), then computes the mask as today. No picture | The masks stay byte-exact, and the chip needs no id target and no read-back |
-| `src/app/session.blood` | `settle()` with the GPU: masks, then a list with the mask mark | |
-| `src/app/shell_gpu.blood` | Sends the mask once for each settle. 4 samples on Apple chips | |
-| `src/render/gpu_mac.m`, `gpu_view.metal` | 4 samples with tile memory; lines with their true width when smooth | |
-| `src/render/post.blood` | `post_smooth` does nothing in a list | The 4 samples smooth |
+| `src/app/session.blood` | New: `settle_list()` computes the masks, then records a list with the mask mark. `settle()` stays the still picture of the software | The PNG files of the scripts are the reference |
+| `src/app/shell.blood` | `shell_live` (`:3288`) calls `settle_list()` when the chip draws, else `settle()`. `shell_frame` (`:2888`) and the still view of a trace (`shell_trace.blood:1168`) keep `settle()` | The PNG files of `run.sh --shots --gpu` stay the ones of the software |
+| `src/app/shell_gpu.blood` | Sends the mask once for each settle. 4 samples | |
+| `src/render/gpu_mac.m`, `gpu_view.metal` | 4 samples with tile memory; lines with their true width | |
 | `docs/app-spec.md` | "Viewport drawing": the still view | |
 
 What it gives: today a stop of the view changes the picture from soft to sharp. In stage 1b it changes from the GPU
@@ -994,37 +1417,31 @@ nothing but its colour.
 Expected cost of a settle at 500,000 triangles, 1560 x 1412 px: 21 to 23 ms for the bodies (measured), 11 to 12 ms for the
 masks (measured), and the picture of the chip. So about 40 ms in place of 55 ms, and a hover after it costs one picture.
 
-Chips that are not from Apple keep the still picture of stage 1b.
-
 **Tests:** (1) the mask of `ses_settle_masks` is equal, byte for byte, to the mask of today's `settle`; (2) a hover after
 a settle computes no mask; (3) a settle in Photo mode does nothing, as today.
 
-**Done when:** the tests pass; a hover on 500,000 triangles with the view at rest takes at most 16.7 ms; the software
-pictures are unchanged; the owner has seen the side-by-side pictures.
+**Done when:** the tests pass; the line `gpu redraw` says at most 16.7 ms with 4 samples at 500,000 triangles;
+`run.sh --shots --gpu` has no finding (with 1 sample); the software pictures are unchanged.
 
-### 4.6 Stage 3: slow chips, the gate and the public numbers
+### 4.6 Stage 3: the gate and the public numbers
 
 | File | Change | Why |
 |---|---|---|
-| `src/app/shell_gpu.blood` | The time rule. When the median of 20 moving pictures is over 25 ms: draw 1 pixel for each point. When it is still over 25 ms: draw 5 pictures with the software and take the faster one for this run | Unknown chips |
 | `tools/check/pass/gate.sh` | `RENDERER=gpu` adds `--renderer gpu` | G5 |
 | `docs/superpowers/specs/2026-12-27-quiet-layout-design.md` | The result of the gate with the GPU view | The gate of the Quiet layout |
 | `site/index.html:250, 310`, `docs/launch/README.md:141` | The new numbers for both renderers, with the Mac and the pace, measured on a calm machine | The number of today fits a busy machine (1.1) |
 | `docs/roadmap.md` | The item is done; what stays open | |
-
-The time rule is tested with a fake clock and a fake service. The rule for slow chips cannot be measured here. It says
-so in the code and in `docs/app-spec.md`.
 
 **The gate.** Measured with the test program on the slow cores (`taskpolicy -c background`): one picture with 500,000
 triangles takes 5.7 to 7.7 ms at 1560 x 1412 and 2448 x 1484 px, about the same as on the fast cores. The software needs
 62 ms there for the body alone, at a quarter of the pixels. So the panels decide the slow half of the gate, and not the
 view (expected).
 
-This stage also measures the cost of a hover on 500,000 and 2 million triangles (2.7). If a hover takes more than 16.7
-ms, the tree of boxes for picking becomes the next item.
+This stage also measures a hover on 500,000 and on 2 million triangles, with its ray (1.2, 2.7). The number goes into the
+roadmap. When it is over 16.7 ms at 500,000 triangles, the tree of boxes for picking becomes the next item.
 
 **Done when:** `RENDERER=gpu tools/check/pass/gate.sh` prints PASS, or the owner decides; the public numbers come from
-that run; `grep -rn "25 frames per second" site docs README.md` finds nothing.
+that run; `grep -rn "25 frames per second" site README.md docs/launch` finds nothing.
 
 --------------------------------------------------------------------------------
 
@@ -1033,29 +1450,30 @@ that run; `grep -rn "25 frames per second" site docs README.md` finds nothing.
 | # | Risk or question | How the builder settles it |
 |---|---|---|
 | 1 | The hook behaves in another way in BloodCAD's window | Stage 0. The no-go table says what comes next |
-| 2 | An unknown chip or driver draws a wrong picture | The start test (2.8) and `--renderer software` |
+| 2 | A chip or a driver draws a wrong picture | The start test (2.8) and `--renderer software` |
 | 3 | The two pictures drift apart when somebody adds a drawing call that skips `Canvas`, or paints `rgba` by hand | `run.sh --shots --gpu` runs at each merge. The rule goes into `AGENTS.md` |
-| 4 | One frame for each turn hides a step that a person must see, for example before a file panel opens | The rule in step 2 of 2.6 and test 3 of stage 1a |
+| 4 | One frame for each turn hides a step that a person must see, for example before a file panel opens | Stage 1a has a rule and a test for it (4.3) |
 | 5 | The picture changes when the view stops (stage 1b) | Stage 2 |
-| 6 | Many small marks are slow (measured: 9 ms for 100,000 triangles) | The command "Tint" for faces and overhangs (2.4). For all other marks: the line `list` of the bench on the largest sketch of the examples |
-| 7 | A Mac with two chips refuses the bind | Alternative G. No such Mac is here, so only the fallback is sure |
-| 8 | A Mac with a separate graphics chip reads the meshes over a slow bus | The time rule of stage 3. Not measured |
-| 9 | A later macOS refuses the shader text | `gpu_state` = 3, so the software draws. `run.sh --shots --gpu` finds it at the next check |
-| 10 | Blood 0.0.25 changes the hook | Read: `Window.bind_external` has the same signature in 0.0.25. The move to 0.0.25 is a separate item with the owner |
-| 11 | Other work uses the chip at the same time (a video, a browser) | `gpu_finish` waits at most 2 s. Then the software draws |
-| 12 | A hover on 2 million triangles is slow | Known (2.7): the ray, not the picture. A separate item |
-| 13 | The 16.7 ms pace of the bench depends on the clock of the chip | The bench says its pace. `gate.sh` waits for a quiet machine |
-| 14 | A covered or hidden window gives false numbers | Count on the glass (2.6). A run with "0 Frames" or many "Skipped" does not count |
-| 15 | L1 and L2 come from the test scene. The 146 real pictures are not compared yet | Run `run.sh --shots --gpu` early in stage 1b. When a picture without a fault is over L1, look at the picture of the differences. When only lines moved by one pixel and L2 holds, raise L1 to at most 0.3 %, with the reason in the commit. L2 does not change without a cause that is found |
+| 6 | Many small marks are slow (measured: 9 ms for 100,000 triangles) | The command "Tint" for faces and overhangs (2.4). For all other marks: the number `list` of the bench on the largest sketch of the examples |
+| 7 | A body with one edge for each triangle is slower than G2 and G3 say (1.2, 2.5) | Known. The exact rule for lines costs this, and the software is much slower there |
+| 8 | A later macOS refuses the shader text | `bgx_state` is 3, so the software draws. `run.sh --shots --gpu` finds it at the next check |
+| 9 | Blood 0.0.25 changes the hook | Read: `Window.bind_external` has the same signature in 0.0.25. The move to 0.0.25 is a separate item with the owner |
+| 10 | Other work uses the chip at the same time (a video, a browser), and one picture comes late | The wait ends after 500 ms, and the software draws. Measured: of 9,120 pictures one took 262 ms and one 92 ms, all others less than 52 ms. One late picture has no lasting effect (2.8) |
+| 11 | A hover on 2 million triangles is slow | Known (2.7): the ray, not the picture. A separate item |
+| 12 | A time depends on the clock of the chip | The bench says its pace. `gate.sh` waits for a quiet machine |
+| 13 | A covered or hidden window gives false numbers | Count on the glass (2.6). A run with "0 Frames" or many "Skipped" does not count |
+| 14 | The limits come from the test scene. The 146 real pictures are not compared yet | Run `run.sh --shots --gpu` early in stage 1b. When a picture without a fault has a fault by the rule, find the cause first. The rule for a new limit is in 1.4 |
+| 15 | The Mac loses its power in the moment of the start test, so the marker says "stopped" without a fault | The software draws, and the message names "Next renderer" |
 | 16 | `metalperftrace` is not on older systems | It is only a tool for the checks on this Mac. The program does not use it |
 
 **Questions that only the owner can answer:**
 
-1.  **Is there an Intel Mac to measure on, and is an Intel build wanted?** The program needs macOS 15, and today only
-    Apple chips can run it. Without both, "fast on old Intel Macs" stays a goal that nobody checks. Recommended: borrow
-    one Mac with integrated graphics (2018 to 2020) after stage 1b, and make an Intel build for the test.
-2.  **Is the look of stage 2 right?** Edges and lines are smoother than in the software picture, which stays the
-    reference of the checks. The builder shows two pictures side by side at the head of stage 2. Recommended: yes.
+1.  **Is an Intel build wanted, and is there an Intel Mac to measure on?** The program needs macOS 15, and today only
+    Apple chips can run it. A chip that is not from Apple gets the software renderer (1.5). So this work does not make an
+    old Intel Mac faster. Recommended: decide after stage 1b. No stage waits for the answer.
+2.  **Is the look of the still picture with 4 samples right?** Edges and lines are smoother than in the software picture,
+    which stays the reference of the checks. The builder shows two pictures side by side at the head of stage 2.
+    Recommended: yes. Only stage 2 waits for the answer.
 
 Everything else in this document the builder can decide or measure.
 
@@ -1063,40 +1481,117 @@ Everything else in this document the builder can decide or measure.
 
 ## 6. What was measured, and with what
 
-The test programs are in a temporary folder of the session that wrote this document:
-`/private/tmp/claude-501/s/714301544984/scratchpad/gpu_design/` (17 MB). A restart of the Mac can delete it. **Copy the
-folder before stage 0.** The tested form of this design is in `final/`:
+The test programs and their result files are in the repository, in `docs/superpowers/specs/gpu-view-probe.tar.gz`:
 
-| File in `final/` | The tested form of |
-|---|---|
-| `src/render/gpu_mac.m`, `gpu_view.metal`, `gpu_none.c` | 2.3 and 2.5: all 11 functions, all 4 kinds of commands |
-| The end of `src/render/raster.blood`, and `post.blood` | The record mode of `Canvas`, the list, `Canvas.tint_tris` |
-| `src/app/chip.blood` | The two services, the layers, the wait for the compiler, 5 tests |
-| `package.blood` | The block of 4.1 |
+```sh
+mkdir -p out/probe && tar -xzf docs/superpowers/specs/gpu-view-probe.tar.gz -C out/probe
+```
+
+The archive of commit `db7ce2b` has 127 files, in the state of the first draft. **This revision needs one more folder in
+it: `review/`.** The folder is made, and it goes into the archive together with this text. Stage 0 does not start before
+the archive has it (4.2).
 
 | Program | What it is | What it showed |
 |---|---|---|
+| `review/` | **The tested form of this design.** `final/` with the changes of the next table | The limits, the rule and the faults of 1.4; the uploads, 24 sizes and the way back of 2.2; the keys of 2.3; the price of the line rule of 2.5; the wait and the stop; the order of the wait and the frame |
 | `hook/` | A `ui` window that binds a Metal texture: once in the mode `Headless`, once in the mode `Standard`, which macOS did not show | The table of 2.2: formats, rights, device, resize, refusals |
-| `same/` | A copy of `raster.blood`, `post.blood` and `font.blood` with a record mode, and one Metal file | The tables of 1.4; the speed of 1.2; the memory of 2.3; one ray of 2.7; the start test of 2.8; the single marks of 2.4 |
-| `glass/` | Both together in a `ui` window on the screen | The table of 2.6; the fallback in the same turn; pixels of the window against the software: at most 0.022 % over 2 levels and 3 lone pixels; no message of Metal's checks |
-| `final/` | The files above in one program: window, pictures, speed, tests | The start (0.2 ms), the shader faults and the 15 wrong lists of 2.3; the tints of 2.4; the pictures and the window once more, with the same results |
+| `same/` | A copy of `raster.blood`, `post.blood` and `font.blood` with a record mode, and one Metal file | The differences of the shaded bodies in 1.4; the speed of 1.2; the memory of 2.3; one ray of 2.7; the start test of 2.8; the single marks of 2.4 |
+| `glass/` | Both together in a `ui` window on the screen | The table of 2.6; the fallback in the same turn |
+| `final/` | The tested form of the first draft: window, pictures, speed, tests | The start (0.2 ms), the shader faults and the 15 wrong lists of 2.3; the tints of 2.4 |
 | `perf/pace.js` | A small window without `ui`, with the same settings of the Metal layer | The same rule: one present for each turn gives 60 turns per second, two give 30, with 0, 8 and 12 ms of work |
-| A program of commit `746d552`, built by other work of the session. Later commits changed only documents | `--bench`, three rounds | The table of 1.1 |
+| A program of commit `746d552`, built by other work of the session | `--bench`, three rounds; the command forms of 4.4 | The table of 1.1 |
 
-The speed at the pace of a window (three rounds, load 3 to 5). The number is the time from the first call to the complete
-picture, and in brackets the time of the chip alone. Each picture has the demo scene and one large round body:
+**What `review/` changes against `final/`:**
+
+| File in `review/` | Change |
+|---|---|
+| `package.blood` | `bgx_*`; only macOS. `gpu_none.c` is gone |
+| `src/render/gpu_mac.m` | The names. `bgx_stop` never waits. A mask mark without a mask is refused. A pixel function of its own for edges with 4 samples. `bgx_wrong` is only for the test program: do not take it |
+| `src/render/gpu_view.metal` | `on_stroke` (2.5), triangles that are 2 px wider than the line, the mask by its nearest pixel |
+| `src/render/raster.blood` | A stroke has 12 numbers: the line itself is the last 4 |
+| `src/app/chip.blood` | The two services with the names of 2.3, three layers, 5 tests. `hide` is not a function there |
+| `src/review.blood` | The test scene `rv_scene(.., f)` with the 27 faults, 24 cameras, the four limits, the rule |
+| `src/window.blood` | The window: faults of the hook, sizes, uploads, stop, keys (`wv_key` is `rs_mesh_key` of 2.3), marker, the order of the wait and the frame (`wv_flip`), and the test of the two canvases that change places |
+| `mkmesh.py` | The generator of 4.4 |
+| `floor.txt`, `rule.txt`, `seen.txt`, `proof.txt`, `mask.txt` | The results for 1.4: 1,000 clean views (the smallest value of three pictures), the rule on them, the faults, the scene of stage 0, masks of another size |
+| `hook.txt`, `flip.txt`, `resize_r2.txt`, `uploads_r3.txt`, `stop.txt`, `marker.txt` | The results for 2.2, 2.3 and 2.8: the faults of the hook, the wait and the frame, 24 sizes, the two ways to upload with the keys of the meshes, a picture that takes too long, the marker |
+| `boxes_r3.txt`, `forms_r1.txt`, `slim_r1.txt` | The price of the line rule. The lines "old rule", "early", "blend" and "slim", and "new rule" with 4 samples, are trial forms that the program does not have any more |
+
+The names must get the prefixes of this project (`DlList` there is `DrawList` here). To run it:
+
+```sh
+cd out/probe/review && blood build bw.main -o probe --release
+./probe rule 300          # good views by the rule of 1.4
+./probe proof             # test 8 of stage 0
+./probe hook 2            # the way through a window, with the three faults of the hook
+```
+
+Other modes: `floor N`, `seen 0`, `standard N`, `resize N`, `uploads`, `stop`, `keys`, `mask`, `pace`, `boxes`,
+`marker hold FILE`, `marker look FILE`, and `flip N FIRST FRESH` (1 or 0: the wait before the present; a new texture for
+each picture). Each line goes to the error stream.
+
+**The speed at the pace of a window** (one picture each 16.7 ms, load 3 to 7). The number is the time from the first call
+to the complete picture, and in brackets the time of the chip alone. Each picture has the demo scene and one large body:
 
 | Triangles | 1560 x 1412 px, 1 sample | 1560 x 1412 px, 4 samples | 2448 x 1484 px, 1 sample | 2448 x 1484 px, 4 samples |
 |---|---|---|---|---|
-| 497,664 | 5.5 to 6.1 ms (4.2 to 4.3) | 4.1 to 6.9 ms (2.8 to 5.1) | 6.1 to 6.8 ms (4.9 to 5.1) | 5.6 to 7.9 ms (4.0 to 6.4) |
-| 1,997,574 | 12.8 to 13.1 ms (11.4 to 11.8) | 14.0 to 15.2 ms (12.7 to 13.5) | 12.8 to 14.2 ms (11.3 to 12.9) | 13.9 to 14.6 ms (12.7 to 13.4) |
-| 514,500 in boxes, with 514,500 edges (one round) | 11.7 ms (10.4) | 8.2 ms (6.6) | 13.3 ms (11.6) | 13.4 ms (11.6) |
-| 2,107,392 in boxes, with 2,107,392 edges (one round) | 15.4 ms (14.1) | 15.4 ms (14.0) | 15.3 ms (14.0) | 15.2 ms (13.8) |
+| 497,664, round (4 rounds) | 4.6 to 6.1 ms (3.4 to 4.3) | 4.1 to 6.9 ms (2.8 to 5.1) | 5.7 to 6.8 ms (4.9 to 5.1) | 5.6 to 7.9 ms (4.0 to 6.4) |
+| 1,997,574, round (4 rounds) | 7.7 to 13.1 ms (6.5 to 11.8) | 14.0 to 16.6 ms (7.4 to 13.5) | 8.3 to 14.2 ms (7.0 to 12.9) | 12.7 to 14.6 ms (11.6 to 13.4) |
+| 514,500 in boxes, with 514,500 edges (6 rounds, 4 with 4 samples) | 13.5 to 15.2 ms (12.5 to 14.0) | 8.1 to 11.9 ms (6.8 to 11.3) | 14.4 to 15.2 ms (13.4 to 14.2) | 8.4 to 13.6 ms (7.3 to 12.9) |
+| 2,107,392 in boxes, with 2,107,392 edges (the same) | 17.1 to 19.2 ms (16.5 to 18.1) | 14.7 to 15.4 ms (13.9 to 14.0) | 17.3 to 32.7 ms (16.9 to 28.5) | 14.5 to 15.6 ms (12.6 to 14.5) |
 
-The time does not grow in step with the triangles, because the chip changes its clock with the load. The slowest single
-picture of a run was 7 to 20 ms. The software needs 14 to 15 ms and 45 to 55 ms for the round bodies alone at 780 x 706
-px, and 21 to 23 ms and 62 to 66 ms at 1560 x 1412 px.
+The time does not grow in step with the triangles, because the chip changes its clock with the load. The software needs
+14 to 15 ms and 45 to 55 ms for the round bodies alone at 780 x 706 px, and 21 to 23 ms and 62 to 66 ms at 1560 x 1412
+px. The rounds with round bodies are in `same/pace_63_1.txt` to `pace_63_3.txt` and `review/boxes_r3.txt`.
 
-**Not measured:** BloodCAD's own window with the hook (stage 0), and its loop on the glass (stage 1a). Any Intel Mac,
-any iPad, any Mac with two chips. A remote session and a virtual Mac. The look of the still picture with 4 samples.
-The stub for Linux and Windows. A Mac under macOS 15 or 26. Another screen than the built-in one.
+**Not measured:** BloodCAD's own window with the hook (stage 0). Any Intel Mac, any iPad, any Mac with two chips. A remote
+session and a virtual Mac. The look of the still picture with 4 samples. A Mac under macOS 15 or 26. Another screen than
+the built-in one.
+
+**Only design, not run:** the functions for the session and the shell in 2.4, 2.8, 4.2, 4.4 and 4.5. They were checked
+against the source. The refusal of a chip that is not from Apple. `hide` as a function of the service. The second try
+and the messages. The list of needed meshes of stage 1b (the call `bgx_keep` itself is tested).
+
+--------------------------------------------------------------------------------
+
+## 7. Changes after review
+
+Four reviews read the first draft (`fa6300e`), and the coordinator of the work gave their findings as the points A to F.
+Each point was checked against the code of `db7ce2b`.
+
+| Point | Finding | Result |
+|---|---|---|
+| A | The order 1a, 0, 1b; stage 0 as a small, real proof | Taken. Stage 0 is a new text (4.2): 7 functions, 6 rules with numbers, all by script. What needs a person is an "owner checkpoint". The three names that stood in the text before their stage (`keep`, the mask, `tint_tris`) are in 1b only |
+| A | The `ffi` block is an exception to house rule 6 | Taken (4.1) |
+| A | `--renderer` together with `--no-worker` | Taken: `app_opts` (4.2) |
+| B | Cut the time rule, fewer pixels, the path for other chips, the stub, most of the Photo mode section, the fault switch | Taken. A chip that is not from Apple gets the software (1.5). The faults are in tests only |
+| B | Stage 3 is the gate and the public numbers | Taken. It also measures the hover, because 1.2 leaves it out |
+| B | Keep the setting | Kept. Auto equals GPU on a Mac whose start test passes (2.8) |
+| C1 | `record()` shares state with the software canvas | Taken: a second canvas, `drawn_q = 0`, one more condition in `render`, two tests (2.4, 4.2). `Save picture` also needed a line: it would hide a change of the same turn from the chip |
+| C2 | `ses_fx_apply_scaled` writes `rgba` itself | Taken: it is in the table of 2.4, and one mark stands for both functions. But no shadow was lost: a list has the full size, and the key of the mask holds that size (`ses_fx.blood:134-142`). So a list never reaches the scaled path |
+| C3 | `post_smooth` and `ses_fx_passes` on a recording canvas | Taken: a branch at the head of `ses_fx_passes`. `post_smooth` itself does no harm: it returns at once on a canvas without pixels |
+| C4 | Two more places with one `tri3` for each triangle | Taken: four places (2.4) |
+| C5 | Keys for the base bodies, and no second upload when a tool opens | Taken: a key of the content (2.3), measured. It is computed only when the chip draws |
+| C6 | `ShgChip` needs `clear_external` | Taken: `hide` (2.2, 2.3) |
+| C7 | `upload_external` for the software pixels | **Refused, measured** (2.2): 0.3 to 0.8 ms more for each software picture, because it makes a new texture each time. Two fields, `own` and `img`, remove the trap at no cost |
+| D | The wait of 2 s, one stall for the whole run, a crash at each start, no way out | Taken (2.8): 500 ms, a second try after 30 s, a marker, a message also with Auto, "Next renderer" as the way out of each state. All texts, `shg_choose` and the three states are there. The wait is 500 ms and not less, because one of 9,120 good pictures took 262 ms |
+| E | `--compare` never tests the bind, the sRGB view and the sampling | Taken: it goes through the window (4.2). Measured: a missing sRGB view, the picture before, and a picture that is one pixel too small each break all four limits |
+| E | Faults of colour, order and place; limits for regions; limits that each fault breaks | Taken (1.4): 27 faults and 3 of the hook, L3 and L4, all measured. L1 is 0.04 % in place of 0.15 %. L2 is 40 in place of 30, because good views have up to 32. The sentence that a commit may raise L1 to 0.3 % is gone. For this the shader needed the exact rule for lines (2.5): with the old one a clean view had 57 lone pixels |
+| E | Test models, the command form, `first picture`, the commands for "unchanged" | Taken (4.4, head of section 4). The forms ran with a program of today |
+| F | The depth allowance is in `rs_fill` and `rs_stroke`; flat triangles light once | Corrected (2.5) |
+| F | The quoted `bind_external` was shortened; more refusals | Corrected: the real text (2.2) |
+| F | The lines of the hover are 3280 to 3293 | Corrected (1.1) |
+| F | `step.blood:1573` is `note_measure_stale` | True. 2.6 names the lines 1573 and 1630. The second one is right: it is in `dispatch_prepare`. This revision does not touch 2.6, so the builder of stage 1a gets this point |
+| F | "Two frames per turn" is shown only for turns with events | True for the first draft. Stage 1a has measured it since then: a turn of a camera move without events had one frame already (commit `e8b535b`) |
+| F | The goals leave out the hover ray | Taken (1.2) |
+| F | The names `gpu_*` can meet the names of the language | Taken: `bgx_` |
+| F | The grep of stage 3 finds this document | Taken: it looks at `site`, `README.md` and `docs/launch` |
+| F | The header says no state | Taken |
+
+**A mistake of the first draft that no review found:** 2.2 said that a frame of the window waits for our drawing. That is
+wrong (measured). The order of the plan was right already, because it has its own wait. New are the reason in 2.2, the
+comment at `shg_done`, and the test for the place of the wait (test 6 of 4.2).
+
+**Changes that no review asked for:** the exact rule for lines in the pixel shader; a second pixel function for 4
+samples; a mask mark without a mask is refused; the marker also around the first picture of the view; a failure is
+forgotten after 1,000 good pictures; the comparison of the PNG files of `--shots --gpu`.
