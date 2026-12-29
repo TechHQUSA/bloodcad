@@ -170,3 +170,12 @@ Minors of the last review, open:
 - A held sketch shape during Cmd+Z: `ses_grip_ok` checks only `sketching` (older, not traced).
 - A project file edited by hand that leaves out sizes can stop the program: Raise degree and Rebuild (`src/app/ses_curve.blood:611`), the ghost of Move (`src/app/ses_overlay.blood:467`).
 - An axis lock with a typed number replays twice (`src/app/ses_grab.blood:357`).
+
+## After Photo mode, last points (2026-12-28)
+
+Open Minors from the review of `d0ba10a` (in main as `746d552`):
+
+- Save photo directly after a change of the view, before the next step of the tracer, writes the picture of the old view (older than this change).
+- `src/app/ses_fx.blood:531,552`: the first guess of the step time counts a band as 120 ms at most. On a very slow machine the first steps of a pass run long until measured slices correct it.
+- `src/render/rt_lanes_tests.blood:341`: the only test of a model far from the origin uses places that single precision holds exactly. Add a small model at a place such as 100000.003 mm and assert no self-shadow on a flat face.
+- After the Mac slept, the bench lines for pass time and meter time are wrong. Nothing else reads these sums.
