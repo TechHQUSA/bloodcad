@@ -62,8 +62,8 @@ for n, act in enumerate(script, 1):
 '''
 
 
-def runner(groups, folder):
-    """The runner as a module, with these group files and the stand-in."""
+def runner(groups, folder, commit=("abc1234", [])):
+    """The runner as a module, with these group files and the stand-in. `commit`: what it says about the sources, None asks git."""
     scripts = os.path.join(folder, "scripts")
     os.makedirs(scripts, exist_ok=True)
     for name, text in groups.items():
@@ -77,6 +77,8 @@ def runner(groups, folder):
     spec = importlib.util.spec_from_file_location("passrun", os.path.join(HERE, "pass.py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    if commit:
+        module.commit = lambda: commit
     return module
 
 
@@ -300,6 +302,40 @@ class Pass(unittest.TestCase):
             with open(os.path.join(m.OUT, "totals.json"), "w", encoding="utf-8") as f:
                 json.dump({"scenarios": 6, "faults": {"1": True}}, f)
             self.assertEqual(m.stale(), ["totals.json is from an older runner"])
+
+    def test_the_document_names_the_commit_of_the_run(self):
+        """A later merge changes the program of "this commit", so mkdoc.py names the one that ran. It must have all sources."""
+        groups = {"one": ONE + GOOD, "faults": GONE}
+        with tempfile.TemporaryDirectory() as folder:
+            self.module = runner(groups, folder)
+            self.run_once(*WHOLE)
+            self.assertEqual((self.totals["commit"], self.module.stale()), ("abc1234", []))
+            self.module = runner(groups, folder, ("abc1234", ["src/a.blood", "package.blood"]))
+            self.run_once(*WHOLE)
+            self.assertEqual(self.module.stale(), ["the last run was not a whole one: no commit with src/a.blood, package.blood"])
+        with tempfile.TemporaryDirectory() as folder:
+            m = runner({}, os.path.join(folder, "run"), None)
+            m.ROOT = folder
+            git = lambda *a: subprocess.run(["git", "-C", folder, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", *a], capture_output=True, text=True, check=True).stdout
+
+            def write(name, text):
+                os.makedirs(os.path.dirname(os.path.join(folder, name)), exist_ok=True)
+                with open(os.path.join(folder, name), "w", encoding="utf-8") as f:
+                    f.write(text)
+
+            git("init", "-q")
+            write("src/a.blood", "1")
+            write("docs/a.md", "1")
+            git("add", "src", "docs")
+            git("commit", "-q", "-m", "one")
+            at = git("rev-parse", "--short", "HEAD").strip()
+            self.assertEqual(m.commit(), (at, []))
+            write("docs/a.md", "2")
+            self.assertEqual(m.commit(), (at, []))
+            write("src/a.blood", "2")
+            write("src/new/b.blood", "1")
+            write("tools/check/pass/one.txt", "1")
+            self.assertEqual(m.commit(), (at, ["src/a.blood", "src/new/b.blood", "tools/check/pass/one.txt"]))
 
     def test_the_document_is_not_written_from_a_part(self):
         """mkdoc.py itself: it says why, and leaves the document as it is."""

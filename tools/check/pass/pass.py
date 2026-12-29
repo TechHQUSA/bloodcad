@@ -21,9 +21,9 @@ scenario. The traces are out/pass/GROUP_COMMAND_NAME.jsonl: the program changes 
 out/pass/findings.txt has every finding with its script and what explains it, out/pass/summary.txt the state at each
 mark of each scenario, out/pass/texts.txt every hint and message. A finding is a place to look at, not always a fault.
 A scenario is skipped when its command has no button in the state that it needs. out/pass/totals.json has the numbers of
-the last run, what it left out, and a hash of the program, of this file and of each file with scripts: gen/mkdoc.py
-writes no document when one of them changed since then (`stale`). Its `run` is the first line of findings.txt too, so
-that line is another one in each run.
+the last run, what it left out, its commit, and a hash of the program, of this file and of each file with scripts:
+gen/mkdoc.py writes no document when one of them changed since then (`stale`). Its `run` is the first line of
+findings.txt too, so that line is another one in each run.
 
 A group file has blocks:
 
@@ -1039,10 +1039,17 @@ def inputs():
     return out
 
 
-def lacks(o, groups, wanted):
+def commit():
+    """The commit of the sources, and the files that decide the result of a run and are not in it as they are now."""
+    git = lambda *a: subprocess.run(["git", "-C", ROOT, *a], capture_output=True, text=True).stdout.splitlines()
+    return "".join(git("rev-parse", "--short", "HEAD")), [x[3:] for x in git("status", "--porcelain", "-uall", "--", "src", "package.blood", "package.lock", "tools/check/pass")]
+
+
+def lacks(o, groups, wanted, loose):
     """What gen/mkdoc.py needs and this run does not have."""
     out = [f"no group {g}" for g in groups if g not in wanted] + [f"only a part of {g}" for g in groups if wanted.get(g)]
     out += [f"no --{k}" for k, v in (("strict", o.strict), ("shots", o.shots), ("expect-gone", o.expect_gone)) if not v]
+    out += [f"no commit with {', '.join(loose)}"] if loose else []
     return out + ([] if (SIZE, LAYOUT) == NORMAL else [f"another window: {SIZE} {' '.join(LAYOUT)}"])
 
 
@@ -1052,7 +1059,7 @@ def stale():
     if not os.path.exists(path):
         return ["there is no totals.json: no run ended"]
     t, out = json.loads(read(path)), []
-    if "run" not in t:
+    if "commit" not in t:
         return ["totals.json is from an older runner"]
     if t["lacks"]:
         out.append(f"the last run was not a whole one: {', '.join(t['lacks'])}")
@@ -1152,7 +1159,7 @@ def main(argv):
         os.remove(f)
     if not os.path.exists(BIN):
         stop(f"there is no program {BIN}: build it")
-    this, made_of = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {os.getpid()}", inputs()
+    this, made_of, (at, loose) = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {os.getpid()}", inputs(), commit()
 
     # What explains a finding.
     rules = right + [r for b in faults.values() for r in b.rules]
@@ -1221,7 +1228,7 @@ def main(argv):
         print(f"could not run: {text}")
     code = 2 if broken else code
     with open(os.path.join(OUT, "totals.json"), "w", encoding="utf-8") as f:
-        json.dump({"run": this, "exit": code, "lacks": lacks(o, groups, wanted), "inputs": made_of, "scenarios": len(mine), "commands": commands, "clean": clean, "skipped": len(bare), "findings": len(found), "kinds": by,
+        json.dump({"run": this, "commit": at, "exit": code, "lacks": lacks(o, groups, wanted, loose), "inputs": made_of, "scenarios": len(mine), "commands": commands, "clean": clean, "skipped": len(bare), "findings": len(found), "kinds": by,
                    "right": sum(1 for *_, fits in found if fits and fits[0].fault is None), "pictures": len(made), "faults": {f.block.cmd: f.fixed for f in shown}}, f)
     return code
 

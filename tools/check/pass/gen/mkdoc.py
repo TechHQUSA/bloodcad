@@ -3,8 +3,8 @@
     tools/check/pass/run.sh --strict --shots --expect-gone LIST && python3 -B tools/check/pass/gen/mkdoc.py
 LIST: the faults that are fixed (the last document has the list). The numbers of the runs and the state of each fault are
 those of the last run (out/pass/totals.json): a fault is "fixed" only when all its scripts showed that in this run. It
-writes nothing, and says why, when that run was not the whole one or when the program, the runner or a script changed
-since then."""
+writes nothing, and says why, when that run was not the whole one, when its source or scripts are in no commit, or when the
+program, the runner or a script changed since then. The document names the commit: it stays true after a merge."""
 import importlib.util
 import json
 import os
@@ -155,9 +155,9 @@ doc = f"""# Click-through of the window
 Two passes drove the commands and wrote down what a person would see:
 
 - Live pass, on 2026-12-27: a test copy of the program (commit 3f214aa) in a real window, with its own home folder.
-- Trace pass, first on 2026-12-27 and again on {DAY}: the program of this commit, without a window. Scripts go through the
-  real session and window code. After every action the program writes one line with all that the window shows
-  (`--trace FILE`).
+- Trace pass, first on 2026-12-27 and again on {DAY}: the program of commit {T['commit']}, without a window. Scripts go
+  through the real session and window code. After every action the program writes one line with all that the window
+  shows (`--trace FILE`).
 
 ## Result
 
@@ -223,8 +223,8 @@ A script changes files only in the folder of its trace and below, whatever way i
 `.bendwright`, the folders where the program keeps its unsaved work. An action that is refused says so in `miss`.
 
 To change a row of the table, change `tools/check/pass/gen/flist.py`. Then run `mkfaults.py`, the pass with everything, and
-`mkdoc.py`. Nobody writes "fixed" by hand: it comes from that run. `mkdoc.py` refuses a run that was not the whole one, and
-one that is older than the program or a script.
+`mkdoc.py`. Nobody writes "fixed" by hand: it comes from that run. `mkdoc.py` refuses a run that was not the whole one, a run
+with source or scripts that are in no commit, and one that is older than the program or a script.
 
 Today {T['clean']} of {T['scenarios']} runs have no finding, and {T['skipped']} were skipped: they press the button of a command that has none on the screen.
 The other {T['scenarios'] - T['clean'] - T['skipped']} have {T['findings']} findings. {T['findings'] - T['right']} of them come from an open fault of the table. {T['right']} are no fault
