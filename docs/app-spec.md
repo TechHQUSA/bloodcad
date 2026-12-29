@@ -157,7 +157,8 @@ was undone too.
 3. An open edit (Offset, Mirror, Row), or the selected constraint.
 4. The selection.
 5. The tool, when there are shapes: "Your shapes stay. Press Finish sketch to use them, or Esc again to leave". Also when they were all
-   deleted or undone: "The sketch has no shapes now. Press Redo, or press Esc again to leave" (or "Undo that, ...").
+   deleted or undone: "The sketch has no shapes now. Press Redo, or press Esc again to leave" (or "Undo that, ..."). The points of an
+   unfinished line that Undo took go with the tool, as the points that show do.
 6. The sketch. With work the window first asks "Discard the sketch changes?". Only a click on Discard loses the work: Enter, Esc and a
    click outside keep the sketch open.
 
@@ -168,8 +169,9 @@ was undone too.
 | The check mark that turns a step on | The step goes on and the sketch stays open: it can need the body of that step. Only the sketch of a step that is not kept yet gets the same messages. |
 | Cancel in the box "Working on ..." | Stops the update. The sketch stays as it is. An edit of its step from before the update stays one edit: when the sketch closes, the step is open again, and Cancel takes all of it back. When the model before the update does not have the step of this sketch, the update goes on and the message is "Finish or cancel the sketch first". (`Esc` is then for the sketch.) |
 | Finish of the path of a Sweep, and the body that the Sweep joins is not there | The sketch stays open. While the model is updating: "The model is still updating. Finish the sketch when it is there". Else: "The body of this sweep is not there. Turn its step on first", or "... Its step has an error: repair it first". |
-| Undo in a sketch | With a started shape (a first corner, the points of an unfinished line): that goes, and nothing else. Then the last finished change. While the button holds a shape or draws one, what it holds goes back and the drag ends. Redo with nothing to redo: "Nothing to redo", and a started shape stays. |
-| Undo in a sketch that came back from a recovery | Takes back what was drawn or clicked since then. After that: "The sketch came back from a recovery. Its earlier steps cannot be undone". Nothing is dropped: the points of an unfinished line stay, also when Backspace took some of them. |
+| Undo in a sketch | One thing at each press: the last point of a started shape (a first corner, the points of an unfinished line), as Backspace takes it. Then the last finished change. While the button holds a shape or a new point, what it holds goes back and the drag ends. |
+| Redo in a sketch | Puts back what Undo took, the last one first: a finished change, or a point (also one that Backspace took). A started shape stays. The points come back until a new point, the end of the shape, another change, another tool or `Esc`; only a change of Line to Curve and back keeps them. With nothing to redo: "Nothing to redo". |
+| Undo in a sketch that came back from a recovery | Takes back what was drawn or clicked since then. After that: "The sketch came back from a recovery. Its earlier steps cannot be undone". Nothing is dropped: the points of an unfinished line that came back stay. Backspace can take them, and Redo puts them back. |
 
 The sketch of a step opens where its step stands. The document knows the place of a body, so this is right also before the model is
 there. A construction plane or a face comes with the model: the open sketch goes there when the model arrives, and it goes along when
@@ -304,7 +306,7 @@ nowhere else, and it does not change the project file format.
 | `kept.txt` | only in a folder whose work was opened, but did not come back whole |
 
 - **Unsaved work** (`Session.unsaved`) is a change of the document, an open sketch with work, or a line with two or more points that is not
-  finished. The title shows it: "BloodCAD - not saved", or "lid * - BloodCAD" with a project file. A document without a file, a step and a
+  finished. Points that Undo or Backspace took count while Redo can put them back. The title shows it: "BloodCAD - not saved", or "lid * - BloodCAD" with a project file. A document without a file, a step and a
   named value holds nothing, also with another printer or material: no question, no copy, no offer.
 - **Undo back to what the file has** (`Doc.like_file` compares the text of the file): the star goes and no copy stays, because the file has
   all of it. While Redo can bring back work from after the file was written, New, Open, Example and a recent file ask "Discard the undone
@@ -315,7 +317,8 @@ nowhere else, and it does not change the project file format.
   after the other come back together. The copy never goes back past an edit: a step that was deleted before the last edit stays away.
   Printer and material are a setting, not a step: the copy has the ones of now, as after Undo.
 - **All shapes of the open sketch were deleted or undone:** the copy holds the last ones, by the same rule. But when the document has them,
-  because it is the sketch of a step, the copy holds the sketch as it is. A change that was undone stays undone.
+  because it is the sketch of a step, the copy holds the sketch as it is. A change that was undone stays undone. When the last work was an
+  unfinished line, and Undo or Backspace took its points back, the copy holds the whole line and the shapes that were there with it.
 - **Write:** 250 ms after the last change, on a thread, and not while the button is held. But a change waits 15 s at most: a longer drag is
   written while it goes on, and so is work after a release that got lost. The window writes it once more when it closes, because there is no
   question then. Save, New and a discarded sketch take the journal away.
