@@ -277,6 +277,10 @@ Quality, the flag Printed look, and the buttons Save photo and Back to model. `E
 - Command palette: all `ses_commands()` filtered by a case-insensitive substring. The exact name comes first, then the names that start with the text, then the rest. Enter runs the first match.
 - Toast when `toast_seq` changes (2.5 s).
 - `request != 0`: run the file dialog / IO in the main loop (not in `on`), then call the matching session function and clear it. New, Open, Example and a recent file with unsaved changes ask "Save changes?" at the same press (`shell_next_action`; the live loop and `sht_turn_one` of the trace keep one order). Enter is Save, Esc is Cancel, and Discard needs a click.
+- **A project file that leaves out sizes of a step**, because somebody changed it by hand, opens with the standard values for them, and the
+  message names the steps: "Opened lid.bloodcad. Box 1 has standard values for sizes that the file leaves out". The star shows, because the
+  file does not have these sizes. Recover and the command line say the same. Sizes that a kind of step got later are no loss: an old project
+  opens without a word.
 - File panels start in the folder of the project, else in the folder of the last file that a panel gave since the start of the program.
 - The Save panel shows the whole file name and gets no file type, because macOS adds the ending of a type that no program declares a second time. A missing ending is added. The panel did not ask about that file, so a file that is there already is not replaced: "lid.bloodcad is there already. Pick it in the panel to replace it, or type another name".
 - Save photo writes `NAME-photo-N.png` with the first free N beside the project. Without a project file, or when its folder is gone, it asks with a Save panel. It never writes to the working folder without a question.
