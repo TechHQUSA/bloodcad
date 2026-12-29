@@ -874,8 +874,10 @@ and highest of 3 runs with the example and of 2 runs with the large model):
 *   A camera move starts with two or three frames that do not wait for the screen. So it says a little more than 60.
 *   The answer to a press that changes the view comes with the picture. With the large model a press on Fit shows after 23
     ms, where the button lit up after 1 ms before. The picture itself comes at the same time as before (23 to 24 ms).
-*   The three runs of the example were made before the rule for the scene of a photo came in. One run after it gave 60.0,
-    60.7, 60.5, 64.3 and 64.7 for the first five rows.
+*   The three runs of the example were made before the rule for the scene of a photo came in. The program as committed
+    gave 59.8, 60.8, 60.5, 64.1 and 62.2 for the first five rows. In that run of 21 seconds, with its rests, 721 frames
+    came to the glass and 6 were skipped.
+*   A press on Photo with the large model shows its light after 1 to 3 ms, and its first picture after 148 to 155 ms.
 *   With other programs at work (load 10 to 16) one run of the new order with the example gave 33 to 41.
 
 **Done when:** the tests pass; the software pictures are unchanged; the script says 55 or more new pictures per second for
