@@ -1,6 +1,6 @@
 # Social media posts
 
-Three versions of one announcement. Replace `[link]` with the real link. It counts as 23 characters on X.
+Three versions of one announcement. The links are filled with the page address. Each counts as 23 characters on X.
 The pictures are in `site/img/`.
 
 ## Short (one post)
@@ -8,7 +8,7 @@ The pictures are in `site/img/`.
 Picture: `window.jpg`
 
 <!-- short: start -->
-BloodCAD is a pre-alpha CAD program for 3D printing, written in Blood, a new language that is pre-alpha too. Own geometry kernel, sketcher and path tracer. I direct AI agents, and they write the code. 63 faults, 62 fixed, all listed. Source release: soon. [link]
+BloodCAD is a pre-alpha CAD program for 3D printing, written in Blood, a new language that is pre-alpha too. Own geometry kernel, sketcher and path tracer. I direct AI agents, and they write the code. 63 faults, 62 fixed, all listed. The source is public. https://techhqusa.github.io/bloodcad/
 <!-- short: end -->
 
 ## Thread (five posts)
@@ -18,7 +18,7 @@ BloodCAD is a pre-alpha CAD program for 3D printing, written in Blood, a new lan
 Picture: `window.jpg`
 
 <!-- thread 1: start -->
-BloodCAD: a pre-alpha CAD program for 3D printing, written from scratch in Blood, a pre-alpha language. It has its own geometry kernel and its own renderer. It runs on your Mac with no cloud and no account. A hobby experiment, not released yet. Source release: soon.
+BloodCAD: a pre-alpha CAD program for 3D printing, written from scratch in Blood, a pre-alpha language. It has its own geometry kernel and its own renderer. It runs on your Mac with no cloud and no account. A hobby experiment, not a product. The source is public.
 <!-- thread 1: end -->
 
 ### Post 2
@@ -50,7 +50,7 @@ Photo mode is a path tracer, and it is written in Blood too. BloodCAD rendered t
 Picture: `curve.jpg`
 
 <!-- thread 5: start -->
-AI agents (Claude) write the code, and I direct them. That needs hard checks: a script ran 162 of the 164 commands and found 63 faults; 62 are fixed. Solids are triangle meshes today. An exact kernel is at stage 1 of 6: the curves. [link]
+AI agents (Claude) write the code, and I direct them. That needs hard checks: a script ran 162 of the 164 commands and found 63 faults; 62 are fixed. Solids are triangle meshes today. An exact kernel is at stage 1 of 6: the curves. https://techhqusa.github.io/bloodcad/
 <!-- thread 5: end -->
 
 ## Long (LinkedIn)
@@ -67,7 +67,7 @@ It runs on your Mac with no cloud and no account.
 
 I direct AI coding agents (Claude), and they write the code. To check that work, a script ran 162 of the 164 commands, 2,544 runs in all. It found 63 faults; 62 are fixed.
 
-This is an experiment. Solids are still triangle meshes, and the exact kernel is at stage 1 of 6. The source is not public yet. It comes soon: [link]
+This is an experiment. Solids are still triangle meshes, and the exact kernel is at stage 1 of 6. The source is public: https://techhqusa.github.io/bloodcad/
 
 #CAD #3Dprinting
 <!-- long: end -->
