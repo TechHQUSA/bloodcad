@@ -1,12 +1,16 @@
 # Exact kernel, stage 2: build document
 
 *   **Author:** BloodCAD owner, with Claude
-*   **Status:** Draft for review. No code of stage 2 exists.
-*   **Date:** 2026-12-28
+*   **Status:** Revised after review. No code of stage 2 exists. Do not build from the text before this revision.
+*   **Date:** 2026-12-28. Revised 2026-12-30.
 *   **Base:** commit `11036a4` of 2026-12-29. All line numbers are of this commit. The toolchain is Blood 0.0.23. The
     measurements ran on `db7ce2b`. `src/kernel` and `src/io` are the same in both.
 *   **Design:** `docs/superpowers/specs/2026-12-27-exact-kernel-design.md`. This text calls it "the design".
     Section 2 lists every point where this document changes it. For stage 2, this document is then the right one.
+*   **Revision 2026-12-30:** the four reviews in `docs/handoff/kernel-stage-2-review.md` are applied. Every claim was
+    checked against the code of `11036a4` before the edit; the places that changed say (review) where the review asked
+    for it. The owner answered Q1 to Q4 on 2026-12-30 (card t_e1d44cc8): the answers stand in 6.1 and in the rows they
+    decide. Section 4.2 starts with the first slice.
 
 ## How to use this document
 
@@ -92,7 +96,7 @@ A body that is faceted stays faceted in later steps. Only a step that makes a ne
 4.  After an export to STEP, IGES or BREP, the message tells how many bodies have true surfaces.
 5.  On the command line: `--exact on` or `--exact off`. `bloodcad info` prints the mark of each body.
 
-The switch is off until package P19b. P19b makes it on by default when all numbers of section 5 pass.
+The switch is off until package P19b. P19b makes it on by default only when every command of 5.1 and 5.2 passes with its recorded pass text (the gate of P19b, step 4).
 With the switch off there is no mark, no new message, and each output is byte for byte the output of today.
 
 ### 1.4 What stage 2 does not change
@@ -117,7 +121,8 @@ The design makes the mesh of an exact body with the tessellator (`ex_mesh`). The
 | STL files | each new cylinder, cone, ball and ring changes | none changes |
 
 **Decision: B.** The mesh tool runs as today and its solid is `DocSet.solid`. The exact body is made beside it.
-A check (`ex_agree`, 3.4) proves that both are the same shape. When it fails, the body is faceted.
+A check (`ex_agree`, 3.4) proves that both are the same shape, and places every face of the mesh on its surface
+(review finding 1: a count of faces, volumes or areas alone proves nothing). When it fails, the body is faceted.
 
 Results of B:
 
@@ -126,7 +131,9 @@ Results of B:
 *   `ex_mesh` stays as a thin function that the checks use. The first tool without a mesh twin (stage 3) needs it
     for the screen. The slow cases of A.1 must be solved there (risk R2).
 
-This is owner question Q1.
+Owner answer Q1 (2026-12-30): decision B stands, but the rough mesh of today's tools is no proof of the exact body.
+The agreement rule of 3.4 places every face, and a result made under the drag budget is never proof: it carries the
+mark of reason 4 until the full budget runs again (D31).
 
 --------------------------------------------------------------------------------
 
@@ -141,16 +148,16 @@ This is owner question Q1.
 | D3 | `src/kernel/exact.blood` holds the model, the check and the builders | The file would be large, and packages must run at the same time | Three files: `exact.blood`, `ex_make.blood`, `ex_in.blood`. New besides: `doc_exact.blood`, `shell_exact.blood`, `exact_ref.blood` |
 | D4 | The shells list the faces in index order | A shell of a file can hold two closed pieces, and today's mesher then gives a wrong mesh without a report (measured, A.4) | Each shell is one connected piece and lists its faces in rising order. All shells together hold each face once. The outer shell is the one with the positive volume |
 | D5 | `ex_problem` runs before each use of a body | A move of a checked body is exact, and the window's own process makes it | `ex_xf` of a checked body is not checked again. A test proves it on all cases |
-| D6 | A face whose direction is not in the file makes the body faceted | The IGES reader gives no direction for any face. The BREP reader gives the same one for all (read) | The import finds the direction from the accepted mesh and from the loops (3.6). Owner question Q3 |
-| D7 | One budget for each step | Opening a file and an import check many bodies at once in the window's process | One more budget, shared by all bodies of one file: opening, import, export (3.3) |
-| D8 | The table of tools does not name Align and Copy | Both keep the shape of a body | Both keep the exact body. Owner question Q4 |
+| D6 | A face whose direction is not in the file makes the body faceted | The IGES reader gives no direction for any face. The BREP reader gives the same one for all (read). Owner answer Q3: a direction found from the mesh is unknown, not known | The direction of the file wins where the file names one (STEP), and the mesh must agree with it; a differing sense is faceted (review finding 5). Where the file names none, the face stays faceted (3.6) |
+| D7 | One budget for each step | Opening a file and an import check many bodies at once in the window's process | Each body or asset has its own `EX_WORK` budget; no pool is shared, so no mark depends on the order of the bodies (review finding 8) (3.3) |
+| D8 | The table of tools does not name Align and Copy | Both keep the shape of a body | Both keep the exact body. Owner answer Q4: yes, and both stay exact within the first slice (4.2) |
 | D9 | The tolerance of an import is its largest gap | A check at the same points can then fail by rounding | `tol = max(0.00001, 1.01 * gap)` |
 | D10 | At most 20,000 faces and 200,000 control points | Points, curves and edges have no limit, so the bytes of a body have none either | At most 200,000 of each of these three too. A body then takes under 56,000,000 bytes in BRX1 |
 | D11 | Nothing on the memory of the cache | The cache keeps up to 400 results | An exact body counts in the cache as 30 triangles for each face and 1 for each control point |
 | D12 | Reason 3 is "BODY was already faceted", with the name | The name of a body is not in the step key | The cached text has no name. The list shows the first cause: the step that made the body faceted |
 | D13 | A project stores `exact/KEY.brx` | After Open, the reason of a faceted import is lost | A second small entry `exact/KEY.txt` keeps the reason |
 | D14 | `ex_sheet_problem` checks an open sheet | Only `xs_sew` (stage 3) uses sheets | Not in stage 2. An open body stays faceted |
-| D15 | Each replay takes at most 2 times its baseline | A replay of one primitive takes 0.002 to 0.03 ms, and its exact check 0.02 to 0.46 ms (measured) | A replay under 50 ms passes, as in the curves group. Owner question Q2 |
+| D15 | Each replay takes at most 2 times its baseline | A replay of one primitive takes 0.002 to 0.03 ms, and its exact check 0.02 to 0.46 ms (measured) | A replay under 50 ms passes only with a reproducible measurement (owner answer Q2): the median of `EXC_RUNS` at a load under 8, confirmed by one more run that gives the same verdict. P18b makes this change |
 | D16 | The referee writes one STEP file per case | Goal 3 also covers IGES and BREP | It writes all three formats |
 | D17 | Each reader runs `ex_problem` before the body is used | The window decodes an answer of the geometry process on the thread that draws. A full check there would stop the picture, for up to 1 s for each body | The wire gets the structure check of `brx_decode` only. The full check runs where a body is made or read from a file, and again before each export (3.3). A body that fails at the export goes out as flat faces, and a note says so |
 
@@ -168,7 +175,7 @@ This is owner question Q1.
 | D25 | `doc_replay` takes meshes of the last replay by their tag | It takes the exact body the same way |
 | D26 | `DocMeshes.exact` means "the face table comes from the file" | The new fields have other names: `forms` and `why` |
 | D27 | An assembly stores each body once with a matrix for each place. The meshes are one solid for each place | The normal form is made once for each body and moved to each place |
-| D28 | The window moves the meshes of an import before it stores them (`ses_export.blood` 190) | The exact bodies move with them |
+| D28 | The window moves the meshes of an import before it stores them (`ses_export.blood` 194; review readiness corrected 190) | The exact bodies move with them |
 | D29 | The window itself runs new primitives, new imports, Move, Copy and Delete (`geo_runs_here`) | The exact code runs in the window's process too. It must not stop the program |
 | D30 | `GeoReq` does not know of a drag. `geo_sig` takes `DocData` | Two new fields in `GeoReq`. `geo_look` mixes the switch into the signature |
 | D31 | A drag shows older answers from the cache (`geo_show_older`) | A result with a used-up drag budget is marked `rough`. It stays during the drag and leaves the cache when the hand goes up (3.12) |
@@ -187,7 +194,7 @@ This is owner question Q1.
 | D44 | The design does not name these files: `geo_check`, `x_limit`, `session`, `ses_cmds`, `shell_trace`, `main` | Section 3.2 lists every file |
 | D58 | When the geometry process ends at a step, that step goes off (`geo_lost`) | The process says when the exact part of a step starts. A fault there turns the switch off, not the step (3.12) |
 | D59 | A replay stops starting steps after 60 s (`DOC_REPLAY_MS`). The later steps get an error | The time of the exact parts does not count. Else a project could get an error only because the switch is on |
-| D60 | A fault in the window's own process ends the program. The next start offers the same project again | After such a start the switch is off for that run (3.15). Else the same fault could end the program again and again |
+| D60 | A fault in the window's own process ends the program. The next start offers the same project again | The window writes a marker file that names the step whose exact part runs (review finding 3). The next start keeps the switch on and blocks the exact part of that one step only (3.15). Else the same fault could end the program again and again |
 | D61 | The undo rules changed. Esc gives back the whole undo and redo lists (`GeoList`). Undo and Redo compare the steps with the text of the file (`Doc.mark_file`). Printer and material are a setting without an undo point (`Doc.set_profile`) | All of this works on `DocData`, which holds no exact body and no switch. So the lists and the mark "not saved" work as today. After Undo and Redo the exact bodies come from the cache by their key. `Doc.set_exact` makes no undo point and leaves `dirty`, `file` and `file_redo` alone. `good_exact` stands beside `good_dirty` |
 | D62 | A project file ends in `.bloodcad` or in the old `.bwproj`. `doc_is_project` decides (`doc_import.blood` 60) | No new test of an ending. The calls of today stay. `dex_open_as` gets only paths that passed one of them. Both endings have the same entries, so both keep exact forms. P16b tests it |
 | D63 | A project that leaves out sizes opens with standard values and a sentence (`Doc.mended`) | `dex_open_as` keeps `mended`, and the lines of `cli.blood` that show it stay |
@@ -336,7 +343,7 @@ Constants of `exact.blood`:
 | `EX_MAX_EDGES` | 200,000 | Points, curves and edges of one body: this many of each |
 | `EX_WORK` | 1,000,000,000 | The budget of one step, and of one body of a file (about 1 s) |
 | `EX_WORK_DRAG` | 30,000,000 | The budget of one step during a drag (about 30 ms) |
-| `EX_WORK_FILE` | 5,000,000,000 | The budget of all bodies of one file together: one import, one opened project, one export |
+| ~~`EX_WORK_FILE`~~ | dropped in the revision | Review finding 8: a shared pool gave order-dependent marks. Each body or asset has its own `EX_WORK` |
 
 Other constants: `BRX_MAX_BYTES` 67,108,864 (`brx.blood`): one block of bytes. The zip package reads no larger entry.
 A body within the limits above takes under 56,000,000 bytes (counted from the table of 3.8), so its bytes fit.
@@ -350,14 +357,17 @@ Rules for tolerances:
 3.  A move with the scale `k` gives `tol = max(EX_TOL, k * tol)`. Above `EX_MAX_TOL` it fails with reason 5.
 4.  The STEP writer declares the largest tolerance of the exact parts, at least 0.0000001 mm.
 
-Budgets. `left` starts with the number in the table and goes down. At 0 the work stops.
+Budgets. `left` starts with the number in the table and goes down. At 0 the work stops. No budget is shared between
+bodies (review finding 8), so one body costs at most about 1 s. The loops that walk many bodies (an import, an opened
+project, an export) take the stop callback of the window and ask it between two bodies (review finding 6): when the
+stop comes, the bodies that are left keep today's mesh and get no mark in this run.
 
 | Work | Budget | When it is used up |
 |---|---|---|
 | One step in a replay | `Doc.ex_work`: `EX_WORK`, or `EX_WORK_DRAG` in the geometry process during a drag | reason 4 |
-| One import of a file | `EX_WORK_FILE`, at most `EX_WORK` for each body | the bodies that are left get reason 4 |
-| Opening a project, or a request to the geometry process with new assets (`dex_take_forms`) | `EX_WORK_FILE`, at most `EX_WORK` for each asset | reason 4. The stored bytes stay in the project |
-| One export (`xlim_parts`) | `EX_WORK_FILE`, at most `EX_WORK` for each body | the body goes out as flat faces, and the message says so |
+| One import of a file | `EX_WORK` for each body, on its own | that body gets reason 4; the order of the bodies changes no mark (review finding 8) |
+| Opening a project, or a request to the geometry process with new assets (`dex_take_forms`) | `EX_WORK` for each asset, on its own | reason 4 for that asset. The stored bytes stay in the project |
+| One export (`xlim_parts`) | `EX_WORK` for each body, on its own | that body goes out as flat faces, and the message says so |
 
 How work is counted: a function spends `brl_curve_cost(c)` for each point of a curve and `brl_surf_cost(s, [])` for each
 point of a surface, as the tessellator does. Each other step of a loop costs 10. `ex_spend` fails when nothing is left.
@@ -608,10 +618,18 @@ together when they share an edge.
 
 1.  `s.faces.len()` is the number of faces of `b`. Else `the mesh has A faces and the exact body has B`.
 2.  Each point of `b.m.points` lies in `s.bbox()` grown by `0.01 + more`. Else `a corner lies outside the mesh`.
+    `more` scales with the place: a caller passes a chord height times the scale of the move (3.9, 3.11), never
+    `solid.bbox().diag()` (review findings 1 and 7: the old diagonal growth failed a far and scaled part).
 
-`ex_agree(b, size, s, h)` gives "" when `ex_beside` does and both limits hold. `A` = exact area of a face, `L` = length
-of its edges, from `size`. The mesh area of face `i` is the sum of `s.tri_area(t)` over the triangles with
+`ex_agree(b, size, s, h)` gives "" when `ex_beside` does and all three limits hold. `A` = exact area of a face, `L` =
+length of its edges, from `size`. The mesh area of face `i` is the sum of `s.tri_area(t)` over the triangles with
 `s.tface[t] == i`.
+
+3.  **Placement** (review finding 1: counts, volumes and areas do not see where a face stands; a shifted ball, a
+    tilted ring, a mirrored L and swapped Align matrices pass them). Every vertex of every triangle of mesh face `i`
+    lies on surface `i` of `b`, within the height `hf` of that face (table below). The distance from a point to a
+    surface is the least distance to the surface, found as in rule 11 of `ex_check`. Else
+    `a point of the mesh does not lie on its surface`.
 
 | | A body of a tool (`h` is `.None`) | An imported body (`h` = the tolerance of its mesh) |
 |---|---|---|
@@ -620,9 +638,11 @@ of its edges, from `size`. The mesh area of face `i` is the sum of `s.tri_area(t
 | volume: difference at most | `2 * sum(A * hf) + 0.000001 * volume` | the same |
 | area of each face: difference at most | `0.05 * A + (hf + he) * L`. `he` = the largest `ex_chord` of the circles on its border | `0.1 * A + 2 * h * L` |
 
-The texts are `the volume does not fit the mesh` and `the area of face N does not fit the mesh`. These limits find a
-wrong face, a missing hole or a wrong side. They do not measure exactness: that is the work of goal 1 and of the
-referee. On 4,200 good bodies they used at most 0.40 of a limit (measured, A.5).
+The texts are `a point of the mesh does not lie on its surface`, `the volume does not fit the mesh` and `the area of
+face N does not fit the mesh`. These limits find a wrong face, a missing hole, a wrong side or a wrong place. They do
+not measure exactness: that is the work of goal 1 and of the referee, and the referee compares the bounding box and
+the centre of mass as well (3.17). On 4,200 good bodies the old limits used at most 0.40 of one (measured, A.5); the
+placement rule is new in this revision, and P2 measures its use (expected).
 
 `ex_mesh(b, chord, mut left)`: `brl_mesh_in(b.m, chord, mut left)`. It fails unless there is exactly one solid and no
 face is left out. Then it sorts the face table so that entry `i` is face `i` (the tessellator uses the order of the
@@ -754,10 +774,16 @@ faceted with reason 5 and this text. `face N` counts from 1 in the order of the 
 3.  **Whole balls and rings.** A face without a use gets the loop of 3.5: a BALL one half circle, a RING two circles,
     both on the frame of its surface. Any other kind fails: `face N has no border`.
 4.  **Order.** Each loop goes head to tail with `brl_chain`. An empty answer fails: `a loop of face N does not close`.
-5.  **Side.** The sense of a face comes from the mesh, not from the file. Take the largest triangle of the face. Its
-    normal is `mesh.tri_normal(t)`. At the (u, v) of its middle: sense 1 when the normal and `Su x Sv` have a scalar
-    product above 0, 2 when it is under 0. A BSURF finds (u, v) with the grid start of 3.4. No answer, or 0, fails:
-    `the side of face N is not clear`.
+5.  **Side.** Owner answer Q3: a direction found from the mesh is *unknown*, not known (review finding 5). Where the
+    file names a direction for the face (a STEP face with its own sense), that direction wins, and the mesh must agree
+    with it: take the largest triangle of the face, its normal is `mesh.tri_normal(t)`, and at the (u, v) of its
+    middle the file's sense is right when the normal and `Su x Sv` have a scalar product above 0, wrong when it is
+    under 0. A differing sense fails `the side of face N does not fit the file`: some meshes are wrong in silence
+    (D49). Where the file names none, or one and the same for all faces (IGES, BREP), the face fails
+    `face N has no direction in the file`, and the body with it. A BSURF finds (u, v) with the grid start of 3.4; no
+    answer, or 0, fails `the side of face N is not clear`. Review finding 5 also asks for samples from a second
+    kernel: before goal 3 is measured, `tests/data/brep` gains files written by another program than FreeCAD
+    (expected: the owner provides them; P10 counts them, and the pass number of goal 3 follows).
 6.  **Rims** (below).
 7.  **Direction of each loop, one by one.** For the loop as it runs and turned over: `ex_follow(.., 0, ..)`, the
     integral of u dv, and whether it closes in (u, v) (rule 13 of 3.4). The loop with the largest integral of a
@@ -805,7 +831,9 @@ joins them:
 8.  Try this with the loops as they are. When it fails, turn all loops of the face over and try once more. The text of
     the second try is the reason.
 
-These rules gave 34 of 34 samples and 30 of 30 faces without a seam right (measured, A.4 and A.7).
+These rules gave 34 of 34 samples and 30 of 30 faces without a seam right when the mesh chose the direction (measured,
+A.4 and A.7). With owner answer Q3 the mesh only confirms the file: only the STEP samples keep their direction, so
+goal 3 counts 11 of the 42 (5.2, P10).
 
 ### 3.7 `src/doc/sk_exact.blood` and the seed in `doc.blood`: Extrude and Revolve
 
@@ -990,8 +1018,10 @@ To make the body, first `ex_spend(mut left, 100)`. So a budget of 0 always gives
     A difference fails: `the faces are in another order`. Take `feat` and `local` from the table. Then
     `let size = ex_check(b, mut left)?`, and `ex_agree(b, size, solid, .None)` must give "".
 *   **B, a body that was moved:** the same comparison and the same tags. `ex_xf` spends `ex_cost(b)`. Then
-    `ex_beside(b, solid, solid.bbox().diag())` must give "". This test is coarse on purpose: the matrix is the one that
-    the mesh tool used. A test compares both boxes for all kinds of moves (P11a).
+    `let size = ex_measure(b, mut left)?` and `ex_agree(b, size, solid, .None)` must give "" (review finding 1: the
+    old `ex_beside` with the diagonal of the box is gone; the placement rule places the moved body too, because the
+    heights scale with the move). A test compares both boxes and the centre of mass for all kinds of moves, and
+    refuses swapped Align matrices (P11a).
 
 So the tags are equal on both paths, because both read the same face table.
 
@@ -1041,8 +1071,9 @@ is the decoded body, only while the switch is on.
     Then `a.exact = form`. An asset that has bytes already stays as it is.
 *   `dex_take_forms(doc, beat)` does nothing when `doc.exact` is false. Else, for each asset with bytes, without `exact`
     and with an empty `bad`: call `beat(DEX_PART)`, and give false when it gives false. `brx_decode`; the tags must be
-    equal to the face table of the mesh; `ex_check` with `EX_WORK`, at most what is left of `EX_WORK_FILE` for all
-    assets (0 when `doc.ex_work` is 0); `ex_beside(b, a.solid, a.solid.bbox().diag())`. When all pass,
+    equal to the face table of the mesh; `ex_check` with `EX_WORK` for each asset on its own (0 when `doc.ex_work` is
+    0); then `ex_agree(b, size, a.solid, .None)` with its `size` from that check (review findings 1 and 8: no diagonal
+    growth, no shared pool). When all pass,
     `a.exact = .Some(b)`. Else `a.bad` says why: `DEX_LONG`, or `the stored exact form is damaged`, or
     `the stored exact form does not fit the mesh`.
 *   `dex_switch(doc, on)` sets `doc.exact` and clears every `bad`. On: `dex_take_forms`. Off: it drops every `exact`. It
@@ -1090,7 +1121,8 @@ pub const DOC_EX_WORK_START: u64 = EX_WORK
 With `step.want`, and in the order of `step.set`:
 
 *   Import (1794): `let m = fr.matrix().mul(M4.scale(..))`, `s.transform(m)`, `step.moved.push(m)`.
-*   Move (1818): `step.moved.push(m)` before the `DocSet`.
+*   Move (block at 1822, its `DocSet` push at 1839 — review readiness corrected 1818, which is Combine):
+    `step.moved.push(m)` before the `DocSet`.
 *   `dsh_align` (`docops_shape.blood` 789): `step.moved.push(M4.translate(d).mul(mate))`. `mate` is the matrix of
     `dsh_mate` for the first body with two faces, else the identity.
 
@@ -1099,7 +1131,11 @@ With `step.want`, and in the order of `step.set`:
 In `doc_walk`, in this order:
 
 1.  After `let key = doc_step_key(..)`: when `doc.exact` and the step is no Plane, Axis or Curve,
-    `key = dex_key(key, f, doc.assets)`. With the switch off the keys are those of today.
+    `key = dex_key(key, f, doc.assets)`. With the switch off the keys are those of today. Review finding 4 noted that
+    the switch in the key makes a toggle rerun every mesh tool. That cost is kept and now written down: the marks
+    differ with the switch, and the exact parts need the seed and matrix of a fresh run, so one full replay per toggle
+    is the price of this design. It is bounded like any edit (D59), and P18b measures one toggle of the demo
+    (expected: at most one extra replay). The mesh itself never depends on the switch (decision B, 1.5).
 2.  After `let st = DocStep.new()`: `st.want = doc.exact`, `st.ex_work = doc.ex_work`.
 3.  After `doc_step_limit` and the lines that clear a failed step: when `st.want`, `st.err == ""` and `st.set` is not
     empty, run `dex_finish(g, vals, w.bodies, doc.assets, mut st)`. `g` is the feature that `doc_exec` got: with the
@@ -1180,7 +1216,7 @@ after it set `out.cut` and `out.names`, and before the solids leave `got`. `at` 
 
 1.  When the file has more bodies than one import takes (`DOC_IN_MAX`, or `DOC_IN_PARTS` for an assembly), the import
     joins them. Each entry then gets `several bodies of the file are joined`, and nothing is computed.
-2.  The budget is `EX_WORK_FILE` for the file and at most `EX_WORK` for each body.
+2.  Each body has its own budget of `EX_WORK`; the order of the bodies changes no mark (review finding 8).
 3.  For solid `k` that is not empty, the first line that applies gives the text:
 
     | Case | `why` |
@@ -1200,15 +1236,25 @@ after it set `out.cut` and `out.names`, and before the solids leave `got`. `at` 
 6.  Each body of the file is converted one time, in its own coordinates. Take the first solid of the body and move a
     copy back with `ex_inverse(by)`. Then `exi_body(m, body, copy, face, chord * maxf(1.0, 1.0 / scale), mut left)`. A
     failure counts for all places.
-7.  For each place: `ex_xf(form, by)`. The tags are the `local` of the face table of that solid, with `feat` 0. Then
-    `ex_beside(form, solid, 3.0 * chord)`.
+7.  For each place: `ex_xf(form, by)`. Review finding 7: every place stores its own solid with its own face table, so
+    the tags of a place come from the table of **that place's solid**, not from the table of the model. Before using
+    them, compare the two tables: the same number of faces, and face `local` of one is the face that the place matrix
+    sends to face `local` of the other. A table that does not compare fails: `the places do not agree on their faces`.
+    Then `let size = ex_measure(form, mut left)?` and `ex_agree(form, size, solid, .None)` (review findings 1 and 7:
+    the old `ex_beside(form, solid, 3.0 * chord)` failed a far and scaled part; the margin now scales with the place,
+    and the placement rule is the per-vertex one).
 8.  A place beyond 1 km stands without its matrix (`got.far > 0`). When step 7 fails and `got.far > 0`, try it once more
     with the identity. The budget does not count this.
+
+Review readiness: `doc_model_forms` gives a false reason on the command line path. `cli_load_parts` calls
+`doc_read_meshes_in(.., on)` directly, where bodies are not joined and places come from the file; a reason that
+belongs to the window join must not fire there. P12a tests a direct CLI import and export of a plain single-body
+file: the body is exact, and no joined or cut text appears.
 
 The other functions:
 
 *   `DocMeshes.shift(by)` moves each solid and each form (`ex_xf`). A form that fails goes, and its text comes into
-    `why`. `ses_import_all` calls it in place of its loop (`ses_export.blood` 190).
+    `why`. `ses_import_all` calls it in place of its loop (`ses_export.blood` 194; review readiness corrected 190).
 *   `DocMeshes.join_all`: when `forms` is not empty, each new solid gets no form and the text
     `several bodies of the file are joined`.
 *   `Doc.import_meshes` drops the empty solids from `forms` and `why` as it does from `names`. It hands both to
@@ -1269,12 +1315,15 @@ priv struct GeoShown { solid: Solid, exact: Option<ExBody> }                    
 pub struct GeoWork { .., pub drag_work: u64 = EX_WORK_DRAG }                    // geo_worker.blood; a test sets it to 1,000
 ```
 
-`geo_ans_decode` refuses the answer (`GeoBad`) when:
+`geo_ans_decode` refuses the answer (`GeoBad`) only when the message itself is broken:
 
 *   `faceted` is longer than `DEX_WHY_MAX`, or the bytes are more than `BRX_MAX_BYTES`;
-*   `brx_decode` fails;
-*   there are bytes and the mesh is empty, or bytes and a text;
-*   the tags of the exact body are not the tags of the face table of the mesh.
+*   there are bytes and the mesh is empty, or bytes and a text.
+
+Review finding 2: bad BRX bytes must not kill the step. When `brx_decode` fails for one body, or its tags do not fit
+the face table of the mesh, the answer keeps that body: the mesh stays, the bytes are dropped, and the body takes the
+text `the stored exact form is damaged` (reason 5). No step goes off because of its exact bytes, and `geo_pump` never
+sees a `GeoBad` from them.
 
 `geo_asset_decode` does not decode the bytes. It gives them to `dex_asset_form`. They can come from a damaged project
 file, and that must not stop the process: `dex_take_forms` finds it and sets `bad`.
@@ -1338,7 +1387,10 @@ priv fn geo_refine(mut s: Session)
 4.  `ses_sync(mut s)` and return. No step goes off.
 
 A fault in the mesh tool is handled as today. A fault in the exact code of the window's own process ends the program.
-Recovery brings the work back (risk R5).
+Review finding 3: before the exact part of every step that the window runs itself, the window writes the marker file
+`exact-run-NAME` into the recovery folder, where NAME is the step title, and removes it after the step. When the
+program ends badly, a marker that is left names the step that trapped. Recovery brings the work back, and `exs_marker`
+at the next start blocks that one step (3.15); the switch stays on (risk R5).
 
 #### The switch in the document: `geo_doc.blood`
 
@@ -1562,18 +1614,26 @@ pub fn ses_export_told(s: Session, cmd: u64) -> SesFile fails { IoError }
 
 *   `placed_exact` gives `ex_xf(exact, place.matrix())` for a placed body, else a copy. `why` is `faceted`, or the text
     of `ex_xf`.
-*   `ses_parts` and `cli_doc_parts` fill `exact` and `faceted` from it. The two places that make an `XPart` for STEP,
-    IGES or BREP copy `exact`. STL, OBJ, 3MF and GLB ignore both fields.
+*   `ses_parts` and `cli_doc_parts` fill `exact` and `faceted` from it. Review readiness: more than two places make an
+    `XPart` (the review counted three; the code of `11036a4` has five outside tests: `ses_export.blood` 128,
+    `cli.blood` 339 and 356, `exact_check.blood` 223, `doc_import.blood` 630; main has since moved ses_export and cli
+    down by a few lines, so grep and do not trust the numbers). P15 greps `XPart {` at its start, lists
+    every place in its hand-back, and copies `exact` where a STEP, IGES or BREP file goes out. `exc_bodies` (223) must
+    not, so the recorded STEP hashes stay those of the triangles. STL, OBJ, 3MF and GLB ignore both fields.
 *   `ses_export_data(s, cmd)` stays and gives `ses_export_told(s, cmd)?.data`.
 
 `xlim_parts(parts, name)`, with `name` = `STEP`, `IGES` or `BREP`:
 
-1.  **Count.** A part without an exact form counts its triangles. A part with one counts its faces and control points.
-    While the sum is over the limit of the format, drop the form of the part whose own count is the most above its
-    number of triangles (`the file would be too large`). So a model that can be exported today can still be exported.
+1.  **Count.** The limits of the formats count triangles (read). An exact body has no triangles, so it counts
+    `ex_cost(b)` — 30 for each face and 1 for each control point (D11, D36) — against the same number that its
+    triangles would have used (review readiness: P15 did not say how true faces count against the triangle limit).
+    A part without an exact form counts its triangles. While the sum is over the limit of the format, drop the form of
+    the part whose own count is the most above its number of triangles (`the file would be too large`). So a model
+    that can be exported today can still be exported.
 2.  When the sum is still over the limit: without an exact form left, `xlim_check` with its text of today. Else the same
     text with `N triangles and true faces`.
-3.  **Check.** `ex_check` on each form, with `EX_WORK_FILE` for all and at most `EX_WORK` for each. For `BREP` also
+3.  **Check.** `ex_check` on each form with its own `EX_WORK`; the loop asks its stop callback between two bodies
+    (review findings 6 and 8). For `BREP` also
     `brpx_fits`. A form that fails is dropped. `why` is the text of the check, `DEX_LONG`, or
     `a curve does not fit in (u, v)`.
 4.  Steps 1 and 2 once more when step 3 dropped a form.
@@ -1629,18 +1689,23 @@ pub fn exs_args(args: [str]) -> ExsArgs
 pub fn exs_load(mut s: Session, dir: str, on: Option<bool>) -> bool needs { std.sys.Fs }
 /// Saves the choice when it is not `saved` any more.
 pub fn exs_keep(s: Session, dir: str, mut saved: bool) needs { std.sys.Fs }
-/// `left` is the folder of a window that did not end well, "" = none. Then the switch is off for this run. True when it did so.
-pub fn exs_careful(mut s: Session, left: str, on: Option<bool>, mut saved: bool) -> bool
-pub const EXS_CAREFUL: str = "The program did not end well. \"Exact bodies\" is off until the next start."
+/// Review finding 3: block the one step that trapped, not the whole switch. `left` is the recovery folder of a window
+/// that did not end well, "" = none. It reads the markers `exact-run-*` that are left, blocks the exact part of each
+/// step they name for this run, and removes them. It gives the number of blocked steps.
+pub fn exs_marker(mut s: Session, left: str) -> u64
+/// The window writes this marker before the exact part of a step it runs itself, and removes it after (3.12).
+pub fn exs_run_mark(dir: str, name: str, on: bool) needs { std.sys.Fs }
+pub const EXS_TRAP_WHY: str = "the exact part trapped the program before"
 ```
 
 `shell_live(file, own, on)`:
 
 1.  `let exact = exs_load(mut s.ses, dir, on)` beside `fps_load`. It calls `dex_switch` on the empty document.
-2.  `let careful = exs_careful(mut s.ses, journals.left, on, mut exact)` right after `shell_journals(dir)` (3306), so
-    before a project opens. It acts when `left` is not "", the switch is on and `on` is `.None`:
-    `dex_switch(mut s.doc, false)` and `saved = false`. The stored setting stays (D60). After `shell_offer_left`:
-    `if careful { s.ses.say(EXS_CAREFUL.clone()) }`.
+2.  `let blocked = exs_marker(mut s.ses, journals.left)` right after `shell_journals(dir)` (3306), so before a
+    project opens. The switch stays as it is (D60, review finding 3). When a project opens and a marker names one of
+    its steps, that step runs its mesh tool only and takes `faceted = EXS_TRAP_WHY` (reason 5); `Session.block_exact`
+    holds the name for this run, and `dex_finish` checks it first. After `shell_offer_left`:
+    `if blocked > 0 { s.ses.say("Some steps skipped their exact part after the last fault.") }`.
 3.  `exs_keep(s.ses, dir, mut exact)` beside `fps_keep`, in each turn. It compares `s.doc.exact` with `saved`. So the
     setting also follows a switch that a fault or Esc turned off. A value from `--exact` is stored only after the person
     changes it.
@@ -1749,7 +1814,9 @@ hash is that of the triangles.) The other modes stay. No group writes into `tool
 the same case with the switch off, in the same run. `exc_time(project, src, parts, on)` gets the switch as a new
 parameter. The functions that `exact_ref.blood` calls lose their `priv`: `exc_fail`, `exc_write`, `exc_read`,
 `exc_name`, `exc_median`, `exc_examples`, `exc_doc_problem`, and the constants `EXC_DIR`, `EXC_PROJECTS`, `EXC_RUNS`.
-When the owner says yes to Q2, `exc_slow` (320) uses `maxf(2.0 * base.replay_ms, 50.0)` for a whole replay.
+Owner answer Q2: P18b changes `exc_slow` (320) to use `maxf(2.0 * base.replay_ms, 50.0)` for a whole replay, and the
+50 ms floor passes only with a reproducible measurement: the median over `EXC_RUNS` at a load under 8, confirmed by one
+more run that gives the same verdict (review readiness: this change belonged to no package).
 
 ```blood
 pub fn exr_run(dir: str, mut bad: u64) needs { std.sys.Fs, std.sys.Stdio } fails { DocError }
@@ -1788,9 +1855,9 @@ The groups of `exr_run`. Each prints its numbers and calls `exc_fail` for a faul
 | Group | What it does | Pass |
 |---|---|---|
 | primitives | `ex_volume` of the 16 shapes in 10 sizes each (0.5 to 500 mm) against the formula. For the Revolves: the rule of Pappus, side by side | within 1e-6 (goal 1) |
-| export | Writes the referee files of the 16 shapes: as made, and after Move with a turn and the scale 1.5. Three formats each. Also each shape read again by our own readers | same face count, volume within 1e-5 (goal 2) |
+| export | Writes the referee files of the 16 shapes: as made, and after Move with a turn and the scale 1.5. Three formats each. Also each shape read again by our own readers | same face count, volume within 1e-5, centre of mass and bounding box as recorded (review finding 1) (goal 2) |
 | hard shapes | Referee files of bodies that no tool of stage 2 makes (below), and of their mirror images | the same |
-| import | The 42 files of `tests/data/brep`: 34 exact, 8 faceted with a reason (the names are in A.2). The 34 go out again in three formats and come back | 34 and 8, same face count, volume within 1e-5 (goal 3) |
+| import | The 42 files of `tests/data/brep` and the samples from a second kernel: the STEP files whose faces the file gives a direction for are exact (11 by the review's count under owner answer Q3); the rest are faceted with a reason: decision 4 (A.2) or `face N has no direction in the file`. The exact ones go out again in three formats and come back | the counted split, same face count, volume within 1e-5 (goal 3) |
 | projection | For each face of all bodies above: `ex_follow` with `n = 31` (32 points on each edge) and the distance from the surface point at (u, v) to the edge. A search without an end makes the face fail | at least 99 % of the faces under `tol` |
 | three ways | Below | no difference |
 | share | The 204 old projects and the demo with the switch on: bodies, exact bodies, and the count of each reason | each body has a mark (goal 8). The share is reported |
@@ -1821,7 +1888,7 @@ with `ex_work = 0`. Compare, body by body:
 **Speed.** `EXC_RUNS` replays each, median, switch on against switch off in the same run:
 
 1.  The 16 shapes, and each with a Move after it. The export of each in three formats. The four examples and the demo.
-    Pass: at most 2 times, or under 50 ms.
+    Pass: at most 2 times, or under 50 ms with a reproducible measurement (owner answer Q2): one more run gives the same verdict.
 2.  The 16 shapes with `ex_work = EX_WORK_DRAG`. Pass: each step at most 2 times or 50 ms, and none is rough.
 3.  An Extrude of a plate with 100 round holes. Pass as in 1.
 4.  A used-up budget: a Box and an Extrude with `ex_work = 1,000`. Both get reason 4 and today's mesh. A second replay
@@ -1839,10 +1906,11 @@ The last lines are `RESULT exact-check: N failed` as today, and before it one li
 same names each time. One line of `expect.txt` for each file, with tabs:
 
 ```
-group  name  file  solids  faces  volume  area  how
+group  name  file  solids  faces  volume  area  com  bbox  how
 ```
 
-`how` is `volume` or `mesh`. The script:
+`how` is `volume` or `mesh`. `com` is the centre of mass as three numbers with commas; `bbox` is the bounding box as
+six (`x0,y0,z0,x1,y1,z1`). Review finding 1: the referee places each body, it does not only measure it. The script:
 
 1.  Takes the folder from `sys.argv[-1]` and reads `ref/expect.txt`. A folder without this file: it prints what to run
     first and ends with 2.
@@ -1851,7 +1919,8 @@ group  name  file  solids  faces  volume  area  how
     solid is not closed.
 3.  `how` = `volume`: `abs(shape.Volume - volume) <= 0.00001 * volume`. `how` = `mesh`: the volume of
     `shape.tessellate(0.01)` lies within `area * 0.01` mm3 of `volume`. Do not use 0.001: one run did not end in 3
-    minutes (measured).
+    minutes (measured). It also compares `shape.CenterOfMass` with `com` and `shape.BoundBox` with `bbox`, each
+    within 0.00001 of the largest side of the box.
 4.  Prints `PASS` or `FAIL` for each file with the numbers and the reason. Then the pass rate of each group. Then
     `RESULT exact-ref: N failed`.
 5.  Calls `sys.stdout.flush()` and `sys.exit(1 if bad else 0)`. Without the flush the text is lost (A.8).
@@ -1899,11 +1968,11 @@ The text of a body in the list is `Step NAME: TEXT`. The rules are in 3.9 and 3.
 |---|---|
 | `ex_check` (3.4) | the messages of rules 1 to 15; `a loop of face N passes too near a pole`; `face N has a pole`; `the search on face N did not end` |
 | `ex_xf` | `the scale is not the same in all directions`; `the scale makes the gaps larger than 0.01 mm`; a text of `brl_model_check` |
-| `ex_beside`, `ex_agree` | `the mesh has A faces and the exact body has B`; `a corner lies outside the mesh`; `the volume does not fit the mesh`; `the area of face N does not fit the mesh` |
+| `ex_beside`, `ex_agree` | `the mesh has A faces and the exact body has B`; `a corner lies outside the mesh`; `a point of the mesh does not lie on its surface`; `the volume does not fit the mesh`; `the area of face N does not fit the mesh` |
 | builders (3.5) | `an arc reaches the turning axis`; `a point is too near the turning axis`; `the outline has a side without a length` |
 | import (3.6) | the texts of its steps and of the rim table |
 | `dex_finish` | `the faces are in another order`; `the outline is missing` |
-| an asset (3.9, 3.11) | `the file holds triangles only`; `a face of the file is left out`; `the body is not closed`; `the body is made of several bodies of the file`; `several bodies of the file are joined`; `the place has another scale in each direction`; `the exact form is too large to store`; `the exact form does not fit into the project file`; `the stored exact form is damaged`; `the stored exact form does not fit the mesh`; `the project has no exact form of this file. Import it again`; `the project has no exact form of this baked body` |
+| an asset (3.9, 3.11) | `the file holds triangles only`; `a face of the file is left out`; `the body is not closed`; `the body is made of several bodies of the file`; `several bodies of the file are joined`; `the place has another scale in each direction`; `the places do not agree on their faces`; `the exact form is too large to store`; `the exact form does not fit into the project file`; `the stored exact form is damaged`; `the stored exact form does not fit the mesh`; `the project has no exact form of this file. Import it again`; `the project has no exact form of this baked body` |
 
 An export has its own texts (3.14). They do not change the mark of a body.
 
@@ -1917,7 +1986,9 @@ An export has its own texts (3.14). They do not change the mark of a body.
     The project is local: there is no remote and no push.
 2.  `export PATH="$HOME/.blood/toolchains/v0.0.23:$PATH"`. The default of the machine is another version.
 3.  First write the functions of section 3 as stubs that give 0, "" or an empty list. Then write the tests. Run them.
-    Each new test must fail by its own `assert`. Then write the code.
+    Each new test must fail by its own `assert`. Then write the code. **Exception (review readiness):** a pin test
+    records behaviour of today and passes at once by design (P5 test 1, P7 test 1, P12b test 5). Write it, run it once
+    against the untouched tree, and copy in its numbers; it need not fail first.
 4.  The name of each new test starts with `exact2:`. So `blood test -k "exact2"` runs all tests of stage 2.
 5.  Change only the files of the package. New tests go beside the code, or into the test file of the module (3.2).
 6.  With the switch off, each output stays byte for byte. No test of today changes, except where the package says so.
@@ -1930,11 +2001,30 @@ An export has its own texts (3.14). They do not change the mark of a body.
     `tools/check/*.json`, `tools/check/exact_old.txt` or `~/.bloodcad`. Do not change `package.blood`.
 11. Run one build or one suite at a time. A time counts only at a 1-minute load under 8.
 12. The end of each package: the commands of 5.1 pass. Then one short commit series.
+13. Readiness (review): `doc_exec`, `doc_asset` and `doc_step_key` are `priv` in `doc.blood`, and `doc_mesh_model` is
+    `priv` in `doc_import.blood` (read at `11036a4`). A package whose tests need one of them lifts exactly that
+    function to `pub` in its own commit, says so in its hand-back, and changes nothing else of it: P11a for `doc_exec`
+    and `doc_asset`, P11b for `doc_step_key`, P12a for `doc_mesh_model`. Test bodies that do not exist at a step are
+    built by helpers named in that package's tests; P1 puts the hard-shape builders of 3.17 into a `pub` test section
+    of `exact.blood` that P4, P6 and P10 reuse.
 
 The coordinator reads the diff of each package before the merge. Packages of one step merge one after another. After
 each merge: `blood check` and the whole suite.
 
 ### 4.2 Order
+
+**The first slice (review scope, owner 2026-12-30).** Ship in this order, as one slice: P1, P2, P3, P4, P7, the
+primitive rows of P11a (Box to Ring, and Move, Align and Copy per owner answer Q4), P11b, the STEP part of P15
+(`xlim_parts` for STEP, `ses_export_told`, the note of `shell_export` and `cli_write_model`), and `--exact` (the
+P16b subset: `exs_args`, `main`, the `cli_*` plumbing, `info`). `cli_make` replays in-process (review scope note), so
+the slice needs no wire, no journal and no import. The first proof bodies are a sphere and a cone: box and cylinder
+are true surfaces already today (1.1). Later slices add the rough results in a drag (D31 machinery), the import of
+hard shapes (P10, P12a), `ex_mesh` on the screen and bake; they wait for their slice. Review reuse pointers:
+`brl_tess.blood` lines 301 to 564 at `11036a4` (`brl_corner_uv` to `brl_join_winding`, read) are the model for
+following a loop in (u, v) — `ex_follow` reuses their rules, not their code, which is `priv`; the BRX curve bytes
+follow the kinds and order of `geo_put_curve`/`geo_curve` (`geo_wire.blood` 279 and 294, `priv`). The review also asks
+to split this document into a core, one file per cluster and the appendix apart; that happens when implementation
+starts, so each package reads one file. It changes no rule here, and the section numbers stay.
 
 | Step | Packages that can run at the same time | Each needs |
 |---|---|---|
@@ -2030,7 +2120,10 @@ when" always includes the commands of 5.1 and rule 6 of 4.1.
     3.  `ex_xf` fails with its text for the scales (1, 1, 2), and for a shift by 2 km.
     4.  A body with a left-handed frame passes `ex_problem` after `ex_right`, with the same volume.
     5.  `ex_agree` gives "" for box, cylinder, cone, ball and ring against the mesh of `prim_*`. It gives a text for:
-        the radius 2 % larger, a box in place of a cylinder, a missing hole, `ex_flip` of the body.
+        the radius 2 % larger, a box in place of a cylinder, a missing hole, `ex_flip` of the body, and — review
+        finding 1 — a ball shifted 1 mm inside the box of the mesh, a ring tilted by 10 degrees, an L mirrored in
+        place, and two bodies whose Align matrices are swapped. These four keep face count, volume and areas; only
+        the placement rule sees them.
     6.  `ex_mesh` of a box, a cylinder and a ball at 0.02 mm: closed, `problem()` is "", and entry `i` of its face table
         has tag `i`.
     7.  `ex_check` with `left = 1000` fails with `spent`.
@@ -2132,7 +2225,7 @@ Three packages of the same form. They share no file.
     count of the body. `Volume` is within 1e-5 relative, except for the shapes of D51.
 
     ```python
-    # out/exact2/look.py, not committed:  freecadcmd out/exact2/look.py out/exact2
+    # out/exact2/look.py, not committed:  /Applications/FreeCAD-1.1.1.app/Contents/Resources/bin/freecadcmd out/exact2/look.py out/exact2
     import os, sys, Part
     bad = 0
     for name in sorted(os.listdir(sys.argv[-1])):
@@ -2152,10 +2245,15 @@ Three packages of the same form. They share no file.
 *   **Files:** new `src/io/ex_in.blood`; `src/kernel/brl_tess.blood` (only `pub` on `brl_chain`).
 *   **Read:** 3.3, 3.4 and 3.6. Ball and Ring in 3.5.
 *   **Tests first.** A helper in the test reads a file, makes its mesh as `doc_mesh_model` does, and calls `exi_body`.
-    1.  The 42 files of `tests/data/brep`: 34 give a body. `ex_problem` is "", the face count and the volume are those
-        of `volumes.txt` (volume within 0.0001). Tag `i` has the `local` of entry `i` of the face table.
-    2.  The other 8 give the text of step 2: a revolution surface in `box_fillet.igs`, `hollow.igs`, `sphere.igs`,
-        `torus.igs`; an extrusion surface in the four `spline_prism` files.
+    (`doc_mesh_model` is `priv`; this package lifts it to `pub` for the test and says so in its hand-back — review
+    readiness.)
+    1.  The 12 STEP files of `tests/data/brep`: 11 give a body (`spline_prism.step` gives the text of step 2).
+        `ex_problem` is "", the face count and the volume are those of `volumes.txt` (volume within 0.0001). Tag `i`
+        has the `local` of entry `i` of the face table. A copy whose one sense is turned over fails
+        `the side of face N does not fit the file`.
+    2.  The IGES and BREP files give `face N has no direction in the file` (owner answer Q3), except the seven that
+        decision 4 names first: a revolution surface in `box_fillet.igs`, `hollow.igs`, `sphere.igs`, `torus.igs`; an
+        extrusion surface in the three `spline_prism` files that are no STEP.
     3.  Two rims without a seam, built in the test: a cylinder, a cone, a zone of a ball, the outer half of a ring. The
         second vertex at 0, 1.0 and 3.5 rad, loops both ways round. Each gives a body, with the volume of its formula
         within 1e-12.
@@ -2179,7 +2277,8 @@ Three packages of the same form. They share no file.
     2.  The same with Add, Cut and Intersect: the text of reason 2. All other kinds of steps:
         `TOOL has no exact form yet`. Go over the whole list of kinds, so that a new kind cannot be forgotten.
     3.  Move with a shift, a turn about each axis, "Turn about axis" and the scale 1.5; Align with one and with two
-        bodies; Copy. The box of the points of the moved body lies in the box of the moved mesh within 0.01 mm. A Move
+        bodies; Copy. `ex_agree` passes for each moved body against its moved mesh, and the boxes and centres of mass
+        agree within 0.01 mm (review finding 1). Swapping the exact bodies of two Align results fails. A Move
         with uneven scales: reason 5 with its text.
     4.  Each row of the Import table of 3.9.
     5.  With `ex_work = 0` each made body has reason 4, and the stamp of its mesh does not change. `rough` is false.
@@ -2223,12 +2322,13 @@ Three packages of the same form. They share no file.
 *   **Read:** 3.11, Import and Bake. 3.3 (budgets) and 3.18 (texts). `exi_body` in 3.6. "The exact body of a stored
     mesh" in 3.9. "Moves" and `ex_beside` in 3.4.
 *   **Tests first:**
-    1.  The 42 samples with `exact = true`: 34 forms and 8 texts. With `true` and `false` the solids have the same
-        stamps, and all notes are the same.
+    1.  The 42 samples with `exact = true`: 11 forms and 31 texts (owner answer Q3; P10 recounts the split). With
+        `true` and `false` the solids have the same stamps, and all notes are the same.
     2.  STL and 3MF: both lists are empty.
     3.  An assembly made in the test: one body at 3 places, one of them mirrored and one with the scale 2. Three forms,
-        each beside its mesh, from one `exi_body`. A place with uneven scales gives its text, and the other places keep
-        their forms.
+        each beside its mesh, from one `exi_body`. One place stands 5 km away and one has the scale 2: both give a form
+        (review finding 7). A place whose face table differs gives `the places do not agree on their faces`. A place
+        with uneven scales gives its text, and the other places keep their forms.
     4.  `Doc.import_file_at` with the switch on: the body is exact after the replay. A Cut on it gives reason 2 with the
         name of the Cut.
     5.  An import in the window that lands beside other bodies: the form moved with its mesh.
@@ -2265,7 +2365,8 @@ Three packages of the same form. They share no file.
     1.  Request, asset and answer come back as they went in: an asset with bytes, with a text, with neither; an answer
         with an exact body, with a text, and with an empty mesh.
     2.  Each shorter piece of these messages fails or gives an answer of today's kind. Bytes and a text together fail.
-        Wrong tags fail. No call traps.
+        Bad bytes or wrong tags keep the mesh and give the text `the stored exact form is damaged` (review finding 2);
+        no call traps.
     3.  `geo_work_run` gives the bodies, marks and texts of a replay in the window's process, for a project with each
         making tool, Move, Align, Copy and an import (`geo_same`).
     4.  With `drag_work = 1000`, a request with `drag` gives rough results. The next request without `drag` makes them
@@ -2346,7 +2447,8 @@ Three packages of the same form. They share no file.
     2.  The command: on and off, with its two messages. With an open tool the tool stays open. In a sketch the sketch
         stays. In Photo mode the picture stays.
     3.  New and Open keep the switch. A project that was opened is not "not saved" after the command.
-    4.  `exs_careful`: its four cases (no left folder; switch off; `--exact on`; it acts). It stores nothing.
+    4.  `exs_marker`: no left folder; no markers left; one marker names a step of the project (that step is faceted
+        with `EXS_TRAP_WHY`, the switch and the other steps stay); two markers block two steps. It stores no setting.
     5.  A switch that a fault turned off is stored by `exs_keep`. A value from `--exact` is not. `exs_load` takes the
         value of `--exact` before the stored one.
 *   **Done when** these tests pass, and `tools/check/pass/run.sh --strict view:136,149` ends with 0. A picture by
@@ -2404,9 +2506,9 @@ Three packages of the same form. They share no file.
     1.  Each group runs in a test with `std.sys.MemFs` on a part of its cases and reports 0 failures.
     2.  Each group finds a fault that the test puts in: a radius that is 0.001 % too large (primitives), a face left out
         of a file (export), a point 0.001 mm off its surface (projection).
-    3.  `expect.txt` has one line for each file, with 8 fields, and each file of a line exists.
+    3.  `expect.txt` has one line for each file, with 10 fields, and each file of a line exists.
 *   **Done when** these tests pass, `--exact-check FOLDER` ends with `RESULT exact-check: 0 failed`, and
-    `freecadcmd tools/check/exact_ref.py FOLDER` ends with `RESULT exact-ref: 0 failed`.
+    `FREECMD tools/check/exact_ref.py FOLDER` (full path of 5.3) ends with `RESULT exact-ref: 0 failed`.
 *   **Do not touch** `tools/check/check_export.py`, the baselines and the fixed set.
 
 #### P18b: old projects, share, speed, and the suite with other start values
@@ -2420,6 +2522,8 @@ Three packages of the same form. They share no file.
     2.  The share of a project with 2 exact and 2 faceted bodies is `2 of 4`, with a count for each reason.
     3.  `exact_suite.sh` without a word, with a wrong word, and with a folder that exists ends with 2 and changes
         nothing.
+    4.  `exc_slow` uses the 50 ms floor, and a replay under it passes only when one more run gives the same verdict
+        (owner answer Q2).
 *   **Done when** these tests pass, `--exact-check FOLDER` and `--exact-check FOLDER --old` have 0 failures at a load
     under 8, and `exact_suite.sh on COPY` runs to its end and removes its copy. Its number of failing tests is not
     part of this package: write it into your hand-back.
@@ -2441,14 +2545,19 @@ Three packages of the same form. They share no file.
 
 #### P19b: the numbers, the documents, and the switch on by default
 
-1.  Wait for a 1-minute load under 8. Run all lines of 5.1 and 5.2. Keep the texts.
+1.  Wait for a 1-minute load under 8. Run every command of 5.1 and every group of 5.2 with the commands written here. Keep the texts.
 2.  Write the section "Stage 2" of `docs/exact-status.md`: one table for each goal, the share with its reasons, the
     nanoseconds for each work unit, the versions of FreeCAD and OpenCascade, what was tried by hand, and what stage 2
     does not have.
 3.  Do 5.4 by hand.
-4.  **When each number passes:** set `THM_EXACT_DEFAULT = true` in `theme.blood`. In `view.txt` swap the lines `want`
-    and `back` of block 136, because the start state is on now, and correct the extra lines. When a number does not
-    pass, the default stays off. The status page then says which number, and the owner decides.
+4.  **The gate (review readiness: the old text had a check "by hand" with no command and no pass rule).** The switch
+    goes on by default only when every command of 5.1 ends with its recorded pass text at a load under 8 — including
+    line 10 with the full path `/Applications/FreeCAD-1.1.1.app/Contents/Resources/bin/freecadcmd` — and every group
+    of 5.2 reports its pass. Then set `THM_EXACT_DEFAULT = true` in `theme.blood`; in `view.txt` swap the lines `want`
+    and `back` of block 136, because the start state is on now, and correct the extra lines; run line 9 of 5.1 once
+    more and it must end with 0. When any command fails, the default stays off, the status page names the failing
+    command and its text, and the owner decides. There is no other way to turn the default on. The walk-through of
+    5.4 stays a supplement, not the gate.
 5.  Run the whole pass and make the document from it: `tools/check/pass/run.sh --strict --shots --expect-gone LIST`,
     then `python3 -B tools/check/pass/gen/mkdoc.py`. LIST is the list of the run before (the head of
     `docs/click-through.md`).
@@ -2489,7 +2598,7 @@ example `out/xc`.
 | 7 | `BIN --exact-check FOLDER` | `RESULT exact-check: 0 failed` | P11b |
 | 8 | `BIN --geo-check FOLDER` | 0 FAIL | P3, P13a, P13b, P19b |
 | 9 | `tools/check/pass/run.sh --strict` | exit code 0 | P13b, P15, P16a, P17, P19b |
-| 10 | `freecadcmd tools/check/exact_ref.py FOLDER` | `RESULT exact-ref: 0 failed` | P18a |
+| 10 | `FREECMD tools/check/exact_ref.py FOLDER`, FREECMD is the full path of 5.3 | `RESULT exact-ref: 0 failed` | P18a |
 | 11 | `tools/check/exact_suite.sh on COPY`, then `fail`. COPY is a new folder outside the project | all tests pass | P19a |
 
 `blood test` keeps the result of a test that passed. `BLOOD_NO_VERDICT_CACHE=1` runs it again. Today lines 6, 7 and 8
@@ -2501,9 +2610,9 @@ take about 4 s, 0.2 s and 30 s (measured). Line 9 takes 3 to 6 minutes (read in 
 |---|---|---|---|
 | 1, without sweep and loft | volume of each shape against its formula | within 1 part in 1,000,000, for all 160 bodies | group primitives |
 | 2 | each file of the test set in FreeCAD | one valid closed solid, the same face count, volume within 1 part in 100,000. For the shapes of D51 the volume of the fine mesh, within `area * 0.01` mm3 | group export and hard shapes, `exact_ref.py` |
-| 3 | each import that the rules allow | 34 of the 42 samples are exact. The other 8 name decision 4. Exported again: the same face count, and volume within 1 part in 100,000, in STEP, IGES and BREP | group import, `exact_ref.py` |
+| 3 | each import that the rules allow | The STEP samples whose faces the file gives a direction for are exact: 11 of the 42 by the review's count (P10 recounts from the files). The rest name decision 4 or `face N has no direction in the file` (owner answer Q3). Exported again: the same face count, and volume within 1 part in 100,000, in STEP, IGES and BREP | group import, `exact_ref.py` |
 | 8 | the marks | each body has a mark, and each faceted one names its step and the reason. The share is reported, for the examples, the demo and the 200 projects. No pass mark for the share | group share |
-| 9 | the switch on against the switch off, in the same run | each replay without a faceted step, and each export: at most 2 times, or under 50 ms (Q2). Each step with the drag budget: at most 2 times or 50 ms. The whole budget: at most 3 s, one time only | group speed |
+| 9 | the switch on against the switch off, in the same run | each replay without a faceted step, and each export: at most 2 times, or under 50 ms with a reproducible measurement (owner answer Q2). Each step with the drag budget: at most 2 times or 50 ms. The whole budget: at most 3 s, one time only | group speed |
 | 9, as today | the four examples, the demo and the curves against the recorded baselines, switch off | as today | groups speed and curves of today |
 | 10 | the 204 old projects, switch off and on | each opens, passes the solid check, and has the recorded STL hash, STEP hash and volume | `--old` |
 | Projection test | 32 points on each edge of each face of all test bodies and samples | the way back is within `tol` for at least 99 % of the faces, and each search ended | group projection |
@@ -2527,7 +2636,7 @@ and its own Python. Nothing else. Both are on this Mac (measured). The program t
 
 1.  `BIN --exact-check FOLDER` writes `FOLDER/ref/*.step`, `*.igs`, `*.brep` and `FOLDER/ref/expect.txt`. It needs no
     FreeCAD.
-2.  `freecadcmd tools/check/exact_ref.py FOLDER` reads them, and prints one line for each file and the pass rate of each
+2.  `FREECMD tools/check/exact_ref.py FOLDER` (FREECMD = the full path above) reads them, and prints one line for each file and the pass rate of each
     group.
 3.  Exit code 0: all pass. 1: a file failed. 2: the folder has no files.
 
@@ -2567,26 +2676,26 @@ After P17, and again in P19b, with `BIN` and an own project file:
 
 ### 6.1 Questions for the owner
 
-Only these four need the owner. The plan is written for the answer "yes" to each. Nothing before the named package
-depends on the answer.
+The owner answered Q1 to Q4 on 2026-12-30 (card t_e1d44cc8). The answers are applied in this revision; the rows keep
+the question and the recommendation for the record.
 
-| # | Question | Recommendation | Why | If "no" |
+| # | Question | Answer (2026-12-30) | Why it was asked | If the answer had been "no" |
 |---|---|---|---|---|
-| Q1 | May the picture, STL and 3MF keep the mesh of today's tools in stage 2, with the exact body beside it? The design wanted the mesh of the new tessellator. | Yes | The tessellator changes volumes by up to 5.2 %, where goal 10 allows 0.1 %. It takes 28 ms for a ball and 93 ms for a ring, where today's tools take 0.1 ms (measured, 1.5) | P2 and P11a change: `ex_mesh` gives the solid of the body. Goal 10 and the drag limit of goal 9 then need other numbers first |
-| Q2 | May a whole replay that takes under 50 ms pass goal 9, also when it is more than 2 times its baseline? | Yes | A replay of one primitive takes 0.002 to 0.03 ms and its check 0.02 to 0.46 ms (measured). Nobody sees that. The curves group has this rule already, and the question has been open since stage 0 | P18b: goal 9 fails for each single primitive. The check would have to move out of the replay, to the export |
-| Q3 | Goal 3 asks for bodies "whose face directions are known". Does a direction count as known when the program finds it itself, from the closed mesh and the loops of the file? | Yes | IGES files give no direction, and BREP files give the same one for each face (read). For each STEP sample the found direction was the one of the file (measured) | P10: all IGES and BREP imports stay faceted. Then 11 of the 42 samples are exact, not 34 |
-| Q4 | Align and Copy are not in the design's table for stage 2. May they keep an exact body, like Move? | Yes | Both only move or repeat a body. The code is the one of Move | P11a: both give reason 2, `Align has no exact form yet` |
+| Q1 | May the picture, STL and 3MF keep the mesh of today's tools in stage 2, with the exact body beside it? The design wanted the mesh of the new tessellator. | Yes to decision B, with a condition: the rough mesh is no proof; unproven bodies are marked faceted (1.5, D31) | The tessellator changes volumes by up to 5.2 %, where goal 10 allows 0.1 %. It takes 28 ms for a ball and 93 ms for a ring, where today's tools take 0.1 ms (measured, 1.5) | P2 and P11a change: `ex_mesh` gives the solid of the body. Goal 10 and the drag limit of goal 9 then need other numbers first |
+| Q2 | May a whole replay that takes under 50 ms pass goal 9, also when it is more than 2 times its baseline? | Yes, with a condition: under 50 ms passes only with a reproducible measurement (D15, 3.17, P18b) | A replay of one primitive takes 0.002 to 0.03 ms and its check 0.02 to 0.46 ms (measured). Nobody sees that. The curves group has this rule already, and the question has been open since stage 0 | P18b: goal 9 fails for each single primitive. The check would have to move out of the replay, to the export |
+| Q3 | Goal 3 asks for bodies "whose face directions are known". Does a direction count as known when the program finds it itself, from the closed mesh and the loops of the file? | No: a direction found from the mesh is unknown, not known (D6, 3.6, goal 3) | IGES files give no direction, and BREP files give the same one for each face (read). For each STEP sample the found direction was the one of the file (measured) | P10: all IGES and BREP imports stay faceted. Then 11 of the 42 samples are exact, not 34 |
+| Q4 | Align and Copy are not in the design's table for stage 2. May they keep an exact body, like Move? | Yes, within the first slice (D8, 4.2) | Both only move or repeat a body. The code is the one of Move | P11a: both give reason 2, `Align has no exact form yet` |
 
 ### 6.2 Risks
 
 | # | Risk | What the plan does |
 |---|---|---|
-| R1 | Opening a project with very large exact imports checks them on the thread of the window: up to `EX_WORK_FILE`, about 5 s | The limit holds for all bodies together. A body without budget is faceted, with reason 4. The usual sample takes under 1 ms |
+| R1 | Opening a project with very large exact imports checks them on the thread of the window: up to `EX_WORK` per body, and the loop stops between bodies on a stop request (review findings 6 and 8) | A stopped or budget-less body keeps today's mesh; the next run checks it again. The usual sample takes under 1 ms |
 | R2 | The tessellator is slow and wasteful on a cone tip, a ball and a ring (A.1). The first tool without a mesh twin (sweep or loft in stage 3) needs it for the picture | It stays out of stage 2. The document of stage 3 must start with it: a tip with 224 triangles in place of 42,448, and a ring under 50 ms |
 | R3 | An answer of the geometry process gets the structure check only. A wrong body would show "exact" until an export refuses it | Both programs come from one build, the process checked the body itself, and the export checks it again |
 | R4 | A B-spline face takes 0.3 to 0.9 ms to measure (measured, A.9). So an import with more than about 1,000 to 3,000 such faces uses up `EX_WORK` and is faceted (expected) | The reason says "took too long". A faster search for (u, v) helps later |
-| R5 | A trap in the exact code of the window's own process ends the program | Tests with damaged bytes for each reader. Recovery gives the work back, and the next start has the switch off (D60). A project that traps while it opens has no recovery folder: then start with `--exact off` |
-| R6 | Near the limit of `EX_WORK_FILE` the window and the process can decide differently about an asset | Only the mark of that body can change once. The mesh is the same |
+| R5 | A trap in the exact code of the window's own process ends the program | Tests with damaged bytes for each reader. Recovery gives the work back; the marker blocks the one step that trapped and the switch stays on (D60, review finding 3). A project that traps while it opens has no recovery folder: then start with `--exact off` |
+| R6 | The window and the process used to spend one shared pool, so the order of bodies could change a mark (review finding 8) | Resolved by this revision: each body has its own budget, and both sides spend the same number. No order dependence |
 | R7 | The exact work of one replay has no limit in all: up to 1 s for each step, and D59 does not count it | Each result is cached. Esc stops the replay, and then the switch goes back (3.12) |
 | R8 | A request to stop waits for the end of one `ex_check`, up to 1 s. The window is patient for 0.7 s, then it starts the process again | The result is right, and the work is done two times. Only bodies near the limit show it |
 | R9 | The designs of the GPU view and of the quiet layout change `shell.blood`, `session.blood` and `theme.blood` too | P15, P16a and P17 do not run beside them. The one that comes second merges |
@@ -2620,7 +2729,9 @@ P18b measures them again at a load under 8.
 ### A.1 Today's tessellator on exact primitives with explicit seams
 
 `brl_mesh_in(model, tol, left)` against `prim_*` with the same sizes. Every mesh had `problem() == ""` and no skipped
-face.
+face. Review finding 4: these rows measure today's tessellator on exact primitives — the path of design A, which
+decision B rejects. They are evidence against A only; no kernel-mode path was measured, and stage 2 has none for the
+screen (1.5, R2).
 
 | Body | tolerance | triangles (prim) | time ms (prim ms) | work units | volume against prim | prim against formula |
 |---|---|---|---|---|---|---|
@@ -2666,7 +2777,9 @@ face.
 | two_solids .step / .igs / _solid.igs / .brep | 2 (1, 1) | 0/5/4, 9/0/0, 9/0/0, 0/9/0 | 15: 15, 15, 8, 8 | 8 planes, 1 cylinder |
 
 Eight files stay faceted by decision 4 of the design. Four hold a revolution surface: `box_fillet.igs`, `hollow.igs`,
-`sphere.igs`, `torus.igs`. Four hold an extrusion surface: the four `spline_prism` files. The other 34 become exact.
+`sphere.igs`, `torus.igs`. Four hold an extrusion surface: the four `spline_prism` files. At the time of this
+measurement the other 34 became exact; with owner answer Q3 only the STEP samples keep their direction from the file,
+and goal 3 counts 11 of the 42 (5.2).
 
 ### A.3 The checks of today's program (`out/bloodcad` of 2026-12-28 22:26), load 6.6 to 6.9
 
