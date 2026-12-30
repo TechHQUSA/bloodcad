@@ -351,3 +351,37 @@ nowhere else, and it does not change the project file format.
 - When the copy cannot be written after Recover, the message gives the reason, and the old folder stays.
 - A journal without a sketch part still opens. A build from before the sketch part ignores it and then clears the journal: accepted, because
   no older build is in public use.
+
+## Quiet layout
+
+Stage 2 of the Quiet layout (design: `docs/superpowers/specs/2026-12-27-quiet-layout-design.md`).
+The old layout stays the default until stage 3. The setting is `layout` in `settings.json`
+(`thm_layout_load`/`thm_layout_save`; empty, missing or unknown reads as "old"); the window command
+`CMD_LAYOUT` ("Quiet layout on/off", no hotkey, row under View's "More") toggles `Session.quiet`,
+and `shell_live` saves the choice when it changes.
+
+**Window.** `lay_of(w, h, mac, quiet)` cuts the window into tiles (`Lay`): in Quiet there is no top
+bar and no side columns — a 56-point rail on the left, a bottom line, and the view takes the rest
+(at least 85.8% of the window at 1000x640). Overlays (readout, chips, lists, tool panel) float over
+the view; `lay_give_way` moves a panel out from under them.
+
+**Rail** (`rail.blood`). Seven tools (Sketch, Box, Push/Pull, Round edge, Shell, Hole, Move; four in
+a sketch: Pick, Line, Rectangle, Circle), then five group fly-outs per mode. Normal: Add (15),
+Change (17 in sight, 28 under "More"), Maker (10), File (7 + 10), View (11 + 17). A sketch: Draw
+(15), Edit (9), Rules (13 constraints), File, View. Nine commands are fixed buttons of the bottom
+line and have no row (Undo, Redo, OK, Cancel); Sweep stands twice (Add and the sketch Edit). The
+group keys a/n/m/l/w/d/i/u never collide with a plain hotkey. `rail_keys_on` silences the keys while
+a task runs, a size is typed, the prompt has text, or a sketch has an edit open, a point placed or a
+bridge end chosen.
+
+**Search** (`cmd_find.blood`). `cmdf_list(commands, can, query)` ranks matches: whole text first,
+then title prefix, then a title word, then another name of the command (`cmdf_words`), then
+containment; runnable commands come first within each class. It replaces the old substring filter;
+the palette keeps its behaviour of running the first match with Enter.
+
+**Chips and hint** (`quiet.blood`). Three chips at the upper right — Bodies, Steps, Values — and a
+fourth while the print check is on ("Check: 2 problems"). A failed step makes the Steps chip bad
+("Steps 2, 1 failed"). `quiet_hint` takes the bottom-line ending out of a panel's hint text.
+
+**HUD.** In Quiet `SesHud.bare`: the picture keeps only the scale bar and the photo note; brackets,
+view chip and hint live in the window.
