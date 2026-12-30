@@ -1,0 +1,322 @@
+/// The Quiet layout's geometry: where every part of the window sits, how much of it the model gets,
+/// and how a floating panel moves out from under the pointer. Pure arithmetic on points, in window
+/// coordinates with y going down; no window, no theme, no drawing. Design: item 6 of stage 2 in
+/// docs/superpowers/specs/2026-12-27-quiet-layout-design.md.
+namespace bw
+
+/// The window cut into parts. Points are measured from its upper left corner.
+///
+/// The tiles (`top`, `left`, `view`, `right`, `foot`) fill the window, never overlap one another and
+/// their areas add up to the area of the window. `head`, `panel` and `lists` are places for overlays;
+/// they exist in the Quiet layout only (size zero in the old one) and all of them lie inside `view`.
+/// `panel` and `lists` are the most room those two could take; what is drawn may be less.
+@derive(Copy)
+pub struct Lay {
+    /// True when this is the Quiet layout.
+    pub quiet: bool
+    // The tiles.
+    pub top: ui.Rect
+    pub left: ui.Rect
+    pub view: ui.Rect
+    pub right: ui.Rect
+    pub foot: ui.Rect
+    // Places for overlays, inside `view`, Quiet only.
+    pub head: ui.Rect
+    pub panel: ui.Rect
+    pub lists: ui.Rect
+}
+
+/// The rail on the left of the Quiet layout.
+pub const LAY_RAIL_W: f32 = 56.0
+/// The bottom line of the Quiet layout.
+pub const LAY_LINE_H: f32 = 30.0
+/// The strip over the toolbar on macOS, where the window buttons live.
+const LAY_STRIP_H: f32 = 28.0
+/// The old toolbar height without a strip, and the old status bar. They mirror the shell's numbers;
+/// this module stays independent of shell.blood on purpose so its tests need no window.
+const LAY_BAR_H: f32 = 44.0
+const LAY_STATUS_H: f32 = 26.0
+/// The extra height of the old toolbar under a strip: the name row.
+const LAY_NAME_ROW: f32 = 40.0
+/// The width of the tool panel, the open lists and the top bar.
+pub const LAY_PANEL_W: f32 = 290.0
+/// The height of the top bar that holds the title and the chips.
+pub const LAY_HEAD_H: f32 = 24.0
+/// The margin between an overlay and the edges of the view.
+pub const LAY_MARGIN: f32 = 12.0
+/// How far a floating panel keeps from the tip of the arrow.
+pub const LAY_AWAY: f32 = 24.0
+
+/// The smallest of two points-side numbers. geo.blood's minf/maxf work on f64; the layout lives in
+/// the points of ui.Rect, which are f32.
+priv fn lay_min(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+
+/// The largest of two.
+priv fn lay_max(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// The whole window as parts. `mac` is true where the window buttons sit in the app (the strip over
+/// the toolbar); `quiet` picks the Quiet layout. The program may not run smaller than 1000x640, but
+/// the arithmetic here stays sane for any size.
+pub fn lay_of(w: f32, h: f32, mac: bool, quiet: bool) -> Lay {
+    let top_h: f32 = if quiet {
+        if mac { LAY_STRIP_H } else { 0.0 }
+    } else if mac {
+        LAY_STRIP_H + LAY_NAME_ROW
+    } else {
+        LAY_BAR_H
+    }
+    let foot_h: f32 = if quiet { LAY_LINE_H } else { LAY_STATUS_H }
+    let left_w: f32 = if quiet { LAY_RAIL_W } else { 210.0 }
+    let right_w: f32 = if quiet { 0.0 } else { 290.0 }
+    // Never negative, whatever the window does.
+    let mid_h = lay_max(0.0, h - top_h - foot_h)
+    let view_w = lay_max(0.0, w - left_w - right_w)
+    let view = ui.Rect.new(left_w, top_h, view_w, mid_h)
+    let head = ui.Rect.new(view.x + LAY_MARGIN, view.y + 8.0, lay_max(0.0, view.w - 2.0 * LAY_MARGIN), LAY_HEAD_H)
+    let panel = ui.Rect.new(view.x + LAY_MARGIN, view.y + 40.0, LAY_PANEL_W, lay_max(0.0, view.h - 52.0))
+    let lists = ui.Rect.new(view.x + view.w - LAY_MARGIN - LAY_PANEL_W, view.y + 40.0, LAY_PANEL_W, lay_max(0.0, view.h - 52.0))
+    Lay {
+        quiet,
+        top: ui.Rect.new(0.0, 0.0, w, top_h),
+        left: ui.Rect.new(0.0, top_h, left_w, mid_h),
+        view,
+        right: ui.Rect.new(w - right_w, top_h, right_w, mid_h),
+        foot: ui.Rect.new(0.0, h - foot_h, w, foot_h),
+        head: if quiet { head } else { ui.Rect.zero() },
+        panel: if quiet { panel } else { ui.Rect.zero() },
+        lists: if quiet { lists } else { ui.Rect.zero() },
+    }
+}
+
+/// The distance from a point to a rectangle: zero inside it.
+fn lay_dist(r: ui.Rect, x: f32, y: f32) -> f32 {
+    let dx = lay_max(0.0, lay_max(r.x - x, x - (r.x + r.w)))
+    let dy = lay_max(0.0, lay_max(r.y - y, y - (r.y + r.h)))
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// The widest part of `view`, at its full height, that no rectangle of `cover` touches. Covers are
+/// clipped to the view first; one that misses the view cannot block anything. Two strips may not both
+/// be free, so the widest one is a maximal free part. With no cover this is `view` itself; when every
+/// strip is covered it is a zero-width rect at the left edge of the view.
+pub fn lay_free(view: ui.Rect, cover: Vec<ui.Rect>) -> ui.Rect {
+    // The edges that could end or start a free strip, and the spans that block one.
+    let xs: Vec<f32> = []
+    let cuts: Vec<(f32, f32)> = []
+    xs.push(view.x)
+    xs.push(view.x + view.w)
+    for i in 0..cover.len() {
+        let c = cover[i]
+        // A cover that does not reach the view vertically blocks nothing.
+        if c.y >= view.y + view.h || view.y >= c.y + c.h { continue }
+        let x0 = lay_max(c.x, view.x)
+        let x1 = lay_min(c.x + c.w, view.x + view.w)
+        if x1 > x0 {
+            xs.push(x0)
+            xs.push(x1)
+            cuts.push((x0, x1))
+        }
+    }
+    xs.sort()
+    let bounds: Vec<f32> = []
+    for i in 0..xs.len() {
+        if i == 0 {
+            bounds.push(xs[i])
+        } else if xs[i] != xs[i - 1] {
+            bounds.push(xs[i])
+        }
+    }
+    let best_a: f32 = view.x
+    let best_w: f32 = -1.0
+    let found = false
+    for k in 0..bounds.len() {
+        if k + 1 >= bounds.len() { break }
+        let a = bounds[k]
+        let b = bounds[k + 1]
+        if b <= a { continue }
+        // Half-open spans: touching the edge of a strip is not covering it.
+        let blocked = false
+        for j in 0..cuts.len() {
+            if cuts[j].0 < b && cuts[j].1 > a { blocked = true }
+        }
+        if !blocked && b - a > best_w {
+            best_w = b - a
+            best_a = a
+            found = true
+        }
+    }
+    if !found { return ui.Rect.new(view.x, view.y, 0.0, view.h) }
+    ui.Rect.new(best_a, view.y, best_w, view.h)
+}
+
+/// Moves `panel` by the shortest way that puts the point (x, y) at least `LAY_AWAY` points away from
+/// it: up, down, left or right, whichever moves it least. The moved panel always stays inside `view`.
+/// A panel that already keeps the distance is returned as it is. At the sizes the program allows one
+/// side always has room; should no move fit, the panel comes back unchanged.
+pub fn lay_give_way(panel: ui.Rect, view: ui.Rect, x: f32, y: f32) -> ui.Rect {
+    if lay_dist(panel, x, y) >= LAY_AWAY { return panel }
+    let best = ui.Rect.new(panel.x, panel.y, panel.w, panel.h)
+    let best_d: f32 = -1.0
+    let cands: Vec<(f32, f32)> = []
+    // Up: the bottom of the panel is LAY_AWAY above the point.
+    cands.push((panel.x, y - LAY_AWAY - panel.h))
+    // Down: the top of the panel is LAY_AWAY below the point.
+    cands.push((panel.x, y + LAY_AWAY))
+    // Left: its right edge is LAY_AWAY left of the point.
+    cands.push((x - LAY_AWAY - panel.w, panel.y))
+    // Right: its left edge is LAY_AWAY right of the point.
+    cands.push((x + LAY_AWAY, panel.y))
+    for k in 0..cands.len() {
+        let nx = cands[k].0
+        let ny = cands[k].1
+        // The title row always stays inside the view.
+        if nx < view.x || ny < view.y || nx + panel.w > view.x + view.w || ny + panel.h > view.y + view.h { continue }
+        let d = (nx - panel.x).abs() + (ny - panel.y).abs()
+        // Ties keep the first way: up, down, left, right.
+        if best_d < 0.0 || d < best_d {
+            best_d = d
+            best = ui.Rect.new(nx, ny, panel.w, panel.h)
+        }
+    }
+    best
+}
+
+// ---- tests -------------------------------------------------------------------
+
+/// One size of both layouts: the tiles fill the window, never overlap, and the overlays lie in the view.
+priv fn lay_t_fill(w: f32, h: f32, mac: bool, quiet: bool) {
+    let l = lay_of(w, h, mac, quiet)
+    let tiles = [l.top, l.left, l.view, l.right, l.foot]
+    let area: f32 = 0.0
+    for i in 0..tiles.len() {
+        area += tiles[i].w * tiles[i].h
+        for j in 0..i {
+            let a = tiles[i]
+            let b = tiles[j]
+            // Touching edges are not overlapping; a zero-size tile overlaps nothing.
+            let hit = a.w > 0.0 && b.w > 0.0 && a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+            assert !hit
+        }
+    }
+    assert (area - w * h).abs() < 0.05
+    if !quiet {
+        // The old layout has no overlays.
+        assert l.head.w == 0.0 && l.panel.w == 0.0 && l.lists.w == 0.0
+        return
+    }
+    // The head, the panel and the lists lie inside the view, and the panel and the lists stand beside
+    // one another: the middle of the view stays free between them.
+    assert l.head.x >= l.view.x && l.head.x + l.head.w <= l.view.x + l.view.w
+    assert l.head.y >= l.view.y && l.head.y + l.head.h <= l.view.y + l.view.h
+    assert l.panel.x >= l.view.x && l.panel.x + l.panel.w <= l.lists.x
+    assert l.lists.x + l.lists.w <= l.view.x + l.view.w
+    assert l.panel.y >= l.view.y && l.panel.y + l.panel.h <= l.view.y + l.view.h
+    assert l.lists.y >= l.view.y && l.lists.y + l.lists.h <= l.view.y + l.view.h
+}
+
+test "layout: the old layout gives today's views" {
+    // 1200x800 without a strip, as the tests run it today.
+    let l = lay_of(1200.0, 800.0, false, false)
+    assert !l.quiet
+    assert l.view.x == 210.0 && l.view.y == 44.0
+    assert l.view.w == 700.0 && l.view.h == 730.0
+    // With the macOS strip the toolbar is 68 high.
+    let m = lay_of(1280.0, 800.0, true, false)
+    assert m.top.h == 68.0 && m.foot.h == 26.0
+    assert m.view.w == 780.0 && m.view.h == 706.0
+    let s = lay_of(1000.0, 640.0, true, false)
+    assert s.view.w == 500.0 && s.view.h == 546.0
+}
+
+test "layout: Quiet gives the views of the design" {
+    let l = lay_of(1280.0, 800.0, true, true)
+    assert l.quiet
+    assert l.top.h == 28.0 && l.left.w == 56.0 && l.right.w == 0.0 && l.foot.h == 30.0
+    assert l.view.x == 56.0 && l.view.y == 28.0
+    assert l.view.w == 1224.0 && l.view.h == 742.0
+    // The overlays sit where the design puts them.
+    assert l.head.x == 68.0 && l.head.y == 36.0 && l.head.w == 1200.0 && l.head.h == 24.0
+    assert l.panel.x == 68.0 && l.panel.y == 68.0 && l.panel.w == 290.0 && l.panel.h == 690.0
+    assert l.lists.x == 978.0 && l.lists.y == 68.0 && l.lists.w == 290.0 && l.lists.h == 690.0
+    // On other systems there is no strip, and the view is 28 points higher.
+    let n = lay_of(1280.0, 800.0, false, true)
+    assert n.top.h == 0.0
+    assert n.view.y == 0.0 && n.view.h == 770.0
+    let s = lay_of(1000.0, 640.0, true, true)
+    assert s.view.w == 944.0 && s.view.h == 582.0
+}
+
+test "layout: the tiles fill the window at every size" {
+    for i in 0..41u64 {
+        let w: f32 = 1000.0 + i.to_f32() * 40.0
+        for j in 0..25u64 {
+            let h: f32 = 640.0 + j.to_f32() * 40.0
+            lay_t_fill(w, h, true, false)
+            lay_t_fill(w, h, false, false)
+            lay_t_fill(w, h, true, true)
+            lay_t_fill(w, h, false, true)
+        }
+    }
+}
+
+test "layout: lay_free without a cover is the view" {
+    let view = ui.Rect.new(56.0, 28.0, 1224.0, 742.0)
+    let f = lay_free(view, [])
+    assert f.x == view.x && f.y == view.y && f.w == view.w && f.h == view.h
+}
+
+test "layout: lay_free finds the widest part beside the panels" {
+    let view = ui.Rect.new(0.0, 0.0, 944.0, 582.0)
+    // A panel on the left and the lists on the right leave the middle free, at full height.
+    let cover: Vec<ui.Rect> = []
+    cover.push(ui.Rect.new(12.0, 40.0, 290.0, 530.0))
+    cover.push(ui.Rect.new(642.0, 40.0, 290.0, 530.0))
+    let f = lay_free(view, cover)
+    assert f.x == 302.0 && f.y == 0.0 && f.w == 340.0 && f.h == 582.0
+    // A cover outside the view, or above or below it, blocks nothing.
+    let out: Vec<ui.Rect> = []
+    out.push(ui.Rect.new(-100.0, -100.0, 50.0, 50.0))
+    out.push(ui.Rect.new(0.0, 600.0, 944.0, 50.0))
+    out.push(ui.Rect.new(1000.0, 0.0, 40.0, 40.0))
+    let g = lay_free(view, out)
+    assert g.x == 0.0 && g.w == 944.0 && g.h == 582.0
+    // Two gaps: the widest one wins (here the left one, 300 against 100).
+    let two: Vec<ui.Rect> = []
+    two.push(ui.Rect.new(0.0, 0.0, 100.0, 582.0))
+    two.push(ui.Rect.new(400.0, 0.0, 544.0, 582.0))
+    let w = lay_free(view, two)
+    assert w.x == 100.0 && w.w == 300.0
+    // Fully covered: a zero-width rect at the left edge of the view.
+    let all: Vec<ui.Rect> = []
+    all.push(ui.Rect.new(-10.0, -10.0, 964.0, 602.0))
+    let z = lay_free(view, all)
+    assert z.w == 0.0 && z.x == 0.0
+}
+
+test "layout: lay_give_way frees the point and stays inside the view" {
+    let view = ui.Rect.new(0.0, 0.0, 944.0, 582.0)
+    for hi in 0..3u64 {
+        // The panel heights of the design: short, middle, and as tall as the room allows.
+        let h: f32 = if hi == 0 { 120.0 } else if hi == 1 { 300.0 } else { 530.0 }
+        let panel = ui.Rect.new(12.0, 40.0, 290.0, h)
+        for xi in 0..24u64 {
+            let x: f32 = xi.to_f32() * 40.0
+            for yi in 0..15u64 {
+                let y: f32 = yi.to_f32() * 40.0
+                let r = lay_give_way(panel, view, x, y)
+                // The size never changes and the title row stays in the view.
+                assert r.w == panel.w && r.h == panel.h
+                assert r.x >= view.x && r.y >= view.y
+                assert r.x + r.w <= view.x + view.w && r.y + r.h <= view.y + view.h
+                // The point is at least LAY_AWAY away from where the panel ended up.
+                assert lay_dist(r, x, y) >= LAY_AWAY - 0.01
+            }
+        }
+    }
+    // A panel that already keeps the distance does not move; so does one exactly LAY_AWAY away.
+    let p = ui.Rect.new(12.0, 40.0, 290.0, 120.0)
+    let far = lay_give_way(p, view, 900.0, 560.0)
+    assert far.x == p.x && far.y == p.y
+    let edge = lay_give_way(p, view, p.x + p.w + LAY_AWAY, p.y + 10.0)
+    assert edge.x == p.x && edge.y == p.y
+}
