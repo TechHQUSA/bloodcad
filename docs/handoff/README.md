@@ -2,9 +2,9 @@
 
 Read this file, then `AGENTS.md`. All paths are from the repository root.
 
-## 1. Do this first (the owner, by hand)
+## 1. If a package is missing
 
-Nothing compiles now. Blood's automatic cache prune removed 8 of the 10 packages at 03:33.
+On 2026-12-29 Blood's automatic cache prune removed 8 of the 10 packages. The owner fetched them again the same day. If a build says "cannot read safe package tree", run (the owner, by hand):
 
 ```bash
 cd ~/"Documents/Coding projects/BloodCad" && PATH="$HOME/.blood/toolchains/v0.0.23:$PATH" blood pkg fetch
