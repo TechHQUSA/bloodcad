@@ -6,12 +6,22 @@
     tools/check/pass/run.sh change:22,24         two commands of a group
     tools/check/pass/run.sh --shots              also the pictures (the shot lines), into out/pass/shots
     tools/check/pass/run.sh --strict             the gate for a change: every finding needs an explanation
+    tools/check/pass/run.sh --layouts            every script in the old layout and in Quiet, the traces compared
     tools/check/pass/run.sh faults               which faults of docs/click-through.md are still there
     tools/check/pass/run.sh faults:12,13         the same for two faults, after a fix
     tools/check/pass/run.sh faults --expect-gone 12,13   the gate for a fix: these two are gone, all others are there
                                                  (--expect-gone none: no fault is gone)
     tools/check/pass/run.sh --strict --shots --expect-gone 12,13   every group, every fault, the pictures and both gates:
                                                  the run that gen/mkdoc.py makes docs/click-through.md from
+
+--layouts runs every script twice, once in the old layout and once with ``--layout quiet``, and compares the two
+traces line by line. These fields must be equal: title, hint, toast, tool, live, typed, panel, quick, lit, doc,
+dirty, copy, path, undo, redo, sel, readout, sketch, modes, check, asked, files, and the name, flat, yaw and pitch
+of the view. Not compared: off, hint_room, seen, dialog, presses, miss, and the width, height, target and dist of
+the view. A scenario that presses a button the old layout does not have runs only in Quiet: one whose old run
+misses on such a button, or whose `want` holds only in Quiet. A scenario whose name starts with "in Quiet " or
+"in the old layout " belongs to that layout alone, also in a single run, which follows LAYOUT. The numbers of both
+kinds go into totals.json as "layouts".
 
 Exit code: 0. 1 when --strict or --expect-gone does not hold. 2 when nothing ran or a script could not run (the program
 stopped, an action has a `miss` that no fault explains, a picture failed), so the run says nothing about the program.
@@ -96,6 +106,9 @@ NORMAL = ("1280x800", ["--mac"])
 SIZE = os.environ.get("SIZE", NORMAL[0])
 # The layout of the macOS window (its three buttons take room in the top bar). LAYOUT= gives the other one.
 LAYOUT = os.environ.get("LAYOUT", "--mac").split()
+# The Quiet layout, and whether a single run is one: then only the scenarios of that layout run.
+QUIET_LAYOUT = ["--mac", "--layout", "quiet"]
+QUIET_RUN = "quiet" in LAYOUT
 # A script may change files only in the folder of its trace, which is OUT: all of these are in it.
 FILES = os.path.join(OUT, "in")
 WRITES = os.path.join(OUT, "files")
@@ -112,8 +125,8 @@ VIEWS = {
 }
 
 
-# The views that have a button in the top bar.
-TOP_VIEWS = {121: "Front", 124: "Right", 125: "Top", 127: "Iso"}
+# The views that have a button in the top bar. Back, Left and Bottom stand in the View group of the rail.
+TOP_VIEWS = {121: "Front", 122: "Back", 123: "Left", 124: "Right", 125: "Top", 126: "Bottom", 127: "Iso"}
 
 
 def in_face(view, u, v):
@@ -368,6 +381,11 @@ class Case:
         self.lost = []
         # (faults) What `fixed` gives now, and why it could not be read.
         self.is_fixed, self.why = None, ""
+        # --layouts: whether to run this scenario in both layouts, which trace the Quiet one gave, and which
+        # layout the scenario is written for, from its name ("in Quiet ..." / "in the old layout ...").
+        self.layouts, self.quiet_side, self.quiet_only = False, False, False
+        self.alt_lines = []
+        self.only = "quiet" if kind.startswith("in Quiet ") else ("old" if kind.startswith("in the old layout ") else "")
 
     @property
     def id(self):
@@ -377,7 +395,7 @@ class Case:
         self.found.append((what, detail))
 
 
-def build(block, pieces, titles):
+def build(block, pieces, titles, layouts=False):
     """The scenarios of a command."""
     out = []
     kind = block.get("kind", "step")
@@ -455,6 +473,8 @@ def build(block, pieces, titles):
         case("empty", [("before", ""), ("started", start), (None, "look")])
         ways("{base},{pick}")
     for name, script, w, fixed in block.more:
+        if not layouts and not side_ok(name):
+            continue  # this scenario is written for the other layout
         m = re.match(r"(iso|front|right|top|bed)\b", name)
         view = m.group(1) if m else ("bed" if kind == "draw" else "iso")
         # `<` marks the state that must come back, `>` the state to compare with it.
@@ -490,7 +510,8 @@ def start(args, trace):
 
 
 def run(case):
-    size, layout = NORMAL if case.block.get("kind") == "fault" else (SIZE, LAYOUT)
+    # Fault blocks keep their own size, but take LAYOUT like every other block (design #17).
+    size, layout = (NORMAL[0], LAYOUT) if case.block.get("kind") == "fault" else (SIZE, LAYOUT)
     code, err, case.lost = start(["--run", case.script, "--size", size, *layout], case.file)
     if not os.path.exists(case.file):
         case.bad("TRAP", f"exit {code} before the first action, {'two times' if case.lost else 'no trace'}: {err[-400:]}")
@@ -507,6 +528,114 @@ def run(case):
         case.bad("TRAP", f"exit {code} at action {len(raw)} ({at}): {err[-400:]}")
     case.lines = raw
     return case
+
+
+# ---- --layouts: the same script in the Quiet layout, beside the old one ----
+
+
+QUIET_MISS = ("no button on the screen runs command", "no press reaches the button of command", "the window does not show", "0 nodes have this name")
+# The fields of a line that both layouts must give the same, and the view fields beside them.
+EQ_FIELDS = ("title", "hint", "toast", "tool", "live", "typed", "panel", "quick", "lit", "doc", "dirty", "copy", "path", "undo", "redo", "sel", "readout", "sketch", "modes", "check", "asked", "files")
+VIEW_EQ = ("name", "flat", "yaw", "pitch")
+
+
+def side_ok(name):
+    """False when the scenario is written for the other layout: its name says which one."""
+    if name.startswith("in Quiet "):
+        return QUIET_RUN
+    if name.startswith("in the old layout "):
+        return not QUIET_RUN
+    return True
+
+
+def short_val(x):
+    """A value short enough for a finding line."""
+    s = repr(x)
+    return s if len(s) <= 60 else s[:57] + "..."
+
+
+def want_says(case, L):
+    """True or False when `want` holds on these lines; None when there is no want, or it cannot be read."""
+    if not case.want or not L:
+        return None
+    acts = split(case.script)
+    own = [i for i, a in enumerate(acts, 1) if a.split(":")[-1] == str(case.block.cmd) and (a.isdigit() or a[:3] in ("do:", "pre"))]
+    begin = case.marks.get("before", own[0] - 1 if own else 0)
+    m = {k: L[n] for k, n in case.marks.items() if n < len(L)}
+    kept, before = m.get("kept"), m.get("before")
+    try:
+        env = names(wrap(kept if kept is not None else L[-1]), wrap(before or L[min(begin, len(L) - 1)]), case.view)
+        env["L"] = wrap(L)
+        env["out"] = lambda ending: file_size(os.path.join(WRITES, f"{case.name}.{ending}"))
+        env["m"] = Obj(m)
+        env["said"] = " / ".join(d["toast"] for d in L[begin:] if d["toast"])
+        return bool(eval(case.want, {"__builtins__": {}, **env}))
+    except Exception:
+        return None
+
+
+def layout_diff(case):
+    """The lines where the two layouts show a different state, as LAYOUTS findings."""
+    old, quiet = case.lines, case.alt_lines
+    if len(old) != len(quiet):
+        case.bad("LAYOUTS", f"{len(old)} lines in the old layout, {len(quiet)} in Quiet")
+        return
+    for i, (a, b) in enumerate(zip(old, quiet)):
+        for f in EQ_FIELDS:
+            if a.get(f) != b.get(f):
+                case.bad("LAYOUTS", f"line {i}: {f} is {short_val(a.get(f))} in the old layout and {short_val(b.get(f))} in Quiet")
+        va, vb = a["view"], b["view"]
+        for f in ("name", "flat"):
+            if va[f] != vb[f]:
+                case.bad("LAYOUTS", f"line {i}: view {f} is {va[f]!r} in the old layout and {vb[f]!r} in Quiet")
+        for f in ("yaw", "pitch"):
+            if not near(va[f], vb[f]):
+                case.bad("LAYOUTS", f"line {i}: view {f} is {va[f]} in the old layout and {vb[f]} in Quiet")
+
+
+def run_alt(case):
+    """The same script with the Quiet layout, into a trace of its own beside the old one."""
+    size, layout = ("1280x800", QUIET_LAYOUT) if case.block.get("kind") == "fault" else (SIZE, QUIET_LAYOUT)
+    path = case.file[: -len(".jsonl")] + "_quiet.jsonl"
+    case.alt_file = path
+    code, err, _ = start(["--run", case.script, "--size", size, *layout], path)
+    raw = []
+    if os.path.exists(path):
+        try:
+            for x in read(path).splitlines():
+                raw.append(json.loads(x))
+        except ValueError as e:
+            case.bad("TRAP", f"the Quiet trace cannot be read: {e}")
+    acts = split(case.script)
+    if code != 0 or len(raw) != len(acts) + 1:
+        case.bad("TRAP", f"the Quiet run exited {code} at line {len(raw)}: {err[-400:]}")
+    case.alt_lines = raw
+    return case
+
+
+def pair(case):
+    """One scenario: its own layout, and with --layouts the other one beside it for the comparison."""
+    if case.only == "quiet":
+        # Written for a place of the Quiet view: with --layouts it runs there alone.
+        if case.layouts:
+            run_alt(case)
+            case.lines, case.alt_lines = case.alt_lines, []
+            case.quiet_side = True
+        else:
+            run(case)
+        return
+    run(case)
+    if not case.layouts or case.only == "old":
+        return
+    run_alt(case)
+    # The old layout has no button this script presses, or wants what only Quiet shows: it runs only in Quiet.
+    if any(str(d.get("miss", "")).startswith(QUIET_MISS) for d in case.lines) or (want_says(case, case.lines) is False and want_says(case, case.alt_lines) is True):
+        case.quiet_only = True
+    if case.quiet_only:
+        case.lines, case.alt_lines = case.alt_lines, []
+        case.quiet_side = True
+    else:
+        layout_diff(case)
 
 
 def shut(doc):
@@ -539,7 +668,7 @@ def doc_diff(a, b):
 
 def state_key(d, but=()):
     """Everything a person would see change."""
-    skip = ("n", "act", "miss", "asked", "files", "seen", "hint_room", "shown") + tuple(but)
+    skip = ("n", "act", "miss", "presses", "asked", "files", "seen", "hint_room", "shown") + tuple(but)
     return {k: v for k, v in d.items() if k not in skip}
 
 
@@ -1014,7 +1143,7 @@ def play(cases, pool):
     for group, cmd in sorted({(c.block.group, c.block.cmd) for c in cases}):
         for f in glob.glob(os.path.join(OUT, f"{group}_{cmd:03d}_*.jsonl")) + glob.glob(os.path.join(WRITES, f"{cmd:03d}_*")):
             os.remove(f)
-    list(pool.map(run, cases))
+    list(pool.map(pair, cases))
     for c in cases:
         check(c)
     check_ways(cases)
@@ -1099,6 +1228,7 @@ def options(argv):
                                 epilog="exit code: 0, 1 when --strict or --expect-gone does not hold, 2 when nothing ran or a script could not run")
     p.add_argument("groups", nargs="*", metavar="group[:cmd,cmd]", help="without one: every group but faults")
     p.add_argument("--shots", action="store_true", help="also the pictures")
+    p.add_argument("--layouts", action="store_true", help="run every script in the old layout and in Quiet, and compare the two traces")
     p.add_argument("--strict", action="store_true", help="every finding must come from a fault that is still there, or be right")
     p.add_argument("--expect-gone", metavar="N[,N]", help="exactly these faults must be gone and fixed, all others still there (none: no fault is gone)")
     return p.parse_args(argv)
@@ -1160,7 +1290,10 @@ def main(argv):
     blocks = [b for g in groups if g in wanted for b in groups[g] if not wanted[g] or b.cmd in wanted[g]]
     cases, pictures = [], []
     for b in blocks:
-        cases += build(b, pieces, titles)
+        built = build(b, pieces, titles, o.layouts)
+        for c in built:
+            c.layouts = o.layouts
+        cases += built
         for name, script in b.shots if o.shots else []:
             view = re.match(r"(iso|front|right|top|bed)\b", name)
             pictures.append((b, name, ",".join(fill(script, pieces, view.group(1) if view else "iso", b)).replace("{id}", "shot")))
@@ -1213,6 +1346,8 @@ def main(argv):
         print(f"skipped: {len(bare)} by button, there is none on the screen: {' '.join(map(str, bare))}")
     if mine:
         print(f"{count(len(mine), 'scenario')} of {count(commands, 'command')}: {clean} without a finding, {len(bare)} skipped, {len(mine) - clean - len(bare)} with findings. " + ", ".join(f"{k} {v}" for k, v in sorted(by.items())))
+    if any(c.layouts for c in cases):
+        print(f"layouts: {sum(1 for c in cases if c.layouts and not c.quiet_only)} compared, {sum(1 for c in cases if c.quiet_only)} ran only in Quiet")
     lost = [f"{c.block.group} {c.id} (exit {c.lost[0]})" for c in cases + proofs if c.lost]
     if lost:
         print(f"started again: {len(lost)}, the program stopped before its first action: {'; '.join(lost)}")
@@ -1244,7 +1379,7 @@ def main(argv):
     code = 2 if broken else code
     with open(os.path.join(OUT, "totals.json"), "w", encoding="utf-8") as f:
         json.dump({"run": this, "commit": at, "exit": code, "lacks": lacks(o, groups, wanted, loose), "inputs": made_of, "scenarios": len(mine), "commands": commands, "clean": clean, "skipped": len(bare), "findings": len(found), "kinds": by,
-                   "right": sum(1 for *_, fits in found if fits and fits[0].fault is None), "pictures": len(made), "faults": {f.block.cmd: f.fixed for f in shown}}, f)
+                   "right": sum(1 for *_, fits in found if fits and fits[0].fault is None), "pictures": len(made), "layouts": [sum(1 for c in cases if c.layouts and not c.quiet_only), sum(1 for c in cases if c.quiet_only)], "faults": {f.block.cmd: f.fixed for f in shown}}, f)
     return code
 
 

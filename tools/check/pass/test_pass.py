@@ -20,17 +20,24 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 # 940 adds a body, 941 changes only the data of the project, 942 stops the program, 943 misses, 944 opens a question,
 # 945 opens a panel with an error, 947 has no button, 948 has one that no press reaches, 950 has a hint that a small
-# window cuts. With 946 in the script the first start stops before the trace, with 949 every start.
+# window cuts. With 946 in the script the first start stops before the trace, with 949 every start. 951 makes a body
+# whose message names the layout it ran in; 952 is a button that only the Quiet layout has: it works there, and the
+# old run misses on it.
 PROGRAM = f"#!{sys.executable} -ISB" + r'''
 import json, os, sys
 a = sys.argv[1:]
 opt = lambda k: a[a.index(k) + 1]
 script = opt("--run").split(",")
+# --layout quiet is the Quiet layout; anything else keeps the old one, as the real program does.
+quiet = "--layout" in a and a.index("--layout") + 1 < len(a) and a[a.index("--layout") + 1] == "quiet"
 if "949" in script or "946" in script and not os.path.exists(opt("--trace") + ".once"):
     open(opt("--trace") + ".once", "w").close()
     os.kill(os.getpid(), 9)
 bodies, data, undo, redo, dialog = 0, 0, [], [], ""
 out = open(opt("--trace"), "w")
+# Every start records its arguments where the tests can read them: ARGV_LOG names the file, or the trace folder.
+lg = os.environ.get("ARGV_LOG") or os.path.join(os.path.dirname(opt("--trace")), "argv.log")
+open(lg, "a").write(json.dumps(a) + "\n")
 def line(n, act, miss="", toast="", error="", fields=[], hint="h", room=9):
     body = lambda i: {"id": i, "name": f"Box {i}", "shown": True, "reference": False, "placed": False, "group": "", "triangles": 12, "volume": 1.0,
                       "lo": {"x": i * 9, "y": 0, "z": 0}, "hi": {"x": i * 9 + 1, "y": 1, "z": 1}, "problem": "", "gap": "", "shape": "a"}
@@ -44,13 +51,19 @@ for n, act in enumerate(script, 1):
     miss, toast, cmd, dialog = "", "", act.split(":")[-1], ""
     if act.startswith("press:947"): miss = "no button on the screen runs command 947"
     elif act.startswith("press:948"): miss = "no press reaches the button of command 948"
-    elif cmd in ("940", "947", "948"):
-        undo.append((bodies, data)); redo = []; bodies += 1; toast = "made"
+    elif cmd in ("940", "947", "948", "951"):
+        undo.append((bodies, data)); redo = []; bodies += 1; toast = ("q" if quiet else "o") if cmd == "951" else "made"
     elif cmd == "941":
         undo.append((bodies, data)); redo = []; data += 1; toast = "data"
     elif cmd == "942": out.close(); sys.exit(3)
     elif cmd == "943": miss = "the panel has no field Width"
     elif cmd == "944": dialog = "Save changes?"
+    elif cmd == "952":
+        # A button that only the Quiet layout has: it works there, and the old run misses on it.
+        if quiet:
+            undo.append((bodies, data)); redo = []; bodies += 1; toast = "made here"
+        else:
+            miss = "no button on the screen runs command 952"
     elif cmd == "945":
         line(n, act, error="Too small", fields=[{"label": "Width", "value": "x", "suffix": "mm", "error": e, "enabled": True} for e in ("", "Not a number")])
         continue
@@ -492,6 +505,57 @@ class Pass(unittest.TestCase):
         # The other expression can then read what is not there.
         code, out = self.go({"faults": (text % ("misses = 943\n", 1)).replace("| False", "| L[2].panel.fields[0].value == '5'")}, "faults")
         self.assertRegex(out, r"F1 less: gone and fixed")
+
+    def test_fault_blocks_get_the_layout_arguments(self):
+        """run() gives LAYOUT to fault blocks too; their size stays 1280x800 (design #17)."""
+        # The folder of a run is gone when go() ends, so the arguments go to a file of their own.
+        log = os.path.join(tempfile.mkdtemp(prefix="argv-"), "argv.log")
+        os.environ["LAYOUT"], os.environ["ARGV_LOG"] = "--mac --layout quiet", log
+        try:
+            code, out = self.go({"faults": STILL}, "faults")
+            self.assertEqual(code, 0, out)
+            calls = [json.loads(x) for x in open(log)]
+            self.assertTrue(all("--layout" in c and c[c.index("--layout") + 1] == "quiet" for c in calls), calls)
+            self.assertTrue(all(c[c.index("--size") + 1] == "1280x800" for c in calls if "--size" in c), calls)
+        finally:
+            del os.environ["LAYOUT"], os.environ["ARGV_LOG"]
+
+    def test_without_layout_nothing_changes(self):
+        """Without LAYOUT the program starts as always: no --layout argument at all."""
+        log = os.path.join(tempfile.mkdtemp(prefix="argv-"), "argv.log")
+        os.environ["ARGV_LOG"] = log
+        try:
+            code, out = self.go({"faults": STILL}, "faults")
+            self.assertEqual(code, 0, out)
+            calls = [json.loads(x) for x in open(log)]
+            self.assertTrue(calls and all("--layout" not in c for c in calls), calls)
+        finally:
+            del os.environ["ARGV_LOG"]
+
+    def test_layouts_compare_the_two_traces(self):
+        """--layouts: the same script in both layouts gives no difference; a message that differs does."""
+        code, out = self.go({"one": ONE + GOOD}, "one", "--layouts")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("LAYOUTS", self.findings)
+        compared, only = self.totals["layouts"]
+        self.assertTrue(compared > 0 and only == 0, self.totals["layouts"])
+        code, out = self.go({"one": ONE + "-- a different message | 951 | n == 1\n"}, "one", "--layouts")
+        self.assertEqual(code, 0, out)
+        self.assertRegex(self.findings, r"LAYOUTS\s+one 940 One / a different message: line \d+: toast is 'o' in the old layout and 'q' in Quiet")
+
+    def test_a_button_the_old_layout_lacks_runs_only_in_quiet(self):
+        """The old run misses on the button: the scenario runs only in Quiet, and nothing is compared."""
+        extra = "-- here | 952 | n == 1\n"
+        code, out = self.go({"one": ONE + extra}, "one", "--layouts")
+        self.assertEqual(code, 0, out)
+        for what in ("MISS", "WANT", "LAYOUTS"):
+            self.assertNotIn(what, self.findings)
+        compared, only = self.totals["layouts"]
+        self.assertTrue(compared > 0 and only == 1, self.totals["layouts"])
+        # In a single old run the miss stands, as always.
+        code, out = self.go({"one": ONE + extra}, "one")
+        self.assertEqual(code, 2, out)
+        self.assertIn("MISS", self.findings)
 
     def test_fixed_needs_an_action(self):
         """An expression that is true when the program does nothing at all proves no fix."""

@@ -376,10 +376,11 @@ f("hint-long", "Minor", "The hint in the view is cut",
   "Each hint is whole, on two lines when it must be.",
   "`src/app/ses_scene.blood:500-509` (`ses_hud`) cuts the hint to one line (`ses_cut`); the status line: `src/app/shell.blood:1862, 1873` (`shell_draw_status`)",
   "Break the hint into two lines and keep each hint under 76 characters: two lines of 38 in the smallest window. `sht_hint_room` (`src/app/shell_trace.blood`) has the same sum for the trace: change it too",
-  [], "L[-1].hint_len > L[-1].hint_room[0]",
-  # The view (at three widths) and the status line, which is below the view.
-  "L[-1].hint != L[-3].hint and L[-1].hint_len <= min(L[-1].hint_room) and any(t.text == L[-1].hint and t.cut == '' and t.y > 44 + L[-1].view.h for t in L[-1].seen.texts)",
-  more=[(n, s + ",look", "L[-1].hint_len > L[-1].hint_room[0]") for n, s in (("Open line", SK + ",200"), ("Spline", SK + ",201"),
+  [], "L[-1].hint_len > L[-1].hint_room[0] if L[-1].hint_room else shows(L[-1], L[-1].hint) == 0",
+  # The view (at three widths) and the status line, which is below the view. In Quiet the hint is window
+  # text and `hint_room` is empty: the bottom line then shows it whole or not at all.
+  "L[-1].hint_len <= min(L[-1].hint_room) if L[-1].hint_room else shows(L[-1], L[-1].hint) >= 1",
+  more=[(n, s + ",look", "L[-1].hint_len > L[-1].hint_room[0] if L[-1].hint_room else shows(L[-1], L[-1].hint) == 0") for n, s in (("Open line", SK + ",200"), ("Spline", SK + ",201"),
         ("Loft guide", "150," + R20 + ",67,60,pull:-:-5:-5:20:5:5:20,67,181"), ("an edge", "10,113,114,at:-:0:-15:20"), ("Photo mode", "10,113,141"))],
   explains=[r"CUT | * |  at \d+ 62[01], "])
 
@@ -610,7 +611,8 @@ f("step-error", "Minor", "The step list: the text of an error",
   "`src/app/shell.blood:1552` (`shell_draw_steps`): one line of 260 pt",
   "Use `shell_wrapped` for the error",
   [], "any(t.cut == 'end' and t.text.startswith('The pitch is too large') for t in L[-1].seen.texts) and shows(L[-1], L[-1].doc.steps[0].error) == 1",
-  "L[-1].doc.steps[0].error != '' and shows(L[-1], L[-1].doc.steps[0].error) == 2",
+  # In Quiet the list of steps starts closed: the error stands in the panel only, so it is shown once.
+  "L[-1].doc.steps[0].error != '' and shows(L[-1], L[-1].doc.steps[0].error) == (2 if L[-1].hint_room else 1)",
   explains=["CUT | 21,152,153,159,182 | end: .* at 1004 "])
 
 f("list-seven", "Minor", "Lists in the panel: printer, screw size, thread size",

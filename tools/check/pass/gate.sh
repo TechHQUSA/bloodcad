@@ -2,6 +2,9 @@
 # The speed gate of the quiet layout (docs/superpowers/specs/2026-12-27-quiet-layout-design.md, "The speed gate").
 # A larger window gives today's layout the view that Quiet has in a smaller one, so the gate needs no Quiet code.
 #   blood build bw.main -o out/bloodcad_next --release && tools/check/pass/gate.sh
+# `gate.sh quiet` measures the real Quiet layout instead: Quiet at 1280x800 and 1000x640 against the old window
+# at 1724x836 and 1444x676, which gives both the same view. PASS needs every ratio at most 1.05. The numbers of
+# a run are the numbers of this machine; they are no verdict for macOS.
 # Each size runs three times on normal and three times on slow cores. The number is the line "turn N ms" of --bench.
 # PASS needs both: on normal cores a turn takes at most 16.7 ms in both Quiet sizes; on slow cores it takes at most
 # 1.10 times the turn of today's window.
@@ -52,13 +55,13 @@ run() {
     done
 }
 
-# One run: cores size view. Adds "cores size turn" to the numbers. False when other work disturbed it.
+# One run: cores size view, and any further arguments the program takes. Adds "cores size turn" to the numbers. False when other work disturbed it.
 one() {
     calm
     log="$OUT/$1_$2.txt"
-    set -- "$1" "$2" "$3" --shot "$OUT/gate.png" --demo --mac --bench --size "$2" --headless-daemon
     cores=$1 size=$2 view=$3
     shift 3
+    set -- --shot "$OUT/gate.png" --demo --mac --bench --size "$size" --headless-daemon "$@"
     : >"$log"
     if [ "$cores" = slow ]; then
         taskpolicy -c background "$BIN" "$@" >"$log" 2>&1 &
@@ -101,29 +104,61 @@ trap '[ -z "$pid" ] || { kill -9 "$pid"; wait "$pid"; } 2>/dev/null' EXIT
 trap 'exit 2' INT TERM
 : >"$OUT/turns.txt"
 round=1
-while [ "$round" -le "$RUNS" ]; do
-    for cores in normal slow; do
-        run "$cores" 1280x800 780x706
-        run "$cores" 1724x836 1224x742
-        run "$cores" 1000x640 500x546
-        run "$cores" 1444x676 944x582
+if [ "$1" = quiet ]; then
+    # The real Quiet layout against the old window with the same view (design, "The speed gate").
+    while [ "$round" -le "$RUNS" ]; do
+        for cores in normal slow; do
+            run "$cores" 1280x800 1224x742 --layout quiet
+            run "$cores" 1000x640 944x582 --layout quiet
+            run "$cores" 1724x836 1224x742
+            run "$cores" 1444x676 944x582
+        done
+        round=$((round + 1))
     done
-    round=$((round + 1))
-done
+else
+    while [ "$round" -le "$RUNS" ]; do
+        for cores in normal slow; do
+            run "$cores" 1280x800 780x706
+            run "$cores" 1724x836 1224x742
+            run "$cores" 1000x640 500x546
+            run "$cores" 1444x676 944x582
+        done
+        round=$((round + 1))
+    done
+fi
 
-sort -k1,2 -k3,3n "$OUT/turns.txt" | awk '
-    { key = $1 " " $2; n[key]++; v[key, n[key]] = $3 }
-    function median(key,   k) { k = n[key]; return k % 2 ? v[key, (k + 1) / 2] : (v[key, k / 2] + v[key, k / 2 + 1]) / 2 }
-    function pair(cores, today, quiet, name,   a, b, ok) {
-        a = median(cores " " today); b = median(cores " " quiet)
-        ok = cores == "normal" ? b <= 16.7 : b <= 1.10 * a
-        printf "%-6s %-9s today %6.2f ms, quiet %6.2f ms, ratio %.2f: %s\n", cores, name, a, b, b / a, ok ? "ok" : (cores == "normal" ? "over 16.7 ms" : "over 1.10")
-        if (!ok) bad = 1
-    }
-    END {
-        print "medians:"
-        pair("normal", "1280x800", "1724x836", "1280x800"); pair("normal", "1000x640", "1444x676", "1000x640")
-        pair("slow", "1280x800", "1724x836", "1280x800"); pair("slow", "1000x640", "1444x676", "1000x640")
-        print bad ? "FAIL" : "PASS"
-        exit bad
-    }'
+if [ "$1" = quiet ]; then
+    sort -k1,2 -k3,3n "$OUT/turns.txt" | awk '
+        { key = $1 " " $2; n[key]++; v[key, n[key]] = $3 }
+        function median(key,   k) { k = n[key]; return k % 2 ? v[key, (k + 1) / 2] : (v[key, k / 2] + v[key, k / 2 + 1]) / 2 }
+        function pair(cores, old, q, name,   a, b, ok) {
+            a = median(cores " " old); b = median(cores " " q)
+            ok = b <= 1.05 * a
+            printf "%-6s %-9s old %6.2f ms, quiet %6.2f ms, ratio %.2f: %s\n", cores, name, a, b, b / a, ok ? "ok" : "over 1.05"
+            if (!ok) bad = 1
+        }
+        END {
+            print "medians:"
+            pair("normal", "1724x836", "1280x800", "1280x800"); pair("normal", "1444x676", "1000x640", "1000x640")
+            pair("slow", "1724x836", "1280x800", "1280x800"); pair("slow", "1444x676", "1000x640", "1000x640")
+            print bad ? "FAIL" : "PASS"
+            exit bad
+        }'
+else
+    sort -k1,2 -k3,3n "$OUT/turns.txt" | awk '
+        { key = $1 " " $2; n[key]++; v[key, n[key]] = $3 }
+        function median(key,   k) { k = n[key]; return k % 2 ? v[key, (k + 1) / 2] : (v[key, k / 2] + v[key, k / 2 + 1]) / 2 }
+        function pair(cores, today, quiet, name,   a, b, ok) {
+            a = median(cores " " today); b = median(cores " " quiet)
+            ok = cores == "normal" ? b <= 16.7 : b <= 1.10 * a
+            printf "%-6s %-9s today %6.2f ms, quiet %6.2f ms, ratio %.2f: %s\n", cores, name, a, b, b / a, ok ? "ok" : (cores == "normal" ? "over 16.7 ms" : "over 1.10")
+            if (!ok) bad = 1
+        }
+        END {
+            print "medians:"
+            pair("normal", "1280x800", "1724x836", "1280x800"); pair("normal", "1000x640", "1444x676", "1000x640")
+            pair("slow", "1280x800", "1724x836", "1280x800"); pair("slow", "1000x640", "1444x676", "1000x640")
+            print bad ? "FAIL" : "PASS"
+            exit bad
+        }'
+fi
