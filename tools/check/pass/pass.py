@@ -894,7 +894,10 @@ def check(case):
                 once("LAYOUT", t, t)
             drawn = {b["cmd"]: b["lit"] for b in d["seen"]["buttons"]}
             right = {cmd: d["view"]["name"] == name for cmd, name in TOP_VIEWS.items()}
-            right.update({128: False, 131: d["modes"]["check"], 141: d["modes"]["photo"]})
+            # In Quiet the row Flat of the View group is lit in a flat view (design #17); the old top bar draws
+            # its Persp/Flat switch as it is, so there the button stays "off".
+            quiet = case.quiet_side or (not case.layouts and QUIET_RUN)
+            right.update({128: d["view"]["flat"] if quiet else False, 131: d["modes"]["check"], 141: d["modes"]["photo"]})
             right.update({c: True for c in d["lit"]})
             for cmd, on in right.items():
                 if cmd in drawn and drawn[cmd] != on and not d["dialog"]:
