@@ -184,14 +184,17 @@ Fixed, from the lists above:
 | A test of a small model at 100000.003 mm: no shadow on its own flat face | `1dab66a` |
 | A project file that leaves out sizes stopped the program. It opens with the standard values, and the message names the steps | `3d7f442`, `054f921` |
 
-Seen on the way, open:
-- In the smallest window (1000 x 640) the message "Saved photo: PATH" loses its end when the path is long.
-- A message shows for 2.5 s, also one of 100 characters.
-- Undo with an unfinished sketch line takes all its points, and Redo does not bring them back. `Backspace` takes one point.
+Seen on the way or found in the review of it, and fixed:
+
+| What | Commit |
+|---|---|
+| A start with such a repaired project did not offer the work that a crashed window left. The repair counted as a change of the person. It does not now: no star, no question, no recovery copy | `8d46d6e` |
+| Undo with an unfinished sketch line took all its points, and Redo did not bring them back. Undo takes one point now, as `Backspace` does, and Redo puts it back. The points that Redo can bring back count as unsaved work, and the recovery copy holds them | `3ec06f9` |
+| In the smallest window (1000 x 640) a long message lost its end, and each message showed for 2.5 s. A long one has more lines now and stays as long as it takes to read (2.5 to 12 s) | `5a2563e` |
+| A path without spaces that is wider than a line still lost the name of the file. The folders in its middle give way now | `2fddbc5` |
+| Five scripts of `tools/check/pass` were right only at 1280 x 800. `--strict` ends with 0 not explained in both sizes now | `e798316` |
 
 ## After the save of large projects (2026-12-29)
-
-Fixed, from the list above: a message of any length shows whole, on more lines when it needs them, and stays 2.5 to 12 s (`5a2563e`).
 
 Open:
 - The window still closes at once when BloodCAD cannot keep the changes for the next start (the mark RECOVERY OFF). `shell_may_close` (`src/app/shell_files.blood`) asks "Save changes?" then and has its tests, but the loop `shell_live` does not call it yet. The worker who owns the loop adds the call, with a test of the loop.

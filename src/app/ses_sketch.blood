@@ -23,6 +23,10 @@ pub struct SesSketchState {
     pub tool: u64
     /// Points clicked so far for the shape being drawn.
     pub pts: Vec<V2>
+    /// The points of that shape that Undo or Backspace took back, the last one taken at the end: Redo puts them there
+    /// again. `taken_at` is how many states `redo` had when the first of them went: Redo gives back the newer ones first.
+    pub taken: Vec<V2>
+    pub taken_at: u64
     /// The first point was placed by the press that is still held.
     pub fresh: bool
     pub cur: V2
@@ -96,7 +100,7 @@ pub struct SesDrawn { pub key: u64, pub pts: Vec<V2> }
 pub fn ses_sketch_none() -> SesSketchState {
     SesSketchState {
         sk: Sketch.new(), rev: 1, key: 0, key_rev: 0, frame: Frame.world(), home: Frame.world(), plane: 0, has_face: false, face: FRef { body: 0, feat: 0, local: 0, p: zero3(), n: zero3() },
-        body: 0, edit_step: 0, tool: CMD_SK_RECT, pts: [], fresh: false, cur: v2(0.0, 0.0), have_cur: false, snap: SK_SNAP_NONE,
+        body: 0, edit_step: 0, tool: CMD_SK_RECT, pts: [], taken: [], taken_at: 0, fresh: false, cur: v2(0.0, 0.0), have_cur: false, snap: SK_SNAP_NONE,
         undo: [], redo: [], back: .None, pick: 0, sides: 6, slot_w: 8.0, naca: "2412", chord: 100.0, revolve: false, grab: v2(0.0, 0.0), moved_once: false, refused: false,
         lofting: false, loft: [], brought: false, loft_step: 0, loft_body: 0, up_from: Frame.world(), up: 0.0, pockets: false,
         stage: SES_STAGE_NONE, side: 0, edit_part: 0, model: 0, marks: [],
@@ -494,7 +498,7 @@ pub fn ses_switch_kind(mut s: Session, kind: u64) {
 
 pub fn ses_sketch_set_tool(mut s: Session, tool: u64) {
     // A line turns into a curve through the same points, and back.
-    if !(ses_is_point_tool(s.sk.tool) && ses_is_point_tool(tool)) { s.sk.pts.clear() }
+    if !(ses_is_point_tool(s.sk.tool) && ses_is_point_tool(tool)) { ses_points_drop(mut s) }
     s.sk.tool = tool
     s.sk.join = skr_none()
     s.typed = ""
@@ -508,7 +512,7 @@ pub fn ses_sketch_set_tool(mut s: Session, tool: u64) {
 pub fn ses_sketch_keep_tool(mut s: Session) {
     s.sk.tool = CMD_SK_PICK
     s.tool = CMD_SK_PICK
-    s.sk.pts.clear()
+    ses_points_drop(mut s)
     s.sk.con = 0
     s.typed = ""
 }
@@ -521,6 +525,7 @@ pub fn ses_sketch_mark(mut s: Session) {
     if s.run.more { return }
     s.sk.undo.push(s.sk.sk.clone())
     s.sk.redo.clear()
+    s.sk.taken.clear()
 }
 
 /// The undo step of a change that is made already. `was` is the sketch before it. A change that can be refused is
@@ -537,42 +542,66 @@ pub fn ses_sketch_fewer(mut s: Session) {
     if s.sk.back is .Some((steps, pts)) && s.sk.pts.len() < pts { s.sk.back = .Some((steps, s.sk.pts.len())) }
 }
 
+/// A new point of the shape that is drawn. The points that were taken back before it do not come back any more.
+pub fn ses_point_add(mut s: Session, p: V2) {
+    s.sk.pts.push(p)
+    s.sk.taken.clear()
+}
+
+/// Takes the last point of a started shape back. Redo puts it there again.
+priv fn ses_point_back(mut s: Session) {
+    if s.sk.taken.len() == 0 { s.sk.taken_at = s.sk.redo.len() }
+    s.sk.taken.push(s.sk.pts.pop() ?? s.sk.cur)
+}
+
+/// The started shape is finished, or it is thrown away.
+pub fn ses_points_drop(mut s: Session) {
+    s.sk.pts.clear()
+    s.sk.taken.clear()
+}
+
+/// True when a line or a curve of two or more points is started. Points that Undo or Backspace took back count too.
+pub fn ses_sketch_line(s: Session) -> bool { ses_is_point_tool(s.sk.tool) && s.sk.pts.len() + s.sk.taken.len() > 1 }
+
+/// Undo takes back one thing: what the button holds, or the first end of a bridge, or the last point of a started shape,
+/// or the last change of the drawing. Redo puts the points and the changes back, the last one that was taken first.
 pub fn ses_sketch_undo(mut s: Session, redo: bool) {
-    if redo && s.sk.redo.len() == 0 {
+    if redo && s.sk.redo.len() + s.sk.taken.len() == 0 {
         s.say("Nothing to redo")
         return
     }
     // What the button holds goes back: its next moves change nothing, and its release puts no point.
     let draws = s.ptr.down && s.ptr.mode == 5
     if ses_in_hand(s) { ses_hand_off(mut s) }
-    if !redo && s.sk.join.shape != 0 {
-        // Only the first end of a bridge is there: that goes, and nothing else.
-        s.sk.join = skr_none()
-        s.view_dirty = true
-        return
-    }
-    if !redo && s.sk.back is .Some((steps, pts)) && s.sk.undo.len() <= steps {
-        if s.sk.pts.len() <= pts { s.say("The sketch came back from a recovery. Its earlier steps cannot be undone") }
-        // What was clicked since then goes.
-        while s.sk.pts.len() > pts { let _ = s.sk.pts.pop() ?? v2(0.0, 0.0) }
-        s.typed = ""
-        s.view_dirty = true
-        return
-    }
-    // A shape that is only started is what the person takes back, not the last finished one.
-    let started = !redo && (draws || s.sk.pts.len() > 0)
-    s.sk.pts.clear()
+    if draws && s.sk.fresh { let _ = s.sk.pts.pop() ?? s.sk.cur }
     s.typed = ""
-    if started {
-        s.view_dirty = true
+    s.view_dirty = true
+    if redo && s.sk.taken.len() > 0 && s.sk.redo.len() <= s.sk.taken_at {
+        s.sk.pts.push(s.sk.taken.pop() ?? s.sk.cur)
         return
     }
     if redo {
+        // The points of a shape that was started since then stay.
         let next = s.sk.redo.pop() ?? s.sk.sk.clone()
         s.sk.undo.push(s.sk.sk.clone())
         s.sk.sk = move next
     } else {
-        if s.sk.undo.len() == 0 { return }
+        if s.sk.join.shape != 0 {
+            // Only the first end of a bridge is there: that goes, and nothing else.
+            s.sk.join = skr_none()
+            return
+        }
+        if draws { return }
+        // What came back from a recovery stays.
+        let (steps, pts) = s.sk.back ?? (0u64, 0u64)
+        if s.sk.pts.len() > pts {
+            ses_point_back(mut s)
+            return
+        }
+        if s.sk.undo.len() <= steps {
+            if s.sk.back is .Some(_) { s.say("The sketch came back from a recovery. Its earlier steps cannot be undone") }
+            return
+        }
         let prev = s.sk.undo.pop() ?? s.sk.sk.clone()
         s.sk.redo.push(s.sk.sk.clone())
         s.sk.sk = move prev
@@ -595,7 +624,7 @@ pub fn ses_sketch_delete(mut s: Session) {
         return
     }
     if s.sk.pts.len() > 0 {
-        let _ = s.sk.pts.pop() ?? v2(0.0, 0.0)
+        ses_point_back(mut s)
         return
     }
     if s.sk.con != 0 {
@@ -631,7 +660,7 @@ fn ses_sketch_next(s: Session) -> str {
     if s.sk.redo.len() > 0 { return "Press Redo" }
     // After a recovery Undo goes back to what came back, and not more.
     let undo = if s.sk.back is .Some((steps, _)) { s.sk.undo.len() > steps } else { s.sk.undo.len() > 0 }
-    if undo { "Undo that" } else { "Draw one" }
+    if undo { "Undo that" } else if ses_sketch_line(s) { "Press Redo" } else { "Draw one" }
 }
 
 /// Esc, when no update runs: drops the half-drawn shape first, then an open edit, then the selection, then ends the tool,
@@ -639,7 +668,7 @@ fn ses_sketch_next(s: Session) -> str {
 /// and `answer_cancel` has the answer. (An open sketch is not in the undo list of the document.)
 pub fn ses_sketch_cancel(mut s: Session) {
     if s.sk.pts.len() > 0 || s.typed != "" || s.sk.join.shape != 0 {
-        s.sk.pts.clear()
+        ses_points_drop(mut s)
         s.sk.join = skr_none()
         s.typed = ""
         s.view_dirty = true
@@ -656,7 +685,7 @@ pub fn ses_sketch_cancel(mut s: Session) {
         s.view_dirty = true
         return
     }
-    if s.sk.tool != CMD_SK_PICK && (!s.sk.sk.is_empty() || ses_sketch_can_turn(s)) {
+    if s.sk.tool != CMD_SK_PICK && (!s.sk.sk.is_empty() || ses_sketch_can_turn(s) || ses_sketch_line(s)) {
         ses_sketch_set_tool(mut s, CMD_SK_PICK)
         s.say(if s.sk.sk.is_empty() { "The sketch has no shapes now. ${ses_sketch_next(s)}, or press Esc again to leave" } else { "Your shapes stay. Press Finish sketch to use them, or Esc again to leave" })
         return
@@ -734,7 +763,7 @@ priv fn ses_add_shape(mut s: Session, move sh: SkShape) {
         ses_add_open(mut s, move shape)
         return
     }
-    s.sk.pts.clear()
+    ses_points_drop(mut s)
     s.typed = ""
     s.view_dirty = true
     ses_sketch_mark(mut s)
@@ -810,7 +839,7 @@ pub fn ses_sketch_enter_key(mut s: Session) {
                 let last = s.sk.pts[s.sk.pts.len() - 1]
                 let d = if s.sk.have_cur { s.sk.cur.sub(last) } else { v2(1.0, 0.0) }
                 let dir = if d.len() > 0.001 { d.norm() } else { v2(1.0, 0.0) }
-                s.sk.pts.push(last.add(dir.scale(len)))
+                ses_point_add(mut s, last.add(dir.scale(len)))
             }
             s.typed = ""
             s.view_dirty = true
@@ -940,7 +969,8 @@ pub fn ses_sketch_down(mut s: Session, x: f64, y: f64) {
     s.ptr.mode = 5
     s.sk.fresh = false
     if !ses_is_point_tool(s.sk.tool) && s.sk.tool != CMD_SK_ARC && s.sk.pts.len() == 0 && s.sk.have_cur {
-        s.sk.pts.push(s.sk.cur)
+        let at = s.sk.cur
+        ses_point_add(mut s, at)
         s.sk.fresh = true
     }
 }
@@ -1083,7 +1113,8 @@ pub fn ses_sketch_up(mut s: Session, x: f64, y: f64) {
         } else if s.sk.pts.len() >= 3 && s.sk.cur.dist(s.sk.pts[0]) <= ses_tolerance(s) {
             ses_close_points(mut s)
         } else if s.sk.pts.len() == 0 || s.sk.cur.dist(s.sk.pts[s.sk.pts.len() - 1]) > 0.001 {
-            s.sk.pts.push(s.sk.cur)
+            let at = s.sk.cur
+            ses_point_add(mut s, at)
             s.typed = ""
             s.view_dirty = true
         }
@@ -1337,9 +1368,7 @@ pub struct SesKept {
 
 /// True when the open sketch holds something that a closing window would lose: work, or a line of two or more points
 /// that is not finished.
-pub fn ses_sketch_unsaved(s: Session) -> bool {
-    s.sketching && (ses_sketch_has_work(s) || (ses_is_point_tool(s.sk.tool) && s.sk.pts.len() > 1))
-}
+pub fn ses_sketch_unsaved(s: Session) -> bool { s.sketching && (ses_sketch_has_work(s) || ses_sketch_line(s)) }
 
 /// The parts of a drawing: its shapes and its constraints.
 priv fn ses_drawn_parts(k: Sketch) -> Vec<str> {
@@ -1356,11 +1385,25 @@ priv fn ses_sketch_state(k: SesSketchState, i: u64) -> Sketch {
     if i < ahead { k.redo[i].clone() } else { k.undo[ahead + k.undo.len() - 1 - i].clone() }
 }
 
+/// True when nothing is drawn now, and Redo puts back the points of an unfinished line. That line was the last work.
+priv fn ses_kept_line(k: SesSketchState) -> bool {
+    k.sk.is_empty() && ses_is_point_tool(k.tool) && k.pts.len() < 2 && k.pts.len() + k.taken.len() > 1
+}
+
+/// The points of an unfinished line that the copy holds.
+priv fn ses_kept_points(k: SesSketchState) -> Vec<V2> {
+    let out = k.pts.clone()
+    if ses_kept_line(k) { for i in 0..k.taken.len() { out.push(k.taken[k.taken.len() - 1 - i]) } }
+    out
+}
+
 /// The copy has no Undo and no Redo. So when all shapes were deleted or undone, it holds the last ones: their place for
 /// `ses_sketch_state`. None: it holds the drawing as it is now. That has shapes or an unfinished line, or the document
 /// has the shapes that were deleted.
 priv fn ses_kept_state(k: SesSketchState) -> Option<u64> {
     if !k.sk.is_empty() || (ses_is_point_tool(k.tool) && k.pts.len() > 1) { return .None }
+    // The shapes that were there when the points of the line were taken back.
+    if ses_kept_line(k) { return if k.redo.len() > k.taken_at { .Some(k.taken_at) } else { .None } }
     if k.edit_step != 0 && k.undo.len() > 0 && !k.undo[0].is_empty() { return .None }
     doc_newest_work(k.redo.len() + k.undo.len()) { i => ses_drawn_parts(ses_sketch_state(k, i)) }
 }
@@ -1390,7 +1433,7 @@ pub fn ses_sketch_kept(s: Session) -> Option<SesKept> {
         home = Frame.world()
     }
     .Some(SesKept {
-        step: move step, home, tool: s.sk.tool, pts: s.sk.pts.clone(), marks: s.sk.marks.clone()
+        step: move step, home, tool: s.sk.tool, pts: ses_kept_points(s.sk), marks: s.sk.marks.clone()
         revolve: s.sk.revolve, pockets: s.sk.pockets, stage: s.sk.stage, side: s.sk.side
         edit_step: s.sk.edit_step, edit_part: s.sk.edit_part
         changed: s.sk.edit_step != 0 && (s.sk.undo.len() > 0 || ses_kept_state(s.sk) is .Some(_))
@@ -1409,7 +1452,12 @@ pub fn ses_sketch_key(mut s: Session) -> u64 {
     }
     // The height of a section and the side of a path move the plane alone.
     let h = doc_mix(doc_mix(doc_mix(s.sk.key, doc_frame_hash(s.sk.frame)), s.sk.edit_step), s.sk.edit_part)
-    doc_mix(doc_mix(h, s.sk.loft_step), if ses_is_point_tool(s.sk.tool) { s.sk.pts.len() } else { 0u64 })
+    h = doc_mix(h, s.sk.loft_step)
+    if !ses_is_point_tool(s.sk.tool) { return doc_mix(h, 0) }
+    // Another point in the place of one that was taken back is a change too.
+    let pts = ses_kept_points(s.sk)
+    for p in pts { h = doc_mix(doc_mix(h, std.f64.to_bits(p.x)), std.f64.to_bits(p.y)) }
+    doc_mix(h, pts.len())
 }
 
 /// Opens the sketch of a journal again, after its document. False, and no sketch is open, when `text` is damaged or
