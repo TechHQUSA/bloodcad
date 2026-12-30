@@ -1,0 +1,398 @@
+/// A script that measures the loop of the real window (`shell_live`), so that no hand has to move the view (`tub_`).
+///
+/// With `BLOODCAD_TURN_BENCH=1` the window opens the example, posts its own events, and prints a line on the error stream
+/// for each part: how many new pictures of the view and how many frames the window showed in a second, and how many frames
+/// one turn of the loop had. Then it closes. It takes about 25 s. With `BLOODCAD_TURN_BENCH=large` the model is a ball of
+/// 471,968 triangles.
+///   `HOME="$PWD/out/home" BLOODCAD_TURN_BENCH=1 out/bloodcad_next`
+///
+/// The script presses and drags in the window, and a drag can move a body. So nothing of a person may be there: it has a
+/// model of its own, and `tub_refusal` names what it does not run with. The window keeps nothing then: no settings, no
+/// recent projects, no journal.
+///
+/// The pictures in a second are the number to look at. The frames in a second say little: each frame waits for the
+/// screen, so a loop with two frames in each turn shows as many of them as a loop with one.
+/// The window must be on a screen that is on. Nobody may use the pointer in it meanwhile: the line says when somebody did.
+namespace bw
+
+// The parts, in their order.
+const TUB_OPEN: u64 = 0
+/// The pointer turns the view with its button held.
+const TUB_DRAG: u64 = 1
+/// Two fingers turn the view, and it coasts when they left the pad. The system sends events for both.
+const TUB_SWIPE: u64 = 2
+const TUB_COAST: u64 = 3
+/// The view moves to another view. No event comes.
+const TUB_GLIDE: u64 = 4
+/// The same while the pointer moves over the view.
+const TUB_GLIDE_HAND: u64 = 5
+/// The pointer goes to and fro between two buttons of the top bar, and their tips come. The view does not change.
+const TUB_PANEL: u64 = 6
+const TUB_REST: u64 = 7
+const TUB_END: u64 = 8
+
+/// Before a part the view comes to rest, with its sharp picture.
+const TUB_GAP_NS: u64 = 700_000_000
+/// From the end of a move of the view to the next one.
+const TUB_AGAIN_NS: u64 = 400_000_000
+/// The script is over then, whatever it waits for.
+const TUB_MOST_NS: u64 = 60_000_000_000
+/// The steps around the ball of the large model. A large project of a person has as many triangles.
+const TUB_BALL: u64 = 688
+
+pub struct TubRun {
+    pub on: bool = false
+    /// Why the script must not run, "" = it may.
+    pub no: str = ""
+    /// The model is the ball, not the example.
+    large: bool = false
+    /// The part, when its events start, and whether they did.
+    part: u64 = 0
+    at_ns: u64 = 0
+    runs: bool = false
+    /// The start of the script, the end of the last turn, and the time for the next move of the view.
+    start_ns: u64 = 0
+    last_ns: u64 = 0
+    next_ns: u64 = 0
+    /// The counters of the window at the end of the last turn, and what the view had got when the part began.
+    frames: u64 = 0
+    pictures: u64 = 0
+    got: u64 = 0
+    /// Events that the script posted for the view in this part.
+    posted: u64 = 0
+    /// The sums of this part. `ms`: from the end of a turn to the end of the next one.
+    turns: u64 = 0
+    shown: u64 = 0
+    drawn: u64 = 0
+    most: u64 = 0
+    ms: Vec<f64> = []
+    /// Moves of the view, the pictures of all of them, and whether the last turn was one of a move.
+    moves: u64 = 0
+    steps: u64 = 0
+    glides: bool = false
+}
+
+/// The script that the environment asks for, if it does. `given`: the project file of the command line.
+pub fn tub_new(given: str) -> TubRun needs { std.sys.Env, std.sys.Fs } {
+    let what = std.sys.Env.var("BLOODCAD_TURN_BENCH") ?? ""
+    if what != "1" && what != "large" { return TubRun {} }
+    let home = std.sys.Env.var("HOME") ?? ""
+    TubRun { on: true, large: what == "large", no: tub_refusal(given, home, tub_names(home)) }
+}
+
+/// What the folder `home` holds beside the folder of this program. .None = nobody can tell.
+priv fn tub_names(home: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let there = std.sys.Fs.exists(home) catch { std.sys.IoError { .. } => return .None }
+    if !there { return .Some(move out) }
+    let all = std.sys.Fs.list(home) catch { std.sys.IoError { .. } => return .None }
+    for i in 0..all.len() { if all[i].name != ".bloodcad" { out.push(all[i].name.clone()) } }
+    .Some(move out)
+}
+
+/// Why the script must not run, "" = it may: with the project of a person (`given`) it would change that, and in the home
+/// folder of a person their unsaved work and their settings are near. Such a folder always holds more than the folder of
+/// this program (`names`: see `tub_names`).
+fn tub_refusal(given: str, home: str, names: Option<Vec<str>>) -> str {
+    if given != "" { return "the script has a model of its own. Leave out $given" }
+    if home == "" { return "HOME is not set. Set it to an empty folder" }
+    let .Some(n) = names else { return "$home cannot be read. Set HOME to an empty folder" }
+    if n.len() > 0 { return "$home holds ${n[0]}, so it can be the home folder of a person. Set HOME to an empty folder" }
+    ""
+}
+
+/// A ball of 60 mm with one face, `n` steps around and half as many from pole to pole.
+fn tub_ball(n: u64) -> Doc {
+    let l = Loop2.new()
+    let half = n / 2
+    for i in 0..(half + 1) {
+        let t = PI * i.to_f64() / half.to_f64() - PI / 2.0
+        // The poles are on the axis.
+        let x = if i == 0 || i == half { 0.0 } else { 30.0 * t.cos() }
+        l.push(v2(x, 30.0 * t.sin()), pedge_arc(0, v2(0.0, 0.0), 30.0))
+    }
+    let m = DocMeshes { names: [], solids: [], exact: false, notes: [], cut: [], tol: .None }
+    m.names.push("ball")
+    m.solids.push(prim_revolve(Profile.of(move l), Frame.world(), TAU, n))
+    let d = Doc.new()
+    let _ = d.import_meshes(move m, DOC_IN_AUTO)
+    d
+}
+
+fn tub_name(part: u64) -> str {
+    let names: Vec<str> = ["open", "drag", "swipe", "coast", "glide", "glide with the pointer", "panel only", "rest"]
+    if part < names.len() { names[part].clone() } else { "" }
+}
+
+fn tub_len_ns(part: u64) -> u64 { if part == TUB_SWIPE || part == TUB_COAST || part == TUB_PANEL { 2_000_000_000 } else { 3_000_000_000 } }
+
+fn tub_is_glide(part: u64) -> bool { part == TUB_GLIDE || part == TUB_GLIDE_HAND }
+
+/// A place that goes to and fro inside `span` points, `step` points for each event.
+fn tub_sway(k: u64, step: f64, span: f64) -> f64 {
+    let x = k.to_f64() * step
+    let n = (x / span).floor()
+    let rest = x - n * span
+    if n.to_u64() % 2 == 0 { rest } else { span - rest }
+}
+
+/// Counts the turn that ended at `now_ns`. `frames` and `pictures` are the counters of the window (`Shell.n_frame`,
+/// `Shell.n_img`). `sharp`: its picture is the one of a view that rests.
+fn tub_count(mut b: TubRun, frames: u64, pictures: u64, sharp: bool, now_ns: u64) {
+    let shown = frames - b.frames
+    let drawn = pictures - b.pictures
+    let ms = (now_ns - b.last_ns).to_f64() / 1000000.0
+    b.frames = frames
+    b.pictures = pictures
+    b.last_ns = now_ns
+    if tub_is_glide(b.part) {
+        // Between the moves the loop waits. The time before the first picture of a move is a part of that.
+        let was = b.glides
+        b.glides = drawn > 0 && !sharp
+        if !b.glides { return }
+        b.steps += 1
+        if !was { return }
+    }
+    b.turns += 1
+    b.shown += shown
+    b.drawn += drawn
+    b.most = if shown > b.most { shown } else { b.most }
+    b.ms.push(ms)
+}
+
+/// `n` in `ms` milliseconds, as a number for each second.
+fn tub_rate(n: u64, ms: f64) -> str { ses_num(std.f64.round(n.to_f64() * 10000.0 / ms) / 10.0) }
+
+/// The line of a part. `other`: events in the view that the script did not post.
+fn tub_line(b: TubRun, other: u64, readout: str) -> str {
+    let sum: f64 = 0.0
+    for i in 0..b.ms.len() { sum += b.ms[i] }
+    if b.turns == 0 || sum <= 0.0 { return "${tub_name(b.part)}: no turn to count" }
+    let all = b.ms.clone()
+    all.sort_by() { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let mid = all[all.len() / 2]
+    let high = all[all.len() * 95 / 100]
+    let line = "${tub_name(b.part)}: ${tub_rate(b.drawn, sum)} pictures/s, ${tub_rate(b.shown, sum)} frames/s, ${ses_num(b.shown.to_f64() / b.turns.to_f64())} frames a turn (most ${b.most}), ${tub_rate(b.turns, sum)} turns/s; ${b.turns} turns, median ${ses_num(mid)} ms, 95% under ${ses_num(high)} ms"
+    if b.moves > 0 { line.push("; ${b.moves} moves of ${ses_num(b.steps.to_f64() / b.moves.to_f64())} pictures, ${ses_num(sum / b.moves.to_f64())} ms each") }
+    if b.drawn > 0 { line.push("; readout: $readout") }
+    if other > 0 { line.push("; NOT ALONE: $other events in the view are not from the script") }
+    line
+}
+
+/// A pointer event at (x, y) of the window.
+fn tub_point(sh: ui.Window, kind: u32, x: f64, y: f64) needs { ui.WindowHost } { let _ = sh.post_event(kind, 0u32, (x * 16.0).to_i32(), (y * 16.0).to_i32()) }
+
+/// A part of a swipe with two fingers, or of its rest. The Mac sends a move with each part.
+fn tub_wheel(sh: ui.Window, fingers: ui.ScrollPhase, rest: ui.ScrollPhase, x: f64, y: f64, dx: f64) needs { ui.WindowHost } {
+    tub_point(sh, ui.engine.EV_MOVE, x, y)
+    let _ = sh.post_event(ui.engine.EV_SCROLL, ui.engine.pack_wheel_mods(ui.Mods {}, fingers, rest, true), (dx * 16.0).to_i32(), 0)
+}
+
+/// What the view got from the pointer and the touch pad.
+fn tub_got(s: Shell) -> u64 { s.n_move + s.n_wheel }
+
+/// Posts the events of the next turn. `k` counts them in this part.
+fn tub_post(mut b: TubRun, mut s: Shell, w: ui.Scene<ShellMsg>, sh: ui.Window, now_ns: u64) needs { ui.WindowHost } {
+    let k = b.posted
+    let .Some(v) = w.rect_of(shell_vp_id()) else { return }
+    // High at the left of the view: no body is there that a drag could take.
+    let x = v.x.to_f64() + 40.0
+    let y = v.y.to_f64() + 100.0
+    if b.part == TUB_DRAG {
+        if k == 0 {
+            tub_point(sh, ui.engine.EV_MOVE, x, y)
+            tub_point(sh, ui.engine.EV_DOWN, x, y)
+        } else {
+            tub_point(sh, ui.engine.EV_MOVE, x + tub_sway(k, 3.0, 240.0), y)
+        }
+        b.posted += 1
+    } else if b.part == TUB_SWIPE || b.part == TUB_COAST {
+        let dx = if (k / 60) % 2 == 0 { 3.0 } else { 0.0 - 3.0 }
+        if b.part == TUB_SWIPE {
+            tub_wheel(sh, if k == 0 { .MayBegin } else { .Changed }, .None, x, y, dx)
+        } else if k == 0 {
+            // The fingers leave the pad.
+            tub_wheel(sh, .Ended, .None, x, y, 0.0)
+        } else {
+            tub_wheel(sh, .None, .Changed, x, y, dx)
+        }
+        b.posted += 1
+    } else if tub_is_glide(b.part) {
+        if s.ses.mot is .Some(_) {
+            b.next_ns = now_ns + TUB_AGAIN_NS
+        } else if now_ns >= b.next_ns {
+            let views: Vec<u64> = [CMD_VIEW_FRONT, CMD_VIEW_ISO, CMD_VIEW_RIGHT, CMD_VIEW_TOP]
+            s.ses.command(views[b.moves % 4])
+            b.moves += 1
+            b.next_ns = now_ns + TUB_AGAIN_NS
+        }
+        if b.part == TUB_GLIDE_HAND && s.ses.mot is .Some(_) {
+            tub_point(sh, ui.engine.EV_MOVE, x + tub_sway(k, 1.0, 60.0), y)
+            b.posted += 1
+        }
+    } else if b.part == TUB_PANEL {
+        if w.rect_of(shell_top_id(if k % 2 == 0 { CMD_OPEN } else { CMD_SAVE }, s.chrome_left > 0.0)) is .Some(r) {
+            tub_point(sh, ui.engine.EV_MOVE, (r.x + r.w / 2.0).to_f64(), (r.y + r.h / 2.0).to_f64())
+        }
+        b.posted += 1
+    }
+}
+
+/// The end of a turn of the window's loop: counts it, and posts the events of the next one. False = the script is over,
+/// and the window closes.
+pub fn tub_turn(mut b: TubRun, mut s: Shell, w: ui.Scene<ShellMsg>, sh: ui.Window) -> bool needs { ui.WindowHost, std.sys.Stdio } {
+    let now = std.perf.now_ns()
+    if b.start_ns == 0 {
+        b.start_ns = now
+        // Nothing of a person comes here (`tub_refusal`). When something did, the script does not touch it.
+        if s.ses.doc.d.features.len() > 0 { return false }
+        s.ses.open_doc(if b.large { tub_ball(TUB_BALL) } else { ses_demo_doc() }, "")
+        // The readout works too, and the view glides, also when the person asked the system for less motion.
+        s.ses.fps = true
+        s.ses.glide = true
+        // The window comes to the front, and its first frames are over.
+        b.at_ns = std.perf.now_ns() + TUB_GAP_NS * 2
+    }
+    if now - b.start_ns > TUB_MOST_NS {
+        std.sys.Stdio.eprintln("stopped after ${TUB_MOST_NS / 1_000_000_000} s, in the part ${tub_name(b.part)}")
+        return false
+    }
+    if now < b.at_ns || s.ses.doc.geo.waiting { return true }
+    if b.part == TUB_OPEN {
+        b.part = TUB_DRAG
+        b.at_ns = now + TUB_GAP_NS
+        return true
+    }
+    if !b.runs {
+        b = TubRun { on: true, part: b.part, at_ns: now, runs: true, start_ns: b.start_ns, last_ns: now, frames: s.n_frame, pictures: s.n_img, got: tub_got(s) }
+        tub_post(mut b, mut s, w, sh, now)
+        return true
+    }
+    tub_count(mut b, s.n_frame, s.n_img, s.fps.rests, now)
+    if now - b.at_ns < tub_len_ns(b.part) {
+        tub_post(mut b, mut s, w, sh, now)
+        return true
+    }
+    // What came into the view: the moves over the top bar did not. A part of a swipe is a move and a scroll.
+    let mine = if b.part == TUB_SWIPE || b.part == TUB_COAST { b.posted * 2 } else if b.part == TUB_PANEL { 0u64 } else { b.posted }
+    let got = tub_got(s) - b.got
+    std.sys.Stdio.eprintln(tub_line(b, if got > mine { got - mine } else { 0u64 }, fps_text(s)))
+    if b.part == TUB_DRAG {
+        if w.rect_of(shell_vp_id()) is .Some(v) { tub_point(sh, ui.engine.EV_UP, v.x.to_f64() + 40.0, v.y.to_f64() + 100.0) }
+    }
+    // A swipe goes on as its coast at once.
+    b.at_ns = if b.part == TUB_SWIPE { now } else { now + TUB_GAP_NS }
+    b.part += 1
+    b.runs = false
+    b.part < TUB_END
+}
+
+// ---------------- tests ----------------
+
+const TUB_T_MS: u64 = 1_000_000
+
+/// The script for an environment. The home folder /ada is the one of a person, /own is empty, and /used is one where only
+/// this program was.
+priv fn tub_t_new(what: str, home: str, given: str) -> TubRun needs { std.sys.Fs } fails { std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("BLOODCAD_TURN_BENCH", what.clone()), ("HOME", home.clone())])?) } { tub_new(given) }
+}
+
+test "turn bench: it refuses the project of a person and the home folder of a person" {
+    provide { std.sys.MemFs } {
+        for dir in ["/ada/.bloodcad", "/ada/Documents", "/own", "/used/.bloodcad"] { std.sys.Fs.make_dir_all(dir)? }
+        for what in ["1", "large"] {
+            // A folder that is not there yet is not the one of a person.
+            for home in ["/own", "/used", "/new"] {
+                let b = tub_t_new(what, home, "")?
+                assert b.on && b.no == "" && b.large == (what == "large")
+            }
+            assert tub_t_new(what, "/ada", "")?.no == "/ada holds Documents, so it can be the home folder of a person. Set HOME to an empty folder"
+            assert tub_t_new(what, "", "")?.no == "HOME is not set. Set it to an empty folder"
+            assert tub_t_new(what, "/own", "/ada/lid.bloodcad")?.no == "the script has a model of its own. Leave out /ada/lid.bloodcad"
+        }
+        assert tub_refusal("", "/own", .None).starts_with("/own cannot be read.")
+        // Nobody asks for the script: the window opens as always.
+        for what in ["", "0"] {
+            let b = tub_t_new(what, "/ada", "/ada/lid.bloodcad")?
+            assert !b.on && b.no == ""
+        }
+    }
+}
+
+test "turn bench: it opens a model of its own, and does not touch what is there already" {
+    provide { ui.WindowHost, std.sys.Stdio.Null } {
+        let sh = ui.Window.headless(.Dark)
+        defer sh.close()
+        let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+        for there in [false, true] {
+            let s = shell_new(Session.new())
+            if there { s.ses.command(CMD_BOX) }
+            let steps = s.ses.doc.d.features.len()
+            let b = TubRun { on: true }
+            assert tub_turn(mut b, mut s, w, sh) == !there
+            assert s.ses.doc.d.features.len() == (if there { steps } else { ses_demo_doc().d.features.len() }) && s.ses.fps == !there
+        }
+    }
+    let ball = tub_ball(16)
+    assert ball.bodies.len() == 1 && ball.bodies[0].solid.ntri() == 224 && ball.bodies[0].solid.problem() == ""
+}
+
+test "turn bench: a window without a folder keeps no settings, no recent project and no unsaved work" {
+    provide { std.sys.MemFs } {
+        let s = shell_new(Session.new())
+        s.ses.command(CMD_BOX)
+        s.ses.command(CMD_ACCEPT)
+        assert s.home == "" && s.jdir == ""
+        // What the loop does with new settings, a new project file and a change.
+        thm_settings_save(s.home, "Slate")
+        let quality = s.ses.quality()
+        s.ses.set_quality("Fine")
+        shell_quality_keep(s.ses, s.home, mut quality)
+        let pad = s.ses.pad
+        s.ses.pad.reverse = !pad.reverse
+        shp_keep(s.ses, s.home, mut pad)
+        let rate = s.ses.fps
+        s.ses.fps = !rate
+        fps_keep(s.ses, s.home, mut rate)
+        shell_recent_add(mut s, "/lid.bloodcad")
+        assert quality == "Fine" && pad.reverse == s.ses.pad.reverse && rate == s.ses.fps
+        assert s.ses.unsaved() && !shell_journal_due(mut s, 3_600_000_000_000)
+        shell_leave(mut s, "")
+        assert (std.sys.Fs.list("/") catch { std.sys.IoError { .. } => [] }).len() == 0
+    }
+}
+
+test "turn bench: the line of a part has the pictures, the frames and the turns" {
+    let b = TubRun { part: TUB_DRAG }
+    // Four turns of 25 ms: two frames each, the second one with a new picture.
+    for i in 1..5u64 { tub_count(mut b, i * 2, i, false, i * 25 * TUB_T_MS) }
+    assert tub_line(b, 0, "40 fps") == "drag: 40 pictures/s, 80 frames/s, 2 frames a turn (most 2), 40 turns/s; 4 turns, median 25 ms, 95% under 25 ms; readout: 40 fps"
+    assert tub_line(b, 3, "40 fps").ends_with("; NOT ALONE: 3 events in the view are not from the script")
+    // A view that rests has no picture, so no readout.
+    let r = TubRun { part: TUB_REST }
+    for i in 1..3u64 { tub_count(mut r, 0, 0, true, i * 100 * TUB_T_MS) }
+    assert tub_line(r, 0, "x") == "rest: 0 pictures/s, 0 frames/s, 0 frames a turn (most 0), 10 turns/s; 2 turns, median 100 ms, 95% under 100 ms"
+    assert tub_line(TubRun { part: TUB_PANEL }, 0, "") == "panel only: no turn to count"
+}
+
+test "turn bench: a move of the view counts from its first picture to its last one" {
+    let b = TubRun { part: TUB_GLIDE, moves: 2 }
+    let at: u64 = 0
+    let n: u64 = 0
+    for _ in 0..2u64 {
+        // The loop waits 100 ms, then three pictures come, 20 ms each. The sharp one is not a part of the move.
+        for (ms, new, sharp) in [(100u64, 0u64, true), (30, 1, false), (20, 1, false), (20, 1, false), (200, 1, true)] {
+            at += ms
+            n += new
+            tub_count(mut b, n, n, sharp, at * TUB_T_MS)
+        }
+    }
+    assert b.turns == 4 && b.steps == 6
+    assert tub_line(b, 0, "r").contains("glide: 50 pictures/s, 50 frames/s, 1 frames a turn (most 1), 50 turns/s; 4 turns, median 20 ms")
+    assert tub_line(b, 0, "r").contains("; 2 moves of 3 pictures, 40 ms each; readout: r")
+}
+
+test "turn bench: the pointer goes to and fro in its span" {
+    assert tub_sway(0, 3.0, 9.0) == 0.0 && tub_sway(2, 3.0, 9.0) == 6.0 && tub_sway(3, 3.0, 9.0) == 9.0
+    assert tub_sway(4, 3.0, 9.0) == 6.0 && tub_sway(6, 3.0, 9.0) == 0.0 && tub_sway(7, 3.0, 9.0) == 3.0
+}

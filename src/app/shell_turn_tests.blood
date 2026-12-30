@@ -1,0 +1,164 @@
+/// Tests of the loop of the window (`shell_turn`) with a second process and a thread that writes (`trn_`). The tests of
+/// its two parts, and of the loop of a script, are in `shell_trace.blood`.
+namespace bw
+
+/// A box of 40 x 30 x 20 mm whose hole of 20 x 10 mm gets a width of 5 mm, so the session waits for the geometry process.
+priv fn trn_cut(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
+    let r = sht_t_example(mut s, mut w, mut sh)
+    let d = Doc.new()
+    let _ = d.push(feat_new(FK_BOX))
+    let cut = feat_new(FK_BOX)
+    cut.op = FOP_CUT
+    cut.body = 1
+    cut.x[0] = "20"
+    cut.x[1] = "10"
+    let _ = d.push(move cut)
+    s.ses.open_doc(move d, "")
+    sht_fresh(mut s, mut w, mut sh, mut r)
+    sht_turn(mut s, mut w, mut sh, mut r)
+    s.ses.doc.geo.away = true
+    s.ses.doc.d.features[1].x[0] = "5"
+    s.ses.doc.regen()
+    ses_sync(mut s.ses)
+}
+
+/// The loop of the window for `s`, with a small command in the place of the geometry process. 0.3 s after the first
+/// question comes, the command gives the answer for the state that `s` waits for now.
+priv fn trn_loop(s: Shell) -> ShellLoop fails { GeoBad } {
+    let work = geo_work_new()
+    let got = geo_work_run(mut work, geo_req_decode(geo_req_encode(geo_req_of(s.ses.doc, 1, geo_base_at(s.ses))))?) { _ => true }
+    let .Some(a) = move got else { fail GeoBad { msg: "the replay stopped" } }
+    let say = geo_printf(geo_pack(GEO_DONE, geo_ans_encode(a)).view_of())
+    ShellLoop {
+        link: geo_link_new("/bin/sh", ["-c", "head -c 1 > /dev/null; sleep 0.3; $say; cat > /dev/null"], ""),
+        writer: shell_writer_new(),
+        dir: "",
+        recovery: "",
+        theme: s.ses.theme.name.clone(),
+        quality: s.ses.quality(),
+        pad: s.ses.pad,
+        rate: s.ses.fps,
+    }
+}
+
+/// The counts of the turn of the loop that takes the answer of the geometry process, with a change of the panels when
+/// `busy`. `heavy`: the answer has more bytes than the limit. "" when no answer came in 20 s, or the turn did not take it.
+priv fn trn_answer(mut l: ShellLoop, mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, busy: bool, heavy: bool) -> str needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.tasks.Tasks } {
+    let most = l.link.heavy
+    l.link.heavy = 0
+    let here = false
+    for _ in 0..1000u64 {
+        here = geo_heavy(mut l.link, s.ses)
+        if here { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    if !here { return "" }
+    l.link.heavy = if heavy { 0 } else { most }
+    if busy { w.invalidate() }
+    // The sharp picture does not come in this turn.
+    l.soft_since = 0
+    let frames = s.n_frame
+    let pictures = s.n_img
+    shell_turn(mut l, mut s, mut w, mut sh, true)
+    if s.ses.doc.geo.waiting { "" } else { sht_t_count(s, frames, pictures) }
+}
+
+test "turn: the loop of the window shows an answer of the geometry process in one frame, with its new picture" {
+    provide { ui.WindowHost, std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        for busy in [false, true] {
+            let sh = sht_t_open(1000.0, 640.0)
+            defer sh.close()
+            let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+            let s = shell_new(Session.new())
+            trn_cut(mut s, mut w, mut sh)
+            let l = trn_loop(s)?
+            shell_turn(mut l, mut s, mut w, mut sh, true)
+            // The question is out, and the window works on with the old hole.
+            let asked = l.link.flying == 1 && s.ses.doc.geo.waiting && absf(s.ses.doc.bodies[0].solid.volume() - 20000.0) < 0.01
+            let shown = trn_answer(mut l, mut s, mut w, mut sh, busy, false)
+            let answers = l.link.answers
+            shell_loop_close(move l)
+            assert asked && answers == 1 && absf(s.ses.doc.bodies[0].solid.volume() - 23000.0) < 0.01
+            assert shown == "1/1 "
+        }
+    }
+}
+
+test "turn: the panels show before a heavy answer of the geometry process is read" {
+    provide { ui.WindowHost, std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        // A change of the panels waits in the turn, or none does.
+        for busy in [true, false] {
+            let sh = sht_t_open(1000.0, 640.0)
+            defer sh.close()
+            let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+            let s = shell_new(Session.new())
+            trn_cut(mut s, mut w, mut sh)
+            let l = trn_loop(s)?
+            shell_turn(mut l, mut s, mut w, mut sh, true)
+            let shown = trn_answer(mut l, mut s, mut w, mut sh, busy, true)
+            shell_loop_close(move l)
+            assert shown == (if busy { "2/1 " } else { "1/1 " })
+        }
+    }
+}
+
+test "turn: the panels show before the first picture of the window and before a sharp one" {
+    provide { ui.WindowHost, std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        let sh = sht_t_open(1000.0, 640.0)
+        defer sh.close()
+        let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+        let s = shell_new(Session.new())
+        s.win_w = 1000.0
+        s.win_h = 640.0
+        s.ses.open_doc(ses_demo_doc(), "")
+        shell_sync(mut s)
+        w.invalidate()
+        let l = trn_loop(s)?
+        shell_turn(mut l, mut s, mut w, mut sh, true)
+        let first = sht_t_count(s, 0, 0)
+        // Turns until the layout rests, each with a new picture.
+        for _ in 0..3u64 {
+            s.ses.view_dirty = true
+            shell_turn(mut l, mut s, mut w, mut sh, true)
+        }
+        // The view was still for 200 ms. The panels change in the first of these turns, and the view turns in the third.
+        let seen = ""
+        for k in 0..3u64 {
+            l.soft_since = std.perf.now_ns() - SHELL_REST_NS
+            if k != 1 { w.invalidate() }
+            if k == 2 { s.ses.view_dirty = true }
+            let frames = s.n_frame
+            let pictures = s.n_img
+            shell_turn(mut l, mut s, mut w, mut sh, true)
+            seen.push(sht_t_count(s, frames, pictures))
+            seen.push(if s.ses.drawn_q > 1.0 { "sharp " } else { "soft " })
+            // The sharp picture is there: only a turned view has one to make again.
+            s.ses.view_dirty = true
+            shell_turn(mut l, mut s, mut w, mut sh, true)
+        }
+        shell_loop_close(move l)
+        assert first == "2/1 "
+        assert seen == "2/1 sharp 1/1 sharp 1/1 soft "
+    }
+}
+
+test "turn: in Photo mode the panels show before a new body of the geometry process, also when the picture was done" {
+    provide { ui.WindowHost, std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        let sh = sht_t_open(1000.0, 640.0)
+        defer sh.close()
+        let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+        let s = shell_new(Session.new())
+        trn_cut(mut s, mut w, mut sh)
+        // The picture with the old hole is done before anybody asks the geometry process.
+        shell_command(mut s, CMD_PHOTO)
+        s.ses.photo_exact(1)
+        for _ in 0..100u64 { if s.ses.photo_busy() { let _ = s.ses.photo_step(1_000_000_000) } }
+        let l = trn_loop(s)?
+        shell_turn(mut l, mut s, mut w, mut sh, true)
+        let done = s.ses.photo_on() && !s.ses.photo_busy() && s.ses.doc.geo.waiting
+        // The new body can come in each turn while the answer is on its way, and its scene can take long.
+        let shown = trn_answer(mut l, mut s, mut w, mut sh, true, false)
+        shell_loop_close(move l)
+        assert done && shown == "2/1 " && absf(s.ses.doc.bodies[0].solid.volume() - 23000.0) < 0.01
+    }
+}
