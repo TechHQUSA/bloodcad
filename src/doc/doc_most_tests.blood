@@ -1,0 +1,399 @@
+/// Tests: what the program saves, it can open again, or it says before the write that it cannot.
+namespace bw
+
+/// A document with one body from a stored mesh. `baked`: the mesh keeps its own face table.
+fn dmt_doc(move s: Solid, baked: bool) -> Doc {
+    let doc = Doc.new()
+    doc.assets.push(doc_asset_new("part", move s, baked))
+    let im = feat_new(FK_IMPORT)
+    im.name = "Part"
+    im.text = "part"
+    let _ = doc.push(move im)
+    doc
+}
+
+/// "" when the document opens again from its own file with the same steps and the same mesh, "save: .." when the save
+/// refuses it, else what is wrong.
+fn dmt_trip(doc: Doc) -> str {
+    let bytes = doc_save_bytes(doc) catch { DocError { msg } => return "save: $msg" }
+    let back = doc_load_bytes(bytes) catch { DocError { msg } => return "LOST: $msg" }
+    if back.d.features.len() != doc.d.features.len() || back.bodies.len() != doc.bodies.len() { return "LOST: another document" }
+    for i in 0..doc.bodies.len() {
+        if back.bodies[i].solid.ntri() != doc.bodies[i].solid.ntri() { return "LOST: another mesh" }
+        if absf(back.bodies[i].solid.volume() - doc.bodies[i].solid.volume()) > 0.001 { return "LOST: another volume" }
+    }
+    ""
+}
+
+/// The same through the recovery files.
+fn dmt_crash(doc: Doc) -> str {
+    provide { std.sys.MemFs } {
+        doc_journal_write(doc, "jr") catch { DocError { msg } => return "save: $msg" }
+        let lost: Vec<str> = []
+        let back = doc_journal_recover("jr", mut lost) catch { DocError { msg } => return "LOST: $msg" }
+        if lost.len() > 0 { return "LOST: ${lost[0]}" }
+        if back.bodies.len() != doc.bodies.len() { return "LOST: another document" }
+        ""
+    }
+}
+
+test "most: a mesh with more faces or points than its triangles use is saved and opens again" {
+    let s = prim_box(v3(0.0, 0.0, 0.0), v3(2.0, 3.0, 4.0))
+    for i in 0..40u64 {
+        let _ = s.face(face_free(100 + i))
+        s.pos.push(v3(i.to_f64(), 0.0, 0.0))
+    }
+    for baked in [true, false] {
+        let doc = dmt_doc(s.clone(), baked)
+        assert doc.bodies.len() == 1
+        assert dmt_trip(doc) == ""
+        assert dmt_crash(doc) == ""
+    }
+}
+
+test "most: a face with an axis or a radius that is very far away does not cost the project" {
+    let zero: f64 = 0.0
+    for case in 0..3u64 {
+        let s = prim_cylinder(Frame.world(), 5.0, 10.0)
+        for i in 0..s.faces.len() {
+            if s.faces[i].kind != CYL { continue }
+            s.faces[i] = if case == 0 {
+                Face { r: 5000000.0, ..s.faces[i] }
+            } else if case == 1 {
+                Face { o: v3(0.0, 90000000.0, 0.0), ..s.faces[i] }
+            } else {
+                Face { r: zero / zero, ..s.faces[i] }
+            }
+        }
+        let doc = dmt_doc(move s, true)
+        assert dmt_trip(doc) == ""
+        assert dmt_crash(doc) == ""
+    }
+}
+
+test "most: a number that is not finite, or a list that is too long, is refused before the write and names the step" {
+    let zero: f64 = 0.0
+    for case in 0..4u64 {
+        let doc = Doc.new()
+        let _ = doc.push(feat_new(FK_BOX))
+        let f = feat_new(FK_EXTRUDE)
+        f.name = "Lid"
+        let _ = f.sketch.add(sk_rect(v2(0.0, 0.0), v2(10.0, 5.0)))
+        let id = doc.push(move f)
+        if case == 0 { doc.d.features[1].sketch.shapes[0].r = zero / zero }
+        if case == 1 { doc.d.features[1].frame.o = v3(1.0 / zero, 0.0, 0.0) }
+        if case == 2 {
+            let ps: Vec<FeatPart> = []
+            for i in 0..65u64 { ps.push(FeatPart { frame: Frame.world(), sketch: Sketch.new() }) }
+            doc.d.features[1].parts = .Some(move ps)
+        }
+        if case == 3 {
+            doc.set_body_group(id, "Group")
+            for k in 0..doc.d.props.len() { doc.d.props[k].group = .Some("g".repeat(DOC_MAX_GROUP + 1)) }
+        }
+        let told = dmt_trip(doc)
+        assert told.starts_with("save: ")
+        if case < 3 { assert told.contains("Step 2 ('Lid')") }
+        assert dmt_crash(doc).starts_with("save: ")
+    }
+}
+
+/// The bytes that the entries of the project file of `doc` need: the least `all` that a save takes.
+fn dmt_need(mut doc: Doc) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = 100000000
+    let text = std.json.encode(doc.d)
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        doc.most.all = mid
+        if doc_file_problem(doc, text, 0) == "" { hi = mid } else { lo = mid }
+    }
+    hi
+}
+
+test "most: a mesh just under, at and over the limit of one entry is saved and opens again, or is refused" {
+    for baked in [false, true] {
+        let doc = dmt_doc(prim_sphere(v3(0.0, 0.0, 0.0), 5.0), baked)
+        let s: view Solid = doc.assets[0].solid
+        let size = if baked { doc_bwm_encode(s).len() } else { stl_encode_one(s).len() }
+        assert size == if baked { doc_bwm_size(s.pos.len(), s.ntri(), s.faces.len()) } else { stl_size(s.ntri()) }
+        for most in [size - 1, size, size + 1] {
+            doc.most = DocMost { entry: most, ..DocMost.new() }
+            if most < size {
+                let told = dmt_trip(doc)
+                assert told.starts_with("save: The mesh of step 1 ('Part') needs 1 MB") && told.ends_with("Remove the step, or import a simpler mesh")
+                // The reader has the same limit: it does not take the file for another kind of file.
+                doc.most = DocMost.new()
+                let why = ""
+                let _ = doc_read_bytes_most(doc_save_bytes(doc)?, DocMost { entry: most, ..DocMost.new() }) catch { DocError { msg } => {
+                    why = msg.clone()
+                    Doc.new()
+                } }
+                assert why == "The project file is larger than this BloodCAD can open"
+            } else {
+                let back = doc_read_bytes_most(doc_save_bytes(doc)?, doc.most)?
+                assert doc_solid_stamp(back.assets[0].solid) == doc.assets[0].stamp || !baked
+                assert back.assets[0].solid.ntri() == doc.assets[0].solid.ntri()
+            }
+        }
+    }
+}
+
+test "most: a project just under, at and over the limit of all entries is saved and opens again, or is refused" {
+    let doc = dmt_doc(prim_sphere(v3(0.0, 0.0, 0.0), 5.0), false)
+    doc.assets.push(doc_asset_new("lid", prim_box(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0)), true))
+    let im = feat_new(FK_IMPORT)
+    im.name = "Lid"
+    im.text = "lid"
+    let _ = doc.push(move im)
+    let need = dmt_need(mut doc)
+    for all in [need - 1, need, need + 1] {
+        doc.most = DocMost { all, ..DocMost.new() }
+        if all < need {
+            let told = dmt_trip(doc)
+            assert told.contains("a project file takes at most 1 MB. The largest mesh is that of step 1 ('Part')")
+        } else {
+            let back = doc_read_bytes_most(doc_save_bytes(doc)?, doc.most)?
+            assert back.assets.len() == 2 && back.assets[0].solid.ntri() == doc.assets[0].solid.ntri()
+        }
+    }
+    // A mesh that no step uses does not count.
+    let _ = doc.d.features.pop() ?? feat_new(FK_BOX)
+    doc.d.cursor = 1
+    doc.regen()
+    doc.most = DocMost { all: need - 1, ..DocMost.new() }
+    assert dmt_trip(doc) == ""
+}
+
+test "most: a mesh of which two points meet in the STL reader through a third one is stored whole" {
+    // The points 1 and 2 are 0.000031 mm apart, and each is within 0.00001 mm of the point 0 on every axis: the reader
+    // of the `.stl` form puts all three in one place, and no triangle stays.
+    let d: f64 = 0.000009
+    let s = Solid.new()
+    let f = s.face(face_free(0))
+    s.pos = [zero3(), v3(d, d, d), v3(0.0 - d, 0.0 - d, 0.0 - d), v3(0.0, 0.0, 5.0)]
+    s.add_tri(0, 1, 2, f)
+    s.add_tri(1, 2, 3, f)
+    s.add_tri(2, 0, 3, f)
+    s.add_tri(0, 1, 3, f)
+    assert s.pos[1].dist(s.pos[2]) > 0.00003
+    let kept = stl_decode(stl_encode_one(s)) catch { IoError { .. } => Solid.new() }
+    assert kept.is_empty() && !doc_stl_holds(s)
+    assert dmt_trip(dmt_doc(move s, false)) == ""
+    // Two times 0.00001 mm and a little more on one axis is enough.
+    let good = Solid.new()
+    let g = good.face(face_free(0))
+    good.pos = [zero3(), v3(0.000022, 0.0, 0.0), v3(0.0, 0.000022, 0.0)]
+    good.add_tri(0, 1, 2, g)
+    assert doc_stl_holds(good) && stl_decode(stl_encode_one(good))?.ntri() == 1
+}
+
+test "most: the limits hold what the program can make, and the file needs no ZIP64" {
+    // The largest mesh of each form, as a file: triangles that share no point and no face.
+    assert doc_bwm_size(DOC_MAX_TRIS * 3, DOC_MAX_TRIS, DOC_MAX_TRIS) == DOC_ENTRY_MOST
+    assert stl_size(IO_MAX_TRIS) == DOC_STL_MOST && DOC_STL_MOST < DOC_ENTRY_MOST && DOC_ENTRY_MOST < DOC_FILE_MOST
+    // The zip reader has smaller limits of its own. `tools/check/big.sh` reads a file over each of them.
+    let z = DocMost.new().zip()
+    assert z.max_archive_bytes == DOC_ZIP_MOST && z.max_inflated_bytes == DOC_FILE_MOST
+    assert z.max_entry_bytes == DOC_ENTRY_MOST && z.max_inflate_bytes == DOC_ENTRY_MOST
+    // All the bodies that a project may show at one time, each from its own file.
+    assert stl_size(DOC_LIVE_TRIS) < DOC_FILE_MOST
+    // Data that cannot be packed gets at most a little larger.
+    let noise: Vec<u8> = []
+    let h: u64 = 1469598103934665603
+    for i in 0..200000u64 {
+        h = doc_mix(h, i)
+        noise.push((h >> 24).to_u8())
+    }
+    let a = zip.Archive.new()
+    a.put("noise", noise, .Deflated)?
+    assert a.to_bytes().len() < 200000 + 200000 / 50
+    assert DOC_FILE_MOST + DOC_FILE_MOST / 50 < DOC_ZIP_MOST
+}
+
+test "most: a mesh of which single precision keeps nothing is saved exactly" {
+    // 3MF and STEP files can hold such a part, for example with a wrong unit.
+    for size in [0.000004f64, 0.5] {
+        let doc = dmt_doc(prim_box(v3(0.0, 0.0, 0.0), v3(size, size, size)), false)
+        let bytes = doc_save_bytes(doc)?
+        let a = zip.Archive.from_bytes(bytes)?
+        assert a.find("assets/part.bwm").is_some() == (size < 0.1) && a.find("assets/part.stl").is_some() == (size > 0.1)
+        assert dmt_trip(doc) == "" && dmt_crash(doc) == ""
+        assert doc_load_bytes(bytes)?.bodies[0].solid.faces_tagged(1, 0).len() == doc.bodies[0].solid.faces_tagged(1, 0).len()
+    }
+}
+
+test "most: a project that an earlier version saved with such a mesh opens now, also from its recovery files" {
+    let zero: f64 = 0.0
+    let s = prim_cylinder(Frame.world(), 5.0, 10.0)
+    for i in 0..60u64 { let _ = s.face(Face { r: 5000000.0, n: v3(zero / zero, 0.0, 1.0), ..face_free(100 + i) }) }
+    for i in 0..500u64 { s.pos.push(v3(i.to_f64(), 0.0, 0.0)) }
+    for i in 0..s.faces.len() { if s.faces[i].kind == CYL { s.faces[i] = Face { r: 5000000.0, ..s.faces[i] } } }
+    let doc = dmt_doc(s.clone(), true)
+    let a = zip.Archive.new()
+    a.put("doc.json", std.bytes.of_str(std.json.encode(doc.d)), .Deflated)?
+    a.put("assets/part.bwm", doc_bwm_encode(s), .Deflated)?
+    let back = doc_load_bytes(a.to_bytes())?
+    assert back.error_count() == 0 && back.bodies[0].solid.ntri() == s.ntri()
+    assert absf(back.bodies[0].solid.volume() - s.volume()) < 0.000000001
+    // And it is a file that every version opens from here on.
+    assert back.assets[0].solid.faces.len() <= s.ntri() && dmt_trip(back) == ""
+    provide { std.sys.MemFs } {
+        // The recovery as an earlier version wrote it: the mesh as it was, under the stamp of that mesh.
+        doc.assets[0] = DocAsset { key: "part", solid: s.clone(), stamp: doc_solid_stamp(s), baked: true }
+        doc_journal_write(doc, "jr")?
+        let lost: Vec<str> = []
+        assert doc_journal_recover("jr", mut lost)?.bodies.len() == 1 && lost.len() == 0
+    }
+}
+
+/// The text of `doc.json` in a recovery folder, and the names of its mesh files.
+fn dmt_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let none: Vec<u8> = []
+    let out: Vec<str> = []
+    out.push(std.text.from_utf8_lossy(std.sys.Fs.read("$dir/doc.json") ?? none))
+    let es = std.sys.Fs.list("$dir/assets") ?? []
+    for i in 0..es.len() { out.push(es[i].name.clone()) }
+    out
+}
+
+test "most: a refused recovery copy changes nothing in its folder and names the step of the mesh" {
+    let zero: f64 = 0.0
+    let why = ""
+    provide { std.sys.MemFs } {
+        let doc = dmt_doc(prim_box(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0)), true)
+        doc_journal_write(doc, "/jr")?
+        let before = dmt_files("/jr")
+        for name in ["lid", "foot"] {
+            doc.assets.push(doc_asset_new(name, prim_box(v3(0.0, 0.0, 0.0), v3(2.0, 2.0, 2.0)), true))
+            let im = feat_new(FK_IMPORT)
+            im.name = name.clone()
+            im.text = name.clone()
+            let _ = doc.push(move im)
+        }
+        // The mesh of the last step cannot be written. The good mesh before it gets no file either.
+        let good = doc.assets[2].solid.pos[0]
+        doc.assets[2].solid.pos[0] = v3(zero / zero, 0.0, 0.0)
+        doc_journal_write(doc, "/jr") catch { DocError { msg } => { why = msg.clone() } }
+        assert why == "Recovery is off for this project: the mesh of step 3 ('foot') cannot be kept: it has a point that is not a number or is too far away. Remove the step, or import a simpler mesh"
+        assert dmt_files("/jr") == before
+        // The same for a list of steps that cannot be read again.
+        doc.assets[2].solid.pos[0] = good
+        doc.d.features[2].frame.o = v3(zero / zero, 0.0, 0.0)
+        doc_journal_write(doc, "/jr") catch { DocError { msg } => { why = msg.clone() } }
+        assert why.starts_with("Recovery is off for this project: Step 3 ('foot') holds a size")
+        assert dmt_files("/jr") == before
+        doc.d.features[2].frame.o = zero3()
+        doc_journal_write(doc, "/jr")?
+        assert dmt_files("/jr").len() == before.len() + 2
+    }
+}
+
+test "most: a recovery write that fails at any point leaves the copy before it, whole" {
+    let old: u64 = 0
+    for at in 1..9u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let doc = dmt_doc(prim_box(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0)), true)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: at, space: 0 })
+            let good = true
+            doc_journal_write(doc, "/jr") catch { DocError { .. } => { good = false } }
+            if !good { continue }
+            doc.assets.push(doc_asset_new("lid", prim_box(v3(0.0, 0.0, 0.0), v3(2.0, 2.0, 2.0)), true))
+            let im = feat_new(FK_IMPORT)
+            im.text = "lid"
+            let _ = doc.push(move im)
+            doc_journal_write(doc, "/jr") catch { DocError { .. } => { good = false } }
+            let lost: Vec<str> = []
+            let back = doc_journal_recover("/jr", mut lost)?
+            assert lost.is_empty() && back.error_count() == 0 && back.bodies.len() == if good { 2u64 } else { 1u64 }
+            if !good { old += 1 }
+        }
+    }
+    // The mesh file and `doc.json` of the second copy.
+    assert old == 2
+}
+
+/// A zip entry of a crafted file: it says that it unpacks to `plain` bytes and has only as much data as that needs at least.
+fn dmt_bomb(path: str, plain: u64) -> zip.Entry {
+    zip.Entry { path: path.clone(), method: .Deflated, crc32: 0u32, uncompressed_size: plain, raw_compressed: Vec.filled<u8>(plain / 1032 + 1, 0u8) }
+}
+
+/// Why the reader refuses this project file, or "".
+fn dmt_why(data: [u8]) -> str {
+    let _ = doc_read_bytes(data) catch { DocError { msg } => return msg }
+    ""
+}
+
+test "most: a small crafted project cannot make the reader unpack more than its kind of entry can need" {
+    // 130 KB that say they are a document of 128 MB and one byte.
+    let a = zip.Archive.new()
+    a.put_entry(dmt_bomb("doc.json", 134217729))?
+    let small = a.to_bytes()
+    assert small.len() < 200000
+    assert dmt_why(small) == "The project file is larger than this BloodCAD can open"
+    // 800 KB that say they are the largest mesh. No real mesh packs so well.
+    let doc = dmt_doc(prim_box(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0)), true)
+    let b = zip.Archive.from_bytes(doc_save_bytes(doc)?)?
+    b.put_entry(dmt_bomb("assets/part.bwm", DOC_ENTRY_MOST))?
+    assert dmt_why(b.to_bytes()) == "The project file is damaged: a part of it cannot be as large as it says"
+    // An STL file has at most 5,000,000 triangles, so this one is not unpacked at all.
+    let c = zip.Archive.from_bytes(doc_save_bytes(dmt_doc(prim_box(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0)), false))?)?
+    c.put_entry(dmt_bomb("assets/part.stl", stl_size(IO_MAX_TRIS) + 1))?
+    assert dmt_why(c.to_bytes()) == "The project file is larger than this BloodCAD can open"
+    // The same entry under a name that no step uses is not read.
+    let d = zip.Archive.from_bytes(doc_save_bytes(doc)?)?
+    d.put_entry(dmt_bomb("assets/other.bwm", DOC_ENTRY_MOST))?
+    assert dmt_why(d.to_bytes()) == ""
+}
+
+test "most: a list of steps just under, at and over its limits is saved and opens again, or is refused before the write" {
+    let doc = Doc.new()
+    for i in 0..5u64 {
+        let f = feat_new(FK_EXTRUDE)
+        let _ = f.sketch.add(sk_rect(v2(20.0 * i.to_f64(), 0.0), v2(10.0, 5.0)))
+        let _ = doc.push(move f)
+    }
+    let text = std.json.encode(doc.d)
+    let size = text.len()
+    let values = std.bytes.count_byte(std.bytes.of_str(text), ',')
+    assert size > 1000 && values > 100
+    for d in [0u64, 1u64, 2u64] {
+        for by_size in [true, false] {
+            let most = if by_size { DocMost { text: size + d - 1, ..DocMost.new() } } else { DocMost { values: values + d - 1, ..DocMost.new() } }
+            doc.most = most
+            if d > 0 {
+                assert doc_read_bytes_most(doc_save_bytes(doc)?, most)?.d.features.len() == 5
+                continue
+            }
+            let told = dmt_trip(doc)
+            assert told.starts_with(if by_size { "save: The steps of this project need 1 MB" } else { "save: The steps of this project hold too many points" })
+            assert told.ends_with("Bake a body, then save")
+            // The reader has the same limits.
+            doc.most = DocMost.new()
+            let why = ""
+            let _ = doc_read_bytes_most(doc_save_bytes(doc)?, most) catch { DocError { msg } => {
+                why = msg.clone()
+                Doc.new()
+            } }
+            assert why == "The project file is larger than this BloodCAD can open"
+        }
+    }
+}
+
+test "most: the largest list of faces that a project may name fits, and a picture that is too large does not cost the save" {
+    // One face with all digits in each number, as text; `DOC_MAX_NAMES` of them leave 16 MB for the rest.
+    let x: f64 = 0.0 - 0.12345678901234567
+    let one = std.json.encode(FRef { body: 4294967295, feat: 4294967295, local: 4294967295, p: v3(x, x, x), n: v3(x, x, x) })
+    assert (one.len() + 1) * DOC_MAX_NAMES < DOC_TEXT_MOST - 16000000
+    assert (std.bytes.count_byte(std.bytes.of_str(one), ',') + 1) * DOC_MAX_NAMES < DOC_TEXT_VALUES / 2
+    let doc = Doc.new()
+    let _ = doc.push(feat_new(FK_BOX))
+    for over in [0u64, 1u64] {
+        let bytes = doc_save_bytes_thumb(doc, Vec.filled<u8>(DOC_MAX_THUMB + over, 7u8))?
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("/a.bloodcad", bytes)?
+            assert doc_thumb_file("/a.bloodcad").len() == if over == 0 { DOC_MAX_THUMB } else { 0u64 }
+        }
+        assert doc_load_bytes(bytes)?.bodies.len() == 1
+    }
+}

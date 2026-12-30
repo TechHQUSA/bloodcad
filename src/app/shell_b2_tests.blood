@@ -1052,6 +1052,105 @@ test "b2 sketch: the copy of a sketch whose shapes were deleted or undone holds 
     }
 }
 
+test "b2 sketch: the copy of a line whose points Undo took back holds the line when nothing else is drawn" {
+    provide { std.sys.MemFs } {
+        // s = a shape, l = a line of four points, p = one point of a line, c = the first corner of a rectangle, u = Undo,
+        // d = Backspace, r = Redo. Then: how many shapes and points the next start has. 9 = there is no copy.
+        let wrong = ""
+        for (way, shapes, points) in [
+            ("l", 0u64, 4u64), ("lu", 0u64, 3u64), ("luu", 0u64, 2u64), ("luuu", 0u64, 4u64), ("luuuu", 0u64, 4u64),
+            ("ldddd", 0u64, 4u64), ("luuuur", 0u64, 4u64), ("luuuurr", 0u64, 2u64), ("pu", 9u64, 9u64), ("cu", 9u64, 9u64),
+            // The line is newer than the shape: the shape alone, both again, and the line after the shape was undone.
+            ("sluuuu", 1u64, 0u64), ("sluuuuu", 1u64, 4u64), ("sluuuuur", 1u64, 0u64), ("suluuuu", 0u64, 4u64), ("supu", 1u64, 0u64),
+        ] {
+            // The window closes, or it stops without an end.
+            for crash in [false, true] {
+                let s = shell_new(ses_w3_open(shell_w3_boxes(1)))
+                s.jdir = "/j/a"
+                shell_b2_on_bed(mut s.ses)
+                let now: u64 = 1_000_000_000
+                for c in way.chars() {
+                    if c == 's' { shell_b2_change(mut s.ses, 0) }
+                    if c == 'l' || c == 'p' {
+                        s.ses.command(CMD_SK_LINE)
+                        let at = [v2(0.0, 30.0), v2(20.0, 32.0), v2(24.0, 48.0), v2(8.0, 56.0)]
+                        for k in 0..(if c == 'l' { 4u64 } else { 1u64 }) { ses_w3_sk(mut s.ses, at[k]) }
+                    }
+                    if c == 'c' {
+                        s.ses.command(CMD_SK_RECT)
+                        ses_w3_sk(mut s.ses, v2(0.0, 30.0))
+                    }
+                    if c == 'u' { s.ses.command(CMD_UNDO) }
+                    if c == 'd' { s.ses.command(CMD_DELETE) }
+                    if c == 'r' { s.ses.command(CMD_REDO) }
+                    // A copy after each action.
+                    if crash { for _ in 0..2u64 {
+                        let _ = shell_journal_tick(mut s, now)
+                        now += 3_000_000_000
+                    } }
+                }
+                if !crash { shell_leave(mut s, "") }
+                let kept = doc_journal_exists("/j/a")
+                let b = shell_w3_start("/j/a", "/j/b", false)
+                let got = if kept { (b.ses.sk.sk.shapes.len(), b.ses.sk.pts.len()) } else { (9u64, 9u64) }
+                if kept != ses_sketch_unsaved(s.ses) || got != (shapes, points) { wrong.push("\n$way $crash: ${got.0} ${got.1}") }
+                if points == 4 && got.1 == 4 && (b.ses.sk.pts[0].dist(v2(0.0, 30.0)) > 0.01 || b.ses.sk.pts[3].dist(v2(8.0, 56.0)) > 0.01) { wrong.push("\n$way $crash: another order") }
+                for dir in ["/j/a", "/j/b"] { shell_journal_clear(dir) }
+            }
+        }
+        assert wrong == ""
+    }
+}
+
+test "b2 sketch: a point in the place of one that Undo took is a change for the copy" {
+    let s = ses_w3_open(shell_w3_boxes(1))
+    shell_b2_on_bed(mut s)
+    s.command(CMD_SK_LINE)
+    for p in [v2(0.0, 30.0), v2(20.0, 32.0), v2(24.0, 48.0)] { ses_w3_sk(mut s, p) }
+    let first = ses_sketch_key(mut s)
+    s.command(CMD_UNDO)
+    ses_w3_sk(mut s, v2(30.0, 44.0))
+    let second = ses_sketch_key(mut s)
+    assert first != 0 && second != 0 && first != second
+    // The mouse alone changes nothing.
+    s.pointer_move(300.0, 200.0)
+    assert ses_sketch_key(mut s) == second
+}
+
+test "b2 sketch: a line whose points were all undone stays until Esc, and Redo brings it back" {
+    // One point is no line: the sketch closes for the next tool, as one with nothing in it.
+    for n in [1u64, 3] {
+        for cmd in [CMD_BOX, CMD_NEW, CMD_PHOTO, CMD_EXAMPLE] {
+            let s = ses_w3_open(shell_w3_boxes(1))
+            shell_b2_on_bed(mut s)
+            s.command(CMD_SK_LINE)
+            for k in 0..n { ses_w3_sk(mut s, v2(20.0 * k.to_f64(), 30.0 + 5.0 * (k * k).to_f64())) }
+            for _ in 0..n { s.command(CMD_UNDO) }
+            assert s.sk.pts.len() == 0 && s.unsaved() == (n > 1)
+            s.toast = ""
+            s.command(cmd)
+            if n == 1 {
+                assert s.toast == "" && (s.sketching == false || s.request == cmd)
+                continue
+            }
+            assert s.sketching && s.request == 0 && !s.live.on && s.toast == "The sketch has no shapes now. Press Redo, or cancel the sketch first"
+            for _ in 0..n { s.command(CMD_REDO) }
+            assert s.sk.pts.len() == n && s.unsaved()
+        }
+    }
+    // Esc ends the tool and the line, as it does for a line that shows. The next one leaves: nothing is left to ask about.
+    let s = ses_w3_open(shell_w3_boxes(1))
+    shell_b2_on_bed(mut s)
+    s.command(CMD_SK_LINE)
+    for k in 0..3u64 { ses_w3_sk(mut s, v2(20.0 * k.to_f64(), 30.0 + 5.0 * (k * k).to_f64())) }
+    for _ in 0..3u64 { s.command(CMD_UNDO) }
+    s.command(CMD_CANCEL)
+    assert s.sketching && s.sk.tool == CMD_SK_PICK && s.request == 0 && !s.unsaved()
+    assert s.toast == "The sketch has no shapes now. Draw one, or press Esc again to leave"
+    s.command(CMD_CANCEL)
+    assert !s.sketching && s.request == 0
+}
+
 /// Every command that starts a tool or works on bodies, but not Extrude and Revolve: they finish a sketch.
 priv fn shell_b2_tools() -> Vec<u64> {
     let out: Vec<u64> = [CMD_DUPLICATE, CMD_HIDE]
@@ -1564,15 +1663,19 @@ test "b2: after a recovery Undo keeps the points of the unfinished line that are
     provide { std.sys.MemFs } {
         let note = "The sketch came back from a recovery. Its earlier steps cannot be undone"
         let bad = ""
-        // d = Backspace, c = a click for one more point, f = Enter, which makes a shape of the line, e = Esc, u = Undo.
-        // After the actions: how many points and shapes are left, and if the last Undo says that it stops here.
+        // d = Backspace, c = a click for one more point, f = Enter, which makes a shape of the line, e = Esc, u = Undo,
+        // r = Redo. After the actions: how many points and shapes are left, and if the last Undo says that it stops here.
         for (way, pts, shapes, stops) in [
             ("u", 5u64, 0u64, true), ("du", 4u64, 0u64, true), ("dduu", 3u64, 0u64, true), ("dddddu", 0u64, 0u64, true),
-            ("cu", 5u64, 0u64, false), ("cuu", 5u64, 0u64, true), ("dcu", 4u64, 0u64, false), ("dccuu", 4u64, 0u64, true),
-            ("fu", 0u64, 0u64, false), ("fuu", 0u64, 0u64, true), ("fucccccccu", 0u64, 0u64, false),
-            // The line that was started after the shape goes first, and then the shape.
-            ("fccccccu", 0u64, 1u64, false), ("fccccccuu", 0u64, 0u64, false),
-            ("ecccccccu", 0u64, 0u64, false), ("ecccccccuu", 0u64, 0u64, true),
+            ("cu", 5u64, 0u64, false), ("cuu", 5u64, 0u64, true), ("dcu", 4u64, 0u64, false), ("dccuu", 4u64, 0u64, false),
+            ("dccuuu", 4u64, 0u64, true), ("fu", 0u64, 0u64, false), ("fuu", 0u64, 0u64, true), ("fucccccccu", 6u64, 0u64, false),
+            // The line that was started after the shape goes first, point by point, and then the shape.
+            ("fccccccu", 5u64, 1u64, false), ("fccccccuu", 4u64, 1u64, false), ("fccuu", 0u64, 1u64, false),
+            ("fccuuu", 0u64, 0u64, false), ("fccuuuu", 0u64, 0u64, true),
+            ("ecccccccu", 6u64, 0u64, false), ("ecccccccuu", 5u64, 0u64, false), ("eccuu", 0u64, 0u64, false), ("eccuuu", 0u64, 0u64, true),
+            // Redo puts back what was taken. A point that Backspace took and Redo gave back is a new one.
+            ("cur", 6u64, 0u64, false), ("curu", 5u64, 0u64, false), ("dr", 5u64, 0u64, false), ("dru", 4u64, 0u64, false),
+            ("druu", 4u64, 0u64, true), ("fccuuurrr", 2u64, 1u64, false),
         ] {
             let a = shell_new(ses_w3_open(shell_w3_boxes(1)))
             a.jdir = "/j/a"
@@ -1591,6 +1694,7 @@ test "b2: after a recovery Undo keeps the points of the unfinished line that are
                 if c == 'f' { b.ses.command(CMD_ACCEPT) }
                 if c == 'e' { b.ses.command(CMD_CANCEL) }
                 if c == 'u' { b.ses.command(CMD_UNDO) }
+                if c == 'r' { b.ses.command(CMD_REDO) }
                 if c == 'c' {
                     n += 1.0
                     ses_w3_sk(mut b.ses, v2(0.0 - 40.0 + 5.0 * n, 0.0 - 30.0 + n * n))

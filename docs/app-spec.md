@@ -81,10 +81,11 @@ When another program comes to the front in the middle of a drag, no release come
 
 "Show frame rate" (149) shows a line such as `24 fps · 41 ms · 486k tri · 780x730` at the top right of the view (`shell_fps.blood`): the
 average rate of the last half second, the whole work for the last picture (event, drawing, upload, window), the triangles of the shown bodies
-("tri shown" when a body is hidden: the chip at the left counts all bodies) and the pixels of the picture. It goes below the box of a slow
-step. While the view rests there is no rate, only the last picture. Off at first; the choice stays in `settings.json` (`frame_rate`). It
-never asks for a picture of the view. A `--shot` and a `--trace` script have no clock: there the rate and the time are dashes. Photo mode
-does not show it.
+("tri shown" when a body is hidden: the chip at the left counts all bodies) and the pixels of the picture. One frame here is one new picture
+of the view that came to the window: a frame with new panels only does not count. The time has the wait for the screen in it, so on a screen
+of 60 Hz a quick picture says 17 ms. It goes below the box of a slow step. While the view rests there is no rate, only the last picture. Off
+at first; the choice stays in `settings.json` (`frame_rate`). It never asks for a picture of the view. A `--shot` and a `--trace` script have
+no clock: there the rate and the time are dashes. Photo mode does not show it.
 
 ## Tools = live steps
 
@@ -157,7 +158,8 @@ was undone too.
 3. An open edit (Offset, Mirror, Row), or the selected constraint.
 4. The selection.
 5. The tool, when there are shapes: "Your shapes stay. Press Finish sketch to use them, or Esc again to leave". Also when they were all
-   deleted or undone: "The sketch has no shapes now. Press Redo, or press Esc again to leave" (or "Undo that, ...").
+   deleted or undone: "The sketch has no shapes now. Press Redo, or press Esc again to leave" (or "Undo that, ..."). The points of an
+   unfinished line that Undo took go with the tool, as the points that show do.
 6. The sketch. With work the window first asks "Discard the sketch changes?". Only a click on Discard loses the work: Enter, Esc and a
    click outside keep the sketch open.
 
@@ -168,8 +170,9 @@ was undone too.
 | The check mark that turns a step on | The step goes on and the sketch stays open: it can need the body of that step. Only the sketch of a step that is not kept yet gets the same messages. |
 | Cancel in the box "Working on ..." | Stops the update. The sketch stays as it is. An edit of its step from before the update stays one edit: when the sketch closes, the step is open again, and Cancel takes all of it back. When the model before the update does not have the step of this sketch, the update goes on and the message is "Finish or cancel the sketch first". (`Esc` is then for the sketch.) |
 | Finish of the path of a Sweep, and the body that the Sweep joins is not there | The sketch stays open. While the model is updating: "The model is still updating. Finish the sketch when it is there". Else: "The body of this sweep is not there. Turn its step on first", or "... Its step has an error: repair it first". |
-| Undo in a sketch | With a started shape (a first corner, the points of an unfinished line): that goes, and nothing else. Then the last finished change. While the button holds a shape or draws one, what it holds goes back and the drag ends. Redo with nothing to redo: "Nothing to redo", and a started shape stays. |
-| Undo in a sketch that came back from a recovery | Takes back what was drawn or clicked since then. After that: "The sketch came back from a recovery. Its earlier steps cannot be undone". Nothing is dropped: the points of an unfinished line stay, also when Backspace took some of them. |
+| Undo in a sketch | One thing at each press: the last point of a started shape (a first corner, the points of an unfinished line), as Backspace takes it. Then the last finished change. While the button holds a shape or a new point, what it holds goes back and the drag ends. |
+| Redo in a sketch | Puts back what Undo took, the last one first: a finished change, or a point (also one that Backspace took). A started shape stays. The points come back until a new point, the end of the shape, another change, another tool or `Esc`; only a change of Line to Curve and back keeps them. With nothing to redo: "Nothing to redo". |
+| Undo in a sketch that came back from a recovery | Takes back what was drawn or clicked since then. After that: "The sketch came back from a recovery. Its earlier steps cannot be undone". Nothing is dropped: the points of an unfinished line that came back stay. Backspace can take them, and Redo puts them back. |
 
 The sketch of a step opens where its step stands. The document knows the place of a body, so this is right also before the model is
 there. A construction plane or a face comes with the model: the open sketch goes there when the model arrives, and it goes along when
@@ -276,16 +279,33 @@ Quality, the flag Printed look, and the buttons Save photo and Back to model. `E
   Each empty field of the add row shows an example (`wall`, `2.4 or width / 2`) and has a tip until it has the focus. A line under the row says what
   the block is for while there is no value. A refused name or value stays in its fields, and the message gives the reason of the session.
 - Command palette: all `ses_commands()` filtered by a case-insensitive substring. The exact name comes first, then the names that start with the text, then the rest. Enter runs the first match.
-- Toast when `toast_seq` changes (2.5 s).
+- Toast when `toast_seq` changes. It shows for 2.5 s, a long one for the time to read it (`shell_toast_ns`, at most 12 s), or until the x or
+  the next message. No message needs an answer: a question, an offer and "Working on ..." have a box that stays, and the error of a step or a
+  field stays at that step or field. A message that is wider than the window less 200 points takes more lines, at most 6. A path without spaces
+  can be wider than a line: then its folders give way, from the middle, and the name of the file stays (`shell_short_path`):
+  "/Users/ann/…/out/look/lid-photo-1.png". Only a name that is itself wider than a line loses its end.
 - `request != 0`: run the file dialog / IO in the main loop (not in `on`), then call the matching session function and clear it. New, Open, Example and a recent file with unsaved changes ask "Save changes?" at the same press (`shell_next_action`; the live loop and `sht_turn_one` of the trace keep one order). Enter is Save, Esc is Cancel, and Discard needs a click.
 - **A project file that leaves out sizes of a step**, because somebody changed it by hand, opens with the standard values for them, and the
-  message names the steps: "Opened lid.bloodcad. Box 1 has standard values for sizes that the file leaves out". The star shows, because the
-  file does not have these sizes. Recover and the command line say the same. Sizes that a kind of step got later are no loss: an old project
-  opens without a word.
+  message names the steps: "Opened lid.bloodcad. Box 1 has standard values for sizes that the file leaves out". This is no work of the
+  person, because the file gives the same document at each open: no star, no question, no recovery copy, and a start with this file still
+  offers the work of a crashed window. The next Save writes the sizes. Recover and the command line say the same. Sizes that a kind of step
+  got later are no loss: an old project opens without a word.
 - File panels start in the folder of the project, else in the folder of the last file that a panel gave since the start of the program.
 - The Save panel shows the whole file name and gets no file type, because macOS adds the ending of a type that no program declares a second time. A missing ending is added. The panel did not ask about that file, so a file that is there already is not replaced: "lid.bloodcad is there already. Pick it in the panel to replace it, or type another name".
 - Save photo writes `NAME-photo-N.png` with the first free N beside the project. Without a project file, or when its folder is gone, it asks with a Save panel. It never writes to the working folder without a question.
 - Recovery: unsaved work is kept in a journal, and the next start offers it. See "The journal". (An old `~/.bloodcad/recover.bwproj` is still opened at the start: "Recovered unsaved work".)
+- One turn of the loop (`shell_turn`) shows one frame. The order: the events; `shell_turn_open` (the panels as the events left them; it names the file action that waits); that action; the answers of the geometry process; the size and the move of the view; its picture; the journal, the messages, the tips, the readout; `shell_turn_close` (the panels again when something changed, then the frame). Each frame waits for the screen, so a second one in a turn would halve the pictures in a second. So a change of a panel shows together with the picture of the view. It shows first, in a frame of its own, only when slow work follows in the same turn:
+
+  | Slow work | Rule |
+  |---|---|
+  | A file panel, an import, an export | `shell_waits` |
+  | Photo mode builds its scene (or can do it), starts another look, or works on the passes, but not while only the view moves | `Session.photo_slow` |
+  | The first picture of the window | `shell_slow` |
+  | The sharp picture, 200 ms after the last change of the view | `shell_slow` |
+  | An answer of the geometry process with more than 2.5 million bytes (about 90,000 triangles), but not while the hand pulls | `geo_heavy` |
+
+  A turn without a change shows no frame, but for two cases (`shell_show`). The system had no place for the last frame: `ui` forgets such a frame, so it shows again after 0.5 s, and again, until the window takes it. And the last frame said that something moves while nothing moves any more: one more frame says so, or the screen would wake the loop at each refresh. `Shell.n_frame` counts the frames that the window took. The loop of a script (`sht_turn_one`) calls the same `shell_turn_open` and `shell_turn_close`.
+- `BLOODCAD_TURN_BENCH=1` measures this loop in the real window with events of its own, prints pictures, frames and turns in a second, and closes the window after 25 s. `BLOODCAD_TURN_BENCH=large` does the same with 471,968 triangles (`src/app/turn_bench.blood`). The script drags in the window, so it has a model of its own and keeps no file: no settings, no recent projects, no journal. It does not start with a project on the command line, without `HOME`, or with a `HOME` that holds anything but `.bloodcad`, because that can be the one of a person: one line on the error stream says why, and the exit code is 2.
 - Rendering: after each event, `if ses.render(false)` upload with `replace_image` and invalidate. When nothing happened for 200 ms and `scale > 1`, `render(true)` once.
 - `BLOODCAD_LOG_A11Y=1` prints what assistive tools send and which command ran (`src/app/btn_log.blood`). Each turn of the window then first builds the list of all nodes: leave it off when you measure time. `--bench` does not read it.
 - `bloodcad --shot out.png [--demo] [--run "cmd,cmd,..."] [--size 1280x800]`: offscreen window, optional demo document, run command ids, write the PNG. This is how the app is checked without a person.
@@ -303,7 +323,7 @@ nowhere else, and it does not change the project file format.
 | `kept.txt` | only in a folder whose work was opened, but did not come back whole |
 
 - **Unsaved work** (`Session.unsaved`) is a change of the document, an open sketch with work, or a line with two or more points that is not
-  finished. The title shows it: "BloodCAD - not saved", or "lid * - BloodCAD" with a project file. A document without a file, a step and a
+  finished. Points that Undo or Backspace took count while Redo can put them back. The title shows it: "BloodCAD - not saved", or "lid * - BloodCAD" with a project file. A document without a file, a step and a
   named value holds nothing, also with another printer or material: no question, no copy, no offer.
 - **Undo back to what the file has** (`Doc.like_file` compares the text of the file): the star goes and no copy stays, because the file has
   all of it. While Redo can bring back work from after the file was written, New, Open, Example and a recent file ask "Discard the undone
@@ -314,7 +334,8 @@ nowhere else, and it does not change the project file format.
   after the other come back together. The copy never goes back past an edit: a step that was deleted before the last edit stays away.
   Printer and material are a setting, not a step: the copy has the ones of now, as after Undo.
 - **All shapes of the open sketch were deleted or undone:** the copy holds the last ones, by the same rule. But when the document has them,
-  because it is the sketch of a step, the copy holds the sketch as it is. A change that was undone stays undone.
+  because it is the sketch of a step, the copy holds the sketch as it is. A change that was undone stays undone. When the last work was an
+  unfinished line, and Undo or Backspace took its points back, the copy holds the whole line and the shapes that were there with it.
 - **Write:** 250 ms after the last change, on a thread, and not while the button is held. But a change waits 15 s at most: a longer drag is
   written while it goes on, and so is work after a release that got lost. The window writes it once more when it closes, because there is no
   question then. Save, New and a discarded sketch take the journal away.

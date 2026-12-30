@@ -152,12 +152,18 @@ pub struct Shell {
     pub j_due: bool = false
     /// The time of the first change that has no copy yet.
     pub j_from: u64 = 0
+    /// The last write did not work, or something is not in it; and why. See `shell_recovery_off`.
     pub j_failed: bool = false
+    pub j_why: str = ""
     /// The journal of a crashed window that is offered now, and the project file it belongs to.
     pub offer: str = ""
     pub offer_path: str = ""
+    /// The last changes are not in it: BloodCAD could not write them.
+    pub offer_gap: bool = false
     /// It is in the folder of the old program name, which is only read.
     pub offer_old: bool = false
+    /// The window closes without one more question.
+    pub leave: bool = false
     pub recent: Vec<ShellRecent> = []
     pub recent_path: str = ""
     pub palette: bool = false
@@ -195,6 +201,12 @@ pub struct Shell {
     pub log: Vec<str> = []
     /// How many pictures of the view the window took (`shell_upload`).
     pub n_img: u64 = 0
+    /// How many frames the window's loop showed (`shell_show`). A frame that the window did not take does not count.
+    pub n_frame: u64 = 0
+    /// When the window had no place for a frame, 0 = it took the last one (`shell_show`).
+    pub lost_ns: u64 = 0
+    /// The last frame said that something still moves. The screen wakes the loop at each refresh then.
+    pub awake: bool = false
 }
 
 pub fn shell_new(move ses: Session) -> Shell {
@@ -272,6 +284,8 @@ pub enum ShellMsg {
     ToastClear
     /// Go to the next theme.
     NextTheme
+    /// Say again why the recovery files do not hold the last changes.
+    RecoveryWhy
 }
 
 pub const SHELL_CONFIRM_CANCEL: u8 = 0u8
@@ -536,27 +550,33 @@ fn shell_command(mut s: Shell, id: u64) {
 
 fn shell_discards(id: u64) -> bool { id == CMD_NEW || id == CMD_OPEN || id == CMD_EXAMPLE || id == CMD_RECENT }
 
+/// The file action that `shell_take_request` gives now, or 0. This only looks. New, Open, Example and a recent file do not
+/// run when they would lose something: first comes the question.
+pub fn shell_waits(s: Shell) -> u64 {
+    if s.todo != 0 { return s.todo }
+    let r = s.ses.request
+    if shell_discards(r) && s.ses.would_lose() { 0 } else { r }
+}
+
 /// Takes the session's `request` and returns the file action to run now, or 0.
 /// New, Open, Example and a recent file first show a question when they would lose something: see `shell_confirm_title`.
 pub fn shell_take_request(mut s: Shell) -> u64 {
+    let now = shell_waits(s)
     if s.todo != 0 {
-        let now = s.todo
         s.todo = 0
         return now
     }
     let r = s.ses.request
-    if r == 0 { return 0 }
     s.ses.request = 0
-    if shell_discards(r) && s.ses.would_lose() {
+    if r != 0 && now == 0 {
         s.confirm = r
         s.palette = false
-        return 0
     }
-    r
+    now
 }
 
-/// The step of the window's loop after its frame: the file action to run now, or 0. A question that opens here must
-/// show in this turn, so it sets `changed`: nothing else asks for a new frame.
+/// The file action to run now, or 0 (`shell_turn_open`). A question that opens here must show in this turn, so it sets
+/// `changed`: nothing else asks for a new frame.
 fn shell_next_action(mut s: Shell, mut changed: bool) -> u64 {
     let asked = s.confirm
     let action = shell_take_request(mut s)
@@ -572,7 +592,12 @@ pub fn shell_confirm(mut s: Shell, choice: u8) {
         s.ses.answer_cancel(choice == SHELL_CONFIRM_DISCARD)
         return
     }
-    if choice == SHELL_CONFIRM_SAVE {
+    if choice == SHELL_CONFIRM_SAVE && pending == CMD_QUIT {
+        // No command came before this question, so a tool or a sketch can be open. The command takes the tool in, and it
+        // refuses a sketch with work: that is in no project file.
+        s.ses.command(CMD_SAVE)
+        s.after_save = if s.ses.request != 0 { pending } else { 0 }
+    } else if choice == SHELL_CONFIRM_SAVE {
         s.after_save = pending
         s.todo = CMD_SAVE
     } else if choice == SHELL_CONFIRM_DISCARD {
@@ -580,12 +605,19 @@ pub fn shell_confirm(mut s: Shell, choice: u8) {
     }
 }
 
-/// Shows a new toast for 2.5 s. Returns true when what is shown changed.
+/// How long a message shows: 2.5 s, and for a long one the time to read it (20 letters a second), at most 12 s.
+fn shell_toast_ns(text: str) -> u64 {
+    let n = text.len()
+    if n <= 50 { return 2_500_000_000 }
+    2_500_000_000 + (if n < 240 { n - 50 } else { 190u64 }) * 50_000_000
+}
+
+/// Shows a new toast (`shell_toast_ns`). Returns true when what is shown changed.
 pub fn shell_tick_toast(mut s: Shell, now_ns: u64) -> bool {
     if s.ses.toast_seq != s.toast_seen {
         s.toast_seen = s.ses.toast_seq
         s.toast = s.ses.toast.clone()
-        s.toast_until_ns = now_ns + 2_500_000_000
+        s.toast_until_ns = now_ns + shell_toast_ns(s.toast)
         return true
     }
     if !s.toast.is_empty() && now_ns >= s.toast_until_ns {
@@ -933,6 +965,10 @@ pub fn shell_on(mut s: Shell, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) 
             shell_command(mut s, CMD_THEME)
             shell_note(mut s, "theme ${s.ses.theme.name}")
         }
+        .RecoveryWhy => {
+            let why = shell_recovery_off(s)
+            if why != "" { s.ses.say(why) }
+        }
     }
     shell_sync(mut s)
     fps_hand(mut s.fps, from)
@@ -1055,13 +1091,36 @@ pub fn shell_line(mut v: ui.View<ShellMsg>, key: str, text: str, size: f32, face
     shell_text(mut v, key, cut, size, face, color)
 }
 
-/// Text on as many lines as it needs (at most 6), breaking at spaces.
+/// A `word` that is a path wider than `width`: its folders go, from the middle, so that the name of the file stays.
+priv fn shell_short_path(mut v: ui.View<ShellMsg>, word: str, size: f32, width: f32) -> str {
+    let font = shell_font(size, ui.FACE_REGULAR)
+    let from = word.find("/") ?? 0
+    let to = word.rfind("/") ?? 0
+    if to == from || v.measure_text(word, font) <= width { return word.clone() }
+    let folders = word[from + 1..to].clone()
+    let names = folders.split("/")
+    let out = ""
+    for gone in 1..names.len() + 1 {
+        // The folders beside the file say more than the first ones.
+        let head = (names.len() - gone) / 2
+        out = word[0..from + 1].clone()
+        for i in 0..head { out.push("${names[i]}/") }
+        out.push("…")
+        for i in head + gone..names.len() { out.push("/${names[i]}") }
+        out.push(word[to..word.len()])
+        if v.measure_text(out, font) <= width { break }
+    }
+    out
+}
+
+/// Text on as many lines as it needs (at most 6), breaking at spaces. A path without spaces can be wider than a line.
 fn shell_wrapped(mut v: ui.View<ShellMsg>, key: str, text: str, size: f32, color: ui.Color, width: f32) {
     let font = shell_font(size, ui.FACE_REGULAR)
     v.col(key, ui.Box { gap: 2.0 }) { mut v =>
         let line = ""
         let n: u64 = 0
-        for word in text.split(" ") {
+        for part in text.split(" ") {
+            let word = shell_short_path(mut v, part, size, width)
             let longer = if line.is_empty() { word.clone() } else { "$line $word" }
             if !line.is_empty() && n < 5 && v.measure_text(longer, font) > width {
                 v.row_ix(n, ui.Box {}) { mut v => shell_line(mut v, "t", line, size, ui.FACE_REGULAR, color, width) }
@@ -2003,7 +2062,7 @@ fn shell_status_fit(s: Shell, mut v: ui.View<ShellMsg>) -> ShellStatus {
     let mono = shell_font(11.0, ui.FACE_TABULAR_MONO)
     let caps = shell_font(9.0, ui.FACE_SEMIBOLD)
     // The edges, the lamp, the dot of the theme, and the gaps between the lamp, the hint, the free space and the dot.
-    let room = s.win_w - 16.0 - 6.0 - 20.0 - 30.0 - 2.0
+    let room = s.win_w - 16.0 - 6.0 - 20.0 - 30.0 - 2.0 - shell_off_room(s, mut v)
     let hint = v.measure_text(s.view.hint, shell_font(12.0, ui.FACE_REGULAR))
     // Two gaps and the rule behind it.
     let readout: f32 = if s.view.readout.is_empty() { 0.0 } else { v.measure_text(s.view.readout, mono) + 21.0 }
@@ -2046,6 +2105,7 @@ fn shell_draw_status(s: Shell, mut v: ui.View<ShellMsg>) {
             shell_text(mut v, "stats", s.view.stats, 11.0, mono, shell_rgb(s.ses.theme.dim))
             shell_status_rule(mut v, "r3", s.ses.theme)
         }
+        shell_draw_off(s, mut v)
         // The theme: one click goes to the next one.
         let chip = v.style(ui.Style { radius: 4.0, hover_bg: .Some(shell_rgb(s.ses.theme.hover)), pad: ui.Insets.xy(6.0, 0.0) })
         v.row("theme", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, gap: 6.0, align: .Center, style: chip }) { mut v =>
@@ -2255,7 +2315,8 @@ fn shell_draw_confirm(s: Shell, mut v: ui.View<ShellMsg>) {
     }
     shell_dialog(mut v, "confirm", true, shell_confirm_title(s), s.ses.theme, ShellMsg.Confirm { choice: SHELL_CONFIRM_CANCEL }) { mut v =>
         v.key(ui.KeyIn.Enter, ui.Mods {}, ShellMsg.Confirm { choice: SHELL_CONFIRM_SAVE })
-        shell_text(mut v, "why", "Your changes are lost if you do not save them.", 13.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.dim))
+        let why = if s.confirm == CMD_QUIT { "BloodCAD cannot keep your changes for the next start. They are lost if you do not save them." } else { "Your changes are lost if you do not save them." }
+        shell_text(mut v, "why", why, 13.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.dim))
         v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
             shell_button(mut v, "discard", "Discard", false, .Hug, ShellMsg.Confirm { choice: SHELL_CONFIRM_DISCARD }, s.ses.theme)
             v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
@@ -2351,7 +2412,13 @@ fn shell_draw_toast(s: Shell, mut v: ui.View<ShellMsg>) {
         })
         v.row("box", ui.Box { w: .Hug, gap: 10.0, align: .Center, style: box }) { mut v =>
             shell_tick(mut v, "k", 14.0, s.ses.theme)
-            shell_line(mut v, "t", s.toast, 13.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.text), s.win_w - 200.0)
+            let ink = shell_rgb(s.ses.theme.text)
+            let width = s.win_w - 200.0
+            if v.measure_text(s.toast, shell_font(13.0, ui.FACE_REGULAR)) <= width {
+                shell_line(mut v, "t", s.toast, 13.0, ui.FACE_REGULAR, ink, width)
+            } else {
+                shell_wrapped(mut v, "t", s.toast, 13.0, ink, width)
+            }
             shell_icon_button(mut v, "x", "xmark", shell_rgb(s.ses.theme.dim), ShellMsg.ToastClear, s.ses.theme)
         }
     }
@@ -2783,18 +2850,19 @@ fn shell_export(mut s: Shell, id: u64) needs { ui.desktop.Host, std.sys.Fs } {
     // A file must not hold an older model.
     if geo_not_yet(mut s.ses) { return }
     let ext = if ses_format(id) is .Some(f) { f.ext.clone() } else { "png" }
+    let note = ""
     try {
         let data = if id == CMD_SCREENSHOT {
             let _ = s.ses.render(true)
             png_encode_rgba(s.ses.canvas.rgba.view_of(), s.ses.canvas.w, s.ses.canvas.h)?
         } else {
-            ses_export_data(s.ses, id)?
+            ses_export_data(s.ses, id, mut note)?
         }
         let name = shell_default_name(s, ext)
         let picked = shell_ask_save(mut s, "Export", move name, ext)?
         let .Some(path) = picked else { return }
         std.sys.Fs.write(path, data)?
-        s.ses.say("Saved ${shell_base_name(path)}")
+        s.ses.say("Saved ${shell_base_name(path)}${if note == "" { "" } else { ". $note" }}")
     } catch {
         ShellDialogError { msg } => s.ses.say("Could not export: $msg")
         IoError { msg } => s.ses.say("Could not export: $msg")
@@ -2857,6 +2925,9 @@ pub fn shell_run_action(mut s: Shell, id: u64, recovery: str) needs { ui.desktop
         shell_journal_recover(mut s)
     } else if id == CMD_RECOVER_DROP {
         shell_journal_drop(mut s)
+    } else if id == CMD_QUIT {
+        shell_forget(mut s, recovery)
+        s.leave = true
     } else if id == CMD_OPEN {
         shell_open(mut s, recovery)
     } else if id == CMD_SAVE || id == CMD_SAVE_AS {
@@ -3261,9 +3332,160 @@ fn shell_wait_ms(w: ui.Scene<ShellMsg>, now_ns: u64, idle_ms: u64) -> u64 {
     idle_ms
 }
 
-fn shell_present(s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window) needs { ui.WindowHost } {
-    let kind = w.step_host_with(s, mut sh, shell_draw)
-    if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
+/// A frame that the window had no place for comes again after this time.
+const SHELL_AGAIN_NS: u64 = 500_000_000
+
+/// Shows the frame that waits, if one does. True when the window took it. Only this function shows and counts the frames
+/// of the loop. `offscreen`: the loop of a script (`shell_trace.blood`), whose window has no place on the screen.
+///
+/// On the screen the last frame shows again in two cases. The window had no place for it: `ui` forgets such a frame, and
+/// the picture before it would stay until the next change. Or it said that something still moves, and now nothing does:
+/// without a frame that says so the screen wakes the loop at each refresh, also when the hand rests.
+fn shell_show(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, offscreen: bool) -> bool needs { ui.WindowHost } {
+    let moves = !offscreen && w.wants_frame()
+    let again = !offscreen && ((s.awake && !moves) || (s.lost_ns != 0 && std.perf.now_ns() >= s.lost_ns + SHELL_AGAIN_NS))
+    let waits = if offscreen { sh.has_pending_offscreen() } else { sh.has_pending_submit() }
+    if !waits && !again { return false }
+    // The window knows the kind of the frame that waits, so `.Idle` adds nothing. The answer is the time of the frame in
+    // microseconds, 0 = no frame.
+    let us = if offscreen { sh.present_offscreen(mut w, .Idle, false) } else { sh.present(mut w, .Idle, moves) }
+    if !offscreen {
+        // `ui` keeps a frame that it could not give to the window: that one waits, and the next turn shows it.
+        if us == 0 && sh.has_pending_submit() { return false }
+        s.awake = moves
+        s.lost_ns = if us == 0 { std.perf.now_ns() } else { 0 }
+    }
+    if us == 0 { return false }
+    s.n_frame += 1
+    true
+}
+
+/// The first part of a turn of the loop, after the events of the hand. It lays out the panels as the events left them
+/// and returns the file action to run now, or 0. The frame of the panels waits for `shell_turn_close`: each frame waits
+/// for the screen, so a second one in a turn halves the pictures in a second. It shows first only when the loop can stand
+/// for a long time now: a file action runs (a file panel, an import), Photo mode works on its picture, or the loop makes
+/// a slow picture (`slow`, see `shell_slow`).
+fn shell_turn_open(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, offscreen: bool, slow: bool, mut changed: bool) -> u64 needs { ui.WindowHost } {
+    let _ = w.step_host_with(s, mut sh, shell_draw)
+    if slow || shell_waits(s) != 0 || s.ses.photo_slow() { let _ = shell_show(mut s, mut w, mut sh, offscreen) }
+    shell_next_action(mut s, mut changed)
+}
+
+/// The last part of a turn. The panels follow the session when something `changed`, then the frame that waits shows: that
+/// one, or the one of `shell_turn_open` when only a panel changed. True when the window took it.
+fn shell_turn_close(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, offscreen: bool, changed: bool) -> bool needs { ui.WindowHost } {
+    if changed {
+        shell_sync(mut s)
+        w.invalidate()
+        let _ = w.step_host_with(s, mut sh, shell_draw)
+    }
+    shell_show(mut s, mut w, mut sh, offscreen)
+}
+
+/// What the loop of the window keeps from one turn to the next.
+linear struct ShellLoop {
+    /// The second process, which runs the heavy steps (`geo_link.blood`), and the thread that writes the journal.
+    link: GeoLink
+    writer: ShellWriter
+    /// The folder of the settings ("" = none are kept), and the recovery copy of an older version ("" = none).
+    dir: str
+    recovery: str
+    /// The settings as the folder has them.
+    theme: str
+    quality: str
+    pad: PadSet
+    rate: bool
+    /// The title that the window has.
+    title: str = ""
+    /// The view moves by itself.
+    moving: bool = false
+    /// When the last low-resolution picture was drawn; 0 = the picture is sharp.
+    soft_since: u64 = 0
+}
+
+/// The view is still for this long before its sharp picture comes.
+const SHELL_REST_NS: u64 = 200_000_000
+
+/// True when this turn makes a picture that takes longer than a frame of the screen: the first one of the window, or the
+/// sharp one (`rests`: its time has come). The picture of a view that moves is not slow: it shows in one frame with the
+/// panels.
+fn shell_slow(s: Shell, rests: bool) -> bool {
+    s.n_frame == 0 || (rests && !s.ses.view_dirty && s.ses.mot is .None && !s.ses.photo_on())
+}
+
+/// One turn of the window's loop, after the events of the hand. `offscreen`: as in `shell_show`.
+fn shell_turn(mut l: ShellLoop, mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, offscreen: bool) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
+    let from = std.perf.now_ns()
+    let changed = false
+    // One answer for the whole turn: the panels show before the sharp picture, or that picture waits for the next turn.
+    let rests = l.soft_since != 0 && from >= l.soft_since + SHELL_REST_NS
+    let action = shell_turn_open(mut s, mut w, mut sh, offscreen, shell_slow(s, rests), mut changed)
+    if action != 0 {
+        let _ = shell_writer_end(mut l.writer, mut s, true)
+        shell_run_action(mut s, action, l.recovery)
+        changed = true
+    }
+    // A heavy answer holds the loop too. The look stands next to the pump: an answer that comes in between is not seen.
+    if geo_heavy(mut l.link, s.ses) { let _ = shell_show(mut s, mut w, mut sh, offscreen) }
+    if geo_pump(mut l.link, mut s.ses) { changed = true }
+    if shell_fit_viewport(mut s, mut w, sh) { changed = true }
+    let now = std.perf.now_ns()
+    l.moving = s.ses.tick(now)
+    if s.ses.photo_on() {
+        // One slice of the photo, then events again. The session limits how often the picture changes. The
+        // panels do not show the pass: only a new picture, which has it in its chip, is worth a frame.
+        l.soft_since = 0
+        if s.ses.photo_step(SES_PHOTO_STEP_NS) {
+            shell_upload(mut s, mut sh)
+            changed = true
+        }
+        if !s.ses.photo_on() { changed = true }
+    } else if s.ses.render(false) {
+        shell_upload(mut s, mut sh)
+        l.soft_since = now
+        s.fps.drew = FPS_MOVE
+        changed = true
+    } else if rests {
+        // The view rests: the sharp picture with shadow, occlusion and smoothing.
+        l.soft_since = 0
+        if s.ses.settle() {
+            shell_upload(mut s, mut sh)
+            s.fps.drew = FPS_SHARP
+            changed = true
+        }
+    }
+    // Unsaved work goes to the journal after each change, when the hand rests.
+    if shell_writer_end(mut l.writer, mut s, false) { shell_recovery_delete(l.recovery) }
+    shell_writer_tick(mut l.writer, mut s, now)
+    if shell_recent_step(mut s, mut sh) { changed = true }
+    if shell_tick_toast(mut s, now) { changed = true }
+    if shell_hover_tip(mut s, w) { changed = true }
+    // A new photo quality and a new theme are kept for the next start.
+    shell_quality_keep(s.ses, l.dir, mut l.quality)
+    shp_keep(s.ses, l.dir, mut l.pad)
+    fps_keep(s.ses, l.dir, mut l.rate)
+    if fps_tick(mut s, now) { changed = true }
+    if s.ses.theme.name != l.theme {
+        l.theme = s.ses.theme.name.clone()
+        thm_settings_save(l.dir, l.theme)
+        let _ = sh.set_theme(shell_token(s.ses.theme))
+        changed = true
+    }
+    let t = s.ses.title()
+    if t != l.title {
+        let _ = sh.set_title(t)
+        l.title = move t
+        changed = true
+    }
+    let _ = shell_turn_close(mut s, mut w, mut sh, offscreen, changed)
+    fps_end(mut s.fps, from, std.perf.now_ns())
+}
+
+/// Ends the second process and waits for the writer.
+fn shell_loop_close(move l: ShellLoop) needs { std.sys.Fs, std.sys.Process } {
+    let ShellLoop { link, writer, dir: _, recovery: _, theme: _, quality: _, pad: _, rate: _, title: _, moving: _, soft_since: _ } = move l
+    geo_link_close(move link)
+    shell_writer_close(move writer)
 }
 
 /// Gives the session the photo quality of the last run. Returns the one it has now.
@@ -3283,8 +3505,14 @@ fn shell_quality_keep(s: Session, dir: str, mut saved: str) needs { std.sys.Fs }
 pub fn app_opens(args: [str]) -> bool { args.len() == 1 && !args[0].starts_with("-") && doc_is_project(args[0]) }
 
 fn shell_live(file: str, own: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
-    // The theme of the last run. The settings file lives beside the recovery copy.
-    let dir = shell_recovery_dir()
+    // A script that measures the loop below (`turn_bench.blood`).
+    let bench = tub_new(file)
+    if bench.no != "" {
+        std.sys.Stdio.eprintln("BLOODCAD_TURN_BENCH: ${bench.no}")
+        return 2u8
+    }
+    // The theme of the last run. The settings file lives beside the recovery copy. The script keeps no file.
+    let dir = if bench.on { "" } else { shell_recovery_dir() }
     shell_old_take(shell_old_dir(), dir)
     let theme_name = thm_settings_load(dir)
     let sh = ui.Window.open(1280.0, 800.0, "BloodCAD", shell_token(thm_named(theme_name)), ui.SurfaceMode.Standard {})
@@ -3308,7 +3536,6 @@ fn shell_live(file: str, own: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host
     // Heavy steps run in a second process (`geo_link.blood`), and the journal is written on a thread.
     s.ses.doc.geo.away = !own
     let link = geo_link_open(s.jdir)
-    let writer = shell_writer_new()
     // An older version kept one copy in this file. With a project to open it waits for the next start.
     let recovery = if dir.is_empty() || !file.is_empty() { "" } else { "$dir/recover.bwproj" }
     if file.is_empty() { shell_recover(mut s, recovery) } else {
@@ -3321,21 +3548,18 @@ fn shell_live(file: str, own: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host
     let w = ui.Scene.open<ShellMsg>(2048, 1280.0, 800.0)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let unused = ui.OutlineText {}
-    let title = ""
     let open = true
-    // When the last low-resolution picture was drawn; 0 = the picture is sharp.
-    let soft_since: u64 = 0
     // What assistive tools send, for fault F23 (`btn_log.blood`).
     let told = btn_log_on()
     if told { std.sys.Stdio.eprintln("a11y: the log is on") }
     let said: Vec<str> = []
     // The view moves to a new view, unless the person asked the system for less motion.
     s.ses.glide = mot_wanted()
-    let moving = false
+    let l = ShellLoop { link: move link, writer: shell_writer_new(), dir, recovery, theme: theme_name, quality, pad, rate }
     w.invalidate()
     while open {
         // Photo mode works between the events: no wait while passes remain. The same while the view moves.
-        let idle: u64 = if s.todo != 0 || moving || s.ses.photo_busy() { 0 } else if geo_busy(link, s.ses) { 8 } else { 100 }
+        let idle: u64 = if s.todo != 0 || l.moving || s.ses.photo_busy() { 0 } else if geo_busy(l.link, s.ses) { 8 } else { 100 }
         let wait = shell_wait_ms(w, w.now_ns, idle)
         open = if told {
             let on = btn_log_poll(wait, mut ev, mut w, mut sh, mut s, mut said)
@@ -3350,75 +3574,12 @@ fn shell_live(file: str, own: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host
         }
         for i in 0..said.len() { std.sys.Stdio.eprintln(said[i]) }
         if !open { break }
-        let from = std.perf.now_ns()
-        shell_present(s, mut w, mut sh)
-        let changed = false
-        let action = shell_next_action(mut s, mut changed)
-        if action != 0 {
-            let _ = shell_writer_end(mut writer, mut s, true)
-            shell_run_action(mut s, action, recovery)
-            changed = true
-        }
-        if geo_pump(mut link, mut s.ses) { changed = true }
-        if shell_fit_viewport(mut s, mut w, sh) { changed = true }
-        let now = std.perf.now_ns()
-        moving = s.ses.tick(now)
-        if s.ses.photo_on() {
-            // One slice of the photo, then events again. The session limits how often the picture changes. The
-            // panels do not show the pass: only a new picture, which has it in its chip, is worth a frame.
-            soft_since = 0
-            if s.ses.photo_step(SES_PHOTO_STEP_NS) {
-                shell_upload(mut s, mut sh)
-                changed = true
-            }
-            if !s.ses.photo_on() { changed = true }
-        } else if s.ses.render(false) {
-            shell_upload(mut s, mut sh)
-            soft_since = now
-            s.fps.drew = FPS_MOVE
-            changed = true
-        } else if soft_since != 0 && now - soft_since >= 200_000_000 {
-            // The view rests: the sharp picture with shadow, occlusion and smoothing.
-            soft_since = 0
-            if s.ses.settle() {
-                shell_upload(mut s, mut sh)
-                s.fps.drew = FPS_SHARP
-                changed = true
-            }
-        }
-        // Unsaved work goes to the journal after each change, when the hand rests.
-        if shell_writer_end(mut writer, mut s, false) { shell_recovery_delete(recovery) }
-        shell_writer_tick(mut writer, mut s, now)
-        if shell_recent_step(mut s, mut sh) { changed = true }
-        if shell_tick_toast(mut s, now) { changed = true }
-        if shell_hover_tip(mut s, w) { changed = true }
-        // A new photo quality and a new theme are kept for the next start.
-        shell_quality_keep(s.ses, dir, mut quality)
-        shp_keep(s.ses, dir, mut pad)
-        fps_keep(s.ses, dir, mut rate)
-        if fps_tick(mut s, now) { changed = true }
-        if s.ses.theme.name != theme_name {
-            theme_name = s.ses.theme.name.clone()
-            thm_settings_save(dir, theme_name)
-            let _ = sh.set_theme(shell_token(s.ses.theme))
-            changed = true
-        }
-        let t = s.ses.title()
-        if t != title {
-            let _ = sh.set_title(t)
-            title = move t
-            changed = true
-        }
-        if changed {
-            shell_sync(mut s)
-            w.invalidate()
-            shell_present(s, mut w, mut sh)
-        }
-        fps_end(mut s.fps, from, std.perf.now_ns())
+        shell_turn(mut l, mut s, mut w, mut sh, false)
+        if bench.on && !tub_turn(mut bench, mut s, w, sh) { break }
     }
-    geo_link_close(move link)
-    shell_writer_close(move writer)
-    shell_leave(mut s, recovery)
+    let old = l.recovery.clone()
+    shell_loop_close(move l)
+    shell_leave(mut s, old)
     shell_journals_close(move journals)
     sh.close()
     0u8

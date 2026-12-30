@@ -57,6 +57,9 @@ const SHELL_JOURNAL_SLOTS: u64 = 40
 /// This file in a journal folder says that its work was opened, but did not come back whole. See `shell_offer_later`.
 const SHELL_JOURNAL_KEPT: str = "kept.txt"
 
+/// This file in a journal folder says that the last changes are not in it, and why: a write was refused or failed.
+pub const SHELL_JOURNAL_OLD: str = "old.txt"
+
 /// The folders of the journals, and the locks that keep other windows out of them.
 pub struct ShellJournals {
     /// The folder this window writes to.
@@ -95,6 +98,7 @@ pub fn shell_journals(dir: str) -> ShellJournals needs { std.sys.Fs } {
         }
         if !has && out.mine.is_empty() {
             shell_recovery_delete("$at/$SHELL_JOURNAL_KEPT")
+            shell_recovery_delete("$at/$SHELL_JOURNAL_OLD")
             out.mine = at.clone()
         }
         out.locks.push(move lock)
@@ -113,6 +117,7 @@ pub fn shell_journal_clear(dir: str) needs { std.sys.Fs } {
     doc_journal_clear(dir)
     shell_recovery_delete("$dir/path.txt")
     shell_recovery_delete("$dir/$SHELL_JOURNAL_KEPT")
+    shell_recovery_delete("$dir/$SHELL_JOURNAL_OLD")
 }
 
 /// Writes the journal in this thread.
@@ -122,10 +127,39 @@ pub fn shell_journal_write(mut s: Shell) needs { std.sys.Fs } {
     shell_journal_wrote(mut s, why)
 }
 
-/// A write ended: `why` is "" or the reason why it failed. One message, not one for each change.
+/// A write ended: `why` is "" or the reason why it failed. One message for each project, not one for each change: the
+/// status line says it as long as it is so.
 priv fn shell_journal_wrote(mut s: Shell, why: str) {
     if why != "" && !s.j_failed { s.ses.say(why) }
     s.j_failed = why != ""
+    s.j_why = why.clone()
+}
+
+/// Why the recovery files do not hold the last changes of this window, "" when they do.
+pub fn shell_recovery_off(s: Shell) -> str {
+    if s.j_failed { return s.j_why.clone() }
+    // A window without a home is a test or a picture.
+    if s.jdir.is_empty() && !s.home.is_empty() { return "Recovery is off: BloodCAD cannot write to ${s.home}, or too many windows are open. Save often" }
+    ""
+}
+
+priv const SHELL_OFF_TEXT: str = "RECOVERY OFF"
+
+/// The width that the mark `shell_draw_off` needs in the status line, 0 without it.
+pub fn shell_off_room(s: Shell, mut v: ui.View<ShellMsg>) -> f32 {
+    if shell_recovery_off(s) == "" { return 0.0 }
+    v.measure_text(SHELL_OFF_TEXT, ui.Font.sized(10.0, ui.FACE_SEMIBOLD)) + 12.0 + 10.0
+}
+
+/// A mark in the status line as long as the recovery files do not hold the last changes. A click says why.
+pub fn shell_draw_off(s: Shell, mut v: ui.View<ShellMsg>) {
+    if shell_recovery_off(s) == "" { return }
+    let font = ui.Font.sized(10.0, ui.FACE_SEMIBOLD)
+    let w = btn_wide(mut v, SHELL_OFF_TEXT, font, 12.0)
+    let face = ui.Style { radius: 4.0, border_w: 1.0, border: .Some(shell_rgb(s.ses.theme.bad)), hover_bg: .Some(shell_rgb(s.ses.theme.hover)) }
+    let _ = btn_at(mut v, "off", 0, Btn { name: "Recovery is off. Say why", w, h: 20.0, pad: 6.0, justify: .Center }, face, ShellMsg.RecoveryWhy) { mut v =>
+        shell_text(mut v, "t", SHELL_OFF_TEXT, 10.0, ui.FACE_SEMIBOLD, shell_rgb(s.ses.theme.bad))
+    }
 }
 
 /// Call it in every turn of the loop. Writes the journal when there is a change and the hand rests.
@@ -141,10 +175,14 @@ pub fn shell_journal_tick(mut s: Shell, now_ns: u64) -> bool needs { std.sys.Fs 
 /// only while no thread writes. The meshes stay until the window closes: they can be large, and the next journal needs
 /// them again.
 priv fn shell_journal_stale(mut s: Shell) needs { std.sys.Fs } {
-    if s.j_key == "" || s.ses.unsaved() { return }
+    if s.ses.unsaved() { return }
+    s.j_failed = false
+    s.j_why = ""
+    if s.j_key == "" { return }
     s.j_key = ""
     shell_recovery_delete("${s.jdir}/doc.json")
     shell_recovery_delete("${s.jdir}/path.txt")
+    shell_recovery_delete("${s.jdir}/$SHELL_JOURNAL_OLD")
 }
 
 /// True once when the journal must be written now: the document or the work in the open sketch changed.
@@ -187,18 +225,29 @@ priv fn shell_journal_job(s: Shell) -> ShellWriterJob needs { std.sys.Fs } {
     ShellWriterJob { journal: doc_journal_snap_of(s.ses.doc, move d, s.jdir), path: s.ses.path.clone(), sketch }
 }
 
+/// The recovery files could not be written, so the folder can hold older work: it gets a mark with the reason.
+priv fn shell_writer_old(dir: str, why: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.write("$dir/$SHELL_JOURNAL_OLD", std.bytes.of_str(why)) catch { std.sys.IoError { .. } => {} }
+    why.clone()
+}
+
 /// Writes a job. "" when it worked, else the message. The path belongs to the document, so it is written also when the
-/// sketch stays out.
+/// sketch stays out. The copy names such a sketch itself, so it is no older work.
 pub fn shell_writer_run(move j: ShellWriterJob) -> str needs { std.sys.Fs } {
     let job = move j
-    if job.sketch is .Some(k) { job.journal.sketch = std.json.encode(k) }
+    let odd = ""
+    if job.sketch is .Some(k) {
+        job.journal.sketch = std.json.encode(k)
+        odd = ses_kept_problem(job.journal.doc, job.journal.sketch)
+    }
     try {
         let out = doc_journal_put_most(job.journal)?
         std.sys.Fs.write("${job.journal.dir}/path.txt", std.bytes.of_str(job.path))?
-        out
+        shell_recovery_delete("${job.journal.dir}/$SHELL_JOURNAL_OLD")
+        if out == "" { odd } else { out }
     } catch {
-        DocError { msg } => msg
-        std.sys.IoError { .. } => "Could not write the recovery file"
+        DocError { msg } => shell_writer_old(job.journal.dir, msg)
+        std.sys.IoError { .. } => shell_writer_old(job.journal.dir, "Could not write the recovery file")
     }
 }
 
@@ -239,9 +288,22 @@ pub fn shell_writer_tick(mut w: ShellWriter, mut s: Shell, now_ns: u64) needs { 
     }
 }
 
-/// The window closes. There is no way to ask "save?" then, so unsaved work is kept for the next start.
+/// The person closes the window. True when it can close: nothing is unsaved, or the next start brings it back. Else the
+/// question "Save changes?" opens and the window must stay: the work would be lost without a word. Its answer ends in
+/// `s.leave`. The main loop calls it while no thread writes.
+pub fn shell_may_close(mut s: Shell) -> bool needs { std.sys.Fs } {
+    if s.leave || !s.ses.unsaved() { return true }
+    shell_journal_write(mut s)
+    if !s.jdir.is_empty() && !s.j_failed { return true }
+    s.confirm = CMD_QUIT
+    s.palette = false
+    s.menu = false
+    false
+}
+
+/// The window closes. Unsaved work is kept for the next start, but not work that the person threw away.
 pub fn shell_leave(mut s: Shell, recovery: str) needs { std.sys.Fs } {
-    if s.ses.unsaved() { shell_journal_write(mut s) } else { shell_forget(mut s, recovery) }
+    if s.ses.unsaved() && !s.leave { shell_journal_write(mut s) } else { shell_forget(mut s, recovery) }
 }
 
 /// The work is saved or thrown away: no copy of it stays.
@@ -249,6 +311,10 @@ pub fn shell_forget(mut s: Shell, recovery: str) needs { std.sys.Fs } {
     shell_recovery_delete(recovery)
     shell_journal_clear(s.jdir)
     s.j_due = false
+    // An open sketch is not in the file, so its copy is written again. And a new failure is told again.
+    s.j_key = ""
+    s.j_failed = false
+    s.j_why = ""
 }
 
 /// True for a regular file, or a link to one. Reading a FIFO or a device would hold the window for ever.
@@ -277,6 +343,13 @@ fn shell_journal_blank(dir: str) -> bool needs { std.sys.Fs } { doc_journal_blan
 /// The project file the journal in `dir` belongs to, "" when it was never saved.
 pub fn shell_journal_path(dir: str) -> str needs { std.sys.Fs } { shell_small_text("$dir/path.txt") }
 
+/// Offers the work in the journal folder `dir`, "" for none.
+pub fn shell_offer_from(mut s: Shell, dir: str) needs { std.sys.Fs } {
+    s.offer = dir.clone()
+    s.offer_path = if dir.is_empty() { "" } else { shell_journal_path(dir) }
+    s.offer_gap = !dir.is_empty() && (std.sys.Fs.exists("$dir/$SHELL_JOURNAL_OLD") ?? false)
+}
+
 /// Opens the work that a crashed or closed window left, and the sketch that was open in it. The journal goes away only
 /// after its content is in the journal of this window. What is lost is named: a mesh, or the sketch.
 pub fn shell_journal_recover(mut s: Shell) needs { std.sys.Fs } {
@@ -291,6 +364,7 @@ pub fn shell_journal_recover(mut s: Shell) needs { std.sys.Fs } {
         let sketch = ""
         let doc = doc_journal_open(from, mut lost, mut sketch)?
         let path = shell_journal_path(from)
+        let gap = std.sys.Fs.exists("$from/$SHELL_JOURNAL_OLD") ?? false
         s.ses.open_doc(move doc, path)
         s.ses.doc.mark_work()
         if sketch != "" && !ses_sketch_back(mut s.ses, sketch) { lost.push("The open sketch could not be brought back") }
@@ -298,6 +372,7 @@ pub fn shell_journal_recover(mut s: Shell) needs { std.sys.Fs } {
         s.j_failed = false
         shell_journal_write(mut s)
         let note = ""
+        if gap { note.push(". Your last changes are not in it: BloodCAD could not write them") }
         if lost.len() > 0 { note.push(". ${lost[0]}") }
         if lost.len() > 1 { note.push(" (and ${lost.len() - 1} more)") }
         if s.j_failed {
@@ -325,9 +400,8 @@ pub fn shell_journal_drop(mut s: Shell) needs { std.sys.Fs } {
 
 // ---------------- recent projects ----------------
 
-/// The most files in the list, and the most bytes of a project file that is read for its picture.
+/// The most files in the list.
 const SHELL_RECENT_MAX: u64 = 12
-const SHELL_RECENT_BYTES: u64 = 67108864
 
 @derive(std.Json)
 struct ShellRecentFile { files: Vec<str> }
@@ -377,9 +451,7 @@ pub fn shell_recent_add(mut s: Shell, path: str) needs { std.sys.Fs } {
 
 /// The picture inside a project file as RGBA. `.None` when the file has none.
 pub fn shell_recent_picture(path: str) -> Option<image.Image> needs { std.sys.Fs } {
-    // The file is opened without waiting for a writer, and must be a regular file of a fair size.
-    let data = std.sys.Fs.read_regular_bounded(path, SHELL_RECENT_BYTES) catch { std.sys.IoError { .. } => return .None }
-    let png = doc_thumb(data.into_vec())
+    let png = doc_thumb_file(path)
     if png.len() == 0 { return .None }
     let img = image.png_decode(png, image.Caps { max_pixels: 1000000 }, .Libpng) catch { _ => return .None }
     if img.w == 0u32 || img.h == 0u32 || img.pixels.len() != img.w.to_u64() * img.h.to_u64() * 4 { return .None }
@@ -459,6 +531,7 @@ pub fn shell_draw_offer(s: Shell, mut v: ui.View<ShellMsg>) {
         v.key(ui.KeyIn.Enter, ui.Mods {}, ShellMsg.Offer { choice: SHELL_CONFIRM_SAVE })
         let what = if s.offer_path.is_empty() { "your work from last time. It was never saved as a project." } else { "changes to ${shell_base_name(s.offer_path)} from last time that are not saved." }
         shell_text(mut v, "why", "BloodCAD kept $what", 13.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.dim))
+        if s.offer_gap { shell_text(mut v, "gap", "Your last changes are not in this copy: BloodCAD could not write them.", 13.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.warn)) }
         v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
             shell_button(mut v, "discard", "Discard", false, .Hug, ShellMsg.Offer { choice: SHELL_CONFIRM_DISCARD }, s.ses.theme)
             v.spacer("sp", .Fill, .Fixed { pt: 1.0 })

@@ -1,0 +1,206 @@
+/// What a project file and the recovery files may hold. The save, the reader and the recovery use the same limits and
+/// the same checks, so the program can open again what it writes.
+namespace bw
+
+/// The most bytes of `doc.json`, the steps of a project. The 500,000 faces that all steps may name together
+/// (`DOC_MAX_NAMES`) need 94 MB, and up to 118 MB when each number has all its digits.
+pub const DOC_TEXT_MOST: u64 = 134217728
+/// The most values in it, counted by their commas. The text above has 5,500,000. A text of 128 MB that is made for it
+/// holds 45,000,000 empty names, and to read them takes 2.8 GB of memory; with this limit it takes 1 GB.
+pub const DOC_TEXT_VALUES: u64 = 16777216
+/// The most bytes of a mesh in the `.stl` form: `IO_MAX_TRIS` triangles.
+pub const DOC_STL_MOST: u64 = 250000084
+/// The most bytes of one entry of a project file, unpacked: the size of the largest mesh file, a `.bwm` with
+/// `DOC_MAX_TRIS` triangles that share no point and no face.
+pub const DOC_ENTRY_MOST: u64 = 805000028
+/// The most bytes of all entries of a project file together, unpacked: 40,000,000 triangles as `.stl`.
+pub const DOC_FILE_MOST: u64 = 2000000000
+/// The most bytes of the project file itself. Packing makes data at most a little larger, so a file whose entries
+/// stay within `DOC_FILE_MOST` is smaller than this, and it needs no ZIP64.
+pub const DOC_ZIP_MOST: u64 = 2147483647
+
+/// The limits of one project file: bytes of `doc.json`, of any entry and of all entries, unpacked, and the values in
+/// `doc.json`. Only a test takes others.
+@derive(Copy)
+pub struct DocMost { pub text: u64, pub values: u64, pub entry: u64, pub all: u64 }
+
+pub fn DocMost.new() -> DocMost { DocMost { text: DOC_TEXT_MOST, values: DOC_TEXT_VALUES, entry: DOC_ENTRY_MOST, all: DOC_FILE_MOST } }
+
+/// The most bytes that the entry `path` may unpack to. Each kind has its own limit: a small file cannot ask for the
+/// memory of the largest mesh with a list of steps or a picture.
+pub fn DocMost.of(m: DocMost, path: str) -> u64 {
+    let own = if path == "doc.json" { m.text } else if path == "thumb.png" { DOC_MAX_THUMB } else if path.ends_with(".stl") { DOC_STL_MOST } else { m.entry }
+    if own < m.entry { own } else { m.entry }
+}
+
+/// "" when `text` can be a `doc.json`, or what it has too much of: "bytes" or "values". It is asked before the text is read.
+pub fn DocMost.too_much(m: DocMost, text: str) -> str {
+    if text.len() > m.of("doc.json") { return "bytes" }
+    if std.bytes.count_byte(std.bytes.of_str(text), ',') > m.values { "values" } else { "" }
+}
+
+/// The limits for the zip reader. Its own defaults (64 MB for an entry, 128 MB for all) are smaller than a project can be.
+pub fn DocMost.zip(m: DocMost) -> zip.Options {
+    zip.Options { max_archive_bytes: DOC_ZIP_MOST, max_entry_bytes: m.entry, max_inflated_bytes: m.all, max_inflate_bytes: m.entry, ..zip.Options.default() }
+}
+
+// ---------------- meshes ----------------
+
+/// The bytes of a `.bwm` file with these counts of points, triangles and faces.
+pub fn doc_bwm_size(np: u64, nt: u64, nf: u64) -> u64 { 28 + np * 24 + nt * 16 + nf * 73 }
+
+/// True for a number that a mesh file may hold.
+pub fn doc_bwm_near(x: f64) -> bool { x == x && absf(x) <= DOC_REACH }
+
+pub fn doc_bwm_near3(p: V3) -> bool { doc_bwm_near(p.x) && doc_bwm_near(p.y) && doc_bwm_near(p.z) }
+
+/// The face as a mesh file can hold it. An axis or a radius that is not a number or is too far away has no use: the
+/// face is a free one then. The mesh does not change.
+priv fn doc_bwm_face(f: Face) -> Face {
+    let feat = if f.feat < DOC_MAX_BODY_ID { f.feat } else { 0u64 }
+    if doc_bwm_near3(f.o) && doc_bwm_near3(f.n) && doc_bwm_near(f.r) { return Face { feat, ..f } }
+    Face { feat, ..face_free(f.local) }
+}
+
+/// Takes out of a mesh what its file cannot hold and what no triangle uses. A mesh without such parts stays as it is.
+pub fn doc_bwm_tidy(mut s: Solid) {
+    if s.pos.len() > s.ntri() * 3 || s.faces.len() > s.ntri() { s.compact() }
+    for f in mut s.faces { f = doc_bwm_face(f) }
+}
+
+/// Why the program cannot read the `.bwm` file of this mesh again, or "". `most` is the limit on triangles.
+pub fn doc_bwm_problem(s: Solid, most: u64) -> str {
+    if s.ntri() > most { return "it has ${xlim_thousands(s.ntri())} triangles, and a stored mesh takes at most ${xlim_thousands(most)}" }
+    for i in 0..s.pos.len() {
+        if !doc_bwm_near3(s.pos[i]) { return "it has a point that is not a number or is too far away" }
+    }
+    ""
+}
+
+/// True when two points stay two points in the reader of the `.stl` form. It puts a point on an earlier one that is at
+/// most 0.00001 mm away on each axis. So two points can also meet on a third one, but only when they are at most twice
+/// as far apart on each axis.
+priv fn doc_stl_apart(a: V3, b: V3) -> bool {
+    maxf(absf(a.x - b.x), maxf(absf(a.y - b.y), absf(a.z - b.z))) > 0.0000201
+}
+
+/// True when the `.stl` form of a mesh still has a triangle for sure. The form has single precision, and its reader
+/// joins points that are very close: nothing stays of a very small mesh. The first triangle of nearly all meshes gives
+/// the answer.
+pub fn doc_stl_holds(s: Solid) -> bool {
+    for t in 0..s.ntri() {
+        let p = s.pos[s.tri[t * 3]]
+        let q = s.pos[s.tri[t * 3 + 1]]
+        let r = s.pos[s.tri[t * 3 + 2]]
+        let a = v3(p.x.to_f32().to_f64(), p.y.to_f32().to_f64(), p.z.to_f32().to_f64())
+        let b = v3(q.x.to_f32().to_f64(), q.y.to_f32().to_f64(), q.z.to_f32().to_f64())
+        let c = v3(r.x.to_f32().to_f64(), r.y.to_f32().to_f64(), r.z.to_f32().to_f64())
+        if doc_stl_apart(a, b) && doc_stl_apart(b, c) && doc_stl_apart(c, a) { return true }
+    }
+    false
+}
+
+/// True when the mesh goes to a project as `.bwm`: a baked one, and one of which the `.stl` form keeps nothing.
+pub fn doc_asset_exact(a: DocAsset) -> bool { a.baked || !doc_stl_holds(a.solid) }
+
+// ---------------- the document ----------------
+
+/// The name of step `i` for a message: "Step 3 ('Lid')".
+priv fn doc_most_step(d: DocData, i: u64) -> str {
+    let name = d.features[i].name.trim()
+    if name == "" { "Step ${i + 1}" } else { "Step ${i + 1} ('$name')" }
+}
+
+/// The first step whose text cannot be read again, for a message.
+priv fn doc_most_broken(d: DocData) -> str {
+    for i in 0..d.features.len() {
+        let bad = false
+        let _: Feature = std.json.decode(std.json.encode(d.features[i])) catch { std.json.Bad { .. } => {
+            bad = true
+            feat_new(FK_BOX)
+        } }
+        if bad { return "${doc_most_step(d, i)} holds a size or a point that is not a number. Change or delete the step" }
+    }
+    "The project holds a value that is not a number"
+}
+
+/// Why the program would not open a document with this data again, or "": a sentence without its full stop.
+pub fn doc_data_problem(d: DocData) -> str {
+    if d.features.len() > DOC_MAX_STEPS { return "The project has more than 5000 steps. Remove steps or bake a body, then save" }
+    if d.params.len() > DOC_MAX_PARAMS { return "The project has more than 500 named values" }
+    if d.props.len() > DOC_MAX_STEPS { return "The project has more than 5000 bodies with a name, a color or a place of their own" }
+    let many = doc_names_problem(d)
+    if many != "" { return many }
+    if d.next_id > DOC_MAX_ID { return "The project has a step number that is too large" }
+    for i in 0..d.features.len() {
+        let why = doc_step_problem(d.features[i])
+        if why != "" { return "${doc_most_step(d, i)} $why. Change or delete the step" }
+    }
+    for i in 0..d.props.len() {
+        if d.props[i].id >= DOC_MAX_BODY_ID { return "The project has a body number that is too large" }
+        if d.props[i].group is .Some(g) {
+            if g.len() > DOC_MAX_GROUP { return "The name of a group of bodies is longer than $DOC_MAX_GROUP letters. Give it a shorter name" }
+        }
+    }
+    if d.refs is .Some(rs) {
+        if rs.len() > DOC_MAX_STEPS { return "The project has more than 5000 reference bodies" }
+        for i in 0..rs.len() {
+            if rs[i] >= DOC_MAX_BODY_ID { return "The project has a body number that is too large" }
+        }
+    }
+    if d.ref_steps is .Some(ks) {
+        if ks.len() > DOC_MAX_STEPS { return "The project has more than 5000 reference bodies" }
+        for i in 0..ks.len() {
+            if ks[i].id >= DOC_MAX_BODY_ID || ks[i].steps.len() > DOC_MAX_STEPS { return "The project has a body number that is too large" }
+        }
+    }
+    ""
+}
+
+/// The same for the text that goes to the file. JSON has no form for a number that is not finite: the text is written,
+/// but it cannot be read. So the text is read here, as the next start does it.
+pub fn doc_text_problem(d: DocData, text: str) -> str {
+    let back: DocData = std.json.decode(text) catch { std.json.Bad { .. } => return doc_most_broken(d) }
+    doc_data_problem(back)
+}
+
+/// "1,234 MB", rounded up.
+priv fn doc_most_mb(n: u64) -> str { "${xlim_thousands((n + 999999) / 1000000)} MB" }
+
+/// Why a project file cannot take this document, or "". `text` is its `doc.json`, and `thumb` are the bytes of its
+/// picture. It needs only the counts of the meshes, so it costs no time before a large save.
+pub fn doc_file_problem(doc: Doc, text: str, thumb: u64) -> str {
+    let most = doc.most
+    let over = most.too_much(text)
+    if over == "bytes" { return "The steps of this project need ${doc_most_mb(text.len())}, and a project file takes at most ${doc_most_mb(most.of("doc.json"))} for them. Bake a body, then save" }
+    if over != "" { return "The steps of this project hold too many points and numbers for one project file. Bake a body, then save" }
+    let sum = text.len() + thumb + DOC_MANIFEST_MOST
+    let top: u64 = 0
+    let big = NONE
+    for i in 0..doc.assets.len() {
+        if !doc_asset_used(doc, doc.assets[i].key) { continue }
+        let s: view Solid = doc.assets[i].solid
+        let exact = doc_asset_exact(doc.assets[i])
+        let n = if exact { doc_bwm_size(s.pos.len(), s.ntri(), s.faces.len()) } else { stl_size(s.ntri()) }
+        let why = if exact { doc_bwm_problem(s, DOC_MAX_TRIS) } else if s.ntri() > IO_MAX_TRIS { "it has more than 5,000,000 triangles" } else { "" }
+        if why != "" { return "The mesh of ${doc_mesh_user(doc.d, doc.assets[i].key)} cannot be saved: $why. Remove the step, or import a simpler mesh" }
+        let top_of = most.of(if exact { ".bwm" } else { ".stl" })
+        if n > top_of { return "The mesh of ${doc_mesh_user(doc.d, doc.assets[i].key)} needs ${doc_most_mb(n)}, and a project file takes at most ${doc_most_mb(top_of)} for one mesh. Remove the step, or import a simpler mesh" }
+        sum += n
+        if n > top {
+            top = n
+            big = i
+        }
+    }
+    if sum <= most.all { return "" }
+    let who = if big == NONE { "" } else { ". The largest mesh is that of ${doc_mesh_user(doc.d, doc.assets[big].key)}" }
+    "The project needs ${doc_most_mb(sum)}, and a project file takes at most ${doc_most_mb(most.all)}$who. Move some bodies to another project, then save"
+}
+
+/// The step that uses the mesh `key`, for a message: "step 3 ('Lid')".
+pub fn doc_mesh_user(d: DocData, key: str) -> str {
+    for i in 0..d.features.len() {
+        if d.features[i].kind == FK_IMPORT && d.features[i].text == key { return "s${doc_most_step(d, i)[1..]}" }
+    }
+    "a step"
+}

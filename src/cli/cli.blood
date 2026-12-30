@@ -275,6 +275,13 @@ priv fn cli_write(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { CliErr
     std.sys.Fs.write(path, bytes) catch { _ => fail cli_failed("Could not write $path") }
 }
 
+/// Writes a .dxf or .svg file with these outlines and bend lines.
+priv fn cli_write_flat(loops: [Vec<V2>], marks: [Vec<V2>], to: str, mut out: str) needs { std.sys.Fs } fails { CliError } {
+    let note = sec_file_note(loops, marks)
+    if note != "" { cli_line(mut out, "Note: $note") }
+    cli_write(to, std.bytes.of_str(if doc_path_ends(to, ".dxf") { dxf_export(loops, marks) } else { svg_export(loops, marks) }))?
+}
+
 /// Loads any supported model file as solids with names: .bloodcad or .bwproj (document, visible bodies, also
 /// the reference bodies), .stl, .3mf, .step, .iges, .brep.
 pub fn cli_load(path: str) -> Vec<TmfPart> needs { std.sys.Fs } fails { DocError } {
@@ -319,7 +326,11 @@ priv fn cli_load_shown(path: str, refs: bool, mut out: str) -> Vec<TmfPart> need
 /// Writes the parts in the format named by the extension of `path` (already checked by the caller).
 priv fn cli_write_model(parts: [TmfPart], path: str, mut out: str) needs { std.sys.Fs } fails { CliError } {
     let bytes: Vec<u8> = []
+    let tris: u64 = 0
+    for i in 0..parts.len() { tris += parts[i].solid.ntri() }
     if doc_path_ends(path, ".stl") {
+        let note = xlim_stl_note(tris)
+        if note != "" { cli_line(mut out, "Note: $note") }
         bytes = stl_encode(cli_solids(parts))
     } else if doc_path_ends(path, ".obj") {
         let names: Vec<str> = []
@@ -328,8 +339,6 @@ priv fn cli_write_model(parts: [TmfPart], path: str, mut out: str) needs { std.s
     } else if doc_path_ends(path, ".glb") {
         bytes = gltf_encode(cli_xparts(parts))
     } else if cli_is_exact(path) {
-        let tris: u64 = 0
-        for i in 0..parts.len() { tris += parts[i].solid.ntri() }
         xlim_check(tris, if doc_is_step(path) { "STEP" } else if doc_is_iges(path) { "IGES" } else { "BREP" }) catch { IoError { msg } => fail cli_failed(msg) }
         // These formats hold closed bodies: say which body is not in the file.
         let good: Vec<XPart> = []
@@ -577,8 +586,7 @@ priv fn cli_export_flat(a: CliArgs, to: str, mut out: str) -> u8 needs { std.sys
     }
     if sec_area(loops) < 0.0 { fail cli_failed("The cut has no clear inside: the model is open or its faces point the wrong way") }
     let none: Vec<Vec<V2>> = []
-    let text = if doc_path_ends(to, ".dxf") { dxf_export(loops, none) } else { svg_export(loops, none) }
-    cli_write(to, std.bytes.of_str(text))?
+    cli_write_flat(loops, none, to, mut out)?
     cli_line(mut out, "Wrote $to (${loops.len()} ${if loops.len() == 1 { "outline" } else { "outlines" }}, ${cli_num(sec_area(loops))} mm2)")
     0u8
 }
@@ -738,8 +746,7 @@ priv fn cli_cmd_unfold(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fai
         for j in 0..pats[i].bends.len() { bends.push(pats[i].bends[j].clone()) }
     }
     if cli_is_flat(to) {
-        let text = if doc_path_ends(to, ".dxf") { dxf_export(loops, bends) } else { svg_export(loops, bends) }
-        cli_write(to, std.bytes.of_str(text))?
+        cli_write_flat(loops, bends, to, mut out)?
         cli_line(mut out, "Wrote $to")
     } else {
         let flat: Vec<TmfPart> = []
@@ -1499,6 +1506,23 @@ test "cli thread, thread forms, magnet and naca" {
         assert cli_t(["bloodcad", "naca", "0012", "--chord", "0", "-o", "/x.stl"]).0 == 2u8
         assert cli_t(["bloodcad", "naca", "0012", "-o", "/sym.bloodcad"]).0 == 0u8
         assert cli_t(["bloodcad", "info", "/sym.bloodcad"]).1.contains("NACA 0012 (Extrude): ok")
+    }
+}
+
+test "cli export: a drawing that BloodCAD cannot read again is written, and a note says so" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let doc = Doc.new()
+        let f = feat_new(FK_BOX)
+        f.frame.o = v3(DOC_REACH - 1000.0, 0.0, 0.0)
+        let _ = doc.push(move f)
+        doc.place(doc.bodies[0].id, Frame { o: v3(2000.0, 0.0, 0.0), ..Frame.world() })
+        doc_save(doc, "/far.bloodcad")?
+        for ext in ["svg", "dxf"] {
+            let r = cli_t(["bloodcad", "export", "/far.bloodcad", "-o", "/far.$ext"])
+            assert r.0 == 0u8 && std.sys.Fs.exists("/far.$ext")?
+            assert r.1.starts_with("Note: BloodCAD itself cannot read this file: a part of it is more than 1 km from the origin\nWrote /far.$ext (1 outline")
+        }
+        assert !cli_t(["bloodcad", "export", "/far.bloodcad", "-o", "/far.stl"]).1.contains("Note")
     }
 }
 

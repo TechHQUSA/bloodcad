@@ -7,6 +7,9 @@ namespace bw
 pub const GEO_SAME_FRAME_NS: u64 = 20_000_000
 /// It waits only when the last replay took less than this many milliseconds.
 priv const GEO_SHORT_MS: f64 = 15.0
+/// To read an answer of this many bytes and to build its bodies takes the window about one frame of the screen
+/// (measured: 98,000 triangles, 2.7 million bytes, 13 to 18 ms).
+priv const GEO_HEAVY: u64 = 2_500_000
 /// After this time on one step the window asks: keep waiting, or cancel. Old hardware needs the time, so
 /// the step does not go off by itself while the heart of the process beats.
 pub const GEO_SLOW_NS: u64 = 30_000_000_000
@@ -31,6 +34,8 @@ pub linear struct GeoLink {
     pub dir: str
     pub slow_ns: u64
     pub quiet_ns: u64
+    /// An answer with more bytes than this is heavy (`geo_heavy`).
+    pub heavy: u64
     /// Bytes that came in, and bytes that still go out.
     pub inb: std.bytes.Bytes
     pub outb: std.bytes.Bytes
@@ -76,7 +81,7 @@ pub linear struct GeoLink {
 
 pub fn geo_link_new(exe: str, args: Vec<str>, dir: str) -> GeoLink {
     GeoLink {
-        child: .None, exe: exe.clone(), args: args.clone(), dir: dir.clone(), slow_ns: GEO_SLOW_NS, quiet_ns: GEO_QUIET_NS, inb: std.bytes.Bytes.new(), outb: std.bytes.Bytes.new(),
+        child: .None, exe: exe.clone(), args: args.clone(), dir: dir.clone(), slow_ns: GEO_SLOW_NS, quiet_ns: GEO_QUIET_NS, heavy: GEO_HEAVY, inb: std.bytes.Bytes.new(), outb: std.bytes.Bytes.new(),
         n: 0, flying: 0, sent: geo_doc_none().good.clone(), sent_sig: 0, sent_base: 0, seen_ask: 0, sig: 0, step: 0, beat_ns: 0, step_at: 0, stopping: false, stop_ns: 0,
         since_ns: 0, assets: Map.new(), files: 0, losses: 0, falls: 0, spent_ms: 0.0, killed: false, sent_ns: 0, start_ns: 0, last_ms: 0.0, starts: 0, answers: 0, take_ms: 0.0,
     }
@@ -481,6 +486,31 @@ priv fn geo_n_bytes(n: u64) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(8)
     b.push_u64_le(n)
     b.into_vec()
+}
+
+/// True when a heavy answer is here, so `geo_pump` has long work in this turn: it reads the answer and builds its bodies.
+/// This only looks: the messages stay for `geo_pump`. While the hand changes a value no answer is heavy: it is the next
+/// picture of that move.
+pub fn geo_heavy(mut l: GeoLink, s: Session) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if l.flying == 0 || geo_dragging(s) { return false }
+    let _ = geo_read(mut l, 0)
+    let at: u64 = 0
+    while true {
+        let f = geo_frame(l.inb.view_of(), at) catch { GeoBad { .. } => return false }
+        let .Some(g) = f else { return false }
+        if g.kind == GEO_DONE { return g.to - g.from > l.heavy }
+        if g.kind == GEO_DONE + GEO_BY_FILE { return geo_file_len(l.dir, l.inb.view_range(g.from, g.to)) > l.heavy }
+        at = g.to
+    }
+    false
+}
+
+/// The size of the message file whose path is `name`. 0 when it is not one of ours in `dir`.
+priv fn geo_file_len(dir: str, name: [u8]) -> u64 needs { std.sys.Fs } {
+    let path = std.text.from_utf8_slice(name) catch { std.Malformed { .. } => return 0 }
+    if !geo_file_ok(dir, path) { return 0 }
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return 0 }
+    if st.kind is .File { st.len } else { 0 }
 }
 
 /// True while the main loop must come back soon to read an answer.

@@ -319,7 +319,7 @@ fn sht_sketch(s: Session) -> Option<ShtSketch> {
         free: s.sk.solve.free
         conflicts: s.sk.solve.failed.len()
         undo: s.sk.undo.len()
-        redo: s.sk.redo.len()
+        redo: s.sk.redo.len() + s.sk.taken.len()
         o: s.sk.frame.o
         normal: s.sk.frame.z
         data: sht_mark(std.json.encode(s.sk.sk))
@@ -579,10 +579,9 @@ fn sht_find(s: Shell, w: ui.Scene<ShellMsg>, cmd: u64) -> Option<ui.Id> {
 // ---- the window's loop -------------------------------------------------------
 
 /// One frame of the window. True when the window drew it.
-fn sht_present(s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
-    let kind = w.step_host_with(s, mut sh, shell_draw)
-    // The time of the frame in microseconds. 0 = no frame.
-    !(kind is ui.engine.FrameKind.Idle) && sh.present_offscreen(mut w, kind, false) > 0
+fn sht_present(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    let _ = w.step_host_with(s, mut sh, shell_draw)
+    shell_show(mut s, mut w, mut sh, true)
 }
 
 /// The turns of the window's loop after an event. An action that waits for the next turn (New after its Save)
@@ -601,15 +600,15 @@ fn sht_theme(s: Shell, mut sh: ui.Window, mut r: ShtRun) -> bool needs { ui.Wind
     true
 }
 
-/// One turn: a frame, the file command that was asked for, the picture of the view, the message, the tip and the
-/// theme, then a second frame only when one of these changed. It is a copy of the order in `shell_live`, which
-/// needs a real window: a change there must come here too. Only the photo goes on by a fixed step here.
+/// One turn: the file command that was asked for, the picture of the view, the message, the tip and the theme, between
+/// the two parts that `shell_turn` has too (`shell_turn_open`, `shell_turn_close`). They say when a frame shows. What
+/// stands between them is a copy of the order in `shell_turn`, which goes by the clock of the computer and needs the
+/// second process: a change there must come here too. Only the photo goes on by a fixed step here.
 fn sht_turn_one(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
-    let _ = sht_present(s, mut w, mut sh)
     let changed = false
     let pictures = s.n_img
     if r.asked == 0 { r.asked = if s.todo != 0 { s.todo } else { s.ses.request } }
-    let action = shell_next_action(mut s, mut changed)
+    let action = shell_turn_open(mut s, mut w, mut sh, true, false, mut changed)
     if action != 0 {
         shell_run_action(mut s, action, "")
         changed = true
@@ -629,11 +628,7 @@ fn sht_turn_one(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut 
     if shell_tick_toast(mut s, r.now) { changed = true }
     if shell_hover_tip(mut s, w) { changed = true }
     if sht_theme(s, mut sh, mut r) { changed = true }
-    if changed {
-        shell_sync(mut s)
-        w.invalidate()
-        if sht_present(s, mut w, mut sh) && s.n_img > pictures { r.shown += 1 }
-    }
+    if shell_turn_close(mut s, mut w, mut sh, true, changed) && s.n_img > pictures { r.shown += 1 }
 }
 
 /// A window event `ms` after the last one, then a turn of the loop.
@@ -682,7 +677,7 @@ fn sht_fresh(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: 
         w.invalidate()
         r.now += 400_000_000
         w.input_with(mut s, .Tick { now_ns: r.now }, shell_draw, shell_on)
-        let _ = sht_present(s, mut w, mut sh)
+        let _ = sht_present(mut s, mut w, mut sh)
     }
 }
 
@@ -1136,10 +1131,7 @@ fn sht_window(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r:
     if op == "offered" && a.len() >= 2 {
         // Discard and Recover delete the files of this folder. The start does not offer a copy without work in it.
         let dir = sht_rest(text, 1)
-        if sht_may(r.root, dir) && !shell_journal_blank(dir) {
-            s.offer_path = shell_journal_path(dir)
-            s.offer = move dir
-        }
+        if sht_may(r.root, dir) && !shell_journal_blank(dir) { shell_offer_from(mut s, dir) }
         return true
     }
     if op == "again" && a.len() >= 2 {
@@ -1155,10 +1147,7 @@ fn sht_window(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r:
         next.win_h = s.win_h
         next.chrome_left = s.chrome_left
         s = move next
-        if doc_journal_exists(dir) {
-            s.offer_path = shell_journal_path(dir)
-            s.offer = move dir
-        }
+        if doc_journal_exists(dir) { shell_offer_from(mut s, dir) }
         return true
     }
     if op == "turns" && a.len() >= 3 {
@@ -1496,7 +1485,7 @@ fn sht_bench(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window) -> f64 
 }
 
 /// The time in ms until the window handled a burst of `n` parts of a swipe with two fingers that wait in its queue:
-/// events, pictures and the window, as `shell_live` does it. The view and the queue are then as they were.
+/// events, pictures and the window, as `shell_turn` does it. The view and the queue are then as they were.
 /// 0 = the window did not take or did not handle all parts, so there is no such time.
 fn sht_bench_swipe(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, n: u64) -> f64 needs { ui.WindowHost } {
     provide { ui.desktop.Host.Memory } {
@@ -1518,13 +1507,14 @@ fn sht_bench_swipe(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, n
             let all: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 64u64)
             let _ = sh.poll_inputs_with(0, mut all, mut w, mut s, ui.OutlineText {}, shell_draw, shell_on)
             shp_seen(mut s.ses, mut all)
-            shell_present(s, mut w, mut sh)
+            // Not `shell_turn_open`: that takes the file action that waits for the loop.
+            let _ = w.step_host_with(s, mut sh, shell_draw)
+            let changed = false
             if s.ses.render(false) {
                 shell_upload(mut s, mut sh)
-                shell_sync(mut s)
-                w.invalidate()
-                shell_present(s, mut w, mut sh)
+                changed = true
             }
+            let _ = shell_turn_close(mut s, mut w, mut sh, false, changed)
         }
         let ms = (std.perf.now_ns() - from).to_f64() / 1000000.0
         let all_came = s.n_wheel == before + n && s.ses.cam.yaw != cam.yaw
@@ -1721,7 +1711,7 @@ test "trace: say presses the node with a name, as an assistive tool finds it" {
 }
 
 /// A window with a surface but without a place on the screen: only such a window takes a picture of the view.
-priv fn sht_t_open(w: f32, h: f32) -> ui.Window needs { ui.WindowHost } {
+fn sht_t_open(w: f32, h: f32) -> ui.Window needs { ui.WindowHost } {
     ui.Window.open(w, h, "BloodCAD trace test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
 }
 
@@ -1742,7 +1732,7 @@ test "trace: a turn whose picture does not show has no time" {
             s.win_h = 640.0
             s.ses.open_doc(ses_demo_doc(), "")
             w.invalidate()
-            assert sht_present(s, mut w, mut sh) == full
+            assert sht_present(mut s, mut w, mut sh) == full
             let cam = s.ses.cam.yaw
             let moves = s.n_move
             assert sht_bench(mut s, mut w, mut sh) == 0.0
@@ -1763,7 +1753,7 @@ test "trace: a swipe that does not fit in the queue of the window has no time, a
         s.win_h = 640.0
         s.ses.open_doc(ses_demo_doc(), "")
         w.invalidate()
-        assert sht_present(s, mut w, mut sh)
+        assert sht_present(mut s, mut w, mut sh)
         let cam = s.ses.cam
         let swipe = s.ses.swipe
         let wheel = s.n_wheel
@@ -1979,6 +1969,25 @@ test "trace: two fingers scroll the panel under the pointer, and move the view w
     assert lines[5].view.yaw != lines[4].view.yaw
 }
 
+test "trace: the swipe of the bench leaves the file action that waits to the loop" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        let sh = sht_t_open(1000.0, 640.0)
+        defer sh.close()
+        let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+        let s = shell_new(Session.new())
+        let _ = sht_t_example(mut s, mut w, mut sh)
+        s.todo = CMD_SAVE_AS
+        assert sht_bench_swipe(mut s, mut w, mut sh, 12) > 0.0 && s.todo == CMD_SAVE_AS
+        s.todo = 0
+        s.ses.request = CMD_IMPORT
+        assert sht_bench_swipe(mut s, mut w, mut sh, 12) > 0.0 && s.ses.request == CMD_IMPORT
+        // One that asks "Save changes?" first opens no question.
+        s.ses.doc.dirty = true
+        s.ses.request = CMD_NEW
+        assert sht_bench_swipe(mut s, mut w, mut sh, 12) > 0.0 && s.ses.request == CMD_NEW && s.confirm == 0
+    }
+}
+
 test "trace: the rest of a swipe goes on when the fingers left the touch pad, until a press" {
     provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
         std.sys.Fs.make_dir_all("/run")?
@@ -2113,6 +2122,338 @@ test "trace: in Photo mode a turn draws a frame for a new picture, not for each 
         assert sht_run(mut s, mut w, mut sh, "turns:1000:0", "")
         let rest = w.frames - from - worked
         assert worked == rest + 1
+    }
+}
+
+/// The example in a window that takes frames, at rest.
+fn sht_t_example(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window) -> ShtRun needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
+    s.win_w = 1000.0
+    s.win_h = 640.0
+    s.ses.open_doc(ses_demo_doc(), "")
+    let r = ShtRun { file: "", root: "", n: 0, toast: s.ses.toast_seq, now: 1_000_000_000, miss: "", asked: 0, copy: false, theme: "", saves: 0, opens: 0, seen: .None }
+    sht_fresh(mut s, mut w, mut sh, mut r)
+    sht_turn(mut s, mut w, mut sh, mut r)
+    r
+}
+
+/// "1/1 ": the frames that the window showed and the new pictures of the view that it took, since the counters were
+/// `frames` and `pictures`.
+fn sht_t_count(s: Shell, frames: u64, pictures: u64) -> str { "${s.n_frame - frames}/${s.n_img - pictures} " }
+
+/// The counts of a turn with one move of the pointer.
+priv fn sht_t_move(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun, x: f64, y: f64) -> str needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
+    let frames = s.n_frame
+    let pictures = s.n_img
+    sht_send(mut s, mut w, mut sh, mut r, 16, ui.engine.EV_MOVE, 0u32, sht_fx(x), sht_fx(y))
+    sht_t_count(s, frames, pictures)
+}
+
+/// The counts of a turn with one press on a button.
+priv fn sht_t_press(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun, id: ui.Id) -> str needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
+    let frames = s.n_frame
+    let pictures = s.n_img
+    sht_say(mut s, mut w, mut sh, mut r, id)
+    sht_t_count(s, frames, pictures)
+}
+
+/// The counts of a turn with one part of a swipe. The part before it only puts the fingers on the pad or takes them off.
+priv fn sht_t_swipe(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun, coasts: bool) -> str needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
+    sht_swipe(mut s, mut w, mut sh, mut r, 6.0, 2.0, coasts)
+    let frames = s.n_frame
+    let pictures = s.n_img
+    sht_swipe(mut s, mut w, mut sh, mut r, 6.0, 2.0, coasts)
+    sht_t_count(s, frames, pictures)
+}
+
+test "turn: a change of the view shows one frame, with its new picture" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        let sh = sht_t_open(1000.0, 640.0)
+        defer sh.close()
+        let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+        let s = shell_new(Session.new())
+        let r = sht_t_example(mut s, mut w, mut sh)
+        let v = w.rect_of(shell_vp_id()) ?? ui.Rect.zero()
+        let x = v.x.to_f64() + 40.0
+        let y = v.y.to_f64() + 100.0
+        let press = ""
+        for cmd in [CMD_FIT, CMD_ZOOM_IN, CMD_CHECK, CMD_CHECK] { press.push(sht_t_press(mut s, mut w, mut sh, mut r, shell_top_id(cmd, false))) }
+        assert press == "1/1 1/1 1/1 1/1 "
+        // A drag on the empty part of the view. The first moves only start it.
+        sht_send(mut s, mut w, mut sh, mut r, 700, ui.engine.EV_MOVE, 0u32, sht_fx(x), sht_fx(y))
+        sht_send(mut s, mut w, mut sh, mut r, 40, ui.engine.EV_DOWN, 0u32, sht_fx(x), sht_fx(y))
+        for k in 1..5u64 { let _ = sht_t_move(mut s, mut w, mut sh, mut r, x + k.to_f64() * 5.0, y) }
+        let drag = ""
+        for k in 5..9u64 { drag.push(sht_t_move(mut s, mut w, mut sh, mut r, x + k.to_f64() * 5.0, y)) }
+        assert drag == "1/1 1/1 1/1 1/1 "
+        sht_send(mut s, mut w, mut sh, mut r, 40, ui.engine.EV_UP, 0u32, sht_fx(x + 40.0), sht_fx(y))
+        // Two fingers, and the rest of their swipe.
+        assert sht_t_swipe(mut s, mut w, mut sh, mut r, false) == "1/1 " && sht_t_swipe(mut s, mut w, mut sh, mut r, true) == "1/1 "
+    }
+}
+
+test "turn: Photo mode shows the answer to the hand before it builds a scene, which can take long, else one frame" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        let sh = sht_t_open(1000.0, 640.0)
+        defer sh.close()
+        let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+        let s = shell_new(Session.new())
+        let r = sht_t_example(mut s, mut w, mut sh)
+        // A step goes before Photo mode starts.
+        s.ses.delete_step(s.ses.doc.d.features[s.ses.doc.d.features.len() - 1].id)
+        w.invalidate()
+        sht_turn(mut s, mut w, mut sh, mut r)
+        assert sht_t_press(mut s, mut w, mut sh, mut r, shell_top_id(CMD_PHOTO, false)) == "2/1 " && s.ses.photo_on()
+        // The view turns: its rough picture comes at once, and the scene is there.
+        let v = w.rect_of(shell_vp_id()) ?? ui.Rect.zero()
+        sht_send(mut s, mut w, mut sh, mut r, 700, ui.engine.EV_MOVE, 0u32, sht_fx(v.x.to_f64() + 40.0), sht_fx(v.y.to_f64() + 100.0))
+        assert sht_t_swipe(mut s, mut w, mut sh, mut r, false) == "1/1 "
+        // Undo brings the step back, and Redo takes it away: the scene does not have the new body yet.
+        let steps = s.ses.doc.d.features.len()
+        assert sht_t_press(mut s, mut w, mut sh, mut r, shell_top_id(CMD_UNDO, false)) == "2/1 " && s.ses.photo_on() && s.ses.doc.d.features.len() == steps + 1
+        assert sht_t_press(mut s, mut w, mut sh, mut r, shell_top_id(CMD_REDO, false)) == "2/1 " && s.ses.photo_on() && s.ses.doc.d.features.len() == steps
+        // A body goes, and comes back.
+        let eye = shell_right_id().child("bodies").child("b").index(s.ses.doc.bodies[0].id).child("eye")
+        for _ in 0..2u64 { assert sht_t_press(mut s, mut w, mut sh, mut r, eye) == "2/1 " && s.ses.photo_on() }
+    }
+}
+
+/// "first " when a change of the panels shows before the work of the next turn, "last " when it shows after that work.
+priv fn sht_t_order(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun) -> str needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
+    w.invalidate()
+    let frames = s.n_frame
+    let changed = false
+    let _ = shell_turn_open(mut s, mut w, mut sh, true, false, mut changed)
+    let first = s.n_frame > frames
+    sht_turn(mut s, mut w, mut sh, mut r)
+    if first { "first " } else { "last " }
+}
+
+test "turn: in Photo mode a change of the panels shows before the next work on the picture, but not while only the view moves" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        let sh = sht_t_open(1000.0, 640.0)
+        defer sh.close()
+        let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+        let s = shell_new(Session.new())
+        let r = sht_t_example(mut s, mut w, mut sh)
+        shell_command(mut s, CMD_PHOTO)
+        w.invalidate()
+        sht_turn(mut s, mut w, mut sh, mut r)
+        // Another look starts the picture again. Another quality only moves its end.
+        let looks = ""
+        for cmd in [CMD_STUDIO, CMD_FINISH, CMD_PRINTED, CMD_QUALITY] {
+            shell_command(mut s, cmd)
+            looks.push(sht_t_order(mut s, mut w, mut sh, mut r))
+        }
+        assert looks == "first first first first " && s.ses.photo_on() && !s.ses.photo_builds()
+        // The next pass is work too.
+        assert s.ses.photo_busy() && !s.ses.view_dirty && sht_t_order(mut s, mut w, mut sh, mut r) == "first "
+        // The view turns alone, and together with a new studio.
+        let turned = ""
+        for cmd in [0u64, CMD_STUDIO] {
+            s.ses.cam.yaw += 0.1
+            s.ses.view_dirty = true
+            if cmd != 0 { shell_command(mut s, cmd) }
+            turned.push(sht_t_order(mut s, mut w, mut sh, mut r))
+        }
+        assert turned == "last first "
+        // The picture is done.
+        s.ses.photo_exact(1)
+        for _ in 0..200u64 { if s.ses.photo_busy() { sht_turn(mut s, mut w, mut sh, mut r) } }
+        assert !s.ses.photo_busy() && sht_t_order(mut s, mut w, mut sh, mut r) == "last "
+    }
+}
+
+test "turn: a move of the view to another one shows one frame for each picture, also while the pointer moves" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        let sh = sht_t_open(1000.0, 640.0)
+        defer sh.close()
+        let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+        let s = shell_new(Session.new())
+        let r = sht_t_example(mut s, mut w, mut sh)
+        let v = w.rect_of(shell_vp_id()) ?? ui.Rect.zero()
+        let x = v.x.to_f64() + 40.0
+        let y = v.y.to_f64() + 100.0
+        s.ses.glide = true
+        // No event comes in these turns.
+        s.ses.command(CMD_VIEW_TOP)
+        let alone = ""
+        for _ in 0..5u64 {
+            r.now += 16_000_000
+            w.input_with(mut s, .Tick { now_ns: r.now }, shell_draw, shell_on)
+            let frames = s.n_frame
+            let pictures = s.n_img
+            sht_turn(mut s, mut w, mut sh, mut r)
+            alone.push(sht_t_count(s, frames, pictures))
+        }
+        assert alone == "1/1 1/1 1/1 1/1 1/1 " && s.ses.mot is .Some(_)
+        ses_land(mut s.ses)
+        sht_send(mut s, mut w, mut sh, mut r, 700, ui.engine.EV_MOVE, 0u32, sht_fx(x), sht_fx(y))
+        s.ses.command(CMD_VIEW_FRONT)
+        let hand = ""
+        for k in 1..6u64 { hand.push(sht_t_move(mut s, mut w, mut sh, mut r, x + k.to_f64(), y)) }
+        assert hand == "1/1 1/1 1/1 1/1 1/1 " && s.ses.mot is .Some(_)
+    }
+}
+
+test "turn: a change of the panels shows one frame" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        let sh = sht_t_open(1000.0, 640.0)
+        defer sh.close()
+        let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+        let s = shell_new(Session.new())
+        let r = sht_t_example(mut s, mut w, mut sh)
+        // There is no step to do again: only a message comes.
+        assert sht_t_press(mut s, mut w, mut sh, mut r, shell_top_id(CMD_REDO, false)) == "1/0 " && !s.toast.is_empty()
+        // The pointer comes to a button: its tip shows.
+        let at = w.rect_of(shell_top_id(CMD_SAVE, false)) ?? ui.Rect.zero()
+        assert sht_t_move(mut s, mut w, mut sh, mut r, (at.x + at.w / 2.0).to_f64(), (at.y + at.h / 2.0).to_f64()) == "1/0 " && s.tip.starts_with("Save")
+        // A question, where no command runs.
+        s.ses.doc.dirty = true
+        assert sht_t_press(mut s, mut w, mut sh, mut r, shell_top_id(CMD_NEW, false)).starts_with("1/") && s.confirm == CMD_NEW
+        s.confirm = 0
+        w.invalidate()
+        sht_turn(mut s, mut w, mut sh, mut r)
+        // A menu.
+        assert sht_t_press(mut s, mut w, mut sh, mut r, shell_top_id(CMD_EXPORT, false)) == "1/0 " && s.menu
+    }
+}
+
+test "turn: without a change there is no frame" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        let sh = sht_t_open(1000.0, 640.0)
+        defer sh.close()
+        let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+        let s = shell_new(Session.new())
+        let r = sht_t_example(mut s, mut w, mut sh)
+        let frames = s.n_frame
+        let pictures = s.n_img
+        for _ in 0..5u64 {
+            r.now += 100_000_000
+            w.input_with(mut s, .Tick { now_ns: r.now }, shell_draw, shell_on)
+            sht_turn(mut s, mut w, mut sh, mut r)
+        }
+        assert sht_t_count(s, frames, pictures) == "0/0 "
+        // The pointer moves on one button, where its light and its tip are already.
+        let at = w.rect_of(shell_top_id(CMD_SAVE, false)) ?? ui.Rect.zero()
+        let x = (at.x + at.w / 2.0).to_f64()
+        let y = (at.y + at.h / 2.0).to_f64()
+        let _ = sht_t_move(mut s, mut w, mut sh, mut r, x, y)
+        assert sht_t_move(mut s, mut w, mut sh, mut r, x + 1.0, y) == "0/0 "
+    }
+}
+
+test "turn: a file command has two frames, the answer to the hand and its result" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        let sh = sht_t_open(1000.0, 640.0)
+        defer sh.close()
+        let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+        let s = shell_new(Session.new())
+        let r = sht_t_example(mut s, mut w, mut sh)
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/lid.bloodcad"))
+        assert sht_t_press(mut s, mut w, mut sh, mut r, shell_top_id(CMD_SAVE, false)) == "2/0 "
+        assert std.sys.Fs.exists("/lid.bloodcad")? && s.toast == "Saved lid.bloodcad"
+    }
+}
+
+test "turn: the answer to the hand shows before a file panel holds the loop, and waits for the end of any other turn" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, ui.desktop.Host.Memory } {
+        let sh = sht_t_open(1000.0, 640.0)
+        defer sh.close()
+        let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+        let s = shell_new(Session.new())
+        let _ = sht_t_example(mut s, mut w, mut sh)
+        let frames = s.n_frame
+        let changed = false
+        // A press on Save.
+        shell_command(mut s, CMD_SAVE)
+        w.invalidate()
+        ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/lid.bloodcad"))
+        let action = shell_turn_open(mut s, mut w, mut sh, true, false, mut changed)
+        assert action == CMD_SAVE_AS && s.n_frame == frames + 1 && !std.sys.Fs.exists("/lid.bloodcad")?
+        shell_run_action(mut s, action, "")
+        assert std.sys.Fs.exists("/lid.bloodcad")? && s.n_frame == frames + 1
+        assert shell_turn_close(mut s, mut w, mut sh, true, true) && s.n_frame == frames + 2
+        // A press on Fit.
+        shell_command(mut s, CMD_FIT)
+        w.invalidate()
+        assert shell_turn_open(mut s, mut w, mut sh, true, false, mut changed) == 0 && s.n_frame == frames + 2
+        assert shell_turn_close(mut s, mut w, mut sh, true, false) && s.n_frame == frames + 3
+        assert !shell_turn_close(mut s, mut w, mut sh, true, false) && s.n_frame == frames + 3
+    }
+}
+
+test "turn: a frame that the window had no place for shows later, without a new change" {
+    provide { ui.WindowHost } {
+        let sh = sht_t_open(1000.0, 640.0)
+        defer sh.close()
+        // The second window has lost its place: it takes a frame and shows nothing.
+        let gone = sht_t_open(1000.0, 640.0)
+        let none = ui.Window.adopt(gone.host_handle(), .Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+        gone.close()
+        assert none.is_open()
+        let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+        let s = shell_new(Session.new())
+        w.invalidate()
+        assert !shell_turn_close(mut s, mut w, mut none, false, true) && !none.has_pending_submit() && s.lost_ns != 0
+        // It does not try again in each turn.
+        let lost = s.lost_ns
+        assert !shell_turn_close(mut s, mut w, mut none, false, false) && s.lost_ns == lost
+        s.lost_ns = std.perf.now_ns() - SHELL_AGAIN_NS
+        lost = s.lost_ns
+        assert !shell_turn_close(mut s, mut w, mut none, false, false) && s.lost_ns > lost && s.n_frame == 0
+        // A window without a surface does not even take it. The frame still waits there, so each turn asks for it.
+        let bare = ui.Window.headless(.Dark)
+        defer bare.close()
+        s.lost_ns = 0
+        assert !shell_turn_close(mut s, mut w, mut bare, false, true) && bare.has_pending_submit() && s.lost_ns == 0
+        // There is a place again. Nothing changed, and the frame comes once.
+        s.lost_ns = std.perf.now_ns() - SHELL_AGAIN_NS
+        assert !shell_turn_close(mut s, mut w, mut sh, true, false)
+        assert shell_turn_close(mut s, mut w, mut sh, false, false) && s.n_frame == 1 && s.lost_ns == 0
+        assert !shell_turn_close(mut s, mut w, mut sh, false, false) && s.n_frame == 1
+    }
+}
+
+test "turn: when nothing moves any more one frame says so, or the screen wakes the loop for good" {
+    provide { ui.WindowHost } {
+        let sh = sht_t_open(1000.0, 640.0)
+        defer sh.close()
+        let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+        let s = shell_new(Session.new())
+        w.invalidate()
+        let _ = w.step_host_with(s, mut sh, shell_draw)
+        // The scene wants the next frame already, so this one says that something moves.
+        w.invalidate()
+        assert shell_show(mut s, mut w, mut sh, false) && s.awake && s.n_frame == 1
+        // The next frame can say when it is the last one: nothing shows before it.
+        assert !shell_show(mut s, mut w, mut sh, false) && s.awake && s.n_frame == 1
+        let _ = w.step_host_with(s, mut sh, shell_draw)
+        assert shell_show(mut s, mut w, mut sh, false) && !s.awake && s.n_frame == 2
+        assert !shell_show(mut s, mut w, mut sh, false) && s.n_frame == 2
+        // The scene came to rest and no frame waits.
+        s.awake = true
+        assert shell_show(mut s, mut w, mut sh, false) && !s.awake && s.n_frame == 3
+        assert !shell_show(mut s, mut w, mut sh, false) && s.n_frame == 3
+        // The loop of a script has no screen. It only shows the frame that still waits for it.
+        s.awake = true
+        assert shell_show(mut s, mut w, mut sh, true) && s.awake && s.n_frame == 4
+        assert !shell_show(mut s, mut w, mut sh, true) && s.awake && s.n_frame == 4
+    }
+}
+
+test "turn: the frame of a window on the screen and the one of a script wait each for itself" {
+    provide { ui.WindowHost } {
+        let sh = sht_t_open(1000.0, 640.0)
+        defer sh.close()
+        let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+        let s = shell_new(Session.new())
+        w.invalidate()
+        let changed = false
+        assert shell_turn_open(mut s, mut w, mut sh, false, false, mut changed) == 0 && s.n_frame == 0
+        for offscreen in [true, false] {
+            assert shell_turn_close(mut s, mut w, mut sh, offscreen, false) && !shell_turn_close(mut s, mut w, mut sh, offscreen, false)
+        }
+        assert s.n_frame == 2
     }
 }
 

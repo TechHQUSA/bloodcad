@@ -1,0 +1,308 @@
+/// Tests: what the window does while the recovery files cannot hold the work.
+namespace bw
+
+/// A window with one box in a project that has no file, and the folder `dir` for its recovery files.
+fn sot_window(dir: str) -> Shell {
+    let s = shell_new(Session.new())
+    s.ses.set_viewport(900.0, 600.0, 1.0)
+    s.home = "/h"
+    s.jdir = dir.clone()
+    let _ = s.ses.doc.push(feat_new(FK_BOX))
+    s
+}
+
+/// Turns of the window's loop until no file action waits.
+fn sot_turns(mut s: Shell) needs { ui.desktop.Host, std.sys.Fs } {
+    for _ in 0..4u64 {
+        let action = shell_take_request(mut s)
+        if action != 0 { shell_run_action(mut s, action, "") }
+    }
+}
+
+/// The window gets an open sketch with a rectangle that no file has.
+fn sot_sketch(mut s: Shell) {
+    ses_sketch_on_bed(mut s.ses)
+    let _ = s.ses.sk.sk.add(sk_rect(v2(0.0, 0.0), v2(20.0, 10.0)))
+    s.ses.sk.rev += 1
+}
+
+/// The document gets a number that no file can hold, or it is good again.
+fn sot_break(mut s: Shell, bad: bool) {
+    let zero: f64 = 0.0
+    s.ses.doc.d.features[0].frame.o = v3(if bad { zero / zero } else { 0.0 }, 0.0, 0.0)
+}
+
+test "recovery off: the person is told again after Save, New and Open" {
+    provide { ui.desktop.Host.Memory } {
+        provide { std.sys.MemFs } {
+            // The folder of the recovery files is a file: no write works.
+            std.sys.Fs.make_dir_all("/h")?
+            std.sys.write_text("/h/journal-1", "x")?
+            for way in [CMD_SAVE, CMD_NEW, CMD_RECENT] {
+                let s = sot_window("/h/journal-1")
+                s.ses.path = "/lid.bloodcad"
+                shell_run_action(mut s, CMD_SAVE, "")
+                assert s.ses.toast == "Saved lid.bloodcad" && !s.j_failed
+                s.ses.doc.dirty = true
+                shell_journal_write(mut s)
+                assert s.j_failed && s.ses.toast == "Could not make the recovery folder /h/journal-1"
+                assert shell_recovery_off(s) == "Could not make the recovery folder /h/journal-1"
+                s.recent_path = "/lid.bloodcad"
+                shell_run_action(mut s, way, "")
+                assert !s.j_failed && shell_recovery_off(s) == ""
+                if s.ses.doc.d.features.len() == 0 { let _ = s.ses.doc.push(feat_new(FK_BOX)) }
+                s.ses.doc.dirty = true
+                let told = s.ses.toast_seq
+                shell_journal_write(mut s)
+                assert s.j_failed && s.ses.toast_seq == told + 1 && s.ses.toast == "Could not make the recovery folder /h/journal-1"
+            }
+        }
+    }
+}
+
+test "recovery off: the status line says it as long as it is so, and a click tells why" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/run")?
+        for wide in [1000.0f32, 1280.0f32] {
+            let sh = ui.Window.headless(.Dark)
+            let w = ui.Scene.open<ShellMsg>(2048, wide, 640.0)
+            let s = sot_window("/h/journal-1")
+            sot_break(mut s, true)
+            shell_journal_write(mut s)
+            assert s.j_failed
+            s.ses.say("Something else")
+            assert sht_run(mut s, mut w, mut sh, "look,say:Recovery is off. Say why,look", "/run/t.jsonl")
+            let l = sht_t_lines("/run/t.jsonl")
+            assert sht_t_shows(l[1], "RECOVERY OFF")
+            assert l[2].miss == "" && l[2].toast.starts_with("Recovery is off for this project: Step 1 ('Box") && l[2].toast.contains("is not a number")
+            // A write works again: the mark goes.
+            sot_break(mut s, false)
+            shell_journal_write(mut s)
+            assert shell_recovery_off(s) == ""
+            assert sht_run(mut s, mut w, mut sh, "look", "/run/t.jsonl")
+            assert !sht_t_shows(sht_t_lines("/run/t.jsonl")[1], "RECOVERY OFF")
+        }
+    }
+    // A window without a folder for them (its home cannot be written, or 40 windows are open) has the mark from the start.
+    let s = sot_window("")
+    assert shell_recovery_off(s) != ""
+    s.home = ""
+    assert shell_recovery_off(s) == ""
+}
+
+test "recovery off: after a crash the older copy is offered as an older copy" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/run")?
+        for case in 0..3u64 {
+            // A script may write only to the folder of its trace.
+            let dir = "/run/h$case"
+            let s = sot_window("$dir/journal-1")
+            shell_journal_write(mut s)
+            assert !s.j_failed
+            // 1: the last change is not in the copy. 2: and then a write works again.
+            if case > 0 {
+                let _ = s.ses.doc.push(feat_new(FK_CYLINDER))
+                sot_break(mut s, true)
+                shell_journal_write(mut s)
+                assert s.j_failed
+            }
+            if case == 2 {
+                sot_break(mut s, false)
+                shell_journal_write(mut s)
+                assert !s.j_failed
+            }
+            let j = shell_journals(dir)
+            let next = shell_new(Session.new())
+            next.ses.set_viewport(900.0, 600.0, 1.0)
+            next.jdir = j.mine.clone()
+            shell_offer_left(mut next, mut j)
+            shell_journals_close(move j)
+            assert next.offer == "$dir/journal-1"
+            let sh = ui.Window.headless(.Dark)
+            let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+            assert sht_run(mut next, mut w, mut sh, "look,tap:Recover,look", "/run/t.jsonl")
+            let l = sht_t_lines("/run/t.jsonl")
+            assert sht_t_shows(l[1], "Your last changes are not in this copy: BloodCAD could not write them.") == (case == 1)
+            assert next.ses.doc.bodies.len() == if case == 2 { 2u64 } else { 1u64 }
+            assert next.ses.toast == if case == 1 { "Recovered unsaved work. Your last changes are not in it: BloodCAD could not write them" } else { "Recovered unsaved work" }
+            // The copy of this window is whole.
+            assert !(std.sys.Fs.exists("${next.jdir}/$SHELL_JOURNAL_OLD") ?? false) && doc_journal_exists(next.jdir)
+        }
+    }
+}
+
+test "recovery off: the window asks before it closes, and Cancel, Save and Discard do what they say" {
+    provide { ui.desktop.Host.Memory } {
+        provide { std.sys.MemFs } {
+            // Nothing is lost: no question.
+            let s = sot_window("/h/journal-1")
+            assert shell_may_close(mut s) && s.confirm == 0 && doc_journal_exists("/h/journal-1")
+            shell_leave(mut s, "")
+            assert doc_journal_exists("/h/journal-1")
+            let clean = shell_new(Session.new())
+            clean.jdir = "/h/journal-2"
+            assert shell_may_close(mut clean)
+            // The folder cannot be written, or there is none.
+            std.sys.write_text("/h/journal-3", "x")?
+            for dir in ["/h/journal-3", ""] {
+                for choice in [SHELL_CONFIRM_CANCEL, SHELL_CONFIRM_SAVE, SHELL_CONFIRM_DISCARD] {
+                    let t = sot_window(dir)
+                    t.ses.path = "/lid.bloodcad"
+                    assert !shell_may_close(mut t) && t.confirm == CMD_QUIT && !t.leave
+                    assert shell_confirm_title(t) == "Save changes?"
+                    shell_confirm(mut t, choice)
+                    sot_turns(mut t)
+                    assert t.confirm == 0 && t.ses.doc.bodies.len() == 1
+                    assert t.leave == (choice != SHELL_CONFIRM_CANCEL)
+                    assert (std.sys.Fs.exists("/lid.bloodcad") ?? false) == (choice == SHELL_CONFIRM_SAVE)
+                    if choice == SHELL_CONFIRM_SAVE { std.sys.Fs.remove("/lid.bloodcad")? }
+                    // The answer counts: a second question would never end.
+                    assert shell_may_close(mut t) == (choice != SHELL_CONFIRM_CANCEL)
+                    if choice == SHELL_CONFIRM_DISCARD && dir != "" {
+                        // The folder can be written again: what was thrown away does not come back.
+                        std.sys.Fs.remove(dir)?
+                        shell_leave(mut t, "")
+                        assert !doc_journal_exists(dir)
+                    }
+                }
+            }
+            // Thrown away means that the next start does not offer it.
+            let u = sot_window("/h/journal-4")
+            shell_journal_write(mut u)
+            sot_break(mut u, true)
+            assert !shell_may_close(mut u)
+            shell_confirm(mut u, SHELL_CONFIRM_DISCARD)
+            sot_turns(mut u)
+            shell_leave(mut u, "")
+            assert u.leave && !doc_journal_exists("/h/journal-4")
+            // A project that Save refuses too keeps the window open: only a change can help.
+            let v = sot_window("/h/journal-5")
+            v.ses.path = "/lid.bloodcad"
+            sot_break(mut v, true)
+            assert !shell_may_close(mut v)
+            shell_confirm(mut v, SHELL_CONFIRM_SAVE)
+            sot_turns(mut v)
+            assert v.after_save == 0 && !v.leave && v.ses.unsaved() && v.ses.toast.starts_with("Could not save: Step 1")
+            sot_break(mut v, false)
+            assert shell_may_close(mut v)
+        }
+    }
+}
+
+test "recovery off: Save in the question of the close leaves out no open work" {
+    provide { ui.desktop.Host.Memory } {
+        provide { std.sys.MemFs } {
+            // An open sketch is in no project file: the window stays, as Save says it in a sketch.
+            let s = sot_window("")
+            s.ses.path = "/lid.bloodcad"
+            sot_sketch(mut s)
+            assert !shell_may_close(mut s) && s.confirm == CMD_QUIT
+            shell_confirm(mut s, SHELL_CONFIRM_SAVE)
+            sot_turns(mut s)
+            assert s.ses.toast == "Finish or cancel the sketch first"
+            assert !s.leave && s.after_save == 0 && s.ses.sketching && !shell_may_close(mut s)
+            shell_confirm(mut s, SHELL_CONFIRM_DISCARD)
+            sot_turns(mut s)
+            assert s.leave && !(std.sys.Fs.exists("/lid.bloodcad") ?? false)
+            // The step of an open tool is in the file.
+            let t = sot_window("")
+            t.ses.command(CMD_CYLINDER)
+            assert !shell_may_close(mut t)
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/two.bloodcad"))
+            shell_confirm(mut t, SHELL_CONFIRM_SAVE)
+            sot_turns(mut t)
+            assert t.leave && doc_load("/two.bloodcad")?.bodies.len() == 2
+            // The Save panel is cancelled: the window stays.
+            let u = sot_window("")
+            assert !shell_may_close(mut u)
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.None)
+            shell_confirm(mut u, SHELL_CONFIRM_SAVE)
+            sot_turns(mut u)
+            assert !u.leave && u.after_save == 0 && u.ses.unsaved()
+        }
+    }
+}
+
+test "recovery off: the mark goes when nothing is unsaved any more" {
+    provide { ui.desktop.Host.Memory } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/h")?
+            std.sys.write_text("/h/journal-1", "x")?
+            let s = sot_window("/h/journal-1")
+            s.ses.path = "/lid.bloodcad"
+            shell_run_action(mut s, CMD_SAVE, "")
+            s.ses.doc.checkpoint()
+            let _ = s.ses.doc.push(feat_new(FK_CYLINDER))
+            let _ = shell_journal_tick(mut s, 1)
+            assert shell_journal_tick(mut s, 1 + SHELL_JOURNAL_QUIET_NS)
+            assert shell_recovery_off(s) != ""
+            // Undo goes back to what the file has.
+            s.ses.command(CMD_UNDO)
+            assert !s.ses.unsaved()
+            let _ = shell_journal_tick(mut s, 2 * SHELL_JOURNAL_QUIET_NS)
+            assert shell_recovery_off(s) == ""
+        }
+    }
+}
+
+test "recovery: work that is open while the copy goes away is in the copy again" {
+    provide { ui.desktop.Host.Memory } {
+        provide { std.sys.MemFs } {
+            let s = sot_window("/h/journal-1")
+            s.ses.path = "/lid.bloodcad"
+            sot_sketch(mut s)
+            let _ = shell_journal_tick(mut s, 1)
+            assert shell_journal_tick(mut s, 1 + SHELL_JOURNAL_QUIET_NS)
+            assert doc_journal_exists("/h/journal-1")
+            // The window asks for a finished sketch before Save. This is the save alone: the file has no open sketch.
+            shell_run_action(mut s, CMD_SAVE, "")
+            assert s.ses.toast == "Saved lid.bloodcad" && s.ses.sketching && s.ses.unsaved() && !doc_journal_exists("/h/journal-1")
+            let _ = shell_journal_tick(mut s, 2 * SHELL_JOURNAL_QUIET_NS)
+            let _ = shell_journal_tick(mut s, 4 * SHELL_JOURNAL_QUIET_NS)
+            assert doc_journal_exists("/h/journal-1")
+        }
+    }
+}
+
+test "recovery off: the window lives on after a close that it refuses" {
+    provide { ui.WindowHost, ui.desktop.Host.Memory, std.sys.MemFs } {
+        let sh = ui.Window.open(1000.0, 640.0, "BloodCAD close test", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+        defer sh.close()
+        assert sh.is_open()
+        let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+        let s = sot_window("")
+        s.ses.path = "/lid.bloodcad"
+        shell_sync(mut s)
+        let writer = shell_writer_new()
+        let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        let answers: u64 = 0
+        let turns: u64 = 0
+        // The close comes in turn 2 and, because a person can press it again, in turn 4. Enter is Save.
+        let open = true
+        while open {
+            turns += 1
+            assert turns < 12
+            if turns == 2 || turns == 4 { assert sh.post_event(ui.engine.EV_QUIT, 0u32, 0, 0) }
+            if turns == 6 { assert sh.post_event(ui.engine.EV_KEY, 0u32, 13, 0) }
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, std.buf.len(ev))
+            open = sh.poll_inputs_with(0, mut into, mut w, mut s, ui.OutlineText {}, shell_draw, shell_on)
+            // These lines are for `shell_live`, in place of `if !open { break }`.
+            if !open {
+                let _ = shell_writer_end(mut writer, mut s, true)
+                open = !shell_may_close(mut s)
+                shell_sync(mut s)
+                w.invalidate()
+            }
+            if !open || s.leave { break }
+            if s.confirm == CMD_QUIT { answers += 1 }
+            // Lay out and show one frame without taking the file action before this loop does.
+            let _ = w.step_host_with(s, mut sh, shell_draw)
+            let _ = shell_show(mut s, mut w, mut sh, false)
+            let action = shell_take_request(mut s)
+            if action != 0 { shell_run_action(mut s, action, "") }
+        }
+        shell_writer_close(move writer)
+        assert s.leave && open && answers == 4 && turns == 8
+        assert doc_load("/lid.bloodcad")?.bodies.len() == 1
+    }
+}
