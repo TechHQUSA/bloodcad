@@ -368,8 +368,23 @@ fn sht_line(s: Shell, r: ShtRun, act: str, files: Vec<ShtAsk>) -> ShtLine {
     let groups = s.ses.toolbar()
     for g in 0..groups.len() {
         for t in 0..groups[g].tools.len() {
-            if !groups[g].tools[t].enabled { off.push(ShtOff { cmd: groups[g].tools[t].cmd, label: groups[g].tools[t].label.clone(), tip: groups[g].tools[t].tip.clone() }) }
+            // The toolbar says which tool is lit in both layouts (design item 15).
             if groups[g].tools[t].active { lit.push(groups[g].tools[t].cmd) }
+            if !s.ses.quiet && !groups[g].tools[t].enabled { off.push(ShtOff { cmd: groups[g].tools[t].cmd, label: groups[g].tools[t].label.clone(), tip: groups[g].tools[t].tip.clone() }) }
+        }
+    }
+    if s.ses.quiet {
+        // Every dim row of the rail and its groups, with the reason (design item 15): a row stands dim exactly
+        // when its command would only give a message (`ses_why_not`, rail rule 4). The tiles of the rail never
+        // stand dim, so they are no rows; the rows of the open fly-out stand here whether the fly-out is open
+        // or not, as the DISABLED and SILENT checks test the rule with every command.
+        let rails = rail_groups(s.ses.sketching)
+        for g in 0..rails.len() {
+            for t in 0..rails[g].rows.len() {
+                let why = ses_why_not(s.ses, rails[g].rows[t].cmd)
+                if why.is_empty() { continue }
+                off.push(ShtOff { cmd: rails[g].rows[t].cmd, label: quiet_cmd_title(s, rails[g].rows[t].cmd), tip: why })
+            }
         }
     }
     // The palette and the question about unsaved changes hide the bar (`shell_draw_quick`).
@@ -555,10 +570,39 @@ fn sht_find_top(w: ui.Scene<ShellMsg>, cmd: u64) -> Option<ui.Id> {
     .None
 }
 
-/// The button on the screen that runs command `cmd`: in an open list or menu, the quick bar, the panel, the
-/// top bar or the toolbar.
+/// The button on the screen that runs command `cmd`. In the old layout: in an open list or menu, the quick bar,
+/// the panel, the top bar or the toolbar. In Quiet (design item 15), as an assistive tool finds it: in the open
+/// command list or menu, the bar beside the selection, the tool panel, the rail, the bottom line, an open fly-out.
 fn sht_find(s: Shell, w: ui.Scene<ShellMsg>, cmd: u64) -> Option<ui.Id> {
     let app = ui.key("app")
+    if s.ses.quiet {
+        let list = app.child("root").child("over").child("findlay").child("find").child("cmd").index(cmd)
+        if w.rect_of(list) is .Some(_) { return .Some(list) }
+        let menu = shell_menu_id(cmd)
+        if w.rect_of(menu) is .Some(_) { return .Some(menu) }
+        let bar = app.child("quick").child("box").child("q").index(cmd)
+        if w.rect_of(bar) is .Some(_) { return .Some(bar) }
+        let p = s.ses.panel()
+        if sht_find_in(w, shell_panel_id(true), p.buttons, cmd) is .Some(id) { return .Some(id) }
+        if sht_find_in(w, shell_panel_id(true).child("more"), p.more, cmd) is .Some(id) { return .Some(id) }
+        let tools = rail_tools(s.ses.sketching)
+        for ix in 0..tools.len() {
+            if tools[ix] != cmd { continue }
+            let id = rail_id(ix)
+            if w.rect_of(id) is .Some(_) { return .Some(sht_ctrl_at(w, id)) }
+        }
+        let line: Vec<(u64, str)> = [(CMD_SAVE, "save"), (CMD_UNDO, "undo"), (CMD_REDO, "redo"), (CMD_FIT, "fit")]
+        for i in 0..line.len() {
+            if line[i].0 != cmd { continue }
+            let id = quiet_line_id(line[i].1)
+            if w.rect_of(id) is .Some(_) { return .Some(sht_ctrl_at(w, id)) }
+        }
+        if s.fly != 0 {
+            let row = rail_row_id(cmd)
+            if w.rect_of(row) is .Some(_) { return .Some(sht_ctrl_at(w, row)) }
+        }
+        return .None
+    }
     let first: Vec<ui.Id> = [
         app.child("pal").child("center").child("middle").child("panel").child("list").child("cmd").index(cmd),
         shell_menu_id(cmd),
@@ -580,6 +624,42 @@ fn sht_find(s: Shell, w: ui.Scene<ShellMsg>, cmd: u64) -> Option<ui.Id> {
         }
     }
     .None
+}
+
+/// In Quiet, opens the group of `cmd` on the rail so that its row shows, and the "More" column when the row
+/// stands there (design item 15: a press on a command whose button stands nowhere opens the group of the
+/// command first, and its "More" when needed). Each press it takes counts in `r.presses`. False when no group
+/// holds the command, or when its row stays out of sight.
+fn sht_open_group(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: ShtRun, cmd: u64) -> bool needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
+    let gs = rail_groups(s.ses.sketching)
+    let tools = rail_tools(s.ses.sketching).len()
+    let tile_ix = 0u64
+    let gid = 0u64
+    let more = false
+    let own = false
+    for i in 0..gs.len() {
+        for t in 0..gs[i].rows.len() {
+            if gs[i].rows[t].cmd != cmd { continue }
+            tile_ix = tools + i
+            gid = gs[i].id
+            more = !gs[i].rows[t].more.is_empty()
+            own = true
+        }
+    }
+    if !own { return false }
+    // The tile of the group presses only when another group stands open or none does: the same tile again closes it.
+    if s.fly != gid {
+        let tile = sht_ctrl_at(w, rail_id(tile_ix))
+        if w.rect_of(tile) is .None { return false }
+        if !sht_press_on(mut s, mut w, mut sh, mut r, tile, 0u32) { return false }
+        r.presses += 1
+    }
+    // "More" has no button of its own: the right arrow key opens its column (design item 7, the keys of a fly-out).
+    if more && !s.fly_more {
+        sht_send(mut s, mut w, mut sh, mut r, 200, ui.engine.EV_KEY, 0u32, sht_key("right"), 0)
+        r.presses += 1
+    }
+    sht_find(s, w, cmd) is .Some(_)
 }
 
 // ---- the window's loop -------------------------------------------------------
@@ -713,6 +793,27 @@ fn sht_hits(w: ui.Scene<ShellMsg>, id: ui.Id) -> bool {
         at = w.slab.v.decl.parent[at.to_u64()]
     }
     false
+}
+
+/// The node an assistive tool presses at the place of `id`: the control that stands there when it stands inside
+/// `id` (a rail tile or a fly-out row holds its button within), else `id` itself. A press at the middle of `id`
+/// goes to that control, and it is the one that runs a message and shows lit.
+priv fn sht_ctrl_at(w: ui.Scene<ShellMsg>, id: ui.Id) -> ui.Id {
+    let .Some(b) = w.rect_of(id) else { return id }
+    let .Some(got) = w.pick(.Control, b.x + b.w / 2.0, b.y + b.h / 2.0) else { return id }
+    let at = 999999u64
+    for i in 0..w.slab.v.decl.len() {
+        if w.slab.v.decl.id[i].bits == got.target.owner.key { at = i; break }
+    }
+    if at >= w.slab.v.decl.len() { return id }
+    // Only a control within `id`: another one over the place is no press of `id`.
+    let up = at
+    for _ in 0..w.slab.v.decl.len() {
+        if up >= w.slab.v.decl.len() { break }
+        if w.slab.v.decl.id[up].bits == id.bits { return w.slab.v.decl.id[at] }
+        up = w.slab.v.decl.parent[up].to_u64()
+    }
+    id
 }
 
 /// The place on the screen where node `id` can show: what the lists and panels around it leave open. A list
@@ -1201,7 +1302,11 @@ fn sht_window(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r:
     }
     if op == "press" || op == "voice" || op == "hover" {
         let cmd = sht_num(a, 1).to_u64()
-        let .Some(id) = sht_find(s, w, cmd) else {
+        let first = sht_find(s, w, cmd)
+        // In Quiet a command whose button stands nowhere on the screen gets its group opened first, and its
+        // "More" column when the row stands there (design item 15); those presses count too.
+        if first is .None && s.ses.quiet && op != "hover" { let _ = sht_open_group(mut s, mut w, mut sh, mut r, cmd) }
+        let .Some(id) = if first is .Some(_) { first } else { sht_find(s, w, cmd) } else {
             r.miss = "no button on the screen runs command $cmd"
             return true
         }
@@ -2494,6 +2599,62 @@ test "trace: presses counts the presses an action took" {
     let got: Vec<u64> = []
     for i in 1..lines.len() { assert lines[i].miss == ""; got.push(lines[i].presses) }
     assert got == [0u64, 0, 1, 1, 1, 0]
+}
+
+/// The lines of a script in a window that draws the Quiet layout.
+priv fn sht_t_quiet(script: str, file: str) -> Vec<ShtLine> needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let sh = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+    let s = shell_new(Session.new())
+    // The Quiet layout stands by the size of the Shell, as `quiet_t_shell` does for the window tests.
+    s.win_w = 1200.0
+    s.win_h = 800.0
+    s.ses.quiet = true
+    s.ses.set_viewport(700.0, 730.0, 1.0)
+    assert sht_run(mut s, mut w, mut sh, script, file)
+    if file.is_empty() { [] } else { sht_t_lines(file) }
+}
+
+test "trace: press in Quiet opens the group of the command when its button stands nowhere, and counts each press" {
+    let q = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } { sht_t_quiet("press:$CMD_CYLINDER,look", "/q.jsonl") }
+    let o = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } { sht_t_run("press:$CMD_CYLINDER,look", "/o.jsonl").lines }
+    // Cylinder stands in the Add fly-out and no button of it shows: the press opens Add first, so it takes two
+    // presses in Quiet and one in the old layout, where the toolbar holds the tool (design item 15).
+    assert q[1].miss == "" && q[1].presses == 2 && q[1].tool == CMD_CYLINDER && q[2].tool == CMD_CYLINDER
+    assert o[1].miss == "" && o[1].presses == 1 && o[1].tool == CMD_CYLINDER
+    // The voice takes the same way: the row of the open fly-out.
+    let v = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } { sht_t_quiet("voice:$CMD_CYLINDER,look", "/v.jsonl") }
+    assert v[1].miss == "" && v[1].presses == 2 && v[1].tool == CMD_CYLINDER
+}
+
+test "trace: in Quiet the off list holds every dim row of the rail with its reason" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<ShellMsg>(2048, 1200.0, 800.0)
+        let s = shell_new(Session.new())
+        s.ses.quiet = true
+        s.ses.set_viewport(700.0, 730.0, 1.0)
+        assert sht_run(mut s, mut w, mut sh, "10,113,look", "/q.jsonl")
+        let lines = sht_t_lines("/q.jsonl")
+        // Every row that stands dim is in the list with the reason of `ses_why_not`, and none that stands bright.
+        let rails = rail_groups(s.ses.sketching)
+        let n = 0u64
+        for g in 0..rails.len() {
+            for t in 0..rails[g].rows.len() {
+                let why = ses_why_not(s.ses, rails[g].rows[t].cmd)
+                let listed = false
+                for i in 0..lines[3].off.len() {
+                    if lines[3].off[i].cmd != rails[g].rows[t].cmd { continue }
+                    listed = true
+                    assert lines[3].off[i].tip == why && !why.is_empty()
+                }
+                assert listed == (why != "")
+                if !why.is_empty() { n += 1 }
+            }
+        }
+        // With a box on the bed some rows stand dim, and the old toolbar list stays out of it.
+        assert n > 0
+    }
 }
 
 /// Unsaved work with one mesh file in `dir`, as a stopped window leaves it.
