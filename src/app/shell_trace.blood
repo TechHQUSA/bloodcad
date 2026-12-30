@@ -142,10 +142,12 @@ struct ShtLine {
     act: str
     /// Why the script could not do the action, "" = it did.
     miss: str
+    /// How many presses this action took: a button found and pressed, or an assistive press of one.
+    presses: u64
     title: str
     hint: str
     hint_len: u64
-    /// How many characters of this hint the view shows: in this window, in one 1280 points wide, and in the smallest (1000).
+    /// How many characters of this hint the view shows: in this window, in one 1280 points wide, and in the smallest (1000). Empty in the Quiet layout, where the hint is window text and `cut` says whether it stands whole.
     hint_room: Vec<u64>
     /// The message that this action showed.
     toast: str
@@ -191,6 +193,8 @@ struct ShtRun {
     /// The clock of the window events, in ns.
     now: u64
     miss: str
+    /// How many presses this action took; `sht_script` sets it to 0 before every action.
+    presses: u64 = 0
     asked: u64
     copy: bool
     /// The theme that the window has.
@@ -380,10 +384,12 @@ fn sht_line(s: Shell, r: ShtRun, act: str, files: Vec<ShtAsk>) -> ShtLine {
         n: r.n
         act: act.clone()
         miss: r.miss.clone()
+        presses: r.presses
         title: s.ses.title()
         hint: s.ses.hint.clone()
         hint_len: sht_len(s.ses.hint)
-        hint_room: [sht_hint_room(s.ses.hint, s.ses.vw, s.ses.scale), sht_hint_room(s.ses.hint, 1280.0 - sides, 2.0), sht_hint_room(s.ses.hint, 1000.0 - sides, 2.0)]
+        // In Quiet the hint is window text: `cut` says whether it stands whole, so there is no room to measure.
+        hint_room: if s.ses.quiet { [] } else { [sht_hint_room(s.ses.hint, s.ses.vw, s.ses.scale), sht_hint_room(s.ses.hint, 1280.0 - sides, 2.0), sht_hint_room(s.ses.hint, 1000.0 - sides, 2.0)] }
         toast: if s.ses.toast_seq != r.toast { s.ses.toast.clone() } else { "" }
         dialog: sht_dialog(s)
         tool: s.ses.tool
@@ -659,6 +665,7 @@ fn sht_say(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r: Sh
     let low = (id.bits & 0xFFFFFFFF).to_u32().to_i32()
     let high = (id.bits >> 32).to_u32().to_i32()
     sht_send(mut s, mut w, mut sh, mut r, 700, ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS, low, high)
+    r.presses += 1
 }
 
 /// One press at a place of the window, long after the one before: two of them are not a double click.
@@ -1214,6 +1221,7 @@ fn sht_window(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r:
             sht_say(mut s, mut w, mut sh, mut r, id)
         } else {
             let _ = sht_press_on(mut s, mut w, mut sh, mut r, id, 0u32)
+            r.presses += 1
         }
         if s.last_cmd != cmd {
             r.miss = "the press did not run command $cmd"
@@ -1241,7 +1249,9 @@ fn sht_window(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r:
         if a.len() < 3 { for i in 0..all.len() { if sht_hits(w, all[all.len() - 1 - i]) { n = all.len() - 1 - i } } }
         if n >= all.len() {
             r.miss = "the window does not show ${a[1]}"
-        } else if !sht_press_on(mut s, mut w, mut sh, mut r, all[n], if a.len() > 3 { sht_bits(a[3]) } else { 0u32 }) {
+        } else if sht_press_on(mut s, mut w, mut sh, mut r, all[n], if a.len() > 3 { sht_bits(a[3]) } else { 0u32 }) {
+            r.presses += 1
+        } else {
             r.miss = "no press reaches ${a[1]}"
         }
         return true
@@ -1249,7 +1259,7 @@ fn sht_window(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, mut r:
     if op == "field" && a.len() >= 2 {
         for i in 0..s.view.panel.fields.len() {
             if s.view.panel.fields[i].label != a[1] { continue }
-            if !sht_press_on(mut s, mut w, mut sh, mut r, shell_field_id(i), 0u32) { r.miss = "no press reaches the field ${a[1]}" }
+            if sht_press_on(mut s, mut w, mut sh, mut r, shell_field_id(i), 0u32) { r.presses += 1 } else { r.miss = "no press reaches the field ${a[1]}" }
             return true
         }
         r.miss = "the panel has no field ${a[1]}"
@@ -1431,6 +1441,7 @@ fn sht_script(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, script
         for i in 0..acts.len() {
             r.n = i + 1
             r.miss = ""
+            r.presses = 0
             r.asked = 0
             r.seen = .None
             r.toast = s.ses.toast_seq
@@ -2471,6 +2482,18 @@ test "trace: the actions of a script" {
     }
     assert !sht_known("d", 3) && !sht_known("q", 2) && !sht_known("zz", 1)
     assert shell_shot_args(["--trace", "t.jsonl", "--run", "10"]).trace == "t.jsonl"
+    // --layout names the layout of the picture and of the trace; without it the old one, whatever the setting says.
+    assert shell_shot_args(["--layout", "quiet"]).layout == "quiet" && shell_shot_args(["--layout", "old"]).layout == "old"
+    assert shell_shot_args([]).layout == "" && shell_shot_args(["--layout", "side"]).layout == ""
+}
+
+test "trace: presses counts the presses an action took" {
+    let lines = provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } { sht_t_run("look,do:121,press:$CMD_FIT,voice:$CMD_VIEW_FRONT,say:Right:0,key:esc", "/t.jsonl").lines }
+    // look and do: run a command with no press; press, voice and say each press one button; a key is no press.
+    // say takes the node by number: the row of a view is two nodes, its button and its text (the test above).
+    let got: Vec<u64> = []
+    for i in 1..lines.len() { assert lines[i].miss == ""; got.push(lines[i].presses) }
+    assert got == [0u64, 0, 1, 1, 1, 0]
 }
 
 /// Unsaved work with one mesh file in `dir`, as a stopped window leaves it.
