@@ -6,7 +6,7 @@
 
 Read both pages first: <https://news.ycombinator.com/showhn.html> and <https://news.ycombinator.com/newsguidelines.html> (read on 27 December 2026).
 
-`[...]` and `[owner]` mark what only you know. The numbers are from commit `a61d0a4`. `README.md` in this folder has the source line of each one.
+`[...]` and `[owner]` mark what only you know. The numbers were recounted on 30 December 2026 from the current main; `docs/click-through.md` and `docs/exact-status.md` hold the runs behind them. `README.md` in this folder has the source line of each one.
 
 ## Title
 
@@ -19,11 +19,11 @@ Show HN: BloodCAD – a CAD program with its own kernel, written in Blood
 <!-- first comment: start -->
 I started this because [...].
 
-BloodCAD is a pre-alpha CAD program for 3D printing. It has its own geometry kernel, without OpenCascade. It is written in Blood, a new language that is pre-alpha too and still changes between releases. It is a hobby experiment, not a product: expect faults and file formats that change. I have no connection with the Blood project; I only use the language. I direct AI coding agents (Claude), and they write the code. It is about 79,000 lines now, tests included.
+BloodCAD is a pre-alpha CAD program for 3D printing. It has its own geometry kernel, without OpenCascade. It is written in Blood, a new language that is pre-alpha too and still changes between releases. It is a hobby experiment, not a product: expect faults and file formats that change. I have no connection with the Blood project; I only use the language. I direct AI coding agents (Claude), and they write the code. It is about 118,000 lines now, tests included.
 
 You can sketch with constraints, extrude, revolve, loft and sweep. You drag an edge in to round it and out to chamfer it. There are Gridfinity bins, threads, a print check and a path tracer. It runs locally, without an account.
 
-To check the work of the agents, a script drove 158 of the 160 commands, 2,382 runs in all. It found 63 faults. Four of them lose a sketch or make a wrong shape without a message. The full list is in the repository: [...].
+To check the work of the agents, a script drove 162 of the 164 commands, 2,544 runs in all. It found 63 faults; 62 of them are fixed. The open one is the press of a button by an assistive tool. The full list is in the repository: [...].
 
 Other limits: solids are triangle meshes inside. An exact NURBS kernel is at stage 1 of 6. A STEP file has exact flat faces and whole cylinders, but most other round faces go out as small flat ones. Only Macs with Apple silicon are tested. I want it to be fast on old computers, but I have no measurement from one yet.
 
@@ -34,9 +34,9 @@ Please send me files that break the import or the booleans. Tell me where the pr
 
 ### 1. An AI wrote this. Is the code any good?
 
-Claude agents wrote the code, the tests and the documents. There are 838 tests. The scripted pass covers 160 commands: the 150 of the command list and 10 more buttons. It found 63 faults: 4 blockers, 20 major, 39 minor. No run crashed, and each body that a step made was closed. The pass has a gap: 399 of its 693 extra scripts have only general checks, so they do not see a wrong size.
+Claude agents wrote the code, the tests and the documents. There are 1,637 tests. The scripted pass covers 164 commands: the 154 of the command list and 10 more buttons. It found 63 faults: 4 blockers, 20 major, 39 minor — 62 are fixed now. No run crashed, and each body that a step made was closed. The pass has a gap: 385 of its 830 extra scripts have only general checks, so they do not see a wrong size.
 
-`[owner]` Say how long it took before somebody asks. The git history shows 271 commits, from 26 December 2026 at 12:24 to 27 December at 17:53. The commits name the Claude models. Say also what you read and tried yourself.
+`[owner]` Say how long it took before somebody asks. The git history shows 851 commits from 26 December 2026 to 30 December 2026. The commits name the Claude models. Say also what you read and tried yourself.
 
 ### 2. Why not OpenCascade?
 
@@ -59,7 +59,7 @@ GPL 3 (the owner confirmed it on 2026-12-28). Copies and changed versions must s
 
 ### 5. Can I use it for real parts?
 
-You can try it for a small part that you can measure after the print. STL and 3MF files come back with the same volume, within 0.05 %. Do not use it for work that you cannot lose. Esc in a sketch drops the sketch without a question, and three more faults make a wrong shape without a message.
+You can try it for a small part that you can measure after the print. STL and 3MF files come back with the same volume, within 0.05 %. Do not use it for work that you cannot lose.
 
 ### 6. Linux? Windows?
 
@@ -81,4 +81,4 @@ Anybody with the source can repeat the rebuild test: `out/bloodcad_next --exact-
 
 ### 10. How robust is the kernel?
 
-In the scripted pass, each body that a step made was closed. The booleans cut with a BSP tree and then repair the mesh. Round and Chamfer refuse an edge that they cannot do, and say why. Two known faults make a wrong shape: Loft ignores the holes in a section, and a revolve of less than 360 degrees can start on the wrong side. A very large model is refused for STEP, IGES and BREP.
+In the scripted pass, each body that a step made was closed. The booleans cut with a BSP tree and then repair the mesh. Round and Chamfer refuse an edge that they cannot do, and say why. Two faults that made a wrong shape — a Loft that ignored the holes in a section, and a revolve of less than 360 degrees that could start on the wrong side — are fixed. A very large model is refused for STEP, IGES and BREP.
