@@ -207,6 +207,30 @@ pub struct Shell {
     pub lost_ns: u64 = 0
     /// The last frame said that something still moves. The screen wakes the loop at each refresh then.
     pub awake: bool = false
+    // ---- Quiet layout wiring (all idle in the old layout; design items 13 and 14) ----
+    /// The rail group whose fly-out stands: 0 = none. One fly-out is open at a time.
+    pub fly: u64 = 0
+    /// The "More" columns of the open fly-out stand.
+    pub fly_more: bool = false
+    /// The lit row of the fly-out: an index into the rows of its group, the ones in sight first and
+    /// the ones under "More" after them while those columns stand.
+    pub fly_row: u64 = 0
+    /// The chips whose lists stand (`QUIET_*` bits in `quiet.blood`). Every start begins with all closed.
+    pub lists: u64 = 0
+    /// How far the tool panel stands from its fixed place, in points. A new tool sets both to 0.
+    pub panel_dx: f32 = 0.0
+    pub panel_dy: f32 = 0.0
+    /// Where a panel drag began, in window points. They mean something between PanelDown and PanelUp.
+    pub panel_gx: f32 = 0.0
+    pub panel_gy: f32 = 0.0
+    /// Set when a tool opens and each time the pointer button goes up: the next turn looks at the tip of
+    /// the arrow and lets the panel give way when it covers it or stands too close beside it. Never while
+    /// a button is down (design item 13, "One rule keeps the work free").
+    pub panel_look: bool = false
+    /// The "More" buttons beside the selection stand in the tool panel.
+    pub more_open: bool = false
+    /// The lit row of the command list.
+    pub find_row: u64 = 0
 }
 
 pub fn shell_new(move ses: Session) -> Shell {
@@ -286,6 +310,25 @@ pub enum ShellMsg {
     NextTheme
     /// Say again why the recovery files do not hold the last changes.
     RecoveryWhy
+    // ---- Quiet layout (design item 13) ----
+    /// A rail group opened its fly-out; the group that stands closes when it comes again.
+    Fly { group: u64 }
+    /// The "More" columns of the open fly-out toggle.
+    FlyMore
+    /// The lit row of the fly-out moves: rows by `dy`, columns by `dx`.
+    FlyMove { dx: i64, dy: i64 }
+    /// A chip toggles its list.
+    List { bit: u64 }
+    /// The pointer took the title row of the tool panel, at this place in window points.
+    PanelDown { x: f32, y: f32 }
+    /// The pointer moved with the title row taken.
+    PanelMove { x: f32, y: f32 }
+    /// The pointer let go of the title row.
+    PanelUp
+    /// The "More" buttons beside the selection move to the tool panel, or back to the bar.
+    MoreTools
+    /// The lit row of the command list moves by `by` rows.
+    FindMove { by: i64 }
 }
 
 pub const SHELL_CONFIRM_CANCEL: u8 = 0u8
@@ -538,7 +581,22 @@ fn shell_command(mut s: Shell, id: u64) {
     s.open_pick = SHELL_PICK_NONE
     s.menu = id == CMD_EXPORT && !s.menu
     if id == CMD_EXPORT { return }
+    let was_on = s.ses.live.on
+    let tool_before = s.ses.tool
     s.ses.command(id)
+    if s.ses.quiet {
+        // A fly-out closes after the pick (design item 13, rail rules).
+        if s.fly != 0 {
+            s.fly = 0
+            s.fly_more = false
+        }
+        // A new tool opens the panel at its fixed place again, and the turn looks at the arrow tip.
+        if s.ses.live.on && (!was_on || s.ses.tool != tool_before) {
+            s.panel_dx = 0.0
+            s.panel_dy = 0.0
+            s.panel_look = true
+        }
+    }
     if s.ses.request == CMD_CANCEL {
         // Leaving the sketch loses what was drawn in it: ask in this frame.
         s.ses.request = 0
@@ -644,6 +702,11 @@ fn shell_pointer(mut s: Shell, move ev: ui.InputEvent) {
             s.open_pick = SHELL_PICK_NONE
             s.held = true
             s.n_down += 1
+            // A click outside an open fly-out closes it (design item 13, rail rules).
+            if s.ses.quiet && s.fly != 0 {
+                s.fly = 0
+                s.fly_more = false
+            }
             s.ses.pointer_down(x, y, mods, clicks.to_u64())
         }
         .Move => {
@@ -658,6 +721,12 @@ fn shell_pointer(mut s: Shell, move ev: ui.InputEvent) {
         .Up { .. } => {
             s.held = false
             s.n_up += 1
+            // Each pointer release looks at the arrow tip again, and the command list closes on a click
+            // outside of it (design item 13).
+            if s.ses.quiet {
+                s.panel_look = true
+                if s.palette { s.palette = false }
+            }
             s.ses.pointer_up(x, y)
         }
         .Wheel { dx, dy, precise } => {
@@ -968,6 +1037,48 @@ pub fn shell_on(mut s: Shell, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) 
         .RecoveryWhy => {
             let why = shell_recovery_off(s)
             if why != "" { s.ses.say(why) }
+        }
+        // ---- Quiet layout (design item 13) ----
+        .Fly { group } => {
+            if s.fly == group {
+                s.fly = 0
+                s.fly_more = false
+            } else {
+                s.fly = group
+                s.fly_more = false
+                s.fly_row = 0
+            }
+            s.tip = ""
+        }
+        .FlyMore => {
+            if s.fly != 0 {
+                s.fly_more = !s.fly_more
+                s.fly_row = 0
+            }
+        }
+        .FlyMove { dx, dy } => quiet_fly_move(mut s, dx, dy)
+        .List { bit } => {
+            s.lists = if (s.lists & bit) != 0 { s.lists ^ bit } else { s.lists | bit }
+            s.tip = ""
+        }
+        .PanelDown { x, y } => {
+            s.panel_gx = x
+            s.panel_gy = y
+        }
+        .PanelMove { x, y } => quiet_panel_drag(mut s, x, y)
+        .PanelUp => {
+            // Each pointer release looks at the arrow tip again (`shell_fit_viewport`).
+            if s.ses.quiet { s.panel_look = true }
+        }
+        .MoreTools => {
+            s.more_open = !s.more_open
+            s.fly = 0
+            s.fly_more = false
+        }
+        .FindMove { by } => {
+            let found = cmdf_list(s.commands.clone(), quiet_can(s), s.query.value)
+            let n = found.len()
+            if n == 0 { s.find_row = 0 } else if by < 0 && s.find_row > 0 { s.find_row = s.find_row - 1 } else if by > 0 && s.find_row < n - 1 { s.find_row = s.find_row + 1 }
         }
     }
     shell_sync(mut s)
@@ -2452,7 +2563,22 @@ fn shell_typed(c: u32) -> bool {
     (c >= zero && c <= nine) || c == '.' || c == '-' || c == ',' || c == ' '
 }
 
+/// The hotkeys of the window. In Quiet an open fly-out takes the keys until it closes, and the keys
+/// of the rail groups stand while no tool is open (design item 13, "Keys").
 fn shell_keys(s: Shell, mut v: ui.View<ShellMsg>) {
+    if s.ses.quiet {
+        if s.fly != 0 {
+            quiet_fly_keys(s, mut v)
+            return
+        }
+        shell_keys_plain(s, mut v)
+        if rail_keys_on(s.ses) { quiet_group_keys(s, mut v) }
+        return
+    }
+    shell_keys_plain(s, mut v)
+}
+
+fn shell_keys_plain(s: Shell, mut v: ui.View<ShellMsg>) {
     let plain = ui.Mods {}
     for i in 0..s.commands.len() {
         let c = s.commands[i].ch
@@ -3415,6 +3541,8 @@ linear struct ShellLoop {
     quality: str
     pad: PadSet
     rate: bool
+    /// The layout as the folder has it ("old" or "quiet"); "" until the window reads it (`shell_live`).
+    layout: str = ""
     /// The title that the window has.
     title: str = ""
     /// The view moves by itself.
@@ -3491,6 +3619,13 @@ fn shell_turn(mut l: ShellLoop, mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh:
         let _ = sh.set_theme(shell_token(s.ses.theme))
         changed = true
     }
+    // The layout is kept for the next start too, as the theme is (`thm_layout_load` / `thm_layout_save`).
+    let layout_now = if s.ses.quiet { "quiet" } else { "old" }
+    if !l.layout.is_empty() && layout_now != l.layout {
+        l.layout = layout_now.clone()
+        thm_layout_save(l.dir, l.layout.clone())
+        changed = true
+    }
     let t = s.ses.title()
     if t != l.title {
         let _ = sh.set_title(t)
@@ -3503,7 +3638,7 @@ fn shell_turn(mut l: ShellLoop, mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh:
 
 /// Ends the second process and waits for the writer.
 fn shell_loop_close(move l: ShellLoop) needs { std.sys.Fs, std.sys.Process } {
-    let ShellLoop { link, writer, dir: _, recovery: _, theme: _, quality: _, pad: _, rate: _, title: _, moving: _, soft_since: _ } = move l
+    let ShellLoop { link, writer, dir: _, recovery: _, theme: _, quality: _, pad: _, rate: _, layout: _, title: _, moving: _, soft_since: _ } = move l
     geo_link_close(move link)
     shell_writer_close(move writer)
 }
@@ -3535,11 +3670,14 @@ fn shell_live(file: str, own: bool, capture: str) -> u8 needs { ui.WindowHost, u
     let dir = if bench.on { "" } else { shell_recovery_dir() }
     shell_old_take(shell_old_dir(), dir)
     let theme_name = thm_settings_load(dir)
+    // The layout of the last run: Quiet stays until the person switches it back (CMD_LAYOUT, or the View group).
+    let layout_name = thm_layout_load(dir)
     let sh = ui.Window.open(1280.0, 800.0, "BloodCAD", shell_token(thm_named(theme_name)), ui.SurfaceMode.Standard {})
     if !sh.is_open() { return 2u8 }
     let _ = sh.set_min_size(1000.0, 640.0)
     let s = shell_new(Session.new())
     s.ses.theme = thm_named(theme_name)
+    if layout_name == "quiet" { s.ses.quiet = true }
     let quality = shell_quality_load(mut s.ses, dir)
     let pad = shp_load(mut s.ses, dir)
     let rate = fps_load(mut s.ses, dir)
@@ -3577,7 +3715,7 @@ fn shell_live(file: str, own: bool, capture: str) -> u8 needs { ui.WindowHost, u
     let said: Vec<str> = []
     // The view moves to a new view, unless the person asked the system for less motion.
     s.ses.glide = mot_wanted()
-    let l = ShellLoop { link: move link, writer: shell_writer_new(), dir, recovery, theme: theme_name, quality, pad, rate }
+    let l = ShellLoop { link: move link, writer: shell_writer_new(), dir, recovery, theme: theme_name, quality, pad, rate, layout: layout_name }
     w.invalidate()
     while open {
         // Photo mode works between the events: no wait while passes remain. The same while the view moves.

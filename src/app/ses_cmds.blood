@@ -275,23 +275,389 @@ priv fn ses_fit_sketch(s: Session) -> Aabb {
     out
 }
 
-/// The camera `c` after Fit, with everything that shows and the box `shapes` of the open sketch.
-pub fn ses_fit_cam(s: Session, c: Camera, shapes: Aabb) -> Camera {
+/// True when the window has set the free part of the view: all 0 means that nobody has set it.
+priv fn ses_free_set(s: Session) -> bool {
+    !(s.free.x == 0.0 && s.free.y == 0.0 && s.free.w == 0.0 && s.free.h == 0.0)
+}
+
+/// The width and the height that Fit works with: the free part when it is set, else the whole view.
+priv fn ses_fit_w(s: Session) -> f64 { if ses_free_set(s) { s.free.w } else { s.vw } }
+priv fn ses_fit_h(s: Session) -> f64 { if ses_free_set(s) { s.free.h } else { s.vh } }
+
+/// The camera `c` after Fit, with everything that shows and the box `shapes` of the open sketch, in
+/// the free part of the view (design item 9): the model stands in the middle of it, and a free part
+/// that is narrow or tall asks the camera to step back for its smaller side. With nobody having set
+/// the free part this is the whole view, exactly as before.
+pub fn ses_fit_cam_at(s: Session, c: Camera, shapes: Aabb) -> Camera {
+    // The model goes to the middle of the free part; with the whole view free that is the middle of
+    // the view, so nothing moves.
+    let dx = (s.free.x + ses_fit_w(s) * 0.5) - s.vw * 0.5
+    let dy = (s.free.y + ses_fit_h(s) * 0.5) - s.vh * 0.5
     let box = s.doc.bbox().join(sesc_box(s)).join(shapes)
-    if box.is_empty() { return Camera { target: zero3(), dist: ses_bed_dist(s.doc.d.printer), ..c } }
+    if box.is_empty() {
+        let to = Camera { target: zero3(), dist: ses_bed_dist(s.doc.d.printer), ..c }
+        return ses_fit_place(mut to, dx, dy, s)
+    }
     let to = c
     to.frame(box)
     // The shapes of a sketch fill the view.
     if shapes.is_empty() { to.dist = maxf(to.dist, minf(SES_FIT_NEAR, to.dist * SES_FIT_ROOM)) }
-    // The camera fits the height; a tall viewport needs to step back for the width.
-    if s.vh > s.vw { to.dist = to.dist * s.vh / s.vw }
-    to
+    // The camera fits the height; a free part that is tall needs to step back for the width: the step
+    // back is `vh / min(free.w, free.h)`. With the whole view free this is 1 when it is wide and
+    // `vh / vw` when it is tall, as before.
+    let back = s.vh / minf(ses_fit_w(s), ses_fit_h(s))
+    if back > 1.0 { to.dist = to.dist * s.vh / minf(ses_fit_w(s), ses_fit_h(s)) }
+    ses_fit_place(mut to, dx, dy, s)
+}
+
+/// The model to the middle of the free part with the pan of the camera: nothing with the whole view.
+priv fn ses_fit_place(mut c: Camera, dx: f64, dy: f64, s: Session) -> Camera {
+    if dx != 0.0 || dy != 0.0 { c.pan(dx, dy, s.vw, s.vh) }
+    c
+}
+
+/// The camera of Fit, computed only (design item 9): it frames the model and the box of the open
+/// sketch in the free part of the view. `ses_fit` moves to it.
+pub fn ses_fit_cam(s: Session) -> Camera {
+    ses_fit_cam_at(s, s.cam, ses_fit_sketch(s))
 }
 
 pub fn ses_fit(mut s: Session) {
-    ses_go(mut s, ses_fit_cam(s, s.cam, ses_fit_sketch(s)), MOT_LEN)
+    ses_go(mut s, ses_fit_cam(s), MOT_LEN)
     // The bodies that are not there yet: once more when they are.
     s.geo.fit = if s.doc.geo.waiting { .Some(s.cam) } else { .None }
+}
+
+// ---------------- what the commands would say now (design item 9) ----------------
+
+/// "" when the command `id` would do something now, else the message that it would give instead: a
+/// table of the conditions of the handlers. The handlers do not change; this only reads the session.
+/// The window asks it to dim what cannot be used and to say why.
+pub fn ses_why_not(s: Session, id: u64) -> str {
+    if s.sketching { return ses_why_in_sketch(s, id) }
+    ses_why_outside(s, id)
+}
+
+/// True when the command is one of the sketch-only ones that say "Open a sketch first" outside a
+/// sketch: the tools that start a sketch of their own, the file asks for a sketch, the curve rework
+/// and the comb go on before it, as in `ses_do`.
+priv fn ses_why_sketch_only(id: u64) -> bool {
+    if ses_is_sketch_tool(id) || id == CMD_SK_IMPORT || id == CMD_SK_DAT { return false }
+    if id == CMD_CURVE_RAISE || id == CMD_CURVE_REBUILD || id == CMD_COMB { return false }
+    id >= CMD_SK_MIRROR && id <= CMD_SK_CON + SKC_ON_LINE.to_u64()
+}
+
+/// Outside an open sketch: the order of `ses_do` and of the tools it starts.
+priv fn ses_why_outside(s: Session, id: u64) -> str {
+    // Saving a picture needs Photo mode; the rest of the look family always does something.
+    if id == CMD_PHOTO_SAVE && !s.fx.photo { return "Open Photo mode first (Shift+P)" }
+    if id == CMD_PAD_TWO || id == CMD_PAD_REVERSE || id == CMD_FPS || id == CMD_LAYOUT || id == CMD_KEEP_WAITING { return "" }
+    if id >= CMD_THEME && id <= CMD_QUALITY { return "" }
+    if id == CMD_SELECT || id == CMD_SKETCH { return "" }
+    // These start a sketch of their own, even on an empty bed.
+    if ses_is_sketch_tool(id) || id == CMD_SK_IMPORT || id == CMD_SK_DAT { return "" }
+    if id == CMD_CURVE_RAISE || id == CMD_CURVE_REBUILD {
+        let .Some(i) = sesc_step(s) else { return "Open a 3D curve first, or pick a curve in a sketch" }
+        if sesc_is_bridge(s.doc.d.features[i]) { return "A bridge follows the two curves it joins, so it has no degree of its own" }
+        return ""
+    }
+    if id == CMD_COMB { return "" }
+    if ses_why_sketch_only(id) { return "Open a sketch first" }
+    if id == CMD_SK_FINISH { return "Draw a sketch first" }
+    // Extrude and Revolve say what they need and open a sketch: they do something.
+    if id == CMD_EXTRUDE || id == CMD_REVOLVE { return "" }
+    if id == CMD_EDIT_SKETCH {
+        let ok = false
+        if ses_step_index(s) is .Some(i) {
+            let k = s.doc.d.features[i].kind
+            ok = k == FK_EXTRUDE || k == FK_REVOLVE || k == FK_SWEEP
+        }
+        if !ok { return "Click an Extrude step to edit its sketch" }
+        return ""
+    }
+    if id == CMD_EDIT_PATH {
+        let ok = false
+        if ses_step_index(s) is .Some(i) { ok = s.doc.d.features[i].kind == FK_SWEEP }
+        if !ok { return "Click a Sweep step to edit its path" }
+        return ""
+    }
+    if id == CMD_LOFT_GUIDE {
+        let ok = false
+        if ses_step_index(s) is .Some(i) { ok = s.doc.d.features[i].kind == FK_LOFT }
+        if !ok { return "Open a Loft step first" }
+        return ""
+    }
+    if id == CMD_DUPLICATE {
+        if ses_targets(s).len() == 0 { return "Select a body to duplicate" }
+        return ""
+    }
+    if id == CMD_DROP { return ses_why_drop(s) }
+    if id == CMD_ORIENT { return ses_why_orient(s) }
+    if (id >= CMD_BOX && id < 50) || (id >= CMD_LOFT && id <= CMD_ALIGN) || id == CMD_SWEEP || id == CMD_UNFOLD {
+        return ses_why_tool(s, id)
+    }
+    // A plane or an axis starts from the bed too.
+    if id >= CMD_PLANE && id <= CMD_PLANE_YZ { return "" }
+    if id == CMD_PLACE {
+        if s.doc.bodies.len() == 0 { return "Add a shape first" }
+        return ""
+    }
+    if id >= CMD_PLACE_RESET && id <= CMD_REFERENCE { return ses_why_body_command(s, id) }
+    // Loft Add starts a Loft when no step is open: it does something.
+    if id == CMD_LOFT_ADD { return "" }
+    if id == CMD_GF_POCKETS {
+        let ok = false
+        if ses_step_index(s) is .Some(i) { ok = s.doc.d.features[i].kind == FK_GF_BIN }
+        if !ok { return "Open a Gridfinity bin first" }
+        return ""
+    }
+    if id == CMD_AXIS_X || id == CMD_AXIS_Y || id == CMD_AXIS_Z { return ses_why_lock(s) }
+    // The example loads its document, and the file commands set the request of the window.
+    if id == CMD_EXAMPLE { return "" }
+    if (id >= CMD_NEW && id <= CMD_SCREENSHOT) || ses_format(id) is .Some(_) { return "" }
+    if id == CMD_UNDO || id == CMD_REDO { return ses_why_undo(s, id == CMD_REDO) }
+    if id == CMD_DELETE {
+        if s.typed != "" || s.live.on { return "" }
+        if s.sel.len() == 0 { return "Click something to delete first" }
+        return ""
+    }
+    // Accept with nothing open keeps what is; Cancel clears the selection or ends a tool.
+    if id == CMD_ACCEPT || id == CMD_CANCEL { return "" }
+    if id == CMD_HIDE {
+        if s.sel.len() == 0 { return "Select a body to hide" }
+        if ses_selected_bodies(s).len() == 0 { return "Select a body to hide" }
+        return ""
+    }
+    if id == CMD_SHOW_ALL {
+        let any = false
+        for i in 0..s.doc.bodies.len() { if s.doc.bodies[i].hidden { any = true } }
+        if !any { return "No body is hidden" }
+        return ""
+    }
+    // Fit, the named views, ortho, zoom, the check and the switches: they do something.
+    ""
+}
+
+/// The grabs and the tools that work on bodies: what `ses_start_tool` says before it opens one. (A
+/// step of the same tool still open is the window's own knowledge: the toolbar dims those itself.)
+priv fn ses_why_tool(s: Session, id: u64) -> str {
+    if id == CMD_SWEEP { return "" } // it always starts the path sketch
+    let kind = ses_kind_of_tool(id)
+    if kind == 0 { return "" }
+    if kind == FK_CURVE || kind == FK_LOFT { return "" } // they start their own sketch
+    if feat_makes_shape(kind) { return "" } // a shape starts from nothing
+    if s.doc.bodies.len() == 0 { return "Add a shape first" }
+    ""
+}
+
+/// Drop to the bed: what `ses_drop` says.
+priv fn ses_why_drop(s: Session) -> str {
+    let ids = ses_targets(s)
+    if ids.len() == 0 { return "Select a body to drop to the bed" }
+    let any = false
+    for i in 0..ids.len() { if absf(ses_body_box(s.doc.bodies, ids[i]).lo.z) >= 0.0000001 { any = true } }
+    if !any { return if ids.len() > 1 { "They already rest on the bed" } else { "It already rests on the bed" } }
+    ""
+}
+
+/// Lay flat: what `ses_lay_flat` says, including the turn each body would take.
+priv fn ses_why_orient(s: Session) -> str {
+    let ids = ses_targets(s)
+    if ids.len() == 0 { return "Select a body to lay flat" }
+    let fixed: Vec<str> = []
+    let turn: Vec<u64> = []
+    for i in 0..ids.len() { if s.doc.is_reference(ids[i]) { fixed.push(ses_body_name(s, ids[i])) } else { turn.push(ids[i]) } }
+    if turn.len() == 0 { return "${std.text.join(fixed, ", ")}: Lay flat does not turn a reference body. Use Place" }
+    let left: Vec<str> = []
+    for i in 0..turn.len() { if !ses_why_turns(turn[i], s) { left.push(ses_body_name(s, turn[i])) } }
+    if left.len() == turn.len() { return "Could not find a better way up" }
+    // Some body turns: the step goes on, and the message names what stayed.
+    ""
+}
+
+/// True when laying body `id` flat would move it: the turn of `pc_auto_orient` with the shift that
+/// puts it back down where it stands, as `ses_lay_flat_one` measures it.
+priv fn ses_why_turns(id: u64, s: Session) -> bool {
+    let .Some(bi) = ses_find_body(s.doc.bodies, id) else { return false }
+    let before = s.doc.bodies[bi].placed()
+    let m = pc_auto_orient(before, ses_material_of(s.doc.d.material).max_overhang)
+    let turned = before.clone()
+    turned.transform(m)
+    let c0 = before.bbox().center()
+    let c1 = turned.bbox().center()
+    let m2 = M4.translate(v3(c0.x - c1.x, c0.y - c1.y, 0.0)).mul(m)
+    let far: f64 = 0.0
+    for k in 0..before.pos.len() { far = maxf(far, m2.point(before.pos[k]).dist(before.pos[k])) }
+    far >= 0.000001
+}
+
+/// Group, Ungroup, Bake, Reference and Place's reset: what `ses_body_command` says.
+priv fn ses_why_body_command(s: Session, id: u64) -> str {
+    let ids = ses_targets(s)
+    if ids.len() == 0 { return "Select a body first" }
+    if id == CMD_PLACE_RESET {
+        let any = false
+        for i in 0..ids.len() { if ses_find_body(s.doc.bodies, ids[i]) is .Some(b) { if s.doc.bodies[b].is_placed() { any = true } } }
+        if !any { return "This body already stands where its steps made it" }
+        return ""
+    }
+    if id == CMD_UNGROUP {
+        let any = false
+        for i in 0..ids.len() { if ses_find_body(s.doc.bodies, ids[i]) is .Some(b) { if s.doc.bodies[b].group != "" { any = true } } }
+        if !any { return if ids.len() == 1 { "This body is in no group" } else { "These bodies are in no group" } }
+        return ""
+    }
+    // Group, Bake and Reference do something; what they say afterwards is the result.
+    ""
+}
+
+/// An axis lock works while Move, Turn, Scale or Place holds a body: what `ses_lock_axis` says.
+priv fn ses_why_lock(s: Session) -> str {
+    if s.live.on && s.live.grab != 0 { return "" }
+    if ses_waits_name(s) != "" { return "Click a body first" }
+    let moves = false
+    if ses_step_index(s) is .Some(i) { moves = s.doc.d.features[i].kind == FK_MOVE }
+    if moves { return "Press G, R or S first. The lock works while the body follows the mouse" }
+    return "A lock works in Move, Turn, Scale and Place. Start one of them first"
+}
+
+/// Undo and Redo: what `ses_undo_redo` says when there is nothing to take back or back again.
+priv fn ses_why_undo(s: Session, redo: bool) -> str {
+    if redo && s.doc.redo_stack.len() == 0 { return "Nothing to redo" }
+    if !redo && s.doc.undo_stack.len() == 0 && !ses_tool_waits(s) { return "Nothing to undo" }
+    ""
+}
+
+/// While a sketch is open: the order of `ses_do_sketching`, and of `ses_do` before and after it.
+priv fn ses_why_in_sketch(s: Session, id: u64) -> str {
+    // Before the sketch: the pad, the frame rate, the layout, the patient geometry and the look.
+    if id == CMD_PAD_TWO || id == CMD_PAD_REVERSE || id == CMD_FPS || id == CMD_LAYOUT || id == CMD_KEEP_WAITING { return "" }
+    if id >= CMD_THEME && id <= CMD_QUALITY {
+        if id == CMD_PHOTO_SAVE && !s.fx.photo { return "Open Photo mode first (Shift+P)" }
+        // Photo mode takes the sketch out of the way, as any other command does.
+        if id == CMD_PHOTO && !s.fx.photo && ses_why_sketch_work(s) != "" { return ses_why_sketch_work(s) }
+        return ""
+    }
+    // Esc ends the update that runs, then the sketch takes it: it sets its request or ends a tool.
+    if id == CMD_CANCEL { return "" }
+    if id == CMD_SELECT { return "" } // the pick tool
+    if id == CMD_SKETCH { return "A sketch is already open" }
+    if id == CMD_CURVE_RAISE || id == CMD_CURVE_REBUILD {
+        // The sketch's own rework needs a picked curve.
+        let .Some(_) = sesc_sk_curve(s) else { return "Pick a curve first" }
+        return ""
+    }
+    if id == CMD_COMB { return "" }
+    if id == CMD_SK_AIRFOIL { return "" } // it sets the airfoil tool, or adds an outline to a foil line
+    if ses_is_sketch_tool(id) { return "" } // the tool switch (a started line would say when points are gone)
+    if id == CMD_SK_OFFSET || id == CMD_SK_MIRROR || id == CMD_SK_ROW || id == CMD_SK_ROUND || id == CMD_SK_CORNER {
+        if s.sk.sk.is_empty() { return "Draw a shape first" }
+        return "" // the op takes the last shape when nothing is selected, and starts
+    }
+    if id == CMD_SK_IMPORT || id == CMD_SK_DAT { return "" }
+    if id == CMD_SK_CON_DELETE {
+        if ses_con_at_id(s.sk.sk, s.sk.con) is .None {
+            return if sk_cons(s.sk.sk).len() == 0 { "This sketch has no constraint" } else { "Click a constraint in the sketch first" }
+        }
+        return ""
+    }
+    // Drop takes the first failed constraint; with none, nothing happens and nothing is said.
+    if id == CMD_SK_CON_DROP { return "" }
+    if id > CMD_SK_CON && id <= CMD_SK_CON + SKC_ON_LINE.to_u64() {
+        let kind = (id - CMD_SK_CON).to_u8()
+        if ses_con_pairs(s.sk.sk, s.sk.sel, kind).len() == 0 { return ses_con_why(s.sk.sk, s.sk.sel, kind) }
+        return ""
+    }
+    if id == CMD_SWEEP && ses_can_sweep(s) { return "" } // it profiles the plain sketch and finishes
+    if id == CMD_SK_FINISH || id == CMD_EXTRUDE || id == CMD_REVOLVE { return "" } // they finish the sketch
+    if id == CMD_ACCEPT { return "" } // the key sets a size or finishes: with nothing drawn it finishes
+    if id == CMD_DELETE {
+        if s.sk.join.shape != 0 || s.sk.pts.len() > 0 || s.sk.con != 0 || s.sk.sel.len() > 0 || s.sk.pick != 0 { return "" }
+        return "Pick a shape to delete it"
+    }
+    // The tools that need the sketch out of the way: they say when it holds work, and start when it does not.
+    if ses_format(id) is .None && ((id >= CMD_BOX && id < 50) || (id >= CMD_LOFT && id < CMD_RECENT) || id == CMD_DUPLICATE || id == CMD_HIDE) {
+        let why = ses_why_sketch_work(s)
+        if why != "" { return why }
+        return "" // an empty sketch closes, and the tool starts
+    }
+    // What the sketch branch leaves to `ses_do`, as without a sketch.
+    if id == CMD_EXAMPLE || (id >= CMD_NEW && id <= CMD_SCREENSHOT) || ses_format(id) is .Some(_) {
+        if id == CMD_SCREENSHOT { return "" } // the window takes it also in a sketch
+        let why = ses_why_sketch_work(s)
+        if why != "" { return why }
+        return "" // the request goes on; the accept does nothing here
+    }
+    if id == CMD_UNDO || id == CMD_REDO {
+        // The sketch's own undo: Redo says when there is nothing to put back; Undo stays quiet.
+        if id == CMD_REDO && s.sk.redo.len() + s.sk.taken.len() == 0 { return "Nothing to redo" }
+        return ""
+    }
+    if id == CMD_AXIS_X || id == CMD_AXIS_Y || id == CMD_AXIS_Z { return ses_why_lock(s) }
+    if id == CMD_EDIT_SKETCH {
+        let ok = false
+        if ses_step_index(s) is .Some(i) {
+            let k = s.doc.d.features[i].kind
+            ok = k == FK_EXTRUDE || k == FK_REVOLVE || k == FK_SWEEP
+        }
+        if !ok { return "Click an Extrude step to edit its sketch" }
+        return ""
+    }
+    if id == CMD_SHOW_ALL {
+        let any = false
+        for i in 0..s.doc.bodies.len() { if s.doc.bodies[i].hidden { any = true } }
+        if !any { return "No body is hidden" }
+        return ""
+    }
+    // Fit, the named views, ortho, zoom, the check and the switches: they do something.
+    ""
+}
+
+/// The message of `ses_sketch_first`, which an open sketch says when another command needs it out of
+/// the way; "" when the sketch holds no work and stays out of the way (as `ses_sketch_in_the_way` sees it).
+priv fn ses_why_sketch_work(s: Session) -> str {
+    if s.sk.sk.is_empty() && s.sk.pts.len() == 0 && !ses_sketch_unsaved(s) { return "" }
+    let gone = s.sk.undo.len() + s.sk.redo.len() > 0 || ses_sketch_line(s)
+    let emptied = s.sk.sk.is_empty() && gone && s.sk.pts.len() == 0 && !s.sk.pockets && s.sk.stage != SES_STAGE_GUIDE
+    if emptied { return "The sketch has no shapes now. ${ses_why_sketch_next(s)}, or cancel the sketch first" }
+    "Finish or cancel the sketch first"
+}
+
+/// What brings shapes into a sketch that has none now: as `ses_sketch_next` says it.
+priv fn ses_why_sketch_next(s: Session) -> str {
+    if s.sk.redo.len() > 0 { return "Press Redo" }
+    let undo = if s.sk.back is .Some((steps, _)) { s.sk.undo.len() > steps } else { s.sk.undo.len() > 0 }
+    if undo { "Undo that" } else if ses_sketch_line(s) { "Press Redo" } else { "Draw one" }
+}
+
+/// True when the command stands for what is on now: the open tool, the view the camera looks from,
+/// and the switches (Flat, Photo, Print check, edges, snap, comb, printed look, axis locks). The rail
+/// and the quiet layout ask it (design item 9).
+pub fn ses_is_on(s: Session, id: u64) -> bool {
+    // The open tool: in the toolbar, or an op of the open sketch, or a live tool.
+    if s.tool == id { return true }
+    if s.sketching && s.sk.op == id { return true }
+    if s.live.on && s.live.tool == id { return true }
+    if id == CMD_ORTHO { return s.cam.ortho }
+    if id == CMD_PHOTO { return s.fx.photo }
+    if id == CMD_CHECK { return s.check_on }
+    if id == CMD_EDGES { return s.show_edges }
+    if id == CMD_SNAP { return s.snap_on }
+    if id == CMD_COMB { return s.curves.comb }
+    if id == CMD_PRINTED { return s.fx.printed }
+    if id >= CMD_AXIS_X && id <= CMD_AXIS_Z { return s.live.on && s.live.grab != 0 && s.live.axis == id - CMD_AXIS_X }
+    if id >= CMD_VIEW_FRONT && id <= CMD_VIEW_ISO { return ses_cam_is_view(s, (id - CMD_VIEW_FRONT).to_u8()) }
+    false
+}
+
+/// True when the camera looks from the named view: the angles that `Camera.set_view` gives it.
+priv fn ses_cam_is_view(s: Session, view: u8) -> bool {
+    let d = Camera.default()
+    let half = PI * 0.5
+    let zero: f64 = 0.0
+    let yaw = if view == 1 { PI } else if view == 2 { zero - half } else if view == 3 { half } else if view == 6 { d.yaw } else { zero }
+    let pitch = if view == 4 { half } else if view == 5 { zero - half } else { zero }
+    absf(s.cam.yaw - yaw) < 0.000001 && absf(s.cam.pitch - pitch) < 0.000001
 }
 
 priv fn ses_undo_redo(mut s: Session, redo: bool) {
