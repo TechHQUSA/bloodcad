@@ -283,7 +283,7 @@ Quality, the flag Printed look, and the buttons Save photo and Back to model. `E
   the next message. No message needs an answer: a question, an offer and "Working on ..." have a box that stays, and the error of a step or a
   field stays at that step or field. A message that is wider than the window less 200 points takes more lines, at most 6. A path without spaces
   can be wider than a line: then its folders give way, from the middle, and the name of the file stays (`shell_short_path`):
-  "/Users/ann/…/out/look/lid-photo-1.png". Only a name that is itself wider than a line loses its end.
+  "/Users/ann/…/out/look/lid-photo-1.png". A name that is itself wider than a line loses its middle and keeps both ends.
 - `request != 0`: run the file dialog / IO in the main loop (not in `on`), then call the matching session function and clear it. New, Open, Example and a recent file with unsaved changes ask "Save changes?" at the same press (`shell_next_action`; the live loop and `sht_turn_one` of the trace keep one order). Enter is Save, Esc is Cancel, and Discard needs a click.
 - **A project file that leaves out sizes of a step**, because somebody changed it by hand, opens with the standard values for them, and the
   message names the steps: "Opened lid.bloodcad. Box 1 has standard values for sizes that the file leaves out". This is no work of the
