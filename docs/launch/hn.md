@@ -23,7 +23,7 @@ BloodCAD is a pre-alpha CAD program for 3D printing. It has its own geometry ker
 
 You can sketch with constraints, extrude, revolve, loft and sweep. You drag an edge in to round it and out to chamfer it. There are Gridfinity bins, threads, a print check and a path tracer. It runs locally, without an account.
 
-To check the work of the agents, a script drove 158 of the 160 commands, 2,382 runs in all. It found 63 faults. Four of them lose a sketch or make a wrong shape without a message. The full list is in the repository: [...].
+To check the work of the agents, a script drove 158 of the 160 commands, 2,382 runs in all. It found 63 faults. Four of them lose a sketch or make a wrong shape without a message. The full list is in the repository: <https://github.com/TechHQUSA/bloodcad/blob/main/docs/click-through.md>.
 
 Other limits: solids are triangle meshes inside. An exact NURBS kernel is at stage 1 of 6. A STEP file has exact flat faces and whole cylinders, but most other round faces go out as small flat ones. Only Macs with Apple silicon are tested. I want it to be fast on old computers, but I have no measurement from one yet.
 

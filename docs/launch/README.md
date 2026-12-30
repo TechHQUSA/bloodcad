@@ -64,8 +64,8 @@ The material:
 The release, in this order:
 
 - [x] Choose the licence: GPL 3 (2026-12-28).
-- [ ] Make the source public, `docs/click-through.md` included. The page promises that list.
-- [ ] Fill in the link, and change each text that says "not yet" or "soon".
+- [x] Make the source public, `docs/click-through.md` included. The page promises that list. (Public, verified 2026-12-30: the repository and the list answer.)
+- [x] Fill in the link, and change each text that says "not yet" or "soon". (2026-12-30: the link is the page, https://techhqusa.github.io/bloodcad/ ; the fault list links to the repository.)
 - [ ] Put the page online, then post.
 - [ ] Hacker News last. Its rules do not allow generated or AI-edited text, and a Show HN needs something that people can run. Write the post and each answer yourself.
 
