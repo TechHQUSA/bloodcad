@@ -14,7 +14,7 @@ priv fn doc_bwm_v3(mut out: std.bytes.Bytes, p: V3) {
 /// Our own mesh file: "BWM1", the counts, the points as f64, the triangles, the face per triangle
 /// and the face table. It keeps a mesh exactly, with the tags that face and edge references use.
 pub fn doc_bwm_encode(s: Solid) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(28 + s.pos.len() * 24 + s.ntri() * 16 + s.faces.len() * 73)
+    let out = std.bytes.Bytes.with_capacity(doc_bwm_size(s.pos.len(), s.ntri(), s.faces.len()))
     out.push_str("BWM1")
     out.push_u64_le(s.pos.len())
     out.push_u64_le(s.ntri())
@@ -36,7 +36,7 @@ pub fn doc_bwm_encode(s: Solid) -> Vec<u8> {
 
 priv fn doc_bwm_f64(data: [u8], at: u64) -> f64 fails { DocError } {
     let x = std.f64.from_bits(std.bytes.load_u64_le(data, at))
-    if x != x || absf(x) > DOC_REACH { fail DocError { msg: "The mesh file holds a position that is not a number or is too far away" } }
+    if !doc_bwm_near(x) { fail DocError { msg: "The mesh file holds a position that is not a number or is too far away" } }
     x
 }
 
@@ -44,8 +44,13 @@ priv fn doc_bwm_read_v3(data: [u8], at: u64) -> V3 fails { DocError } {
     V3 { x: doc_bwm_f64(data, at)?, y: doc_bwm_f64(data, at + 8)?, z: doc_bwm_f64(data, at + 16)? }
 }
 
+priv fn doc_bwm_raw3(data: [u8], at: u64) -> V3 {
+    V3 { x: std.f64.from_bits(std.bytes.load_u64_le(data, at)), y: std.f64.from_bits(std.bytes.load_u64_le(data, at + 8)), z: std.f64.from_bits(std.bytes.load_u64_le(data, at + 16)) }
+}
+
 /// Reads a `.bwm` mesh. Fails with a reason when the bytes are damaged, too large, or point
-/// outside the mesh.
+/// outside the mesh. What earlier versions wrote and no triangle needs is taken: points and faces that nothing uses,
+/// and a face with an axis that is too far away (`doc_asset_new` puts that right).
 pub fn doc_bwm_decode(data: [u8]) -> Solid fails { DocError } {
     let bad = "The mesh file of a baked body is damaged"
     if data.len() < 28 { fail DocError { msg: bad.clone() } }
@@ -54,8 +59,8 @@ pub fn doc_bwm_decode(data: [u8]) -> Solid fails { DocError } {
     let nt = std.bytes.load_u64_le(data, 12)
     let nf = std.bytes.load_u64_le(data, 20)
     if nt > DOC_MAX_TRIS { fail DocError { msg: "The mesh file of a baked body has more than 5,000,000 triangles" } }
-    if np > nt * 3 || nf > nt || np >= 4294967296 { fail DocError { msg: bad.clone() } }
-    if data.len() != 28 + np * 24 + nt * 16 + nf * 73 { fail DocError { msg: bad.clone() } }
+    if np >= 4294967296 || nf >= 4294967296 { fail DocError { msg: bad.clone() } }
+    if data.len() != doc_bwm_size(np, nt, nf) { fail DocError { msg: bad.clone() } }
     let s = Solid.new()
     let at: u64 = 28
     for i in 0..np {
@@ -79,17 +84,11 @@ pub fn doc_bwm_decode(data: [u8]) -> Solid fails { DocError } {
         let local = std.bytes.load_u64_le(data, at + 8)
         let kind = data[at + 16]
         if kind > FREE || feat >= DOC_MAX_BODY_ID { fail DocError { msg: bad.clone() } }
-        let o = doc_bwm_read_v3(data, at + 17)?
-        let n = doc_bwm_read_v3(data, at + 41)?
-        let r = doc_bwm_f64(data, at + 65)?
-        s.faces.push(Face { feat, local, kind, o, n, r })
+        s.faces.push(Face { feat, local, kind, o: doc_bwm_raw3(data, at + 17), n: doc_bwm_raw3(data, at + 41), r: std.f64.from_bits(std.bytes.load_u64_le(data, at + 65)) })
         at += 73
     }
     s
 }
-
-/// The most bytes of one mesh file in a journal.
-priv const DOC_JOURNAL_MESH_MAX: u64 = 536870912
 
 /// Which mesh file belongs to a key: `stamp` is the hash of its content.
 @derive(std.Json)
@@ -160,18 +159,14 @@ pub fn doc_journal_put_all(job: DocJournalJob) needs { std.sys.Fs } fails { DocE
 }
 
 /// The same, but a sketch that is too large is no failure: the document is written then, and the result is the message.
-/// Else the result is "".
+/// Else the result is "". All checks come before the first write: a copy that is refused leaves the folder as it was.
 pub fn doc_journal_put_most(job: DocJournalJob) -> str needs { std.sys.Fs } fails { DocError } {
     let dir = job.dir.clone()
-    std.sys.Fs.make_dir_all("$dir/assets") catch { std.sys.IoError { .. } => fail DocError { msg: "Could not make the recovery folder $dir" } }
-    let live: Map<str, bool> = Map.new()
+    // A crash would cost the work since the last save: the person must know it.
+    let off = "Recovery is off for this project"
     for i in 0..job.meshes.len() {
-        let name = doc_journal_name(job.meshes[i])
-        let path = "$dir/assets/$name"
-        live.insert(name, true)
-        let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
-        if there { continue }
-        doc_journal_put(path, doc_bwm_encode(job.solids[i]))?
+        let odd = doc_bwm_problem(job.solids[i], DOC_MAX_TRIS)
+        if odd != "" { fail DocError { msg: "$off: the mesh of ${doc_mesh_user(job.doc, job.meshes[i].key)} cannot be kept: $odd. Remove the step, or import a simpler mesh" } }
     }
     let all = DocJournal { doc: job.doc.clone(), meshes: job.meshes.clone(), open_sketch: job.sketch.clone() }
     let text = std.json.encode(all)
@@ -181,7 +176,19 @@ pub fn doc_journal_put_most(job: DocJournalJob) -> str needs { std.sys.Fs } fail
         all.open_sketch = DOC_JOURNAL_NO_SKETCH.clone()
         text = std.json.encode(all)
     }
-    if text.len() > DOC_JOURNAL_MAX { fail DocError { msg: "The project is too large for the recovery file. Save it" } }
+    if text.len() > DOC_JOURNAL_MAX { fail DocError { msg: "$off: it is too large for the recovery file. Save it" } }
+    // The next start must be able to read it.
+    let odd = doc_text_problem(job.doc, std.json.encode(job.doc))
+    if odd != "" { fail DocError { msg: "$off: $odd" } }
+    std.sys.Fs.make_dir_all("$dir/assets") catch { std.sys.IoError { .. } => fail DocError { msg: "Could not make the recovery folder $dir" } }
+    let live: Map<str, bool> = Map.new()
+    for i in 0..job.meshes.len() {
+        let name = doc_journal_name(job.meshes[i])
+        let path = "$dir/assets/$name"
+        live.insert(name, true)
+        let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+        if !there { doc_journal_put(path, doc_bwm_encode(job.solids[i]))? }
+    }
     doc_journal_put("$dir/doc.json", std.bytes.of_str(text))?
     // Only now: until here the old `doc.json` could still need the old files.
     doc_journal_sweep(dir, live)
@@ -281,7 +288,7 @@ priv fn doc_journal_get(path: str, most: u64) -> Vec<u8> needs { std.sys.Fs } fa
 }
 
 priv fn doc_journal_mesh(dir: str, m: DocJournalMesh) -> Solid needs { std.sys.Fs } fails { DocError } {
-    let bytes = doc_journal_get("$dir/assets/${doc_journal_name(m)}", DOC_JOURNAL_MESH_MAX)?
+    let bytes = doc_journal_get("$dir/assets/${doc_journal_name(m)}", DOC_ENTRY_MOST)?
     let s = doc_bwm_decode(bytes)?
     if doc_solid_stamp(s) != m.stamp { fail DocError { msg: "the file holds another mesh" } }
     s
@@ -456,7 +463,7 @@ test "journal: a document that is too large to read again does not take the plac
         doc.d.features[0].text = "x".repeat(DOC_JOURNAL_MAX)
         let why = ""
         doc_journal_write(doc, "jr") catch { DocError { msg } => { why = msg.clone() } }
-        assert why == "The project is too large for the recovery file. Save it"
+        assert why == "Recovery is off for this project: it is too large for the recovery file. Save it"
         let lost: Vec<str> = []
         assert doc_journal_recover("jr", mut lost)?.bodies.len() == 2 && lost.len() == 0
     }

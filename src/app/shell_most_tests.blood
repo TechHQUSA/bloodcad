@@ -1,0 +1,194 @@
+/// Tests: a project that cannot be opened again is not written by the window, the recovery or the command line, and the
+/// person is told.
+namespace bw
+
+/// A document with an imported ball, and the smallest limit for one mesh that still takes it.
+fn smt_ball(mut most: u64) -> Doc {
+    let doc = Doc.new()
+    let key = doc.add_asset("ball", prim_sphere(v3(0.0, 0.0, 0.0), 5.0))
+    let im = feat_new(FK_IMPORT)
+    im.name = "Ball"
+    im.text = key
+    let _ = doc.push(move im)
+    most = stl_size(doc.assets[0].solid.ntri())
+    doc
+}
+
+test "most: Save in the window keeps the old file and the work when the project is too large, and saves at the limit" {
+    provide { ui.desktop.Host.Memory } {
+        provide { std.sys.MemFs } {
+            let s = shell_new(Session.new())
+            s.ses.set_viewport(900.0, 600.0, 1.0)
+            s.home = "/home/.bloodcad"
+            let size: u64 = 0
+            s.ses.open_doc(smt_ball(mut size), "/ball.bloodcad")
+            let old = std.bytes.of_str("the last good file")
+            for most in [size - 1, size, size + 1] {
+                std.sys.Fs.write("/ball.bloodcad", old)?
+                s.ses.doc.most = DocMost { entry: most, ..DocMost.new() }
+                s.ses.doc.dirty = true
+                shell_run_action(mut s, CMD_SAVE, "")
+                let now = std.sys.Fs.read("/ball.bloodcad")?
+                if most < size {
+                    assert s.ses.toast.starts_with("Could not save: The mesh of step 1 ('Ball') needs 1 MB")
+                    assert s.ses.toast.ends_with("Remove the step, or import a simpler mesh")
+                    assert std.bytes.eq(now, old) && s.ses.doc.dirty && s.ses.unsaved()
+                } else {
+                    assert s.ses.toast == "Saved ball.bloodcad" && !s.ses.doc.dirty
+                    assert doc_load_bytes(now)?.bodies[0].solid.ntri() == s.ses.doc.bodies[0].solid.ntri()
+                }
+                // Nothing else stays in the folder.
+                assert std.sys.Fs.list("/")?.len() <= 2
+            }
+        }
+    }
+}
+
+test "most: Save on a full disk says so, keeps the old file, and the work is still not saved" {
+    provide { ui.desktop.Host.Memory } {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let s = shell_new(Session.new())
+            s.ses.set_viewport(900.0, 600.0, 1.0)
+            let size: u64 = 0
+            s.ses.open_doc(smt_ball(mut size), "/ball.bloodcad")
+            let old = std.bytes.of_str("the last good file")
+            std.sys.Fs.write("/ball.bloodcad", old)?
+            s.ses.doc.dirty = true
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+            shell_run_action(mut s, CMD_SAVE, "")
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            assert s.ses.toast.starts_with("Could not save")
+            assert std.sys.Fs.read("/ball.bloodcad")? == old && s.ses.doc.dirty && s.ses.unsaved()
+            shell_run_action(mut s, CMD_SAVE, "")
+            assert s.ses.toast == "Saved ball.bloodcad" && !s.ses.unsaved() && doc_load("/ball.bloodcad")?.bodies.len() == 1
+        }
+    }
+}
+
+test "most: the person learns once that recovery is off, and the last good recovery copy stays" {
+    provide { ui.desktop.Host.Memory } {
+        provide { std.sys.MemFs } {
+            let s = shell_new(Session.new())
+            s.ses.set_viewport(900.0, 600.0, 1.0)
+            s.jdir = "/j/a"
+            let size: u64 = 0
+            s.ses.open_doc(smt_ball(mut size), "")
+            s.ses.doc.mark_work()
+            shell_journal_write(mut s)
+            assert !s.j_failed && doc_journal_read("/j/a")?.bodies.len() == 1
+            let zero: f64 = 0.0
+            s.ses.doc.d.features[0].frame.o = v3(zero / zero, 0.0, 0.0)
+            shell_journal_write(mut s)
+            assert s.j_failed && s.ses.toast.starts_with("Recovery is off for this project: Step 1 ('Ball') holds a size or a point that is not a number")
+            s.ses.say("Something else")
+            shell_journal_write(mut s)
+            assert s.j_failed && s.ses.toast == "Something else"
+            assert doc_journal_read("/j/a")?.bodies.len() == 1
+            // The work is still there, and it says so.
+            assert s.ses.unsaved()
+            s.ses.doc.d.features[0].frame.o = zero3()
+            shell_journal_write(mut s)
+            assert !s.j_failed
+        }
+    }
+}
+
+test "most: the person learns at once that the open sketch is not in the recovery copy" {
+    provide { ui.desktop.Host.Memory } {
+        provide { std.sys.MemFs } {
+            let s = shell_new(Session.new())
+            s.ses.set_viewport(900.0, 600.0, 1.0)
+            s.jdir = "/j/a"
+            let _ = s.ses.doc.push(feat_new(FK_BOX))
+            ses_sketch_on_bed(mut s.ses)
+            let _ = s.ses.sk.sk.add(sk_rect(v2(0.0, 0.0), v2(20.0, 10.0)))
+            shell_journal_write(mut s)
+            assert !s.j_failed && s.ses.toast == ""
+            let zero: f64 = 0.0
+            s.ses.sk.sk.shapes[0].r = zero / zero
+            shell_journal_write(mut s)
+            assert s.j_failed && s.ses.toast == "The recovery copy cannot hold the open sketch: a size or a point in it is not a number. Undo the last change"
+            // The document is in the copy.
+            assert doc_journal_read("/j/a")?.bodies.len() == 1
+            s.ses.sk.sk.shapes[0].r = 0.0
+            shell_journal_write(mut s)
+            assert !s.j_failed
+        }
+    }
+}
+
+test "most: the command line ends with code 1 and leaves the old file when a project cannot be opened again" {
+    provide { std.sys.MemFs } {
+        let zero: f64 = 0.0
+        let doc = Doc.new()
+        let _ = doc.push(feat_new(FK_BOX))
+        doc_save(doc, "/p.bloodcad")?
+        let good = std.sys.Fs.read("/p.bloodcad")?
+        doc.d.features[0].frame.o = v3(zero / zero, 0.0, 0.0)
+        let why = ""
+        doc_save(doc, "/p.bloodcad") catch { DocError { msg } => { why = msg.clone() } }
+        assert why.contains("is not a number") && std.sys.Fs.read("/p.bloodcad")? == good
+        // A file with more than the program takes is told as that.
+        let huge = good.clone()
+        for i in 0..(huge.len() - 28) {
+            // The size of an entry stands in the list at the end of a zip: 24 bytes after the mark of the entry.
+            if huge[i] == 'P' && huge[i + 1] == 'K' && huge[i + 2] == 1u8 && huge[i + 3] == 2u8 { huge[i + 27] = 64u8 }
+        }
+        std.sys.Fs.write("/huge.bloodcad", huge)?
+        let out = ""
+        let code: u8 = 0
+        provide { std.tasks.PoolTasks } { code = cli_exec(["bloodcad", "info", "/huge.bloodcad"], mut out) }
+        assert code == 1u8 && out.contains("larger than this BloodCAD can open")
+    }
+}
+
+test "most: an exported file that BloodCAD cannot read again is saved, and the message says so" {
+    provide { ui.desktop.Host.Memory } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/work")?
+            let s = shell_new(Session.new())
+            s.ses.set_viewport(900.0, 600.0, 1.0)
+            let f = feat_new(FK_BOX)
+            f.frame.o = v3(DOC_REACH - 1000.0, 0.0, 0.0)
+            let _ = s.ses.doc.push(move f)
+            s.ses.doc.place(s.ses.doc.bodies[0].id, Frame { o: v3(2000.0, 0.0, 0.0), ..Frame.world() })
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/work/far.svg"))
+            shell_run_action(mut s, CMD_EXPORT_SVG, "")
+            assert s.ses.toast == "Saved far.svg. BloodCAD itself cannot read this file: a part of it is more than 1 km from the origin"
+            assert std.sys.Fs.exists("/work/far.svg")?
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some("/work/far.stl"))
+            shell_run_action(mut s, CMD_EXPORT_STL, "")
+            assert s.ses.toast == "Saved far.stl"
+        }
+    }
+}
+
+test "most: the smallest window shows a long message whole, and as long as it takes to read" {
+    provide { ui.WindowHost, std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/run")?
+        let sh = ui.Window.headless(.Dark)
+        let w = ui.Scene.open<ShellMsg>(2048, 1000.0, 640.0)
+        let s = shell_new(Session.new())
+        s.ses.set_viewport(500.0, 560.0, 1.0)
+        let size: u64 = 0
+        s.ses.open_doc(smt_ball(mut size), "/run/ball.bloodcad")
+        s.ses.doc.most = DocMost { entry: size - 1, ..DocMost.new() }
+        s.ses.doc.dirty = true
+        assert sht_run(mut s, mut w, mut sh, "do:$CMD_SAVE,look", "/run/t.jsonl")
+        let l = sht_t_lines("/run/t.jsonl")
+        assert l[1].toast.starts_with("Could not save: ") && l[1].toast.len() > 100
+        let shown = ""
+        if l[2].seen is .Some(now) {
+            for i in 0..now.texts.len() { shown.push("${now.texts[i].text} ") }
+        }
+        assert shown.contains(l[1].toast)
+    }
+    let s = shell_new(Session.new())
+    // 150 letters: 7.5 s.
+    s.ses.say("word ".repeat(30))
+    assert shell_tick_toast(mut s, 1_000_000_000) && !shell_tick_toast(mut s, 8_400_000_000) && s.toast != ""
+    assert shell_tick_toast(mut s, 8_500_000_000) && s.toast == ""
+    // It never stays for ever.
+    s.ses.say("word ".repeat(3000))
+    assert shell_tick_toast(mut s, 10_000_000_000) && shell_tick_toast(mut s, 22_000_000_000) && s.toast == ""
+}

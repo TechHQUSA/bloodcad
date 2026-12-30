@@ -152,12 +152,18 @@ pub struct Shell {
     pub j_due: bool = false
     /// The time of the first change that has no copy yet.
     pub j_from: u64 = 0
+    /// The last write did not work, or something is not in it; and why. See `shell_recovery_off`.
     pub j_failed: bool = false
+    pub j_why: str = ""
     /// The journal of a crashed window that is offered now, and the project file it belongs to.
     pub offer: str = ""
     pub offer_path: str = ""
+    /// The last changes are not in it: BloodCAD could not write them.
+    pub offer_gap: bool = false
     /// It is in the folder of the old program name, which is only read.
     pub offer_old: bool = false
+    /// The window closes without one more question.
+    pub leave: bool = false
     pub recent: Vec<ShellRecent> = []
     pub recent_path: str = ""
     pub palette: bool = false
@@ -278,6 +284,8 @@ pub enum ShellMsg {
     ToastClear
     /// Go to the next theme.
     NextTheme
+    /// Say again why the recovery files do not hold the last changes.
+    RecoveryWhy
 }
 
 pub const SHELL_CONFIRM_CANCEL: u8 = 0u8
@@ -584,7 +592,12 @@ pub fn shell_confirm(mut s: Shell, choice: u8) {
         s.ses.answer_cancel(choice == SHELL_CONFIRM_DISCARD)
         return
     }
-    if choice == SHELL_CONFIRM_SAVE {
+    if choice == SHELL_CONFIRM_SAVE && pending == CMD_QUIT {
+        // No command came before this question, so a tool or a sketch can be open. The command takes the tool in, and it
+        // refuses a sketch with work: that is in no project file.
+        s.ses.command(CMD_SAVE)
+        s.after_save = if s.ses.request != 0 { pending } else { 0 }
+    } else if choice == SHELL_CONFIRM_SAVE {
         s.after_save = pending
         s.todo = CMD_SAVE
     } else if choice == SHELL_CONFIRM_DISCARD {
@@ -592,12 +605,19 @@ pub fn shell_confirm(mut s: Shell, choice: u8) {
     }
 }
 
-/// Shows a new toast for 2.5 s. Returns true when what is shown changed.
+/// How long a message shows: 2.5 s, and for a long one the time to read it (20 letters a second), at most 12 s.
+fn shell_toast_ns(text: str) -> u64 {
+    let n = text.len()
+    if n <= 50 { return 2_500_000_000 }
+    2_500_000_000 + (if n < 240 { n - 50 } else { 190u64 }) * 50_000_000
+}
+
+/// Shows a new toast (`shell_toast_ns`). Returns true when what is shown changed.
 pub fn shell_tick_toast(mut s: Shell, now_ns: u64) -> bool {
     if s.ses.toast_seq != s.toast_seen {
         s.toast_seen = s.ses.toast_seq
         s.toast = s.ses.toast.clone()
-        s.toast_until_ns = now_ns + 2_500_000_000
+        s.toast_until_ns = now_ns + shell_toast_ns(s.toast)
         return true
     }
     if !s.toast.is_empty() && now_ns >= s.toast_until_ns {
@@ -944,6 +964,10 @@ pub fn shell_on(mut s: Shell, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) 
         .NextTheme => {
             shell_command(mut s, CMD_THEME)
             shell_note(mut s, "theme ${s.ses.theme.name}")
+        }
+        .RecoveryWhy => {
+            let why = shell_recovery_off(s)
+            if why != "" { s.ses.say(why) }
         }
     }
     shell_sync(mut s)
@@ -2015,7 +2039,7 @@ fn shell_status_fit(s: Shell, mut v: ui.View<ShellMsg>) -> ShellStatus {
     let mono = shell_font(11.0, ui.FACE_TABULAR_MONO)
     let caps = shell_font(9.0, ui.FACE_SEMIBOLD)
     // The edges, the lamp, the dot of the theme, and the gaps between the lamp, the hint, the free space and the dot.
-    let room = s.win_w - 16.0 - 6.0 - 20.0 - 30.0 - 2.0
+    let room = s.win_w - 16.0 - 6.0 - 20.0 - 30.0 - 2.0 - shell_off_room(s, mut v)
     let hint = v.measure_text(s.view.hint, shell_font(12.0, ui.FACE_REGULAR))
     // Two gaps and the rule behind it.
     let readout: f32 = if s.view.readout.is_empty() { 0.0 } else { v.measure_text(s.view.readout, mono) + 21.0 }
@@ -2058,6 +2082,7 @@ fn shell_draw_status(s: Shell, mut v: ui.View<ShellMsg>) {
             shell_text(mut v, "stats", s.view.stats, 11.0, mono, shell_rgb(s.ses.theme.dim))
             shell_status_rule(mut v, "r3", s.ses.theme)
         }
+        shell_draw_off(s, mut v)
         // The theme: one click goes to the next one.
         let chip = v.style(ui.Style { radius: 4.0, hover_bg: .Some(shell_rgb(s.ses.theme.hover)), pad: ui.Insets.xy(6.0, 0.0) })
         v.row("theme", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, gap: 6.0, align: .Center, style: chip }) { mut v =>
@@ -2267,7 +2292,8 @@ fn shell_draw_confirm(s: Shell, mut v: ui.View<ShellMsg>) {
     }
     shell_dialog(mut v, "confirm", true, shell_confirm_title(s), s.ses.theme, ShellMsg.Confirm { choice: SHELL_CONFIRM_CANCEL }) { mut v =>
         v.key(ui.KeyIn.Enter, ui.Mods {}, ShellMsg.Confirm { choice: SHELL_CONFIRM_SAVE })
-        shell_text(mut v, "why", "Your changes are lost if you do not save them.", 13.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.dim))
+        let why = if s.confirm == CMD_QUIT { "BloodCAD cannot keep your changes for the next start. They are lost if you do not save them." } else { "Your changes are lost if you do not save them." }
+        shell_text(mut v, "why", why, 13.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.dim))
         v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
             shell_button(mut v, "discard", "Discard", false, .Hug, ShellMsg.Confirm { choice: SHELL_CONFIRM_DISCARD }, s.ses.theme)
             v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
@@ -2363,7 +2389,13 @@ fn shell_draw_toast(s: Shell, mut v: ui.View<ShellMsg>) {
         })
         v.row("box", ui.Box { w: .Hug, gap: 10.0, align: .Center, style: box }) { mut v =>
             shell_tick(mut v, "k", 14.0, s.ses.theme)
-            shell_line(mut v, "t", s.toast, 13.0, ui.FACE_REGULAR, shell_rgb(s.ses.theme.text), s.win_w - 200.0)
+            let ink = shell_rgb(s.ses.theme.text)
+            let width = s.win_w - 200.0
+            if v.measure_text(s.toast, shell_font(13.0, ui.FACE_REGULAR)) <= width {
+                shell_line(mut v, "t", s.toast, 13.0, ui.FACE_REGULAR, ink, width)
+            } else {
+                shell_wrapped(mut v, "t", s.toast, 13.0, ink, width)
+            }
             shell_icon_button(mut v, "x", "xmark", shell_rgb(s.ses.theme.dim), ShellMsg.ToastClear, s.ses.theme)
         }
     }
@@ -2795,18 +2827,19 @@ fn shell_export(mut s: Shell, id: u64) needs { ui.desktop.Host, std.sys.Fs } {
     // A file must not hold an older model.
     if geo_not_yet(mut s.ses) { return }
     let ext = if ses_format(id) is .Some(f) { f.ext.clone() } else { "png" }
+    let note = ""
     try {
         let data = if id == CMD_SCREENSHOT {
             let _ = s.ses.render(true)
             png_encode_rgba(s.ses.canvas.rgba.view_of(), s.ses.canvas.w, s.ses.canvas.h)?
         } else {
-            ses_export_data(s.ses, id)?
+            ses_export_data(s.ses, id, mut note)?
         }
         let name = shell_default_name(s, ext)
         let picked = shell_ask_save(mut s, "Export", move name, ext)?
         let .Some(path) = picked else { return }
         std.sys.Fs.write(path, data)?
-        s.ses.say("Saved ${shell_base_name(path)}")
+        s.ses.say("Saved ${shell_base_name(path)}${if note == "" { "" } else { ". $note" }}")
     } catch {
         ShellDialogError { msg } => s.ses.say("Could not export: $msg")
         IoError { msg } => s.ses.say("Could not export: $msg")
@@ -2869,6 +2902,9 @@ pub fn shell_run_action(mut s: Shell, id: u64, recovery: str) needs { ui.desktop
         shell_journal_recover(mut s)
     } else if id == CMD_RECOVER_DROP {
         shell_journal_drop(mut s)
+    } else if id == CMD_QUIT {
+        shell_forget(mut s, recovery)
+        s.leave = true
     } else if id == CMD_OPEN {
         shell_open(mut s, recovery)
     } else if id == CMD_SAVE || id == CMD_SAVE_AS {
