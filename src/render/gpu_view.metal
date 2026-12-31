@@ -175,6 +175,7 @@ vertex MarkOut mark_vs(uint vid [[vertex_id]], const device Item *items [[buffer
         o.part = v[13u + min(k, 2u)];
     } else {
         float4 box = float4(0.0, 0.0, f.w, f.h);
+        o.rule = float2(f.w, f.h);
         if (o.kind == RECT) box = o.p;
         if (o.kind == RING) box = float4(floor(v[4] - v[7] - 1.0), floor(v[5] - v[7] - 1.0), ceil(v[4] + v[7] + 1.0), ceil(v[5] + v[7] + 1.0));
         float x = (k == 1u || k == 2u || k == 4u) ? box.z : box.x, y = (k == 2u || k == 4u || k == 5u) ? box.w : box.y;
@@ -201,11 +202,11 @@ fragment float4 mark_fs(MarkOut in [[stage_in]], constant Frame &f [[buffer(2)]]
     }
     if (in.kind == SKY) {
         float3 low = rgb(in.p.x);
-        float t = f.h > 1.0 ? (c.y - 0.5) / (f.h - 1.0) : 0.0;
+        float t = in.rule.y > 1.0 ? (c.y - 0.5) / (in.rule.y - 1.0) : 0.0;
         return float4(floor(in.base + (low - in.base) * t + 0.5) / 255.0, 1.0);
     }
     if (in.kind == VIGN) {
-        float2 d = c / float2(f.w, f.h) * 2.0 - 1.0;
+        float2 d = c / in.rule * 2.0 - 1.0;
         float t = floor(d.x * d.x * 512.0) + floor(d.y * d.y * 512.0);
         if (t <= floor(0.28 * 1024.0)) return float4(0.0);
         float s = clamp((t / 1024.0 - 0.28) / 0.72, 0.0, 1.0);

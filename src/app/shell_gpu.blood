@@ -173,3 +173,231 @@ priv fn shg_fall(mut s: Shell, mut sh: ui.Window) needs { ShgChip, ui.WindowHost
     if ui.ExternalSlot.new(SHG_SLOT) is .Some(slot) { ShgChip.hide(mut sh, slot) }
     ShgChip.stop()
 }
+
+// ---- --compare (design doc 4.2) -------------------------------------------------
+
+/// What one picture pair holds, inside the view: pixels over 2 levels, lone pixels (> 8 levels with no such
+/// colour in the 3 x 3 around, 4 levels of play), the largest part of a 16 x 16 tile that L1 counts, the
+/// largest mean channel difference of a 32 x 32 tile, and pixels over 2 levels outside the view (none allowed).
+pub struct ShgCount {
+    pub over2: u64 = 0
+    pub lone: u64 = 0
+    pub tile: f64 = 0.0
+    pub mean: f64 = 0.0
+    pub outside: u64 = 0
+}
+
+fn shg_chan(p: [u8], w: u64, x: u64, y: u64, c: u64) -> i64 { p[(y * w + x) * 4 + c].to_i64() }
+
+/// True when every channel of pixel (x, y) of `a` lies between the darkest and the brightest of the 3 x 3 pixels
+/// around it in `b`, with 4 levels of play (design doc 1.4, L2).
+fn shg_near_by(a: [u8], b: [u8], w: u64, h: u64, x: u64, y: u64) -> bool {
+    for c in 0..3u64 {
+        let v = shg_chan(a, w, x, y, c)
+        let lo: i64 = 255
+        let hi: i64 = 0
+        for dy in 0..3u64 {
+            for dx in 0..3u64 {
+                if x + dx < 1 || y + dy < 1 || x + dx > w || y + dy > h { continue }
+                let u = shg_chan(b, w, x + dx - 1, y + dy - 1, c)
+                if u < lo { lo = u }
+                if u > hi { hi = u }
+            }
+        }
+        if v < lo - 4 || v > hi + 4 { return false }
+    }
+    true
+}
+
+/// Counts the four limits of design doc 1.4 over one picture pair, inside the view rect (vx, vy, vw, vh) of a
+/// window of pw x ph pixels. The tiles cut no pixel row: `nx = vw / size` in whole numbers, and pixel `x` is in
+/// tile `x * nx / vw`. L4 takes the mean of the absolute channel differences of a tile.
+fn shg_count(a: [u8], b: [u8], pw: u64, ph: u64, vx: u64, vy: u64, vw: u64, vh: u64) -> ShgCount {
+    let n = ShgCount {}
+    let nx16 = if vw >= 16 { vw / 16 } else { 1 }
+    let ny16 = if vh >= 16 { vh / 16 } else { 1 }
+    let nx32 = if vw >= 32 { vw / 32 } else { 1 }
+    let ny32 = if vh >= 32 { vh / 32 } else { 1 }
+    let t16 = Vec.filled<u64>(nx16 * ny16, 0u64)
+    let a16 = Vec.filled<u64>(nx16 * ny16, 0u64)
+    let s32 = Vec.filled<i64>(nx32 * ny32 * 3, 0i64)
+    let a32 = Vec.filled<u64>(nx32 * ny32, 0u64)
+    for y in 0..ph {
+        for x in 0..pw {
+            let e0 = if shg_chan(a, pw, x, y, 0) > shg_chan(b, pw, x, y, 0) { shg_chan(a, pw, x, y, 0) - shg_chan(b, pw, x, y, 0) } else { shg_chan(b, pw, x, y, 0) - shg_chan(a, pw, x, y, 0) }
+            let e1 = if shg_chan(a, pw, x, y, 1) > shg_chan(b, pw, x, y, 1) { shg_chan(a, pw, x, y, 1) - shg_chan(b, pw, x, y, 1) } else { shg_chan(b, pw, x, y, 1) - shg_chan(a, pw, x, y, 1) }
+            let e2 = if shg_chan(a, pw, x, y, 2) > shg_chan(b, pw, x, y, 2) { shg_chan(a, pw, x, y, 2) - shg_chan(b, pw, x, y, 2) } else { shg_chan(b, pw, x, y, 2) - shg_chan(a, pw, x, y, 2) }
+            let m = if e0 > e1 { if e0 > e2 { e0 } else { e2 } } else { if e1 > e2 { e1 } else { e2 } }
+            let inside = x >= vx && x < vx + vw && y >= vy && y < vy + vh
+            if !inside {
+                if m > 2 { n.outside += 1 }
+                continue
+            }
+            let lx = x - vx
+            let ly = y - vy
+            if m > 2 { n.over2 += 1 }
+            // The 16 x 16 tiles count the pixels L1 sees; every pixel of a tile counts its part.
+            let tx16 = lx * nx16 / vw
+            let ty16 = ly * ny16 / vh
+            a16[ty16 * nx16 + tx16] += 1
+            if m > 2 { t16[ty16 * nx16 + tx16] += 1 }
+            // The 32 x 32 tiles take the mean of the absolute channel differences.
+            let tx32 = lx * nx32 / vw
+            let ty32 = ly * ny32 / vh
+            let at = ty32 * nx32 + tx32
+            s32[at * 3] += e0
+            s32[at * 3 + 1] += e1
+            s32[at * 3 + 2] += e2
+            a32[at] += 1
+            if m > 8 && (!shg_near_by(a, b, pw, ph, x, y) || !shg_near_by(b, a, pw, ph, x, y)) { n.lone += 1 }
+        }
+    }
+    for i in 0..a16.len() {
+        if a16[i] > 0 {
+            let part = t16[i].to_f64() / a16[i].to_f64()
+            if part > n.tile { n.tile = part }
+        }
+    }
+    for i in 0..a32.len() {
+        if a32[i] > 0 {
+            for c in 0..3u64 {
+                let mean = s32[i * 3 + c].to_f64() / a32[i].to_f64()
+                if mean > n.mean { n.mean = mean }
+            }
+        }
+    }
+    n
+}
+
+/// The limits of design doc 1.4 that this count breaks, by name.
+fn shg_broken(c: ShgCount, all: u64) -> Vec<str> {
+    let v: Vec<str> = []
+    let pct = if all > 0 { c.over2.to_f64() * 100.0 / all.to_f64() } else { 0.0 }
+    if pct > 0.04 { v.push("L1") }
+    if c.lone > 40 { v.push("L2") }
+    if c.tile > 0.15 { v.push("L3") }
+    if c.mean > 2.0 { v.push("L4") }
+    if c.outside > 0 { v.push("outside") }
+    v
+}
+
+/// One offscreen step, then the whole window as RGBA (design doc 4.2 step 2: `Window.read_pixels`, BGRA order).
+priv fn shg_snap(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, pw: u64, ph: u64) -> Vec<u8> needs { ui.WindowHost } {
+    // The scene draws nothing while it is idle, so every snap asks for a full frame first.
+    w.invalidate()
+    let kind = w.step_host_with(s, mut sh, shell_draw)
+    if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present_offscreen(mut w, kind, false) }
+    let total = pw * ph * 4u64
+    let bgra: buf<u8> = std.buf.filled<u8>(total, 0u8)
+    {
+        let dst: [u8] = std.buf.slice_u8_mut(mut bgra, 0u64, total)
+        let _ = sh.read_pixels(mut dst)
+    }
+    let rgba: Vec<u8> = Vec.with_capacity<u8>(total)
+    for i in 0..total / 4u64 {
+        rgba.push(bgra.get(i * 4u64 + 2u64))
+        rgba.push(bgra.get(i * 4u64 + 1u64))
+        rgba.push(bgra.get(i * 4u64))
+        rgba.push(255u8)
+    }
+    rgba
+}
+
+/// One round: the software picture of the bare view (no mask, no smoothing), then the chip's picture of the same
+/// view, counted. 2 when the chip fails; else 0 with the count.
+priv fn shg_round(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, pw: u64, ph: u64, vx: u64, vy: u64, vw: u64, vh: u64) -> (u8, ShgCount) needs { ShgChip, ui.WindowHost, std.sys.Stdio } {
+    // The software draws the view without mask and smoothing: `mask_key = ""`, then `render(true)` (design doc 4.2).
+    s.ses.fx.mask_key = ""
+    s.ses.view_dirty = true
+    let _ = s.ses.render(true)
+    shell_upload(mut s, mut sh)
+    let soft = shg_snap(mut s, mut w, mut sh, pw, ph)
+    // The chip draws the same view through `shg_view` and `shg_done`; step and read_pixels as before.
+    s.ses.view_dirty = true
+    if !shg_view(mut s, mut sh) {
+        std.sys.Stdio.eprintln("compare: the chip did not draw")
+        return (2u8, ShgCount {})
+    }
+    // A picture that fell back to software is no comparison at all (design doc 4.2 step 3).
+    if !s.chip.waits {
+        std.sys.Stdio.eprintln("compare: the chip did not bind its picture: ${s.chip.why}")
+        return (2u8, ShgCount {})
+    }
+    if shg_done(mut s, mut sh) {
+        std.sys.Stdio.eprintln("compare: the chip fell back: ${s.chip.why}")
+        return (2u8, ShgCount {})
+    }
+    let hard = shg_snap(mut s, mut w, mut sh, pw, ph)
+    (0u8, shg_count(soft.view_of(), hard.view_of(), pw, ph, vx, vy, vw, vh))
+}
+
+/// A round with the camera moved by a part of a pixel, as the rule for a view asks (design doc 1.4).
+priv fn shg_round_panned(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, pw: u64, ph: u64, vx: u64, vy: u64, vw: u64, vh: u64, dx: f64, dy: f64) -> (u8, ShgCount) needs { ShgChip, ui.WindowHost, std.sys.Stdio } {
+    Camera.pan(mut s.ses.cam, dx, dy, s.ses.canvas.w.to_f64(), s.ses.canvas.h.to_f64())
+    shg_round(mut s, mut w, mut sh, pw, ph, vx, vy, vw, vh)
+}
+
+/// `--compare` (design doc 4.2): the four limits of the study over the software and the chip picture of one view.
+/// 0 = good, 1 = a fault (one and the same limit over in all three pictures of the rule), 2 = no chip or it failed.
+pub fn shg_compare(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window) -> u8 needs { ShgChip, ui.WindowHost, std.sys.Stdio } {
+    if s.ses.photo_on() {
+        std.sys.Stdio.eprintln("compare: Photo mode has no GPU picture")
+        return 0u8
+    }
+    if !s.chip.on && !shg_start(mut s) {
+        std.sys.Stdio.eprintln("compare: the chip did not start; --compare needs it")
+        return 2u8
+    }
+    let ps = sh.pixel_size()
+    let pw = ps.w.to_u64()
+    let ph = ps.h.to_u64()
+    // The view rect in window pixels: the scene is in points, the window in pixels.
+    let vp = w.vp()
+    let k = (ps.w.to_f32() / vp.w).to_f64()
+    let .Some(r) = w.rect_of(shell_vp_id()) else {
+        std.sys.Stdio.eprintln("compare: no view rect")
+        return 2u8
+    }
+    let fx0 = (r.x.to_f64() * k).floor()
+    let fy0 = (r.y.to_f64() * k).floor()
+    let fx1 = ((r.x + r.w).to_f64() * k).ceil()
+    let fy1 = ((r.y + r.h).to_f64() * k).ceil()
+    let vx = if fx0 < 0.0 { 0u64 } else { fx0.to_u64() }
+    let vy = if fy0 < 0.0 { 0u64 } else { fy0.to_u64() }
+    let vx1 = if fx1 > ps.w.to_f64() { pw } else { fx1.to_u64() }
+    let vy1 = if fy1 > ph.to_f64() { ph } else { fy1.to_u64() }
+    let vw = if vx1 > vx { vx1 - vx } else { 0u64 }
+    let vh = if vy1 > vy { vy1 - vy } else { 0u64 }
+    if vw == 0 || vh == 0 {
+        std.sys.Stdio.eprintln("compare: the view has no pixels")
+        return 2u8
+    }
+    let all = vw * vh
+    let (code, c1) = shg_round(mut s, mut w, mut sh, pw, ph, vx, vy, vw, vh)
+    if code != 0 { return code }
+    let bad = shg_broken(c1, all)
+    let pct = c1.over2.to_f64() * 100.0 / all.to_f64()
+    if bad.len() == 0 {
+        std.sys.Stdio.eprintln("compare ${vw} x ${vh} px: over 2 levels ${ses_num(pct)} %, lone ${c1.lone}, tile ${ses_num(c1.tile)}, mean ${ses_num(c1.mean)}, outside ${c1.outside}: ok")
+        return 0u8
+    }
+    // The rule for a view (design doc 1.4): two more pictures of each renderer with the camera moved by a part
+    // of a pixel; the view has a fault when one and the same limit is over in all three pictures.
+    let (code2, c2) = shg_round_panned(mut s, mut w, mut sh, pw, ph, vx, vy, vw, vh, 0.37, 0.41)
+    if code2 != 0 { return code2 }
+    let (code3, c3) = shg_round_panned(mut s, mut w, mut sh, pw, ph, vx, vy, vw, vh, -0.29 - 0.37, -0.33 - 0.41)
+    if code3 != 0 { return code3 }
+    let bad2 = shg_broken(c2, all)
+    let bad3 = shg_broken(c3, all)
+    let same: Vec<str> = []
+    for i in 0..bad.len() {
+        if bad2.contains(bad[i]) && bad3.contains(bad[i]) { same.push(bad[i].clone()) }
+    }
+    std.sys.Stdio.eprintln("compare ${vw} x ${vh} px: over 2 levels ${ses_num(pct)} %, lone ${c1.lone}, tile ${ses_num(c1.tile)}, mean ${ses_num(c1.mean)}, outside ${c1.outside}")
+    if same.len() == 0 {
+        std.sys.Stdio.eprintln("compare: the limits hold after the moved pictures: ok")
+        return 0u8
+    }
+    for i in 0..same.len() { std.sys.Stdio.eprintln("compare: fault in ${same[i]} (over in all three pictures)") }
+    1u8
+}

@@ -262,8 +262,10 @@ uint64_t bgx_draw(uint64_t w, uint64_t h, uint64_t samples, const uint32_t *cmds
         depth = target(MTLPixelFormatDepth32Float, w, h, (int)samples, tm, MTLTextureUsageRenderTarget);
     }
     id<MTLBuffer> bi = copy(items, ni * 4), bd = copy(draws, nd * 4), bs = copy(states, ns);
-    if (!shown[next] || !depth || (aa && !many) || !bi || !bd || !bs) { say(@"no graphics memory"); return 0; }
     struct { float w, h; uint32_t smooth, pad; } frame = { (float)w, (float)h, (uint32_t)aa, 0 };
+    // The frame as a buffer: setVertexBytes is not seen by the fragment stage here, and the marks need w and h too.
+    id<MTLBuffer> bf = copy(&frame, sizeof frame);
+    if (!shown[next] || !depth || (aa && !many) || !bi || !bd || !bs || !bf) { say(@"no graphics memory"); return 0; }
     MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
     p.colorAttachments[0].texture = aa ? many : ring[next];
     p.colorAttachments[0].resolveTexture = aa ? ring[next] : nil;
@@ -276,7 +278,6 @@ uint64_t bgx_draw(uint64_t w, uint64_t h, uint64_t samples, const uint32_t *cmds
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:p];
     if (!e) { say(@"the chip takes no commands"); return 0; }
-    [e setVertexBytes:&frame length:sizeof frame atIndex:2];
     for (size_t i = 0; i < nc; i += 6) {
         const uint32_t *c = cmds + i;
         if (!c[2]) continue;
@@ -286,7 +287,7 @@ uint64_t bgx_draw(uint64_t w, uint64_t h, uint64_t samples, const uint32_t *cmds
             [e setDepthClipMode:MTLDepthClipModeClamp];
             [e setCullMode:MTLCullModeNone];
             [e setVertexBuffer:bi offset:0 atIndex:0];
-            [e setVertexBytes:&frame length:sizeof frame atIndex:2];
+            [e setVertexBuffer:bf offset:0 atIndex:2];
             [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:(NSUInteger)c[1] * 6 vertexCount:(NSUInteger)c[2] * 6];
             continue;
         }
@@ -298,7 +299,7 @@ uint64_t bgx_draw(uint64_t w, uint64_t h, uint64_t samples, const uint32_t *cmds
             [e setDepthClipMode:MTLDepthClipModeClamp];
             [e setCullMode:MTLCullModeNone];
             [e setVertexBuffer:m->ends offset:0 atIndex:1];
-            [e setVertexBytes:&frame length:sizeof frame atIndex:2];
+            [e setVertexBuffer:bf offset:0 atIndex:2];
             [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:(NSUInteger)m->nseg * 6];
             continue;
         }
