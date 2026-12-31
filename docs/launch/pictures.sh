@@ -57,7 +57,7 @@ small edge-chamfer edge-chamfer 1350 900 690 520 1200 800
 
 # A curve with four control points and its curvature comb.
 shot curve --run "47,at:-:-45:-20:0,at:-:-15:35:0,at:-:15:-35:0,at:-:45:20:0,134,120,wait:9000,look"
-small curve curve 1350 900 680 520 1200 800
+small curve curve 1350 900 680 545 1200 800
 
 # The list of commands.
 shot commands --demo --palette --run "130"
@@ -69,9 +69,9 @@ BENCH="20,at:-:-60:-60:0,60,pull:-:-40:-26:0:40:26:0,67,set:Distance:6,113,114,\
 10,at:-:26:0:6,set:Width:8,set:Depth:52,set:Height:30,way:Result:Add,113,114,\
 twice:0:0:6,32,set:Turn X:180,113,114,131"
 shot print-before --run "$BENCH,120,wheel:-:470:400:-10:-88,wait:9000,look"
-small print-before print-before 1458 972 660 500 1200 800
+small print-before print-before 1230 820 726 504 1200 800
 shot print-after --run "$BENCH,twice:0:0:36,46,114,120,wheel:-:470:400:-10:-8,wait:9000,look"
-small print-after print-after 1458 972 660 500 1200 800
+small print-after print-after 1230 820 726 504 1200 800
 
 # A Gridfinity bin of 3 x 2 cells with its panel.
 shot bin --run "40,set:Cells X:3,set:Cells Y:2,set:Height units:4,flag:Magnet holes,set:Compartments X:2"
