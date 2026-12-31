@@ -268,14 +268,18 @@ Quality, the flag Printed look, and the buttons Save photo and Back to model. `E
 ## Shell duties
 
 - Panels as drawn above, from `toolbar()`, `doc.bodies`, `doc.d.features` + `doc.errors` + `doc.d.cursor`, `panel()`, `doc.d.params`.
-- Step row: click = `click_step`; small buttons: on/off (`toggle_step`), delete (`delete_step`); a (!) with the error text under the row when `doc.errors[i] != ""`. A thin "history marker" row can be clicked into any position (`set_marker`).
+- Step row: click = `click_step`; small buttons: on/off (`toggle_step`), delete (`delete_step`); a (!) with the error text under the row when `doc.errors[i] != ""`. A step that picks from an earlier one stands under it, indented by its depth: the list reads as a feature tree. A thin "history marker" row can be clicked into any position (`set_marker`).
 - Body row: eye (`toggle_body_hidden`), colour chip cycling 8 colours (`set_body_color`), click = `click_body`, double-click to rename.
 - Panel: one text field per `SesField` (commit on Enter, Tab or blur with `set_field`; Esc reverts; a click selects the whole number, so typed digits replace it, and the next click places the caret; the text of a sketch text keeps the caret), a checkbox per `SesFlag`, a segmented control or select per `SesChoice`, buttons per `SesButton` (`command(cmd)`). Re-sync the field texts whenever `panel_rev` changes. Field error text in red under the field.
 - Bar beside the selection (`ses_quick.blood`): at most six tools for what is selected. It stands above the selected bodies, else below them,
   else right or left of them (`ses_quick_place`). When they leave no room, the body of the last click counts alone, then the selected face or
   edge alone. In a sketch: the shapes with a selected part, then the selected parts, then the last one. The bar always stays in the view, above the hint.
 - Arrow keys (`ses_nudge.blood`, `shell_nudge.blood`): Up and Down in a number field change the number by the step of the field (`SesField.nud`: step, limits, whole numbers) and set it as Enter does. The field keeps the focus with the whole number selected. A typed number that is not set yet counts. In a formula, a name or a text the two keys move the caret. The presses in one field are one change for Undo, until another change, a command or the end of the focus. `Cmd+Z` in the field takes them back, as long as the field stays (`nud_follow`: a field that goes away with the focus in it gets no Blur). The named values work the same. The value of a new name changes only its text, and in the view the keys change the last number that is typed.
-- Named values: rows "name = expression -> value"; add row; uses `set_param` / `remove_param`. A click selects the whole expression, as in the panel.
+- Parameters (named values): rows "name = expression -> value unit"; the unit comes from the expression (`expr_unit_word`), and under a name
+  other things use, "used by" lists them (`doc_param_uses`). A field whose text is a name or uses one wears a mark. Add row; uses
+  `set_param` / `remove_param`. A click selects the whole expression, as in the panel. When a value edit breaks a later step the message
+  names the change: "wall_t = 80 breaks Step 2, Shell 1: ...". A sketch dimension carries a name of its own (`SkCon.name`, typed in the Name
+  field beside its size): constraints after it use the name, and `sks_seed_names` puts the named dimensions into the env before the solve.
   Each empty field of the add row shows an example (`wall`, `2.4 or width / 2`) and has a tip until it has the focus. A line under the row says what
   the block is for while there is no value. A refused name or value stays in its fields, and the message gives the reason of the session.
 - Command palette: all `ses_commands()` filtered by a case-insensitive substring. The exact name comes first, then the names that start with the text, then the rest. Enter runs the first match.
