@@ -1,0 +1,245 @@
+/// Texture skins: relief patterns on a face, the way bumpmesh-style texturing works, grown wholly
+/// in the program. Every pattern is a procedural field sampled on a grid of cells; each cell takes
+/// one small solid (a pyramid, a sphere cap, a hex pocket, a ridge) that is unioned onto or cut
+/// out of a plate. No image, no account and no network is involved at any step: the pattern is
+/// arithmetic, so a skin regenerates bit-for-bit from its parameters.
+///
+/// A skin stands in a frame like a magnet pocket: the origin is on the surface of the part, the
+/// z axis points out of it. `tx_skin` makes a standalone tile (a base plate under the relief);
+/// `tx_apply` puts the same relief straight onto a part through a boolean.
+namespace bw
+
+pub struct TxError { pub msg: str }
+
+/// What a cell grows. Knurl is a grid of square pyramids, Dots round caps, Hex hexagon pockets,
+/// Wave parallel ridges.
+pub const TX_KNURL: u8 = 0
+pub const TX_DOTS: u8 = 1
+pub const TX_HEX: u8 = 2
+pub const TX_WAVE: u8 = 3
+
+/// The base plate of a standalone skin, mm: deep enough that a recess never breaks through.
+pub const TX_BASE: f64 = 1.6
+
+/// How far a cutter stands out of the surface, so the cut is clean (as in magnet.blood).
+const TX_OVER: f64 = 0.2
+
+/// How far a raised element sinks into the plate, so every union overlaps instead of touching.
+const TX_LIP: f64 = 0.2
+
+/// At most this many cells in one skin, so a step cannot run away.
+const TX_MAX_CELLS: u64 = 400
+
+pub struct TxParams {
+    /// TX_KNURL, TX_DOTS, TX_HEX or TX_WAVE.
+    pub pattern: u8
+    /// Cell pitch, mm: how far neighbouring cells sit apart.
+    pub pitch: f64
+    /// Relief height, mm: how far a cap stands proud or a pocket cuts in.
+    pub depth: f64
+    /// True raises the relief onto the surface, false cuts it in.
+    pub raised: bool
+}
+
+priv fn tx_num(x: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    if x == x && absf(x) < 1000000000.0 { clampf(x, lo, hi) } else { fallback }
+}
+
+/// The parameters of a Texture step: pattern 0 to 3 (anything else becomes Knurl), pitch 1 to
+/// 20 mm, depth 0.2 to 3 mm; bad numbers take the defaults.
+pub fn tx_params(pattern: f64, pitch: f64, depth: f64, raised: bool) -> TxParams {
+    let st = pattern.to_u8()
+    if st > TX_WAVE { st = TX_KNURL }
+    TxParams { pattern: st, pitch: tx_num(pitch, 1.0, 20.0, 4.0), depth: tx_num(depth, 0.2, 3.0, 0.6), raised }
+}
+
+pub fn tx_default() -> TxParams { tx_params(TX_KNURL.to_f64(), 4.0, 0.6, true) }
+
+/// "Knurl", "Dots", "Hex", "Wave": the names of `TX_KNURL` to `TX_WAVE`.
+pub fn tx_patterns() -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("Knurl")
+    out.push("Dots")
+    out.push("Hex")
+    out.push("Wave")
+    out
+}
+
+/// The sphere or ridge radius a pattern needs for its cap to reach `depth`: at least the pitch
+/// fraction, never less than the depth asks for.
+priv fn tx_round_r(p: TxParams, frac: f64) -> f64 { maxf(p.pitch * frac, p.depth * 1.2) }
+
+/// The hex circumradius of a cell, mm: across flats comes to about 0.8 of the pitch.
+priv fn tx_hex_rc(p: TxParams) -> f64 { p.pitch * 0.47 }
+
+/// The cell centres of one skin as (u, v) in the frame's plane, keeping every element inside the
+/// rectangle `w` by `h`. Fails when there are more cells than `TX_MAX_CELLS`.
+priv fn tx_cells(p: TxParams, w: f64, h: f64) -> Vec<V2> fails { TxError } {
+    let out: Vec<V2> = []
+    if p.pattern == TX_WAVE {
+        // Ridges run along u: the margin only counts across them.
+        let rr = tx_round_r(p, 0.4)
+        let iv = h * 0.5 - rr
+        if iv <= 0.0 { return out }
+        let nrow = ((iv * 2.0) / p.pitch).floor().to_u64() + 1
+        for j in 0..nrow {
+            let cv = 0.0 - iv + j.to_f64() * p.pitch
+            out.push(V2 { x: 0.0, y: cv })
+            if out.len() > TX_MAX_CELLS { fail TxError { msg: "Too many texture cells at this pitch" } }
+        }
+        return out
+    }
+    let m = if p.pattern == TX_KNURL { p.pitch * 0.7 } else if p.pattern == TX_HEX { tx_hex_rc(p) } else { tx_round_r(p, 0.35) }
+    let iu = w * 0.5 - m
+    let iv = h * 0.5 - m
+    if iu <= 0.0 || iv <= 0.0 { return out }
+    let nrow = ((iv * 2.0) / p.pitch).floor().to_u64() + 1
+    for j in 0..nrow {
+        let cv = 0.0 - iv + j.to_f64() * p.pitch
+        // Odd rows shift by half a pitch, so knurl and dots read as a diamond field.
+        let du = if j % 2 == 1 { p.pitch * 0.5 } else { 0.0 }
+        let ncol = ((iu * 2.0 - du) / p.pitch).floor().to_u64() + 1
+        for i in 0..ncol {
+            let cu = 0.0 - iu + du + i.to_f64() * p.pitch
+            out.push(V2 { x: cu, y: cv })
+            if out.len() > TX_MAX_CELLS { fail TxError { msg: "Too many texture cells at this pitch" } }
+        }
+    }
+    out
+}
+
+/// A square spike: the base square of half extent `half` at z = `zb`, the apex at z = `za`.
+/// Up when za is above zb, down otherwise; the windings then always face out. Faces: 0 base,
+/// 1 to 4 the sides.
+priv fn tx_spike(cu: f64, cv: f64, half: f64, zb: f64, za: f64) -> Solid {
+    let up = za > zb
+    let s = Solid.new()
+    let p0 = s.vert(v3(cu - half, cv - half, zb))
+    let p1 = s.vert(v3(cu + half, cv - half, zb))
+    let p2 = s.vert(v3(cu + half, cv + half, zb))
+    let p3 = s.vert(v3(cu - half, cv + half, zb))
+    let ap = s.vert(v3(cu, cv, za))
+    let c = v3(cu, cv, zb)
+    let f0 = s.face(face_plane(0, c, if up { V3.axis(2).neg() } else { V3.axis(2) }))
+    if up {
+        s.add_quad(p0, p3, p2, p1, f0)
+    } else {
+        s.add_quad(p0, p1, p2, p3, f0)
+    }
+    // Each side runs along one base edge to the apex, wound so its normal faces out.
+    for i in 0..4u64 {
+        let a = if i == 0 { p0 } else if i == 1 { p1 } else if i == 2 { p2 } else { p3 }
+        let b = if i == 0 { p1 } else if i == 1 { p2 } else if i == 2 { p3 } else { p0 }
+        let pts: Vec<V3> = [s.pos[a], s.pos[b], s.pos[ap]]
+        let n = prim_ring_normal(pts)
+        let f = s.face(face_plane(1 + i, c, if up { n } else { n.neg() }))
+        if up {
+            s.add_tri(a, b, ap, f)
+        } else {
+            s.add_tri(a, ap, b, f)
+        }
+    }
+    s
+}
+
+/// The solid of one cell at (cu, cv), built in skin-local coordinates: the surface is z = 0 and
+/// +z is out. A raised cell overlaps the plate by `TX_LIP`; a cutter reaches `TX_OVER` out.
+/// `len` is the ridge length only Wave reads.
+priv fn tx_cell_solid(p: TxParams, cu: f64, cv: f64, len: f64) -> Solid {
+    if p.pattern == TX_KNURL {
+        let half = p.pitch * 0.45
+        if p.raised {
+            return tx_spike(cu, cv, half, 0.0 - TX_LIP, p.depth)
+        }
+        // The pocket keeps the pyramid taper past the surface, so its mouth is wider than the cell.
+        let mouth = half * (p.depth + TX_OVER) / p.depth
+        return tx_spike(cu, cv, mouth, TX_OVER, 0.0 - p.depth)
+    }
+    if p.pattern == TX_DOTS {
+        let r = tx_round_r(p, 0.35)
+        let cz = if p.raised { p.depth - r } else { r - p.depth }
+        return prim_sphere(v3(cu, cv, cz), r)
+    }
+    if p.pattern == TX_HEX {
+        let prof = Profile.of(loop_polygon(V2 { x: cu, y: cv }, tx_hex_rc(p), 6, 0.0, 0))
+        if p.raised {
+            return prim_extrude(prof, Frame.world(), 0.0 - TX_LIP, p.depth)
+        }
+        return prim_extrude(prof, Frame.world(), 0.0 - p.depth, TX_OVER)
+    }
+    // Wave: one ridge along u, sunk so its crest reaches the depth.
+    let rr = tx_round_r(p, 0.4)
+    let cz = if p.raised { p.depth - rr } else { rr - p.depth }
+    let f = Frame { o: v3(0.0 - len * 0.5, cv, cz), x: V3.axis(1), y: V3.axis(2), z: V3.axis(0) }
+    prim_cylinder(f, rr, len)
+}
+
+/// Moves a solid made in skin-local coordinates into the world. A left-handed frame would turn
+/// the solid inside out, so its y axis is made anew from z and x (as in magnet.blood).
+priv fn tx_place(mut s: Solid, frame: Frame) {
+    let z = frame.z.norm()
+    let x0 = frame.x.sub(z.scale(frame.x.dot(z)))
+    let x = if x0.len() < 0.000001 { z.any_perp().norm() } else { x0.norm() }
+    let f = Frame { o: frame.o, x, y: z.cross(x).norm(), z }
+    s.transform(f.matrix())
+}
+
+priv fn tx_frame_ok(f: Frame) -> bool {
+    let sum = f.o.x + f.o.y + f.o.z + f.x.x + f.x.y + f.x.z + f.z.x + f.z.y + f.z.z
+    sum == sum && absf(sum) < 1000000000.0 && f.z.len() > 0.000001
+}
+
+/// The cells of one skin placed into the world through `frame`. An unusable frame leaves them
+/// in local coordinates rather than trapping.
+priv fn tx_placed(p: TxParams, w: f64, h: f64, frame: Frame) -> Vec<Solid> fails { TxError } {
+    let cells = tx_cells(p, w, h)?
+    let len = maxf(w - p.pitch, p.pitch)
+    let out: Vec<Solid> = []
+    for i in 0..cells.len() {
+        let c = cells[i].clone()
+        let e = tx_cell_solid(p, c.x, c.y, len)
+        if tx_frame_ok(frame) { tx_place(mut e, frame) }
+        out.push(e)
+    }
+    out
+}
+
+/// A standalone texture tile: a base plate `TX_BASE` thick under the surface with the relief
+/// raised on it or cut into it, `w` by `h` mm centred on the frame origin. Fails when the cell
+/// count runs away or the relief is too complex to combine.
+pub fn tx_skin(p: TxParams, frame: Frame, w: f64, h: f64) -> Solid fails { TxError } {
+    let w2 = tx_num(w, 2.0, 500.0, 40.0)
+    let h2 = tx_num(h, 2.0, 500.0, 40.0)
+    let els = tx_placed(p, w2, h2, frame)?
+    let out = prim_box(v3(0.0 - w2 * 0.5, 0.0 - h2 * 0.5, 0.0 - TX_BASE), v3(w2 * 0.5, h2 * 0.5, 0.0))
+    for i in 0..els.len() {
+        let e = els[i].clone()
+        out = if p.raised {
+            csg_union(out, e) catch { CsgError { .. } => Solid.new() }
+        } else {
+            csg_subtract(out, e) catch { CsgError { .. } => Solid.new() }
+        }
+        if out.is_empty() { fail TxError { msg: "This texture is too complex to combine" } }
+    }
+    out
+}
+
+/// The same relief on a part: `tx_apply` unions the raised cells onto `part` or subtracts the
+/// pockets from it, through booleans. The frame puts the origin on the surface to texture.
+pub fn tx_apply(part: Solid, frame: Frame, p: TxParams, w: f64, h: f64) -> Solid fails { TxError } {
+    let w2 = tx_num(w, 2.0, 500.0, 40.0)
+    let h2 = tx_num(h, 2.0, 500.0, 40.0)
+    let els = tx_placed(p, w2, h2, frame)?
+    if els.len() == 0 { fail TxError { msg: "The texture region is too small for one cell" } }
+    let out = part.clone()
+    for i in 0..els.len() {
+        let e = els[i].clone()
+        out = if p.raised {
+            csg_union(out, e) catch { CsgError { .. } => Solid.new() }
+        } else {
+            csg_subtract(out, e) catch { CsgError { .. } => Solid.new() }
+        }
+        if out.is_empty() { fail TxError { msg: "This texture is too complex to combine" } }
+    }
+    out
+}
