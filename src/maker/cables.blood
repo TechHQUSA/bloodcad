@@ -1,0 +1,331 @@
+/// Cables and wires: route them along waypoints with bend-radius fillets, hang slack spans with
+/// a parabolic sag, sweep the route as a tube solid, check it against collision bodies, and swing
+/// a flexible joint toward a target inside its bend radius.
+///
+/// Units are mm, world Z-up; sag hangs along -Z. The bend radius is the centreline radius of the
+/// routed path. Sag is applied per span between the corner tangent points, so the joint where a
+/// sagged span meets an arc can crease by the sag's end slope; keep `slack` small for smooth runs.
+namespace bw
+
+pub struct CbError { pub msg: str }
+
+/// A wire or cable: outer diameter `d`, smallest centreline bend radius `r_min`.
+pub struct CbWire { pub name: str, pub d: f64, pub r_min: f64 }
+
+/// One rounded corner of a route: the entry and exit tangent points and the arc samples between
+/// them, endpoints excluded. A straight or reversed corner gives the vertex and an empty arc.
+pub struct CbCorner { pub tin: V3, pub tout: V3, pub arc: Vec<V3> }
+
+/// The static rule of thumb: the smallest centreline radius is this many diameters.
+pub const CB_BEND_K: f64 = 5.0
+/// The most slack a span carries, as a fraction of its chord; the parabola stops being honest past it.
+pub const CB_SLACK_MAX: f64 = 0.5
+
+priv fn cb_finite(x: f64) -> bool { x == x && absf(x) < 1000000000.0 }
+
+priv fn cb_num(x: f64, lo: f64, hi: f64) -> Option<f64> {
+    if cb_finite(x) && x >= lo && x <= hi { .Some(x) } else { .None }
+}
+
+priv fn cb_ok(p: V3) -> bool {
+    let s = p.x + p.y + p.z
+    cb_finite(s)
+}
+
+/// Drops consecutive points closer than a tenth of a millimetre.
+priv fn cb_dedupe(pts: Vec<V3>) -> Vec<V3> {
+    let out: Vec<V3> = []
+    for i in 0..pts.len() {
+        if out.len() == 0 || pts[i].sub(out[out.len() - 1]).len() >= 0.0001 {
+            out.push(pts[i].clone())
+        }
+    }
+    out
+}
+
+priv fn cb_wire_name(d: f64) -> str {
+    let name = ""
+    std.text.push_f64_trimmed(mut name, d, 2)
+    name.push("mm")
+    name
+}
+
+/// "1mm", "1.5mm", "2mm", "3mm", "4mm", "5mm", "6mm" in that order; `r_min` is CB_BEND_K * d.
+pub fn cb_wire_table() -> Vec<CbWire> {
+    let v: [f64; 7] = [1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let out: Vec<CbWire> = []
+    for i in 0..7u64 {
+        let d = v[i]
+        out.push(CbWire { name: cb_wire_name(d), d, r_min: CB_BEND_K * d })
+    }
+    out
+}
+
+/// The wire called `name`, such as "2mm".
+pub fn cb_find(name: str) -> Option<CbWire> {
+    let t = cb_wire_table()
+    for i in 0..t.len() {
+        if t[i].name == name { return .Some(t[i].clone()) }
+    }
+    .None
+}
+
+/// Smallest centreline bend radius of a wire of diameter `d` bent at `times` diameters.
+/// Bad numbers give 0.
+pub fn cb_rmin(d: f64, times: f64) -> f64 {
+    if !cb_finite(d) || d <= 0.0 { return 0.0 }
+    let k = clampf(if cb_finite(times) { times } else { CB_BEND_K }, 1.0, 50.0)
+    k * d
+}
+
+/// Rounds one corner at radius `r`: tangent points on the legs and arc samples between them.
+/// A corner straighter than about 1 degree or sharper than about 175 degrees keeps its vertex
+/// and gives no arc; a radius too big for the legs is shrunk to fit.
+priv fn cb_corner(a: V3, b: V3, c: V3, r: f64, per: u64) -> CbCorner {
+    let e1 = a.sub(b).norm()
+    let e2 = c.sub(b).norm()
+    let theta = std.f64.atan2(e1.cross(e2).len(), clampf(e1.dot(e2), 0.0 - 1.0, 1.0))
+    if theta < 0.02 || theta > PI - 0.05 {
+        return CbCorner { tin: b.clone(), tout: b.clone(), arc: [] }
+    }
+    let half = theta * 0.5
+    let dist = r / half.tan()
+    let cap = 0.49 * minf(a.sub(b).len(), c.sub(b).len())
+    if dist > cap { dist = cap }
+    let reff = dist * half.tan()
+    let tin = b.madd(e1, dist)
+    let tout = b.madd(e2, dist)
+    let o = b.madd(e1.add(e2).norm(), reff / half.sin())
+    let s = tin.sub(o)
+    let turn = PI - theta
+    let axis = s.cross(tout.sub(o)).norm()
+    let n = clampf((turn / (PI / 2.0)).ceil() * per.to_f64(), 2.0, 256.0).to_u64()
+    let arc: Vec<V3> = []
+    for k in 1..n {
+        arc.push(o.add(M4.rotate(axis, turn * k.to_f64() / n.to_f64()).point(s)))
+    }
+    CbCorner { tin, tout, arc }
+}
+
+/// Rounds every interior corner of a polyline at radius `r`, `per` arc samples per 90 degrees.
+pub fn cb_fillet(pts: Vec<V3>, r: f64, per: u64) -> Vec<V3> {
+    let p = cb_dedupe(pts)
+    if p.len() < 3 { return p }
+    let rr = clampf(if cb_finite(r) { r } else { 1.0 }, 0.05, 10000.0)
+    let pp = clampf(per.to_f64(), 1.0, 8.0).to_u64()
+    let out: Vec<V3> = []
+    out.push(p[0].clone())
+    for i in 1..p.len() - 1 {
+        let k = cb_corner(p[i - 1], p[i], p[i + 1], rr, pp)
+        out.push(k.tin.clone())
+        if k.tout.sub(k.tin).len() >= 0.0001 {
+            for j in 0..k.arc.len() { out.push(k.arc[j].clone()) }
+            out.push(k.tout.clone())
+        }
+    }
+    out.push(p[p.len() - 1].clone())
+    out
+}
+
+/// Parabolic samples of a hanging span: `n + 1` points from `a` to `b`, the middle `drop` below
+/// the chord along -Z. The endpoints are exact; `drop` 0 gives a straight run.
+pub fn cb_sag(a: V3, b: V3, drop: f64, n: u64) -> Vec<V3> {
+    let nn = clampf(n.to_f64(), 1.0, 64.0).to_u64()
+    let dd = if cb_finite(drop) && drop > 0.0 { minf(drop, 10000.0) } else { 0.0 }
+    let out: Vec<V3> = []
+    for k in 0..nn + 1 {
+        let t = k.to_f64() / nn.to_f64()
+        let p = V3.lerp(a, b, t)
+        out.push(V3 { x: p.x, y: p.y, z: p.z - dd * 4.0 * t * (1.0 - t) })
+    }
+    out
+}
+
+/// Sag depth of a span whose cable is `extra` mm longer than its chord, the parabolic
+/// approximation for small sag: sqrt(3 * chord * extra / 8). Bad numbers give 0.
+pub fn cb_slack_drop(chord: f64, extra: f64) -> f64 {
+    let c = if cb_finite(chord) && chord > 0.0 { minf(chord, 1000000.0) } else { 0.0 }
+    let e = if cb_finite(extra) && extra > 0.0 { minf(extra, 1000000.0) } else { 0.0 }
+    (3.0 * c * e / 8.0).sqrt()
+}
+
+/// Even points along the polyline about `step` mm apart; the first and last are kept.
+pub fn cb_resample(path: Vec<V3>, step: f64) -> Vec<V3> {
+    let p = cb_dedupe(path)
+    if p.len() < 2 { return p }
+    let st = clampf(if cb_finite(step) { step } else { 1.0 }, 0.05, 1000.0)
+    let total = 0.0
+    for i in 1..p.len() { total = total + p[i].sub(p[i - 1]).len() }
+    let n = clampf((total / st).ceil(), 1.0, 4096.0).to_u64()
+    let out: Vec<V3> = []
+    let seg = 0u64
+    let acc = 0.0
+    for k in 0..n + 1 {
+        let want = total * k.to_f64() / n.to_f64()
+        while seg + 1 < p.len() && acc + p[seg + 1].sub(p[seg]).len() < want {
+            acc = acc + p[seg + 1].sub(p[seg]).len()
+            seg = seg + 1
+        }
+        let l = p[seg + 1].sub(p[seg]).len()
+        let t = clampf((want - acc) / l, 0.0, 1.0)
+        out.push(V3.lerp(p[seg], p[seg + 1], t))
+    }
+    out
+}
+
+/// Appends one sagged span to `out`: `a` excluded, `b` included.
+priv fn cb_push_span(mut out: Vec<V3>, a: V3, b: V3, slack: f64, r: f64) {
+    let l = a.sub(b).len()
+    if l < 0.0001 { return }
+    let drop = cb_slack_drop(l, slack * l)
+    let n = clampf((l / maxf(r, 1.0)).ceil(), 1.0, 48.0).to_u64()
+    let pts = cb_sag(a, b, drop, n)
+    for k in 1..pts.len() { out.push(pts[k].clone()) }
+}
+
+/// The routed centreline: waypoints rounded at `r_min` (`per` samples per 90 degrees at the
+/// corners), every span hung by its slack — extra length as a fraction of the chord, 0 is taut.
+pub fn cb_route(pts: Vec<V3>, r_min: f64, slack: f64, per: u64) -> Vec<V3> fails { CbError } {
+    let p = cb_dedupe(pts)
+    if p.len() < 2 { fail CbError { msg: "a cable route needs two different points" } }
+    for i in 0..p.len() {
+        if !cb_ok(p[i]) { fail CbError { msg: "cable route point is not a finite number" } }
+    }
+    let r = cb_num(r_min, 0.1, 10000.0) ?? fail CbError { msg: "bend radius must be between 0.1 and 10000 mm" }
+    let sl = clampf(if cb_finite(slack) { slack } else { 0.0 }, 0.0, CB_SLACK_MAX)
+    let pp = clampf(per.to_f64(), 1.0, 8.0).to_u64()
+    let corners: Vec<CbCorner> = []
+    for i in 1..p.len() - 1 { corners.push(cb_corner(p[i - 1], p[i], p[i + 1], r, pp)) }
+    let out: Vec<V3> = []
+    out.push(p[0].clone())
+    let from = p[0]
+    for i in 0..corners.len() {
+        let c = corners[i].clone()
+        cb_push_span(mut out, from, c.tin.clone(), sl, r)
+        if c.tout.sub(c.tin).len() >= 0.0001 {
+            for j in 0..c.arc.len() { out.push(c.arc[j].clone()) }
+            out.push(c.tout.clone())
+            from = c.tout.clone()
+        }
+    }
+    cb_push_span(mut out, from, p[p.len() - 1], sl, r)
+    out
+}
+
+/// Sweeps the path as a round tube of diameter `d`, `n_ring` vertices around each ring. The path
+/// must be deduplicated and about evenly spaced (cb_resample); each ring follows the local
+/// tangent, so a bend tighter than the ring spacing kinks.
+pub fn cb_tube(path: Vec<V3>, d: f64, n_ring: u64) -> Solid fails { CbError } {
+    let p = cb_dedupe(path)
+    if p.len() < 2 { fail CbError { msg: "a cable tube needs two different points" } }
+    for i in 0..p.len() {
+        if !cb_ok(p[i]) { fail CbError { msg: "cable tube point is not a finite number" } }
+    }
+    let r = cb_num(d, 0.2, 200.0) ?? fail CbError { msg: "cable diameter must be between 0.2 and 200 mm" }
+    let n = clampf(n_ring.to_f64(), 3.0, 64.0).to_u64()
+    let rr = r * 0.5
+    let rings: Vec<Vec<V3>> = []
+    for i in 0..p.len() {
+        let t = if i == 0 { p[1].sub(p[0]).norm() } else if i + 1 == p.len() { p[i].sub(p[i - 1]).norm() } else { p[i + 1].sub(p[i - 1]).norm() }
+        let u = t.any_perp()
+        let w = t.cross(u)
+        let c = p[i]
+        let ring: Vec<V3> = []
+        for k in 0..n {
+            let a = TAU * k.to_f64() / n.to_f64()
+            ring.push(c.madd(u, rr * a.cos()).madd(w, rr * a.sin()))
+        }
+        rings.push(ring)
+    }
+    let s = prim_loft(rings)
+    if s.is_empty() { fail CbError { msg: "the cable tube loft came out empty" } }
+    s
+}
+
+/// The collision body of a cable sample: a box `r` around the point.
+pub fn cb_around(p: V3, r: f64) -> Aabb {
+    let rr = clampf(if cb_finite(r) && r > 0.0 { r } else { 0.0 }, 0.0, 10000.0)
+    Aabb {
+        lo: V3 { x: p.x - rr, y: p.y - rr, z: p.z - rr },
+        hi: V3 { x: p.x + rr, y: p.y + rr, z: p.z + rr },
+    }
+}
+
+/// Distance from a point to a box: 0 when inside.
+priv fn cb_box_dist(p: V3, b: Aabb) -> f64 {
+    let gx = maxf(maxf(b.lo.x - p.x, p.x - b.hi.x), 0.0)
+    let gy = maxf(maxf(b.lo.y - p.y, p.y - b.hi.y), 0.0)
+    let gz = maxf(maxf(b.lo.z - p.z, p.z - b.hi.z), 0.0)
+    (gx * gx + gy * gy + gz * gz).sqrt()
+}
+
+/// Indices of the path samples whose surface — radius `r` plus clearance `clear` — enters a
+/// collision body. Empty boxes are ignored; a negative `clear` counts as 0.
+pub fn cb_hits(path: Vec<V3>, r: f64, clear: f64, boxes: Vec<Aabb>) -> Vec<u64> {
+    let rr = clampf(if cb_finite(r) && r > 0.0 { r } else { 0.0 }, 0.0, 10000.0)
+    let cc = clampf(if cb_finite(clear) && clear > 0.0 { clear } else { 0.0 }, 0.0, 1000.0)
+    let out: Vec<u64> = []
+    for i in 0..path.len() {
+        let hit = false
+        for j in 0..boxes.len() {
+            if !Aabb.is_empty(boxes[j]) && cb_box_dist(path[i], boxes[j]) < rr + cc { hit = true }
+        }
+        if hit { out.push(i) }
+    }
+    out
+}
+
+/// True when no sample of the cable comes within `r + clear` of any collision body.
+pub fn cb_clear(path: Vec<V3>, r: f64, clear: f64, boxes: Vec<Aabb>) -> bool {
+    cb_hits(path, r, clear, boxes).len() == 0
+}
+
+/// The swing envelope of a flexible joint: a cone of length `len` and half angle `half_deg`
+/// degrees about `dir` from the anchor. Keep other geometry out of it — the joint can move
+/// anywhere inside. Conservative on purpose: the whole cone, not just the swept arcs.
+pub fn cb_flex_cone(anchor: V3, dir: V3, len: f64, half_deg: f64) -> Solid fails { CbError } {
+    if !cb_ok(anchor) { fail CbError { msg: "joint anchor is not a finite number" } }
+    if !cb_ok(dir) { fail CbError { msg: "joint direction is not a finite number" } }
+    let u = dir.norm()
+    if u.len() < 0.5 { fail CbError { msg: "joint direction is zero" } }
+    let l = cb_num(len, 0.1, 100000.0) ?? fail CbError { msg: "joint length must be between 0.1 and 100000 mm" }
+    let h = clampf(if cb_finite(half_deg) { half_deg } else { 30.0 }, 1.0, 89.0)
+    prim_cone(Frame.from_normal(anchor, u), 0.0, l * deg(h).tan(), l)
+}
+
+/// One swing of a flexible joint: the circular arc from the anchor along `dir` to the target.
+/// A circle tangent to `dir` at the anchor and through the target is unique: it lies in the
+/// plane of `dir` and the target's offset from it, with radius chord²/(2·offset). It fails when
+/// that radius is under `r_min` — the target is too close to bend at — or behind the joint.
+/// Sampled about every `r_min`; the endpoints are exact.
+pub fn cb_flex_arc(anchor: V3, dir: V3, target: V3, r_min: f64) -> Vec<V3> fails { CbError } {
+    if !cb_ok(anchor) || !cb_ok(target) { fail CbError { msg: "joint anchor or target is not a finite number" } }
+    if !cb_ok(dir) { fail CbError { msg: "joint direction is not a finite number" } }
+    let u = dir.norm()
+    if u.len() < 0.5 { fail CbError { msg: "joint direction is zero" } }
+    let r = cb_num(r_min, 0.1, 100000.0) ?? fail CbError { msg: "bend radius must be between 0.1 and 100000 mm" }
+    let w = target.sub(anchor)
+    let l2 = w.len2()
+    if l2 < 0.0000000001 { fail CbError { msg: "the joint target is at the anchor" } }
+    let wl = w.len()
+    if u.dot(w) <= 0.0 { fail CbError { msg: "the joint target is behind the joint" } }
+    let n_smp = clampf((wl / maxf(r, 1.0)).ceil(), 2.0, 64.0).to_u64()
+    let wp = w.sub(u.scale(u.dot(w)))
+    let wpn = wp.len()
+    let out: Vec<V3> = []
+    if wpn < 0.000001 * maxf(wl, 1.0) {
+        for k in 0..n_smp + 1 { out.push(anchor.madd(u, wl * k.to_f64() / n_smp.to_f64())) }
+        return out
+    }
+    let rr = l2 / (2.0 * wpn)
+    if rr + 0.000001 < r { fail CbError { msg: "the joint cannot reach the target at this bend radius" } }
+    let o = anchor.add(wp.norm().scale(rr))
+    let s = anchor.sub(o)
+    let e = target.sub(o)
+    let axis = s.cross(e).norm()
+    let turn = std.f64.atan2(s.cross(e).len(), s.dot(e))
+    for k in 0..n_smp + 1 {
+        out.push(o.add(M4.rotate(axis, turn * k.to_f64() / n_smp.to_f64()).point(s)))
+    }
+    out
+}

@@ -1,0 +1,266 @@
+/// Tests of the cable tools through their public calls: wire table, fillet, sag, route, tube,
+/// collision bodies, flexible joints.
+namespace bw
+
+priv fn cab_near(a: f64, b: f64, tol: f64) -> bool { absf(a - b) <= tol }
+
+priv fn cab_empty() -> Vec<V3> { [] }
+
+/// A one-point list for the tube failure test.
+priv fn cab_one_point() -> Vec<V3> {
+    let o: Vec<V3> = []
+    o.push(v3(0.0, 0.0, 0.0))
+    o
+}
+
+/// The message of a route that fails, or "".
+priv fn cab_route_why(pts: Vec<V3>, r: f64, sl: f64, per: u64) -> str {
+    let why = ""
+    let _ = cb_route(pts, r, sl, per) catch {
+        CbError { msg } => {
+            why = msg.clone()
+            cab_empty()
+        }
+    }
+    why
+}
+
+/// The message of an arc that fails, or "".
+priv fn cab_arc_why(anchor: V3, dir: V3, target: V3, r: f64) -> str {
+    let why = ""
+    let _ = cb_flex_arc(anchor, dir, target, r) catch {
+        CbError { msg } => {
+            why = msg.clone()
+            cab_empty()
+        }
+    }
+    why
+}
+
+test "cable wire table lists sizes and the bend rule" {
+    let t = cb_wire_table()
+    assert t.len() == 7
+    let w = cb_find("2mm") ?? CbWire { name: "", d: 0.0, r_min: 0.0 }
+    assert cab_near(w.d, 2.0, 0.000001) && cab_near(w.r_min, 10.0, 0.000001)
+    assert cb_find("2.0mm").is_none()
+    assert cb_find("").is_none()
+    assert cab_near(cb_rmin(3.0, 10.0), 30.0, 0.000001)
+    assert cab_near(cb_rmin(0.0 - 1.0, 5.0), 0.0, 0.000001)
+    assert cab_near(cb_rmin(2.0, 0.0 - 3.0), 2.0, 0.000001)
+}
+
+test "cable fillet rounds a corner at the radius" {
+    let pts: Vec<V3> = []
+    pts.push(v3(10.0, 0.0, 0.0))
+    pts.push(v3(0.0, 0.0, 0.0))
+    pts.push(v3(0.0, 10.0, 0.0))
+    let f = cb_fillet(pts, 2.0, 4)
+    // A 90 degree corner at the origin: tangent points a radius out on each leg, and with
+    // per=4 three arc samples between them; the middle one sits at 45 degrees from the centre.
+    assert f.len() == 7
+    assert cab_near(f[1].x, 2.0, 0.000001) && cab_near(f[1].y, 0.0, 0.000001)
+    assert cab_near(f[5].x, 0.0, 0.000001) && cab_near(f[5].y, 2.0, 0.000001)
+    let mid = f[3]
+    assert cab_near(mid.x, 2.0 - 2.0 * 0.7071067811865476, 0.001)
+    assert cab_near(mid.y, 2.0 - 2.0 * 0.7071067811865476, 0.001)
+    for i in 2..5 {
+        let d = v3(2.0, 2.0, 0.0).sub(f[i]).len()
+        assert cab_near(d, 2.0, 0.000001)
+    }
+}
+
+test "cable fillet keeps straight runs and sharp spikes" {
+    let line: Vec<V3> = []
+    line.push(v3(0.0, 0.0, 0.0))
+    line.push(v3(5.0, 0.0, 0.0))
+    line.push(v3(10.0, 0.0, 0.0))
+    let straight = cb_fillet(line, 2.0, 4)
+    assert straight.len() == 3
+    assert cab_near(straight[1].x, 5.0, 0.000001)
+    let spike: Vec<V3> = []
+    spike.push(v3(10.0, 0.0, 0.0))
+    spike.push(v3(0.0, 0.0, 0.0))
+    spike.push(v3(0.0 - 10.0, 0.3, 0.0))
+    let s = cb_fillet(spike, 2.0, 4)
+    assert s.len() == 3
+    assert cab_near(s[1].x, 0.0, 0.000001)
+    let dup: Vec<V3> = []
+    dup.push(v3(1.0, 2.0, 3.0))
+    dup.push(v3(1.0, 2.0, 3.0))
+    let two = cb_fillet(dup, 2.0, 4)
+    assert two.len() == 1
+}
+
+test "cable sag hangs the middle of a span" {
+    let s = cb_sag(v3(0.0, 0.0, 0.0), v3(10.0, 0.0, 0.0), 2.0, 4)
+    assert s.len() == 5
+    assert cab_near(s[0].z, 0.0, 0.000001) && cab_near(s[4].z, 0.0, 0.000001)
+    assert cab_near(s[2].x, 5.0, 0.000001)
+    assert cab_near(s[2].z, 0.0 - 2.0, 0.000001)
+    // The closed form: chord 8, extra 3 gives sqrt(3*8*3/8) = 3.
+    assert cab_near(cb_slack_drop(8.0, 3.0), 3.0, 0.000001)
+    assert cb_slack_drop(10.0, 1.0) > cb_slack_drop(10.0, 0.1)
+    assert cab_near(cb_slack_drop(10.0, 0.0), 0.0, 0.000001)
+    let flat = cb_sag(v3(0.0, 0.0, 0.0), v3(4.0, 0.0, 0.0), 0.0 - 1.0, 4)
+    assert cab_near(flat[2].z, 0.0, 0.000001)
+}
+
+test "cable resample spaces points evenly" {
+    let line: Vec<V3> = []
+    line.push(v3(0.0, 0.0, 0.0))
+    line.push(v3(10.0, 0.0, 0.0))
+    let r = cb_resample(line, 2.5)
+    assert r.len() == 5
+    assert cab_near(r[1].x, 2.5, 0.000001) && cab_near(r[4].x, 10.0, 0.000001)
+    let j: Vec<V3> = []
+    j.push(v3(0.0, 0.0, 0.0))
+    j.push(v3(0.0, 0.0, 0.0))
+    j.push(v3(6.0, 0.0, 0.0))
+    let k = cb_resample(j, 2.0)
+    assert k.len() == 4
+}
+
+test "cable route rounds corners and hangs spans" {
+    let pts: Vec<V3> = []
+    pts.push(v3(0.0, 0.0, 0.0))
+    pts.push(v3(20.0, 0.0, 0.0))
+    pts.push(v3(20.0, 20.0, 0.0))
+    let f = cb_route(pts, 2.0, 0.0, 4)?
+    assert cab_near(f[0].x, 0.0, 0.000001)
+    let last = f[f.len() - 1]
+    assert cab_near(last.x, 20.0, 0.000001) && cab_near(last.y, 20.0, 0.000001)
+    for i in 0..f.len() { assert cab_near(f[i].z, 0.0, 0.000001) }
+    let s = cb_route(pts, 2.0, 0.25, 4)?
+    // The first span runs from the start to 2 mm short of the corner: chord 18, drop
+    // sqrt(3*18*4.5/8); its lowest sample sits at that depth within the sampling error.
+    let low = 0.0
+    for i in 0..s.len() { if s[i].z < low { low = s[i].z } }
+    let want = cb_slack_drop(18.0, 0.25 * 18.0)
+    assert low <= 0.0 - want * 0.95
+    assert low >= 0.0 - want * 1.01
+    let one: Vec<V3> = []
+    one.push(v3(1.0, 2.0, 3.0))
+    assert cab_route_why(one, 5.0, 0.0, 4) == "a cable route needs two different points"
+    let seg: Vec<V3> = []
+    seg.push(v3(0.0, 0.0, 0.0))
+    seg.push(v3(10.0, 0.0, 0.0))
+    assert cab_route_why(seg, 0.0, 0.0, 4) == "bend radius must be between 0.1 and 10000 mm"
+}
+
+test "cable tube sweeps a valid solid along the path" {
+    let line: Vec<V3> = []
+    line.push(v3(0.0, 0.0, 0.0))
+    line.push(v3(0.0, 0.0, 50.0))
+    let path = cb_resample(line, 5.0)
+    let t = cb_tube(path, 4.0, 32)?
+    assert t.problem() == ""
+    let area = 0.5 * 32.0 * 4.0 * (TAU / 32.0).sin()
+    assert cab_near(t.volume(), area * 50.0, area * 50.0 * 0.000001)
+    let bb = t.bbox()
+    assert cab_near(bb.lo.x, 0.0 - 2.0, 0.000001) && cab_near(bb.hi.z, 50.0, 0.000001)
+    let why = ""
+    let _ = cb_tube(cab_one_point(), 4.0, 32) catch { CbError { msg } => { why = msg.clone(); Solid.new() } }
+    assert why == "a cable tube needs two different points"
+}
+
+test "cable tube on a bent route stays closed" {
+    let pts: Vec<V3> = []
+    pts.push(v3(0.0, 0.0, 0.0))
+    pts.push(v3(30.0, 0.0, 0.0))
+    pts.push(v3(30.0, 30.0, 0.0))
+    let f = cb_fillet(pts, 6.0, 4)
+    let r = cb_resample(f, 3.0)
+    let t = cb_tube(r, 3.0, 24)?
+    assert t.problem() == ""
+    assert t.is_closed()
+    assert t.volume() > 0.0
+}
+
+test "cable clearance checks collision bodies" {
+    let line: Vec<V3> = []
+    line.push(v3(0.0, 0.0, 0.0))
+    line.push(v3(20.0, 0.0, 0.0))
+    let p = cb_resample(line, 1.0)
+    let near = Aabb { lo: v3(8.0, 0.0 - 1.0, 0.0 - 1.0), hi: v3(12.0, 1.0, 1.0) }
+    let far = Aabb { lo: v3(30.0, 0.0, 0.0), hi: v3(40.0, 1.0, 1.0) }
+    // Samples whose surface (radius 1 + clear 0.5) reaches the box: x from 7 to 13.
+    let boxes: Vec<Aabb> = []
+    boxes.push(near)
+    let h = cb_hits(p, 1.0, 0.5, boxes)
+    assert h.len() == 7 && h[0] == 7
+    let farboxes: Vec<Aabb> = []
+    farboxes.push(far)
+    assert cb_clear(p, 1.0, 0.5, farboxes)
+    assert !cb_clear(p, 1.0, 0.5, boxes)
+    // A negative clearance counts as 0: the box at 10.7 still hits the sample at x=10
+    // (distance 0.7 < 1.0) where an unclamped -0.5 would have missed it.
+    let touch = Aabb { lo: v3(10.7, 0.0 - 0.4, 0.0 - 0.4), hi: v3(11.7, 0.4, 0.4) }
+    let touchboxes: Vec<Aabb> = []
+    touchboxes.push(touch)
+    assert cb_hits(p, 1.0, 0.0 - 0.5, touchboxes).len() == 3
+    let around = cb_around(v3(5.0, 5.0, 5.0), 2.0)
+    assert around.overlaps(Aabb { lo: v3(6.0, 6.0, 6.0), hi: v3(7.0, 7.0, 7.0) })
+    assert !around.overlaps(Aabb { lo: v3(9.0, 9.0, 9.0), hi: v3(10.0, 10.0, 10.0) })
+}
+
+test "cable flex cone is a valid keep-out body" {
+    let c = cb_flex_cone(v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), 20.0, 30.0)?
+    assert c.problem() == ""
+    let rt = 20.0 * deg(30.0).tan()
+    let want = PI * rt * rt * 20.0 / 3.0
+    assert c.volume() > want * 0.9
+    assert c.volume() <= want
+    let bb = c.bbox()
+    assert cab_near(bb.lo.z, 0.0, 0.000001) && cab_near(bb.hi.z, 20.0, 0.000001)
+    let why = ""
+    let _ = cb_flex_cone(v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0), 10.0, 30.0) catch { CbError { msg } => { why = msg.clone(); Solid.new() } }
+    assert why == "joint direction is zero"
+}
+
+test "cable flex arc reaches its target within the bend radius" {
+    // The tangent arc to (20,15,5) from +x has radius 650/(2*15.8) ~ 20.6, above r_min 5.
+    let a = cb_flex_arc(v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(20.0, 15.0, 5.0), 5.0)?
+    let first = a[0]
+    let last = a[a.len() - 1]
+    assert cab_near(first.x, 0.0, 0.000001) && cab_near(first.y, 0.0, 0.000001) && cab_near(first.z, 0.0, 0.000001)
+    assert cab_near(last.x, 20.0, 0.000001) && cab_near(last.y, 15.0, 0.000001) && cab_near(last.z, 5.0, 0.000001)
+    // It leaves exactly along the direction and curves toward its centre, which sits up and over.
+    let d0 = a[1].sub(a[0]).norm()
+    assert d0.dot(v3(1.0, 0.0, 0.0)) > 0.99
+    let zmax = 0.0
+    for i in 0..a.len() { if a[i].z > zmax { zmax = a[i].z } }
+    assert zmax > 0.01
+    // A target straight ahead gives a straight run; moving the target moves the end.
+    let st = cb_flex_arc(v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(25.0, 0.0, 0.0), 5.0)?
+    for i in 0..st.len() { assert cab_near(st[i].y, 0.0, 0.000001) }
+    let stl = st[st.len() - 1]
+    assert cab_near(stl.x, 25.0, 0.000001)
+    let moved = cb_flex_arc(v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(10.0, 30.0, 5.0), 5.0)?
+    let ml = moved[moved.len() - 1]
+    assert cab_near(ml.x, 10.0, 0.000001) && cab_near(ml.y, 30.0, 0.000001) && cab_near(ml.z, 5.0, 0.000001)
+    // The bend radius is a real constraint: 100 mm cannot swing to a target 20.6 mm away.
+    assert cab_arc_why(v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(20.0, 15.0, 5.0), 100.0) == "the joint cannot reach the target at this bend radius"
+    assert cab_arc_why(v3(0.0, 0.0, 0.0), v3(1.0, 0.0, 0.0), v3(0.0 - 5.0, 0.1, 0.0), 5.0) == "the joint target is behind the joint"
+    assert cab_arc_why(v3(1.0, 1.0, 1.0), v3(1.0, 0.0, 0.0), v3(1.0, 1.0, 1.0), 5.0) == "the joint target is at the anchor"
+    assert cab_arc_why(v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.0), v3(5.0, 0.0, 0.0), 5.0) == "joint direction is zero"
+}
+
+test "cable route around a collision box stays clear" {
+    let pts: Vec<V3> = []
+    pts.push(v3(0.0, 0.0, 10.0))
+    pts.push(v3(40.0, 0.0, 10.0))
+    pts.push(v3(40.0, 40.0, 10.0))
+    let f = cb_route(pts, 5.0, 0.02, 4)?
+    let r = cb_resample(f, 2.0)
+    let t = cb_tube(r, 3.0, 16)?
+    assert t.problem() == ""
+    // The span sags about 3 mm under its chord; a board under it is missed, a tall one fouls it.
+    let board = Aabb { lo: v3(10.0, 0.0 - 5.0, 0.0 - 2.0), hi: v3(30.0, 5.0, 2.0) }
+    let boards: Vec<Aabb> = []
+    boards.push(board)
+    assert cb_clear(r, 1.5, 1.0, boards)
+    let high = Aabb { lo: v3(10.0, 0.0 - 5.0, 0.0 - 2.0), hi: v3(30.0, 5.0, 6.0) }
+    let highs: Vec<Aabb> = []
+    highs.push(high)
+    assert !cb_clear(r, 1.5, 1.0, highs)
+}
