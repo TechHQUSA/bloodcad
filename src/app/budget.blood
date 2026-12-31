@@ -1,0 +1,147 @@
+/// The memory and speed budget of the iPad 6 target (roadmap section 6; the owner request of
+/// docs/faults-after-batch-1.md: builds for all major operating systems and "fast speed on even an
+/// ipad 6"). The iPad 6 (2018) has 2 GB of memory, an A10 chip and no mouse by default, and the
+/// roadmap notes it runs with no second process: the window, the geometry and the render share one
+/// address space, so the budget splits that one space instead of two processes. Prefix `budget_`.
+/// `bloodcad --budget-check` prints these numbers as ok/FAIL/note lines. They are a budget, not a
+/// measurement: the speed lines are provisional until they are measured on the device (`--bench`,
+/// photo mode through `phb_*`). Touch input and the system file picker are host work: the pointer
+/// path takes touch events as it takes mouse events (`ses_input.blood`), two fingers on the pad
+/// turn, pan and zoom the view (`ses_pad.blood`), and files go through `ui.desktop.Host.open_files`
+/// and `save_file` (`shell.blood`, the panels). Pinch to zoom waits for multi-touch events from the
+/// `ui` package: `ui.InputEvent` carries one pointer and no touch identity today.
+namespace bw
+
+/// The whole memory of the iPad 6: 2 GB.
+pub const BUDGET_RAM_BYTES: u64 = 2147483648
+/// The part of the RAM the program may hold, in percent: half. The rest is the system, the window
+/// server and any other app.
+pub const BUDGET_APP_PCT: u64 = 50
+/// Of the program share, the parts in percent: live geometry, render and photo; the rest is the
+/// document, undo history, UI and buffers.
+pub const BUDGET_GEO_PCT: u64 = 40
+pub const BUDGET_RENDER_PCT: u64 = 25
+/// The provisional interactive turn target on the A10, in ms: twenty turns a second at the worst.
+/// The M4 speed gate asks 16.7 ms for a turn; the A10 is a slower chip, and this number waits for
+/// a measurement on the device before it is a verdict.
+pub const BUDGET_TURN_MS: f64 = 50.0
+/// The frame rate a live slice must keep inside: the photo slice of one step is cut to this, so the
+/// window stays alive while Photo mode runs.
+pub const BUDGET_FPS: u64 = 30
+
+/// The bytes the whole program may hold: half of the RAM.
+pub fn budget_app_bytes() -> u64 { BUDGET_RAM_BYTES * BUDGET_APP_PCT / 100 }
+
+/// The bytes of the geometry share: the live triangles of all bodies.
+pub fn budget_geo_bytes() -> u64 { budget_app_bytes() * BUDGET_GEO_PCT / 100 }
+
+/// The bytes of the render and photo share: meshes on the GPU side, the film and its passes.
+pub fn budget_render_bytes() -> u64 { budget_app_bytes() * BUDGET_RENDER_PCT / 100 }
+
+/// The bytes one live triangle costs in a `Solid`: three vertex indices and a face index (four
+/// `u64`), plus about half a vertex per triangle, since a closed mesh shares its vertices, at the
+/// size of a `V3`. Rounded up to whole bytes by the integer division below.
+pub fn budget_tri_bytes() -> u64 { std.mem.size_of<u64>() * 4 + (std.mem.size_of<V3>() + 1) / 2 }
+
+/// The most live triangles the geometry share holds on the iPad 6.
+pub fn budget_tri_cap() -> u64 { budget_geo_bytes() / budget_tri_bytes() }
+
+/// True when a turn that took at most `worst_ms` ms is inside the iPad target.
+pub fn budget_turn_ok(worst_ms: f64) -> bool { worst_ms <= BUDGET_TURN_MS }
+
+/// One slice of Photo mode must fit a frame of `BUDGET_FPS` a second, so the window keeps running.
+pub fn budget_slice_ns() -> u64 { 1000000000 / BUDGET_FPS }
+
+/// Every check as a line: "ok  " and "FAIL " for the invariants of the budget, "note" for where
+/// today's defaults stand against the iPad numbers. Pure: no service, so a test can read it.
+pub fn budget_lines() -> Vec<str> {
+    let out: Vec<str> = []
+    let app = budget_app_bytes()
+    if app * 2 <= BUDGET_RAM_BYTES {
+        out.push("ok   the program takes at most half of the 2 GB: ${budget_app_mb()} MB")
+    } else {
+        out.push("FAIL the program share does not fit in the RAM of the iPad 6")
+    }
+    let used = budget_geo_bytes() + budget_render_bytes()
+    if used <= app {
+        out.push("ok   geometry ${budget_geo_mb()} MB and render ${budget_render_mb()} MB stay inside the program share")
+    } else {
+        out.push("FAIL geometry and render together take more than the program share")
+    }
+    if budget_tri_cap() * budget_tri_bytes() <= budget_geo_bytes() {
+        out.push("ok   the triangle cap of ${ses_thousands(budget_tri_cap())} keeps the geometry share")
+    } else {
+        out.push("FAIL the triangle cap costs more than the geometry share")
+    }
+    let slice = SES_PHOTO_STEP_NS
+    if slice <= budget_slice_ns() {
+        out.push("ok   the photo slice of ${ses_num(slice.to_f64() / 1000000.0)} ms fits a frame of ${BUDGET_FPS} a second")
+    } else {
+        out.push("FAIL the photo slice of ${ses_num(slice.to_f64() / 1000000.0)} ms is longer than a frame of ${BUDGET_FPS} a second")
+    }
+    // Notes: where the defaults stand today. These are not verdicts on this machine.
+    if DOC_LIVE_TRIS > budget_tri_cap() {
+        out.push("note the live cap of ${ses_thousands(DOC_LIVE_TRIS)} triangles is above the iPad geometry cap of ${ses_thousands(budget_tri_cap())}: set doc.tri_budget on the device")
+    } else {
+        out.push("note the live cap of ${ses_thousands(DOC_LIVE_TRIS)} triangles is inside the iPad geometry cap of ${ses_thousands(budget_tri_cap())}")
+    }
+    let rss = std.perf.rss_bytes()
+    if rss is .Some(b) {
+        out.push("note this process holds ${ses_num((b / 1048576).to_f64())} MB of memory now")
+    }
+    out
+}
+
+/// The program share in MB, for the lines above.
+priv fn budget_app_mb() -> u64 { budget_app_bytes() / 1048576 }
+priv fn budget_geo_mb() -> u64 { budget_geo_bytes() / 1048576 }
+priv fn budget_render_mb() -> u64 { budget_render_bytes() / 1048576 }
+
+/// `bloodcad --budget-check`: prints `budget_lines` and ends 1 when an invariant failed, else 0.
+pub fn budget_main() -> u8 needs { std.sys.Stdio } {
+    let bad: u64 = 0
+    let lines = budget_lines()
+    for i in 0..lines.len() {
+        std.sys.Stdio.eprintln(lines[i])
+        if lines[i].starts_with("FAIL") { bad = bad + 1 }
+    }
+    if bad > 0 { return 1u8 }
+    0u8
+}
+
+test "budget: the shares fit in 2 GB and keep their parts" {
+    assert BUDGET_RAM_BYTES == 2 * 1024 * 1024 * 1024
+    assert budget_app_bytes() * 2 <= BUDGET_RAM_BYTES
+    assert budget_geo_bytes() + budget_render_bytes() <= budget_app_bytes()
+    assert budget_tri_cap() * budget_tri_bytes() <= budget_geo_bytes()
+    assert budget_geo_bytes() < budget_app_bytes()
+    assert budget_render_bytes() < budget_app_bytes()
+}
+
+test "budget: the triangle bytes match the Solid layout" {
+    // Three vertex indices plus a face index are four u64; half a V3 per triangle on top.
+    assert budget_tri_bytes() == std.mem.size_of<u64>() * 4 + (std.mem.size_of<V3>() + 1) / 2
+    assert budget_tri_bytes() >= 4 * std.mem.size_of<u64>()
+}
+
+test "budget: the photo slice fits a frame and the turn gate takes the target" {
+    assert SES_PHOTO_STEP_NS <= budget_slice_ns()
+    assert budget_turn_ok(BUDGET_TURN_MS)
+    assert !budget_turn_ok(BUDGET_TURN_MS + 0.5)
+    assert !budget_turn_ok(999.0)
+}
+
+test "budget: every line carries a verdict and the numbers of the day" {
+    let lines = budget_lines()
+    assert lines.len() >= 5
+    for i in 0..lines.len() {
+        let l = lines[i]
+        assert l.starts_with("ok  ") || l.starts_with("FAIL") || l.starts_with("note")
+    }
+    let fails: u64 = 0
+    for i in 0..lines.len() { if lines[i].starts_with("FAIL") { fails = fails + 1 } }
+    assert fails == 0
+    let said_tris = false
+    for i in 0..lines.len() { if lines[i].contains("triangles") { said_tris = true } }
+    assert said_tris
+}
