@@ -173,6 +173,12 @@ pub struct Shell {
     /// CMD_NEW, CMD_OPEN or CMD_EXAMPLE while "Save changes?" is shown, CMD_CANCEL while "Discard the sketch
     /// changes?" is; 0 = none.
     pub confirm: u64 = 0
+    /// The settings window stands over the view (`settings_win.blood`).
+    pub settings_open: bool = false
+    /// The command recording a hotkey now, HK_NONE = none.
+    pub hk_cap: u64 = 0
+    /// The hotkeys as they are kept, `hk_encode`. "" = none.
+    pub hk_text: str = ""
     /// A file action the loop must run now; 0 = none.
     pub todo: u64 = 0
     /// The action to run after a successful save.
@@ -333,6 +339,19 @@ pub enum ShellMsg {
     MoreTools
     /// The lit row of the command list moves by `by` rows.
     FindMove { by: i64 }
+    // ---- Settings window (roadmap: settings, control styles, hotkeys) ----
+    /// The settings window opens or closes.
+    SettingsToggle
+    /// A row of the settings window acts (rows 0..6 of `swin_draw`).
+    SettingsAct { ix: u64 }
+    /// The settings window closes (Escape, backdrop or Done).
+    SettingsClose
+    /// The hotkey row of this command starts recording; HK_NONE ends it without a change.
+    HkBegin { id: u64 }
+    /// A key arrived while a hotkey row recorded it.
+    HkKey { id: u64, ch: u32, meta: bool, shift: bool }
+    /// Every hotkey goes back to the table.
+    HkReset
 }
 
 pub const SHELL_CONFIRM_CANCEL: u8 = 0u8
@@ -585,6 +604,12 @@ pub fn shell_command(mut s: Shell, id: u64) {
     s.open_pick = SHELL_PICK_NONE
     s.menu = id == CMD_EXPORT && !s.menu
     if id == CMD_EXPORT { return }
+    if id == CMD_SETTINGS {
+        // The settings window is the whole action: no session command stands behind it.
+        s.settings_open = true
+        if s.ses.quiet && s.fly != 0 { s.fly = 0; s.fly_more = false }
+        return
+    }
     let was_on = s.ses.live.on
     let tool_before = s.ses.tool
     s.ses.command(id)
@@ -1088,6 +1113,12 @@ pub fn shell_on(mut s: Shell, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) 
             let n = found.len()
             if n == 0 { s.find_row = 0 } else if by < 0 && s.find_row > 0 { s.find_row = s.find_row - 1 } else if by > 0 && s.find_row < n - 1 { s.find_row = s.find_row + 1 }
         }
+        .SettingsToggle => s.settings_open = !s.settings_open
+        .SettingsClose => { s.settings_open = false; s.hk_cap = HK_NONE }
+        .SettingsAct { ix } => swin_act(mut s, ix)
+        .HkBegin { id } => s.hk_cap = id
+        .HkKey { id, ch, meta, shift } => swin_hk_set(mut s, id, ch, meta, shift)
+        .HkReset => swin_hk_reset(mut s)
     }
     shell_sync(mut s)
     fps_hand(mut s.fps, from)
@@ -2761,14 +2792,14 @@ pub fn shell_draw(s: Shell, mut v: ui.View<ShellMsg>) {
             // The Quiet window: every tile stands in its own full-window layer of a stack, placed by the
             // parts of `lay_of`, so the overlays keep the node paths item 13 names.
             v.stack("root", ui.Box { h: .Fill, style: root }) { mut v =>
-                if !s.palette && s.confirm == 0 && s.offer.is_empty() { shell_keys(s, mut v) }
+                if !s.palette && s.confirm == 0 && s.offer.is_empty() && !s.settings_open { shell_keys(s, mut v) }
                 quiet_draw(s, mut v)
                 geo_draw_line_quiet(s, mut v)
                 quiet_draw_over(s, mut v)
             }
         } else {
             v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
-                if !s.palette && s.confirm == 0 && s.offer.is_empty() { shell_keys(s, mut v) }
+                if !s.palette && s.confirm == 0 && s.offer.is_empty() && !s.settings_open { shell_keys(s, mut v) }
                 shell_draw_top(s, mut v)
                 geo_draw_line(s, mut v)
                 v.row("mid", ui.Box { h: .Fill }) { mut v =>
@@ -2787,6 +2818,7 @@ pub fn shell_draw(s: Shell, mut v: ui.View<ShellMsg>) {
         if !s.ses.quiet { shell_draw_palette(s, mut v) }
         shell_draw_confirm(s, mut v)
         shell_draw_offer(s, mut v)
+        swin_draw(s, mut v)
         geo_draw_pill(s, mut v)
         shell_draw_toast(s, mut v)
         shell_draw_tip(s, mut v)
@@ -3781,6 +3813,10 @@ linear struct ShellLoop {
     quality: str
     pad: PadSet
     rate: bool
+    /// The pinch setting and the hotkeys as the folder has them (`settings_win.blood`). Defaults for
+    /// a loop that keeps no file: pinch on, no hotkey text.
+    pinch: bool = true
+    hk: str = ""
     /// The layout as the folder has it ("old" or "quiet"); "" until the window reads it (`shell_live`).
     layout: str = ""
     /// The title that the window has.
@@ -3858,6 +3894,8 @@ fn shell_turn(mut l: ShellLoop, mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh:
     shell_quality_keep(s.ses, l.dir, mut l.quality)
     shp_keep(s.ses, l.dir, mut l.pad)
     fps_keep(s.ses, l.dir, mut l.rate)
+    if s.ses.pinch != l.pinch { l.pinch = s.ses.pinch; thm_pinch_save(l.dir, l.pinch) }
+    if s.hk_text != l.hk { l.hk = s.hk_text.clone(); thm_hotkeys_save(l.dir, l.hk.clone()) }
     if fps_tick(mut s, now) { changed = true }
     if s.ses.theme.name != l.theme {
         l.theme = s.ses.theme.name.clone()
@@ -3886,7 +3924,7 @@ fn shell_turn(mut l: ShellLoop, mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh:
 
 /// Ends the second process and waits for the writer.
 fn shell_loop_close(move l: ShellLoop) needs { std.sys.Fs, std.sys.Process } {
-    let ShellLoop { link, writer, dir: _, recovery: _, theme: _, quality: _, pad: _, rate: _, layout: _, title: _, moving: _, soft_since: _ } = move l
+    let ShellLoop { link, writer, dir: _, recovery: _, theme: _, quality: _, pad: _, rate: _, pinch: _, hk: _, layout: _, title: _, moving: _, soft_since: _ } = move l
     geo_link_close(move link)
     shell_writer_close(move writer)
 }
@@ -3936,6 +3974,10 @@ fn shell_live(file: str, own: bool, capture: str, gpu: bool) -> u8 needs { ui.Wi
     let quality = shell_quality_load(mut s.ses, dir)
     let pad = shp_load(mut s.ses, dir)
     let rate = fps_load(mut s.ses, dir)
+    // The pinch setting and the hotkeys of the last run (`settings_win.blood`, `ses_hotkeys.blood`).
+    s.ses.pinch = thm_pinch_load(dir)
+    s.hk_text = thm_hotkeys_load(dir)
+    let _ = hk_apply(mut s.commands, hk_decode(s.hk_text))
     if std.os.macos() { s.chrome_left = 66.0 }
     // An estimate until the first layout: the window without the side panels and bars.
     let ps = sh.pixel_size()
@@ -3970,7 +4012,7 @@ fn shell_live(file: str, own: bool, capture: str, gpu: bool) -> u8 needs { ui.Wi
     let said: Vec<str> = []
     // The view moves to a new view, unless the person asked the system for less motion.
     s.ses.glide = mot_wanted()
-    let l = ShellLoop { link: move link, writer: shell_writer_new(), dir, recovery, theme: theme_name, quality, pad, rate, layout: layout_name }
+    let l = ShellLoop { link: move link, writer: shell_writer_new(), dir, recovery, theme: theme_name, quality, pad, rate, pinch: s.ses.pinch, hk: s.hk_text.clone(), layout: layout_name }
     w.invalidate()
     while open {
         // Photo mode works between the events: no wait while passes remain. The same while the view moves.
