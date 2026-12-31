@@ -1,0 +1,578 @@
+/// Scan mesh to solid, and the first reverse-engineering step on top of it.
+///
+/// A scan arrives as a noisy triangle soup: vertices that should coincide do not, slivers and
+/// collapsed triangles ride along, holes stand in for missing data, and the winding may be inside
+/// out. `infer_faces` only rebuilds the face table of an already sound mesh; this module turns a
+/// raw scan into a closed solid and then reads primitive shapes off it.
+///
+/// The pipeline (`sc_to_solid`) is: check coordinates, weld at the scan tolerance, drop slivers,
+/// orient outward, fill every hole whose rim is at most `hole_max_mm` around, infer faces, and
+/// refit cylindrical sides (`sc_refine_cylinders`). Every refusal names what is wrong and how
+/// large it is, in millimetres:
+///
+/// - "the scan has no triangles" -- empty input.
+/// - "a vertex is not finite or is beyond 1,000,000,000 mm" -- broken coordinate.
+/// - "the rim of a hole does not close into a loop..." -- boundary edges branch or repeat at a
+///   vertex, or the walk exceeds 200,000 edge steps.
+/// - "the scan has N hole(s); the largest rim is X mm around, over the Y mm limit" -- a hole too
+///   big to fill safely (raises with `ScanOpts.hole_max_mm`).
+/// - "the scan is still open after filling..." -- filling left boundary edges behind.
+/// - "the cleaned scan encloses no volume..." -- flat, inside out, or shredded by the cleaning.
+///
+/// `sc_report` runs the same checks without repairing anything, so a caller can show the problems
+/// before committing to a conversion.
+namespace bw
+
+pub struct ScanError { pub msg: str }
+
+/// The knobs of `sc_to_solid`, in millimetres and degrees.
+pub struct ScanOpts {
+    /// Vertices closer than this merge into one (scan noise).
+    pub weld_eps: f64
+    /// A dihedral angle above this many degrees starts a new face.
+    pub crease_deg: f64
+    /// A hole whose rim is longer than this many millimetres is refused, not filled.
+    pub hole_max_mm: f64
+    /// A vertex may sit this many millimetres off a fitted cylinder radius.
+    pub cyl_tol_mm: f64
+}
+
+/// The defaults a handheld scan of a plastic part needs: 0.02 mm weld, 30 degree creases
+/// (the importers' number), holes up to 5 mm around filled, cylinders to 0.05 mm.
+pub fn sc_opts() -> ScanOpts { ScanOpts { weld_eps: 0.02, crease_deg: 30.0, hole_max_mm: 5.0, cyl_tol_mm: 0.05 } }
+
+/// One finding of `sc_report`. Level 0 is info, 1 a warning, 2 an error that keeps the mesh from
+/// being a solid.
+pub struct ScIssue {
+    pub level: u8
+    pub code: str
+    pub msg: str
+}
+
+/// What `sc_report` found in a raw scan mesh.
+pub struct ScReport {
+    pub issues: Vec<ScIssue>
+    pub tris: u64
+    pub verts: u64
+    /// Directed edges with no opposite partner.
+    pub open_edges: u64
+    pub holes: u64
+    /// Edges shared by more than two triangles.
+    pub nonmanifold_edges: u64
+    /// Triangles with a repeated vertex or no area.
+    pub degenerate: u64
+    pub volume_mm3: f64
+    /// Face kinds, counted only when the mesh carries faces already.
+    pub planes: u64
+    pub cyls: u64
+    pub frees: u64
+    /// True when nothing found keeps the mesh from being a solid.
+    pub ok: bool
+}
+
+/// The boundary of a scan mesh: one entry per hole loop, as directed vertex pairs.
+pub struct ScHoles {
+    pub loops: Vec<Vec<(u64, u64)>>
+    pub perims: Vec<f64>
+    pub open_edges: u64
+    /// True when a rim branches or the walk ran out of budget: the holes cannot be filled.
+    pub tangled: bool
+}
+
+/// How far the hole walk may go before it declares the mesh tangled.
+priv const SC_MAX_WALK: u64 = 200000
+
+/// `x` with at most 2 decimals, trailing zeros trimmed. Used only inside messages.
+priv fn sc_num(x: f64) -> str {
+    let t: str = ""
+    std.text.push_f64_trimmed(mut t, x, 2)
+    t
+}
+
+/// Every directed edge that has no opposite partner, chained into rim loops. A rim that branches
+/// at a vertex, repeats an edge, or outruns the budget comes back tangled.
+priv fn sc_find_holes(s: Solid) -> ScHoles {
+    let n = s.pos.len()
+    let dir: Map<u64, u64> = Map.new()
+    for t in 0..s.ntri() {
+        for k in 0..3u64 {
+            let a = s.tri[t * 3 + k]
+            let b = s.tri[t * 3 + (k + 1) % 3]
+            dir.insert(a * n + b, t)
+        }
+    }
+    let starts: Map<u64, Vec<u64>> = Map.new()
+    let open_a: Vec<u64> = []
+    let open_b: Vec<u64> = []
+    for t in 0..s.ntri() {
+        for k in 0..3u64 {
+            let a = s.tri[t * 3 + k]
+            let b = s.tri[t * 3 + (k + 1) % 3]
+            if dir.contains(b * n + a) { continue }
+            open_a.push(a)
+            open_b.push(b)
+            let lst = starts.lookup(a) ?? []
+            lst.push(b)
+            starts.insert(a, move lst)
+        }
+    }
+    let visited: Map<u64, u64> = Map.new()
+    let loops: Vec<Vec<(u64, u64)>> = []
+    let perims: Vec<f64> = []
+    let budget = SC_MAX_WALK.to_i64()
+    for e in 0..open_a.len() {
+        let a0 = open_a[e]
+        let b0 = open_b[e]
+        if visited.contains(a0 * n + b0) { continue }
+        let edges: Vec<(u64, u64)> = []
+        let ca = a0
+        let cb = b0
+        let perim: f64 = 0.0
+        let closed = false
+        while !closed {
+            if visited.contains(ca * n + cb) { break }
+            visited.insert(ca * n + cb, 1u64)
+            edges.push((ca, cb))
+            perim = perim + s.pos[ca].sub(s.pos[cb]).len()
+            budget = budget - 1
+            if budget <= 0 { return ScHoles { loops: [], perims: [], open_edges: open_a.len(), tangled: true } }
+            if cb == a0 {
+                closed = true
+            } else {
+                // The next boundary edge out of cb. A simple rim has exactly one; more or none
+                // means the boundary is not a loop that can be filled.
+                let cands = starts.lookup(cb) ?? []
+                let outs = 0u64
+                for c in cands { if !visited.contains(cb * n + c) { outs = outs + 1 } }
+                if outs != 1 { return ScHoles { loops: [], perims: [], open_edges: open_a.len(), tangled: true } }
+                let nxt = n
+                for c in cands { if !visited.contains(cb * n + c) { nxt = c } }
+                ca = cb
+                cb = nxt
+            }
+        }
+        loops.push(edges)
+        perims.push(perim)
+    }
+    ScHoles { loops: move loops, perims: move perims, open_edges: open_a.len(), tangled: false }
+}
+
+/// The determinant of the matrix with rows (a,b,c), (d,e,f), (g,h,i).
+priv fn sc_det3(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64, i: f64) -> f64 {
+    a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+}
+
+/// Upgrades every FREE face whose vertices sit on one common cylinder to a CYL face, and returns
+/// how many were upgraded. A group qualifies when its normals all stand near-perpendicular to one
+/// axis and every vertex is within `tol_mm` of the fitted radius (a Kasa circle fit in the plane
+/// across the axis). Cones and spheres fail one check or the other and stay FREE.
+pub fn sc_refine_cylinders(mut s: Solid, tol_mm: f64) -> u64 {
+    let upgraded = 0u64
+    for g in 0..s.faces.len() {
+        if s.faces[g].kind != FREE { continue }
+        let tris: Vec<u64> = []
+        let verts: Vec<u64> = []
+        let seen: Map<u64, u64> = Map.new()
+        for t in 0..s.ntri() {
+            if s.tface[t] != g { continue }
+            tris.push(t)
+            for k in 0..3u64 {
+                let v = s.tri[t * 3 + k]
+                if seen.contains(v) { continue }
+                seen.insert(v, 1u64)
+                verts.push(v)
+            }
+        }
+        if tris.len() < 3 { continue }
+        // An axis perpendicular to two clearly different normals of the group.
+        let n1 = zero3()
+        let has1 = false
+        let n2 = zero3()
+        let has2 = false
+        for t in 0..tris.len() {
+            let nt = s.tri_normal(tris[t])
+            if nt.len2() <= 0.0 { continue }
+            if !has1 {
+                n1 = nt
+                has1 = true
+            } else if !has2 {
+                let cr = n1.cross(nt)
+                if cr.len() > 0.1 {
+                    n2 = nt
+                    has2 = true
+                }
+            }
+        }
+        if !has2 { continue }
+        let axis = n1.cross(n2).norm()
+        // Every normal of the group must stand near-perpendicular to that axis.
+        let okc = true
+        for t in 0..tris.len() {
+            let nt = s.tri_normal(tris[t])
+            if nt.len2() <= 0.0 { continue }
+            if nt.dot(axis).abs() > 0.3 { okc = false }
+        }
+        if !okc { continue }
+        // In-plane basis, then every vertex projected onto it.
+        let e = axis.cross(v3(0.0, 0.0, 1.0))
+        let u = if e.len2() < 0.000001 { v3(1.0, 0.0, 0.0) } else { e.norm() }
+        let w = axis.cross(u)
+        let o0 = s.pos[verts[0]]
+        let xs: Vec<f64> = []
+        let ys: Vec<f64> = []
+        let nn = verts.len().to_f64()
+        let sxx: f64 = 0.0
+        let syy: f64 = 0.0
+        let sxy: f64 = 0.0
+        let sx: f64 = 0.0
+        let sy: f64 = 0.0
+        let sr2: f64 = 0.0
+        let sxr2: f64 = 0.0
+        let syr2: f64 = 0.0
+        for vi in verts {
+            let q = s.pos[vi].sub(o0)
+            let x = q.dot(u)
+            let y = q.dot(w)
+            let r2 = x * x + y * y
+            xs.push(x)
+            ys.push(y)
+            sxx = sxx + x * x
+            syy = syy + y * y
+            sxy = sxy + x * y
+            sx = sx + x
+            sy = sy + y
+            sr2 = sr2 + r2
+            sxr2 = sxr2 + x * r2
+            syr2 = syr2 + y * r2
+        }
+        // Kasa circle fit: x^2 + y^2 + a*x + b*y + c = 0 through the projected points.
+        let det = sc_det3(sxx, sxy, sx, sxy, syy, sy, sx, sy, nn)
+        if det == 0.0 { continue }
+        let nx = 0.0 - sxr2
+        let ny = 0.0 - syr2
+        let nz = 0.0 - sr2
+        let ka = sc_det3(nx, sxy, sx, ny, syy, sy, nz, sy, nn) / det
+        let kb = sc_det3(sxx, nx, sx, sxy, ny, sy, sx, nz, nn) / det
+        let kc = sc_det3(sxx, sxy, nx, sxy, syy, ny, sx, sy, nz) / det
+        let ccx = 0.0 - ka / 2.0
+        let ccy = 0.0 - kb / 2.0
+        let rr = ccx * ccx + ccy * ccy - kc
+        if rr <= 0.0 { continue }
+        let rad = rr.sqrt()
+        for i in 0..verts.len() {
+            let dx = xs[i] - ccx
+            let dy = ys[i] - ccy
+            let d = (dx * dx + dy * dy).sqrt()
+            if (d - rad).abs() > tol_mm { okc = false }
+        }
+        if !okc { continue }
+        let o3 = o0.add(u.scale(ccx)).add(w.scale(ccy))
+        s.faces[g] = face_cyl(g, o3, axis, rad)
+        upgraded = upgraded + 1
+    }
+    upgraded
+}
+
+/// Turns a raw scan mesh into a closed solid: weld, drop slivers, orient outward, fill small
+/// holes, infer faces and refit cylinders. Fails with a message that names the problem and its
+/// size in millimetres. The result passes `is_closed()`.
+pub fn sc_to_solid(move src: Solid, opts: ScanOpts) -> Solid fails { ScanError } {
+    let s = move src
+    if s.is_empty() { fail ScanError { msg: "the scan has no triangles" } }
+    for p in s.pos {
+        let finite = p.x == p.x && p.y == p.y && p.z == p.z
+        let inrange = p.x.abs() <= IO_MAX_COORD && p.y.abs() <= IO_MAX_COORD && p.z.abs() <= IO_MAX_COORD
+        if !finite || !inrange { fail ScanError { msg: "a vertex is not finite or is beyond 1,000,000,000 mm" } }
+    }
+    s.weld(opts.weld_eps)
+    if s.is_empty() { fail ScanError { msg: "welding collapsed every triangle; the scan has no surface at this tolerance" } }
+    let bx = s.bbox()
+    let diag = bx.hi.sub(bx.lo).len()
+    let thresh = diag * diag * 0.000000001
+    let tri2: Vec<u64> = []
+    for t in 0..s.ntri() {
+        if s.tri_area(t) <= thresh { continue }
+        tri2.push(s.tri[t * 3])
+        tri2.push(s.tri[t * 3 + 1])
+        tri2.push(s.tri[t * 3 + 2])
+    }
+    s.tface = Vec.filled<u64>(tri2.len() / 3, 0u64)
+    s.tri = move tri2
+    s.faces = [face_free(0)]
+    if s.is_empty() { fail ScanError { msg: "every triangle of the scan is a sliver at this size; nothing is left to convert" } }
+    if s.volume() < 0.0 { s.flip() }
+    let h = sc_find_holes(s)
+    if h.tangled { fail ScanError { msg: "the rim of a hole does not close into a loop: boundary edges branch or repeat at a vertex" } }
+    if h.open_edges > 0 {
+        let maxp: f64 = 0.0
+        for p in h.perims { if p > maxp { maxp = p } }
+        if maxp > opts.hole_max_mm {
+            let nh = h.perims.len()
+            let mx = sc_num(maxp)
+            let lim = sc_num(opts.hole_max_mm)
+            fail ScanError { msg: "the scan has $nh hole(s); the largest rim is $mx mm around, over the $lim mm limit (ScanOpts.hole_max_mm)" }
+        }
+        // A fan from the rim centroid closes each loop; the directed rim edge (a,b) becomes the
+        // fill edge (b,a), so the winding stays consistent with the triangles around it.
+        for li in 0..h.loops.len() {
+            let lp = h.loops[li].clone()
+            let c3 = zero3()
+            for e in lp { c3 = c3.add(s.pos[e.0]) }
+            let centre = s.vert(c3.scale(1.0 / lp.len().to_f64()))
+            for e in lp { s.add_tri(e.1, e.0, centre, 0) }
+        }
+    }
+    if s.volume() <= 0.0 { s.flip() }
+    let cp = s.closed_problem()
+    if cp == "no volume" {
+        let nt = sc_num(s.ntri().to_f64())
+        fail ScanError { msg: "the cleaned scan encloses no volume ($nt triangles) -- it is flat or inside out" }
+    }
+    if cp != "" {
+        let h2 = sc_find_holes(s)
+        let no = sc_num(h2.open_edges.to_f64())
+        fail ScanError { msg: "the scan is still open after filling: $no boundary edges remain ($cp)" }
+    }
+    infer_faces(mut s, opts.crease_deg)
+    let _ = sc_refine_cylinders(mut s, opts.cyl_tol_mm)
+    s
+}
+
+/// Diagnoses a raw scan mesh without repairing it: counts, hole rims and one message per
+/// problem. `ok` is true when nothing found keeps the mesh from being a solid.
+pub fn sc_report(s: Solid) -> ScReport {
+    let issues: Vec<ScIssue> = []
+    let tris = s.ntri()
+    let verts = s.pos.len()
+    if tris == 0 {
+        issues.push(ScIssue { level: 2, code: "empty", msg: "the scan has no triangles" })
+        return ScReport { issues: move issues, tris, verts, open_edges: 0u64, holes: 0u64, nonmanifold_edges: 0u64, degenerate: 0u64, volume_mm3: 0.0, planes: 0u64, cyls: 0u64, frees: 0u64, ok: false }
+    }
+    let degenerate = 0u64
+    for t in 0..tris {
+        let a = s.tri[t * 3]
+        let b = s.tri[t * 3 + 1]
+        let c = s.tri[t * 3 + 2]
+        if a == b || b == c || a == c || s.tri_area(t) <= 0.0 { degenerate = degenerate + 1 }
+    }
+    let n = s.pos.len()
+    let dir: Map<u64, u64> = Map.new()
+    for t in 0..tris {
+        for k in 0..3u64 {
+            let a = s.tri[t * 3 + k]
+            let b = s.tri[t * 3 + (k + 1) % 3]
+            dir.insert(a * n + b, t)
+        }
+    }
+    let counts: Map<u64, u64> = Map.new()
+    let seen_e: Map<u64, u64> = Map.new()
+    let uedges: Vec<u64> = []
+    let open_edges = 0u64
+    for t in 0..tris {
+        for k in 0..3u64 {
+            let a = s.tri[t * 3 + k]
+            let b = s.tri[t * 3 + (k + 1) % 3]
+            if !dir.contains(b * n + a) { open_edges = open_edges + 1 }
+            let lo = if a < b { a } else { b }
+            let key = lo * n + (a + b - lo)
+            counts.insert(key, (counts.lookup(key) ?? 0u64) + 1)
+            if !seen_e.contains(key) {
+                seen_e.insert(key, 1u64)
+                uedges.push(key)
+            }
+        }
+    }
+    // Only now is every edge counted: an edge shared by more than two triangles is non-manifold.
+    let nonmanifold = 0u64
+    for k in uedges { if (counts.lookup(k) ?? 0u64) > 2 { nonmanifold = nonmanifold + 1 } }
+    let h = sc_find_holes(s)
+    let holes = h.perims.len()
+    if h.tangled {
+        issues.push(ScIssue { level: 2, code: "tangled", msg: "the rim of a hole branches or repeats at a vertex; it cannot be filled" })
+    } else if open_edges > 0 {
+        let maxp: f64 = 0.0
+        for p in h.perims { if p > maxp { maxp = p } }
+        let no = open_edges
+        let nh = holes
+        let mx = sc_num(maxp)
+        issues.push(ScIssue { level: 2, code: "open", msg: "$no boundary edges form $nh hole(s); the largest rim is $mx mm around" })
+    }
+    if nonmanifold > 0 {
+        let ne = nonmanifold
+        issues.push(ScIssue { level: 2, code: "nonmanifold", msg: "$ne edge(s) are shared by more than two triangles" })
+    }
+    if degenerate > 0 {
+        let nd = degenerate
+        issues.push(ScIssue { level: 1, code: "degenerate", msg: "$nd triangle(s) repeat a vertex or have no area" })
+    }
+    let vol = s.volume()
+    if vol <= 0.0 {
+        let vv = sc_num(vol)
+        issues.push(ScIssue { level: 1, code: "winding", msg: "the signed volume is $vv mm3 -- the winding may be inside out" })
+    }
+    let planes = 0u64
+    let cyls = 0u64
+    let frees = 0u64
+    for f in s.faces {
+        if f.kind == PLANE { planes = planes + 1 }
+        if f.kind == CYL { cyls = cyls + 1 }
+        if f.kind == FREE { frees = frees + 1 }
+    }
+    let ok = true
+    for i in 0..issues.len() { if issues[i].level == 2 { ok = false } }
+    ScReport { issues: move issues, tris, verts, open_edges, holes, nonmanifold_edges: nonmanifold, degenerate, volume_mm3: vol, planes, cyls, frees, ok }
+}
+
+/// Runs the conversion and returns the refusal message, or "converted" on success.
+priv fn sc_test_msg(move src: Solid, o: ScanOpts) -> str {
+    let s = move src
+    let _ = sc_to_solid(move s, o) catch { ScanError { msg } => return msg }
+    "converted"
+}
+
+/// A closed box with the top face missing: four boundary edges, one 4 mm rim.
+priv fn sc_test_open_box() -> Solid {
+    let s = Solid.new()
+    let lo = v3(-1.0, -1.0, -1.0)
+    let hi = v3(1.0, 1.0, 1.0)
+    for i in 0..8u64 {
+        let x = if i == 1 || i == 2 || i == 5 || i == 6 { hi.x } else { lo.x }
+        let y = if i == 2 || i == 3 || i == 6 || i == 7 { hi.y } else { lo.y }
+        let z = if i >= 4 { hi.z } else { lo.z }
+        let _ = s.vert(v3(x, y, z))
+    }
+    let bottom = s.face(face_plane(0, lo, v3(0.0, 0.0, -1.0)))
+    s.add_quad(0, 3, 2, 1, bottom)
+    let front = s.face(face_plane(2, lo, v3(0.0, -1.0, 0.0)))
+    s.add_quad(0, 1, 5, 4, front)
+    let right = s.face(face_plane(3, hi, v3(1.0, 0.0, 0.0)))
+    s.add_quad(1, 2, 6, 5, right)
+    let back = s.face(face_plane(4, hi, v3(0.0, 1.0, 0.0)))
+    s.add_quad(2, 3, 7, 6, back)
+    let left = s.face(face_plane(5, lo, v3(-1.0, 0.0, 0.0)))
+    s.add_quad(3, 0, 4, 7, left)
+    s
+}
+
+test "scan fills a small hole and reports the open box" {
+    let s = sc_test_open_box()
+    let rep = sc_report(s.clone())
+    assert !rep.ok
+    assert rep.open_edges == 4
+    assert rep.holes == 1
+    // The rim of this box is 8 mm around; the 5 mm default would refuse it.
+    let o = sc_opts()
+    o.hole_max_mm = 9.0
+    let r = sc_to_solid(move s, o)?
+    assert r.is_closed()
+    assert absf(r.volume() - 8.0) < 0.000001
+    assert r.faces.len() == 6
+    for f in r.faces { assert f.kind == PLANE }
+}
+
+test "scan refuses a hole over the limit and names its size" {
+    let s = sc_test_open_box()
+    let o = sc_opts()
+    o.hole_max_mm = 0.5
+    let msg = sc_test_msg(move s, o)
+    assert msg.contains("hole")
+    assert msg.contains("mm around")
+}
+
+test "scan turns an inside-out mesh outside out" {
+    let b = io_test_box(v3(-1.0, -1.0, -1.0), v3(1.0, 1.0, 1.0))
+    let inv = b.clone()
+    inv.flip()
+    assert !inv.is_closed()
+    let r = sc_to_solid(move inv, sc_opts())?
+    assert r.is_closed()
+    assert absf(r.volume() - 8.0) < 0.000001
+}
+
+test "scan welds jittered corners into a closed solid" {
+    let b = io_test_box(v3(-1.0, -1.0, -1.0), v3(1.0, 1.0, 1.0))
+    let j = Solid.new()
+    let f = j.face(face_free(0))
+    for t in 0..b.ntri() {
+        let ids: Vec<u64> = []
+        for k in 0..3u64 {
+            let p = b.pos[b.tri[t * 3 + k]]
+            let seed = (t * 3 + k).to_f64()
+            let ox = 0.004 * seed.sin()
+            let oy = 0.004 * (seed * 2.7).sin()
+            let oz = 0.004 * (seed * 5.3).sin()
+            let id = j.vert(p.add(v3(ox, oy, oz)))
+            ids.push(id)
+        }
+        j.add_tri(ids[0], ids[1], ids[2], f)
+    }
+    let r = sc_to_solid(move j, sc_opts())?
+    assert r.is_closed()
+    assert r.ntri() == 12
+    assert r.pos.len() == 8
+    assert absf(r.volume() - 8.0) < 0.2
+}
+
+test "scan refits a prism side as one cylinder face" {
+    let s = Solid.new()
+    let n: u64 = 16
+    for i in 0..n {
+        let a = TAU * i.to_f64() / n.to_f64()
+        let _ = s.vert(v3(5.0 * a.cos(), 5.0 * a.sin(), 0.0))
+        let _ = s.vert(v3(5.0 * a.cos(), 5.0 * a.sin(), 10.0))
+    }
+    let c0 = s.vert(v3(0.0, 0.0, 0.0))
+    let c1 = s.vert(v3(0.0, 0.0, 10.0))
+    let f = s.face(face_free(0))
+    for i in 0..n {
+        let jj = (i + 1) % n
+        s.add_quad(i * 2, jj * 2, jj * 2 + 1, i * 2 + 1, f)
+        s.add_tri(c0, jj * 2, i * 2, f)
+        s.add_tri(c1, i * 2 + 1, jj * 2 + 1, f)
+    }
+    assert s.is_valid()
+    let r = sc_to_solid(move s, sc_opts())?
+    assert r.is_closed()
+    let cyls = 0u64
+    let planes = 0u64
+    let rad = 0.0
+    let az = 0.0
+    for fi in 0..r.faces.len() {
+        if r.faces[fi].kind == CYL { cyls = cyls + 1 }
+        if r.faces[fi].kind == CYL { rad = r.faces[fi].r }
+        if r.faces[fi].kind == CYL { az = r.faces[fi].n.z.abs() }
+        if r.faces[fi].kind == PLANE { planes = planes + 1 }
+    }
+    assert cyls == 1
+    assert planes == 2
+    assert absf(rad - 5.0) < 0.01
+    assert az > 0.99
+    assert absf(r.volume() - 765.4) < 0.5
+}
+
+test "scan refuses empty and broken input with a named reason" {
+    let e = sc_test_msg(move Solid.new(), sc_opts())
+    assert e.contains("no triangles")
+    let b = io_test_box(v3(-1.0, -1.0, -1.0), v3(1.0, 1.0, 1.0))
+    let bad = b.clone()
+    bad.pos[0] = v3(10000000000.0, 0.0, 0.0)
+    let m = sc_test_msg(move bad, sc_opts())
+    assert m.contains("vertex")
+}
+
+test "scan report counts non-manifold edges" {
+    let s = Solid.new()
+    let a = s.vert(v3(0.0, 0.0, 0.0))
+    let b = s.vert(v3(1.0, 0.0, 0.0))
+    let c = s.vert(v3(0.0, 1.0, 0.0))
+    let d = s.vert(v3(0.0, 0.0, 1.0))
+    let e = s.vert(v3(1.0, 1.0, 1.0))
+    let f = s.face(face_free(0))
+    s.add_tri(a, b, c, f)
+    s.add_tri(a, b, d, f)
+    s.add_tri(a, b, e, f)
+    let rep = sc_report(s)
+    assert !rep.ok
+    assert rep.nonmanifold_edges == 1
+    assert rep.open_edges >= 3
+}
