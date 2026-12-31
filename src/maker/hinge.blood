@@ -1,0 +1,253 @@
+/// Living hinges and print-in-place hinge joints for printed parts.
+///
+/// The living hinge is a flat plate whose middle band is thinned to a web. The web thickness comes
+/// from a material table (snapped up to whole printer layers), and when the band stops before the
+/// plate edge a bend-relief hole goes through each end of the flexure line, so a crack starts at a
+/// round hole instead of a sharp corner. A bend is checked against outer-fibre strain: a web of
+/// thickness `t` bent to radius `R` strains its outside fibre to about t / (2 R), and the table
+/// gives each material the strain it can repeat without cracking.
+///
+/// The print-in-place hinge is a piano hinge in one print: part A is the pin with its leaf
+/// fingers, part B is the interleaved knuckles (tubes around the pin) with their leaf plates.
+/// Radial and axial gaps come from the printer profile via `lh_pip_clearance`, so the parts stay
+/// captive without fusing. It lies flat open and folds up while the leaf plates stay thinner than
+/// the pin radius (`lh_pip_error` checks that).
+///
+/// All sizes are millimetres. The hinge line of both tools runs along X; Z is the print direction
+/// (the plate stands on z = 0).
+namespace bw
+
+/// One row of the hinge material table. `strain` is the outer-fibre strain (fraction) the material
+/// repeats without cracking; `web` is the starting living-hinge web thickness in mm. These are
+/// published-rule-of-thumb starting points, not measured values for a particular spool.
+pub struct LhMat {
+    pub name: str
+    pub strain: f64
+    pub web: f64
+    pub note: str
+}
+
+/// PLA, PETG, ABS, Nylon, PP, TPU in that order.
+pub fn lh_materials() -> Vec<LhMat> {
+    let out: Vec<LhMat> = []
+    out.push(LhMat { name: "PLA", strain: 0.015, web: 0.7, note: "Brittle: a few cycles only" })
+    out.push(LhMat { name: "PETG", strain: 0.06, web: 0.5, note: "" })
+    out.push(LhMat { name: "ABS", strain: 0.04, web: 0.55, note: "" })
+    out.push(LhMat { name: "Nylon", strain: 0.10, web: 0.45, note: "Dry it first" })
+    out.push(LhMat { name: "PP", strain: 0.30, web: 0.4, note: "The living-hinge plastic" })
+    out.push(LhMat { name: "TPU", strain: 0.50, web: 0.35, note: "Flexes anyway; good for seal hinges" })
+    out
+}
+
+/// The material with this name, if the table has it.
+pub fn lh_find(name: str) -> Option<LhMat> {
+    let t = lh_materials()
+    for i in 0..t.len() {
+        if t[i].name == name { return .Some(t[i].clone()) }
+    }
+    .None
+}
+
+/// True when the material survives repeated bending (strain at least 3 percent).
+pub fn lh_hinge_ok(name: str) -> bool { lh_strain(name) >= 0.03 }
+
+priv fn lh_strain(name: str) -> f64 {
+    // An unknown material gets the most brittle row, so the advice stays safe.
+    match lh_find(name) {
+        .Some(m) => m.strain,
+        .None => 0.015
+    }
+}
+
+/// The web thickness to suggest for a living hinge: the material's starting value snapped up to
+/// whole layers, and never less than two layers (one layer alone peels).
+pub fn lh_web_thickness(mat: str, p: PrinterProfile) -> f64 {
+    let base = match lh_find(mat) {
+        .Some(m) => m.web,
+        .None => 0.7
+    }
+    let n = (base / p.layer).ceil()
+    maxf(n, 2.0) * p.layer
+}
+
+/// Smallest safe bend radius (outer fibre): web / (2 * strain).
+pub fn lh_min_bend_radius(web: f64, mat: str) -> f64 { web / (2.0 * lh_strain(mat)) }
+
+/// "" when `radius` is safe for a `web`-thick web of `mat`, else why it is too tight.
+pub fn lh_bend_issue(radius: f64, web: f64, mat: str) -> str {
+    if web <= 0.0 { return "The web thickness must be positive" }
+    if radius <= 0.0 { return "The bend radius must be positive" }
+    let rmin = lh_min_bend_radius(web, mat)
+    if radius >= rmin { return "" }
+    let s = mat.clone()
+    s.push(" needs a bend radius of at least ")
+    std.text.push_f64_trimmed(mut s, rmin, 2)
+    s.push(" mm for a ")
+    std.text.push_f64_trimmed(mut s, web, 2)
+    s.push(" mm web; ")
+    std.text.push_f64_trimmed(mut s, radius, 2)
+    s.push(" mm is too tight")
+    s
+}
+
+/// A living hinge plate. `len` runs along the bend axis; `leaf` is the depth of each leaf beyond
+/// the band edge (total height web_w + 2*leaf); `body_t` the plate thickness; `web_w` the width of
+/// the thinned band; `band_len` the band length along x (at most len; equal to len leaves the band
+/// open at both ends and needs no relief holes); `relief_r` the bend-relief hole radius (0 or less
+/// takes the default: 1.5 web, never under 0.3 web_w).
+pub struct LhSpec {
+    pub len: f64
+    pub leaf: f64
+    pub body_t: f64
+    pub web_w: f64
+    pub band_len: f64
+    pub relief_r: f64
+}
+
+pub fn lh_spec_default() -> LhSpec { LhSpec { len: 40.0, leaf: 12.0, body_t: 2.4, web_w: 4.0, band_len: 30.0, relief_r: 0.0 } }
+
+/// "" when the spec can be made, else why not. The material only matters through its web
+/// thickness, which must fit inside the body.
+pub fn lh_hinge_error(spec: LhSpec, mat: str, p: PrinterProfile) -> str {
+    if spec.len <= 0.0 { return "The hinge length must be positive" }
+    if spec.body_t <= 0.0 { return "The plate thickness must be positive" }
+    if spec.web_w <= 0.0 { return "The band width must be positive" }
+    if spec.leaf <= 0.0 { return "The leaves must have some depth" }
+    if spec.band_len <= 0.0 || spec.band_len > spec.len { return "The band must fit inside the plate" }
+    let web = lh_web_thickness(mat, p)
+    if web >= spec.body_t {
+        let s = mat.clone()
+        s.push(" wants a ")
+        std.text.push_f64_trimmed(mut s, web, 2)
+        s.push(" mm web; the ")
+        std.text.push_f64_trimmed(mut s, spec.body_t, 2)
+        s.push(" mm plate is too thin for it")
+        return s
+    }
+    let wl = minf(spec.band_len, spec.len)
+    if wl < spec.len - 0.000001 {
+        let rr = if spec.relief_r > 0.0 { spec.relief_r } else { maxf(web * 1.5, spec.web_w * 0.3) }
+        if (spec.len - wl) * 0.5 < rr + 0.2 { return "The relief holes do not fit between the band end and the plate edge" }
+    }
+    ""
+}
+
+/// The radius of the bend-relief holes this spec will use (0 when the band runs open).
+pub fn lh_relief_radius(spec: LhSpec, mat: str, p: PrinterProfile) -> f64 {
+    let wl = minf(spec.band_len, spec.len)
+    if wl >= spec.len - 0.000001 { return 0.0 }
+    if spec.relief_r > 0.0 { return spec.relief_r }
+    maxf(lh_web_thickness(mat, p) * 1.5, spec.web_w * 0.3)
+}
+
+/// The living hinge as one solid: a plate, the thinned band, and the relief holes.
+pub fn lh_hinge(spec: LhSpec, mat: str, p: PrinterProfile) -> Solid fails { CsgError } {
+    let why = lh_hinge_error(spec, mat, p)
+    if why != "" { fail CsgError { msg: why } }
+    let web = lh_web_thickness(mat, p)
+    let h = spec.web_w + 2.0 * spec.leaf
+    let s = prim_box(v3(0.0 - spec.len * 0.5, 0.0 - h * 0.5, 0.0), v3(spec.len * 0.5, h * 0.5, spec.body_t))
+    // Thin the band: remove everything above the web inside the band footprint.
+    let wl = minf(spec.band_len, spec.len)
+    let hw = spec.web_w * 0.5
+    let pocket = prim_box(v3(0.0 - wl * 0.5, 0.0 - hw, web), v3(wl * 0.5, hw, spec.body_t + 1.0))
+    s = csg_subtract(s, pocket)?
+    // Bend relief: a through hole at each end of the flexure line when the band stops early.
+    if wl < spec.len - 0.000001 {
+        let rr = lh_relief_radius(spec, mat, p)
+        let sides: [f64; 2] = [0.0 - 1.0, 1.0]
+        for k in sides {
+            let x = k * wl * 0.5
+            let hole = prim_cylinder(Frame.from_normal(v3(x, 0.0, 0.0 - 1.0), v3(0.0, 0.0, 1.0)), rr, spec.body_t + 2.0)
+            s = csg_subtract(s, hole)?
+        }
+    }
+    s
+}
+
+/// A print-in-place piano hinge. `len` is the knuckle span along x; `n` the number of slots (at
+/// least 2; even slots belong to A with the pin, odd slots to B with its knuckles); `leaf_w` the
+/// reach of each leaf from the axis; `plate_t` the leaf plate thickness; `pin_r` the pin radius.
+pub struct LhPipSpec {
+    pub len: f64
+    pub n: u64
+    pub leaf_w: f64
+    pub plate_t: f64
+    pub pin_r: f64
+}
+
+pub fn lh_pip_default() -> LhPipSpec { LhPipSpec { len: 40.0, n: 4u64, leaf_w: 14.0, plate_t: 2.0, pin_r: 3.0 } }
+
+/// The gap between the captive parts, from the printer profile: a bit over half a nozzle wide,
+/// clamped to what a extruder can actually hold apart.
+pub fn lh_pip_clearance(p: PrinterProfile) -> f64 { clampf(p.nozzle * 0.6, 0.15, 0.4) }
+
+/// The knuckle wall around the bore.
+pub fn lh_pip_wall(p: PrinterProfile) -> f64 { maxf(2.0 * p.nozzle, 1.0) }
+
+/// "" when the spec can be made and will fold, else why not.
+pub fn lh_pip_error(spec: LhPipSpec, p: PrinterProfile) -> str {
+    if spec.len <= 0.0 { return "The hinge length must be positive" }
+    if spec.n < 2u64 { return "A print-in-place hinge needs at least two slots" }
+    if spec.pin_r <= 0.0 { return "The pin radius must be positive" }
+    if spec.plate_t <= 0.0 { return "The leaf plate thickness must be positive" }
+    if spec.leaf_w <= 0.0 { return "The leaves must have some reach" }
+    let c = lh_pip_clearance(p)
+    let pitch = spec.len / spec.n.to_f64()
+    if pitch - c < 3.0 * p.nozzle { return "The slots are too narrow for this knuckle count and clearance" }
+    if spec.leaf_w <= spec.pin_r + c + 0.2 { return "The leaves are too narrow to weld onto the knuckles" }
+    if spec.plate_t > spec.pin_r { return "Leaf plates thicker than the pin radius will not fold clear; take a thinner plate or a bigger pin" }
+    ""
+}
+
+/// Part A: the pin with its leaf fingers (the even slots).
+pub fn lh_pip_a(spec: LhPipSpec, p: PrinterProfile) -> Solid fails { CsgError } {
+    let why = lh_pip_error(spec, p)
+    if why != "" { fail CsgError { msg: why } }
+    let c = lh_pip_clearance(p)
+    let pitch = spec.len / spec.n.to_f64()
+    let inset = spec.pin_r * 0.5
+    let out = prim_cylinder(Frame.from_normal(v3(0.0 - spec.len * 0.5, 0.0, 0.0), v3(1.0, 0.0, 0.0)), spec.pin_r, spec.len)
+    for k in 0..spec.n {
+        if k % 2u64 == 0u64 {
+            let xa = 0.0 - spec.len * 0.5 + k.to_f64() * pitch + c * 0.5
+            let xb = xa + pitch - c
+            let finger = prim_box(v3(xa, 0.0 - spec.leaf_w, 0.0 - spec.plate_t * 0.5), v3(xb, 0.0 - inset, spec.plate_t * 0.5))
+            out = csg_union(out, finger)?
+        }
+    }
+    out
+}
+
+/// Part B: the knuckle tubes (the odd slots) with their leaf plates.
+pub fn lh_pip_b(spec: LhPipSpec, p: PrinterProfile) -> Solid fails { CsgError } {
+    let why = lh_pip_error(spec, p)
+    if why != "" { fail CsgError { msg: why } }
+    let c = lh_pip_clearance(p)
+    let rbore = spec.pin_r + c
+    let rout = rbore + lh_pip_wall(p)
+    let pitch = spec.len / spec.n.to_f64()
+    let out = Solid.new()
+    let first = true
+    for k in 0..spec.n {
+        if k % 2u64 == 1u64 {
+            let xa = 0.0 - spec.len * 0.5 + k.to_f64() * pitch + c * 0.5
+            let xb = xa + pitch - c
+            let ring = prim_cylinder(Frame.from_normal(v3(xa, 0.0, 0.0), v3(1.0, 0.0, 0.0)), rout, xb - xa)
+            let bore = prim_cylinder(Frame.from_normal(v3(xa - 1.0, 0.0, 0.0), v3(1.0, 0.0, 0.0)), rbore, xb - xa + 2.0)
+            let tube = csg_subtract(ring, bore)?
+            let plate = prim_box(v3(xa, rbore, 0.0 - spec.plate_t * 0.5), v3(xb, spec.leaf_w, spec.plate_t * 0.5))
+            let part = csg_union(tube, plate)?
+            if first { out = part; first = false } else { out = csg_union(out, part)? }
+        }
+    }
+    out
+}
+
+/// The whole print-in-place hinge: parts A and B, captive with the printer clearance. The two
+/// parts do not touch (`lh_pip_a` and `lh_pip_b` keep them apart for checks and colouring).
+pub fn lh_pip(spec: LhPipSpec, p: PrinterProfile) -> Solid fails { CsgError } {
+    let a = lh_pip_a(spec, p)?
+    let b = lh_pip_b(spec, p)?
+    csg_union(a, b)?
+}

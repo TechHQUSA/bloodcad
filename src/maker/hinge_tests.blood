@@ -1,0 +1,159 @@
+/// Tests of the living hinge and the print-in-place hinge through their public calls.
+namespace bw
+
+priv fn lh_test_printer() -> PrinterProfile { PrinterProfile { bed_x: 220.0, bed_y: 220.0, bed_z: 250.0, nozzle: 0.4, layer: 0.2 } }
+
+priv fn lh_near(a: f64, b: f64, tol: f64) -> bool { absf(a - b) <= tol }
+
+/// True when two solids share no volume.
+priv fn lh_apart(a: Solid, b: Solid) -> bool fails { CsgError } {
+    let c = csg_intersect(a, b)?
+    c.is_empty()
+}
+
+test "living hinge material table and layer-snapped web" {
+    let t = lh_materials()
+    assert t.len() == 6u64
+    let pp = false
+    for i in 0..t.len() { if t[i].name == "PP" { pp = true } }
+    assert pp
+    // PLA is too brittle to call a hinge material; PP, PETG, ABS, Nylon and TPU pass.
+    assert !lh_hinge_ok("PLA") && lh_hinge_ok("PETG") && lh_hinge_ok("ABS") && lh_hinge_ok("Nylon") && lh_hinge_ok("PP") && lh_hinge_ok("TPU")
+    let p = lh_test_printer()
+    // 0.5 snaps up to three layers of 0.2; 0.35 to two; the 0.7 default of an unknown to four.
+    assert lh_near(lh_web_thickness("PETG", p), 0.6, 1e-9)
+    assert lh_near(lh_web_thickness("TPU", p), 0.4, 1e-9)
+    assert lh_near(lh_web_thickness("Carbon", p), 0.8, 1e-9)
+    // Never less than two layers.
+    let q = PrinterProfile { bed_x: 100.0, bed_y: 100.0, bed_z: 100.0, nozzle: 0.4, layer: 0.3 }
+    assert lh_near(lh_web_thickness("TPU", q), 0.6, 1e-9)
+}
+
+test "living hinge bend radius check" {
+    // Outer-fibre strain: R_min = web / (2 * strain); PETG at 0.06 gives 5 mm for a 0.6 web.
+    assert lh_near(lh_min_bend_radius(0.6, "PETG"), 5.0, 1e-9)
+    assert lh_bend_issue(6.0, 0.6, "PETG") == ""
+    assert lh_bend_issue(4.0, 0.6, "PETG") != ""
+    assert lh_bend_issue(0.0, 0.6, "PLA") != ""
+    assert lh_bend_issue(1.0, 0.0, "PLA") != ""
+    // The brittle materials demand the larger radius for the same web.
+    assert lh_min_bend_radius(0.6, "PLA") > lh_min_bend_radius(0.6, "PETG")
+    // An unknown material is held to the most brittle row.
+    assert lh_near(lh_min_bend_radius(0.8, "Carbon"), 0.8 / 0.03, 1e-9)
+}
+
+test "living hinge solid has web, reliefs and leaves" {
+    let p = lh_test_printer()
+    let spec = lh_spec_default()
+    assert lh_hinge_error(spec, "PETG", p) == ""
+    let s = lh_hinge(spec, "PETG", p)?
+    assert s.is_closed()
+    let full = 40.0 * 28.0 * 2.4
+    assert s.volume() > 0.0 && s.volume() < full && s.volume() > full * 0.85
+    // Web material at the middle of the band, nothing above it inside the band.
+    assert !lh_apart(s.clone(), prim_box(v3(-1.0, -1.0, 0.1), v3(1.0, 1.0, 0.5)))?
+    assert lh_apart(s.clone(), prim_box(v3(-1.0, -1.0, 1.0), v3(1.0, 1.0, 2.0)))?
+    // Full-thickness leaf beside the band.
+    assert !lh_apart(s.clone(), prim_box(v3(-1.0, 8.0, 0.2), v3(1.0, 10.0, 2.2)))?
+    // A through hole at each end of the flexure line: default radius max(1.5*0.6, 0.3*4) = 1.2.
+    let rr = lh_relief_radius(spec, "PETG", p)
+    assert lh_near(rr, 1.2, 1e-9)
+    let sides: [f64; 2] = [0.0 - 1.0, 1.0]
+    for k in sides {
+        let x = k * spec.band_len * 0.5
+        assert lh_apart(s.clone(), prim_box(v3(x - 0.5, -0.5, 0.2), v3(x + 0.5, 0.5, 2.2)))?
+    }
+}
+
+test "living hinge rejects specs that cannot print" {
+    let p = lh_test_printer()
+    let spec = lh_spec_default()
+    assert lh_hinge_error(spec, "PETG", p) == ""
+    spec.body_t = 0.5
+    assert lh_hinge_error(spec, "PETG", p) != ""
+    spec = lh_spec_default()
+    spec.band_len = 41.0
+    assert lh_hinge_error(spec, "PETG", p) != ""
+    spec = lh_spec_default()
+    spec.relief_r = 4.9
+    assert lh_hinge_error(spec, "PETG", p) != ""
+    // A band that runs open needs no reliefs, and PLA's 0.8 web still fits the plate.
+    spec = lh_spec_default()
+    spec.band_len = spec.len
+    assert lh_relief_radius(spec, "PLA", p) == 0.0
+    let s = lh_hinge(spec, "PLA", p)?
+    assert s.is_closed() && s.volume() > 0.0
+    // A failure carries the reason.
+    let why = ""
+    let bad = LhSpec { len: 40.0, leaf: 12.0, body_t: 0.5, web_w: 4.0, band_len: 30.0, relief_r: 0.0 }
+    let _ = lh_hinge(bad, "PETG", p) catch { CsgError { msg } => { why = msg.clone(); Solid.new() } }
+    assert why != ""
+}
+
+test "print-in-place clearance comes from the printer" {
+    let p = lh_test_printer()
+    assert lh_near(lh_pip_clearance(p), 0.24, 1e-12)
+    assert lh_near(lh_pip_wall(p), 1.0, 1e-12)
+    let thin = PrinterProfile { bed_x: 100.0, bed_y: 100.0, bed_z: 100.0, nozzle: 0.2, layer: 0.1 }
+    assert lh_near(lh_pip_clearance(thin), 0.15, 1e-12)
+    let fat = PrinterProfile { bed_x: 300.0, bed_y: 300.0, bed_z: 300.0, nozzle: 0.8, layer: 0.3 }
+    assert lh_near(lh_pip_clearance(fat), 0.4, 1e-12)
+    assert lh_near(lh_pip_wall(fat), 1.6, 1e-12)
+}
+
+test "print-in-place hinge parts stay captive and closed" {
+    let p = lh_test_printer()
+    let spec = lh_pip_default()
+    assert lh_pip_error(spec, p) == ""
+    let a = lh_pip_a(spec, p)?
+    let b = lh_pip_b(spec, p)?
+    assert a.is_closed() && b.is_closed()
+    // The clearance keeps every pair of faces apart, so the parts share no volume.
+    assert lh_apart(a.clone(), b.clone())?
+    let u = lh_pip(spec, p)?
+    assert u.is_closed()
+    let vol = a.volume() + b.volume()
+    assert absf(u.volume() - vol) < 0.001 * vol
+    // The knuckle span runs the full length along x.
+    let bb = u.bbox()
+    assert lh_near(bb.lo.x, 0.0 - spec.len * 0.5, 1e-6)
+    assert lh_near(bb.hi.x, spec.len * 0.5, 1e-6)
+}
+
+test "print-in-place hinge knuckles interleave around the pin" {
+    let p = lh_test_printer()
+    let spec = lh_pip_default()
+    let s = lh_pip(spec, p)?
+    // Four slots of 10: B tubes at x about -10..0 and 10..20; A fingers at -20..-10 and 0..10.
+    let c = lh_pip_clearance(p)
+    let rbore = spec.pin_r + c
+    // In the radial gap between pin and bore over a knuckle: empty.
+    let ymid = spec.pin_r + c * 0.5
+    assert lh_apart(s.clone(), prim_box(v3(-5.0, ymid - 0.02, -0.02), v3(-5.0 + 0.04, ymid + 0.02, 0.02)))?
+    // In the knuckle wall beside the bore: material.
+    assert !lh_apart(s.clone(), prim_box(v3(-5.0, rbore + 0.3, -0.02), v3(-5.0 + 0.04, rbore + 0.34, 0.02)))?
+    // Over an A slot away from any tube: the bare pin.
+    assert !lh_apart(s.clone(), prim_box(v3(-15.0, -0.02, -0.02), v3(-15.0 + 0.04, 0.02, 0.02)))?
+}
+
+test "print-in-place hinge rejects bad specs" {
+    let p = lh_test_printer()
+    let spec = lh_pip_default()
+    assert lh_pip_error(spec, p) == ""
+    spec.n = 1u64
+    assert lh_pip_error(spec, p) != ""
+    spec = lh_pip_default()
+    spec.len = 4.0
+    assert lh_pip_error(spec, p) != ""
+    spec = lh_pip_default()
+    spec.plate_t = 4.0
+    assert lh_pip_error(spec, p) != ""
+    spec = lh_pip_default()
+    spec.leaf_w = 3.0
+    assert lh_pip_error(spec, p) != ""
+    // A build failure carries the reason.
+    let why = ""
+    let bad = LhPipSpec { len: 40.0, n: 1u64, leaf_w: 14.0, plate_t: 2.0, pin_r: 3.0 }
+    let _ = lh_pip(bad, p) catch { CsgError { msg } => { why = msg.clone(); Solid.new() } }
+    assert why != ""
+}
