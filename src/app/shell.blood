@@ -215,6 +215,9 @@ pub struct Shell {
     /// The lit row of the fly-out: an index into the rows of its group, the ones in sight first and
     /// the ones under "More" after them while those columns stand.
     pub fly_row: u64 = 0
+    /// The selection as the last `shell_sel_watch` left it (`shell_sel_key`), so a change of the running
+    /// tool or of the sketch state is seen once, wherever it came from (owner rule 2).
+    pub sel_key: u64 = 0
     /// The chips whose lists stand (`QUIET_*` bits in `quiet.blood`). Every start begins with all closed.
     pub lists: u64 = 0
     /// How far the tool panel stands from its fixed place, in points. A new tool sets both to 0.
@@ -239,6 +242,7 @@ pub struct Shell {
 pub fn shell_new(move ses: Session) -> Shell {
     let cmds = ses_commands()
     let s = Shell { ses: move ses, view: shell_empty_view(), commands: move cmds, img: ui.ImageId.none() }
+    s.sel_key = shell_sel_key(s.ses)
     shell_sync(mut s)
     s
 }
@@ -580,6 +584,31 @@ fn shell_flush(mut s: Shell) {
     shell_commit_rename(mut s)
 }
 
+/// The selection the rail groups follow (owner rule 2, 31 Dec 2026): the running tool while a task or a sketch
+/// stands, plus whether the sketch stands at all. Two states with the same key are the same selection.
+priv fn shell_sel_key(s: Session) -> u64 {
+    let t = if s.live.on || s.sketching { s.tool } else { 0 }
+    if s.sketching { t | 0x4000000000000000 } else { t }
+}
+
+/// Owner rule 2 on ANY selection change: the group that holds the running tool opens by itself. A close by
+/// the hand (Esc or a click outside) stands until the selection changes, because nothing else re-opens: only
+/// a new key opens here. Every path that can move the session calls this: `shell_command`, the viewport
+/// pointer and the turn of the loop (after the pump and the tick, where session events land).
+pub fn shell_sel_watch(mut s: Shell) {
+    let k = shell_sel_key(s.ses)
+    let changed = k != s.sel_key
+    s.sel_key = k
+    if !changed || !s.ses.quiet { return }
+    if (s.ses.live.on || s.ses.sketching) && s.ses.tool != 0 {
+        if rail_where(s.ses.tool, s.ses.sketching) is .Some((gid, _)) {
+            s.fly = gid
+            s.fly_more = false
+            s.fly_row = 0
+        }
+    }
+}
+
 pub fn shell_command(mut s: Shell, id: u64) {
     shell_flush(mut s)
     s.last_cmd = id
@@ -602,15 +631,9 @@ pub fn shell_command(mut s: Shell, id: u64) {
             s.panel_dy = 0.0
             s.panel_look = true
         }
-        // The group that holds the running tool opens by itself (owner rule 2, 31 Dec 2026): groups start
-        // collapsed, and a close by the hand stands until the selection changes to another tool.
-        if s.ses.live.on && s.ses.tool != 0 {
-            if rail_where(s.ses.tool, s.ses.sketching) is .Some((gid, _)) {
-                s.fly = gid
-                s.fly_more = false
-                s.fly_row = 0
-            }
-        }
+        // The group that holds the running tool opens by itself on any selection change (owner rule 2,
+        // 31 Dec 2026); a close by the hand stands until the selection changes to another tool.
+        shell_sel_watch(mut s)
     }
     if s.ses.request == CMD_CANCEL {
         // Leaving the sketch loses what was drawn in it: ask in this frame.
@@ -723,6 +746,9 @@ fn shell_pointer(mut s: Shell, move ev: ui.InputEvent) {
                 s.fly_more = false
             }
             s.ses.pointer_down(x, y, mods, clicks.to_u64())
+            // A viewport click can change the selection (a sketch starts on the bed, a grab reopens a step):
+            // rule 2 watches every path, not only the commands (owner rule 2, 31 Dec 2026).
+            shell_sel_watch(mut s)
         }
         .Move => {
             s.n_move += 1
@@ -743,6 +769,8 @@ fn shell_pointer(mut s: Shell, move ev: ui.InputEvent) {
                 if s.palette { s.palette = false }
             }
             s.ses.pointer_up(x, y)
+            // The release of a click is where a sketch starts on the bed: watch the selection here too.
+            shell_sel_watch(mut s)
         }
         .Wheel { dx, dy, precise } => {
             s.n_wheel += 1
@@ -3810,6 +3838,8 @@ fn shell_turn(mut l: ShellLoop, mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh:
     if shell_fit_viewport(mut s, mut w, sh) { changed = true }
     let now = std.perf.now_ns()
     l.moving = s.ses.tick(now)
+    // Session events land in the pump and the tick above: a tool they change opens its group here (rule 2).
+    shell_sel_watch(mut s)
     if s.ses.photo_on() {
         // One slice of the photo, then events again. The session limits how often the picture changes. The
         // panels do not show the pass: only a new picture, which has it in its chip, is worth a frame.
