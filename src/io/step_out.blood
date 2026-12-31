@@ -982,6 +982,8 @@ priv fn stpo_refs(ids: [u64]) -> str {
 /// Writes the solids of one part and gives their entity numbers. A part that is not a closed
 /// body gives none.
 priv fn stpo_part(mut f: StpoFile, part: XPart) -> Vec<u64> {
+    // A part with an exact body gives its true surfaces, not triangles (3.13).
+    if part.exact is .Some(b) { return [stpx_body(mut f, b.clone(), stpo_text(part.name))] }
     let b = stpo_brep(part.solid)
     if !b.ok { return [] }
     let vid: Vec<u64> = Vec.with_capacity<u64>(b.verts.len())
@@ -1082,7 +1084,19 @@ pub fn stpo_encode(parts: [XPart]) -> str {
     let mm = f.add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))")
     let rad = f.add("(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($$,.RADIAN.))")
     let sr = f.add("(NAMED_UNIT(*) SI_UNIT($$,.STERADIAN.) SOLID_ANGLE_UNIT())")
-    let unc = f.add("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-07),#$mm,'distance_accuracy_value','confusion accuracy')")
+    // Rule 6 of 3.13: the uncertainty of the file follows the exact bodies; without them it stays
+    // the literal of today.
+    let unc_txt: str = "1.E-07"
+    let any_exact = false
+    let max_tol = 0.0
+    for i in 0..parts.len() {
+        if parts[i].exact is .Some(b) {
+            any_exact = true
+            if b.tol > max_tol { max_tol = b.tol }
+        }
+    }
+    if any_exact { unc_txt = if max_tol == EX_TOL { "1.E-05" } else { stpx_num(max_tol) } }
+    let unc = f.add("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE($unc_txt),#$mm,'distance_accuracy_value','confusion accuracy')")
     let ctx = f.add("(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#$unc)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#$mm,#$rad,#$sr)) REPRESENTATION_CONTEXT('Context #1','3D Context with UNIT and UNCERTAINTY'))")
     let styles: Vec<u64> = []
     for i in 0..parts.len() {
@@ -1115,4 +1129,798 @@ pub fn stpo_encode(parts: [XPart]) -> str {
     }
     f.out.push_str("ENDSEC;\nEND-ISO-10303-21;\n")
     f.out.to_str() ?? ""
+}
+
+// ---- The exact bodies of a part (P7, 3.13): true surfaces and curves ----
+
+/// The length of an exact body: fifteen decimals, no zeros at the end, always with a decimal
+/// point; under 1e-14 becomes zero.
+priv fn stpx_num(x: f64) -> str {
+    if !(x.abs() <= 1.0e15) || x.abs() < 0.00000000000001 { return "0." }
+    let t: str = ""
+    std.text.push_f64_trimmed(mut t, x, 15)
+    if !t.contains(".") { return "${t}." }
+    t
+}
+
+/// "(x,y,z)" with the lengths of an exact body.
+priv fn stpx_xyz(p: V3) -> str {
+    let t: str = "("
+    t.push(stpx_num(p.x))
+    t.push(",")
+    t.push(stpx_num(p.y))
+    t.push(",")
+    t.push(stpx_num(p.z))
+    t.push(")")
+    t
+}
+
+/// "(v,v,...)" of numbers.
+priv fn stpx_nums(vals: Vec<f64>) -> str {
+    let t: str = "("
+    for i in 0..vals.len() {
+        if i > 0 { t.push(",") }
+        t.push(stpx_num(vals[i]))
+    }
+    t.push(")")
+    t
+}
+
+/// "(1,1,...)" of ones, `n` of them: flat knots carry one of each.
+priv fn stpx_ones(n: u64) -> str {
+    let t: str = "("
+    for i in 0..n {
+        if i > 0 { t.push(",") }
+        t.push("1")
+    }
+    t.push(")")
+    t
+}
+
+/// A whole number as STEP writes it.
+priv fn stpx_uint(n: u64) -> str {
+    let t: str = ""
+    std.text.push_u64(mut t, n)
+    t
+}
+
+priv fn stpx_point(mut f: StpoFile, p: V3) -> u64 { f.add("CARTESIAN_POINT('',${stpx_xyz(p)})") }
+
+priv fn stpx_dir(mut f: StpoFile, d: V3) -> u64 { f.add("DIRECTION('',${stpx_xyz(d)})") }
+
+priv fn stpx_axis(mut f: StpoFile, o: V3, z: V3, x: V3) -> u64 {
+    let a = stpx_point(mut f, o)
+    let b = stpx_dir(mut f, z)
+    let c = stpx_dir(mut f, x)
+    f.add("AXIS2_PLACEMENT_3D('',#$a,#$b,#$c)")
+}
+
+/// One row per u index of `nv` points, in the order the reader wants; every point is its own
+/// CARTESIAN_POINT and the list holds the references.
+priv fn stpx_prows(mut f: StpoFile, cps: Vec<V3>, nv: u64) -> str {
+    let t: str = "("
+    let nrow = cps.len() / nv
+    for i in 0..nrow {
+        if i > 0 { t.push(",") }
+        t.push("(")
+        for j in 0..nv {
+            if j > 0 { t.push(",") }
+            let at = stpx_point(mut f, cps[i * nv + j])
+            t.push("#${stpx_uint(at)}")
+        }
+        t.push(")")
+    }
+    t.push(")")
+    t
+}
+
+/// "(#p,#p,...)" of points, each its own CARTESIAN_POINT.
+priv fn stpx_prefs(mut f: StpoFile, ps: Vec<V3>) -> str {
+    let t: str = "("
+    for i in 0..ps.len() {
+        if i > 0 { t.push(",") }
+        let at = stpx_point(mut f, ps[i])
+        t.push("#${stpx_uint(at)}")
+    }
+    t.push(")")
+    t
+}
+
+/// The weights as rows, one per u index of `nv`.
+priv fn stpx_wrows(ws: Vec<f64>, nv: u64) -> str {
+    let t: str = "("
+    let nrow = ws.len() / nv
+    for i in 0..nrow {
+        if i > 0 { t.push(",") }
+        t.push("(")
+        for j in 0..nv {
+            if j > 0 { t.push(",") }
+            t.push(stpx_num(ws[i * nv + j]))
+        }
+        t.push(")")
+    }
+    t.push(")")
+    t
+}
+
+/// One curve of an exact body: a line, a circle or an ellipse, or a B-spline with or without
+/// weights. A circle is an ellipse whose two axis lengths differ by at most 1e-9 * max(1, r).
+priv fn stpx_curve(mut f: StpoFile, c: BrlCurve) -> u64 {
+    if c.kind == BRL_LINE {
+        let at = stpx_point(mut f, c.o)
+        let dir = stpx_dir(mut f, c.x.norm())
+        let vec = f.add("VECTOR('',#$dir,1.)")
+        return f.add("LINE('',#$at,#$vec)")
+    }
+    if c.kind == BRL_ELLIPSE {
+        let ax = stpx_axis(mut f, c.o, c.x.cross(c.y), c.x)
+        let rx = c.x.len()
+        let ry = c.y.len()
+        let big = if rx > ry { rx } else { ry }
+        let lim = if big > 1.0 { big } else { 1.0 }
+        if absf(rx - ry) <= 1e-9 * lim { return f.add("CIRCLE('',#$ax,${stpx_num(rx)})") }
+        return f.add("ELLIPSE('',#$ax,${stpx_num(rx)},${stpx_num(ry)})")
+    }
+    let deg = stpx_uint(c.degree)
+    let pts = stpx_prefs(mut f, c.cps)
+    let cc = if c.closed { ".T." } else { ".F." }
+    let cnt = stpx_ones(c.knots.len())
+    let val = stpx_nums(c.knots)
+    if c.w.len() == 0 {
+        return f.add("B_SPLINE_CURVE_WITH_KNOTS('',$deg,$pts,.UNSPECIFIED.,$cc,.F.,$cnt,$val,.UNSPECIFIED.)")
+    }
+    let ws = stpx_nums(c.w)
+    f.add("(BOUNDED_CURVE() B_SPLINE_CURVE($deg,$pts,.UNSPECIFIED.,$cc,.F.) B_SPLINE_CURVE_WITH_KNOTS($cnt,$val,.UNSPECIFIED.) CURVE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_CURVE($ws) REPRESENTATION_ITEM(''))")
+}
+
+/// One surface of an exact body. A cone with r2 under zero takes -z in place of z; a B-spline
+/// with weights takes the compound form.
+priv fn stpx_surf(mut f: StpoFile, s: BrlSurf) -> u64 {
+    if s.kind == BRL_BSURF {
+        let ud = stpx_uint(s.udeg)
+        let vd = stpx_uint(s.vdeg)
+        let rows = stpx_prows(mut f, s.cps, s.nv)
+        let uc = if s.uclosed { ".T." } else { ".F." }
+        let vc = if s.vclosed { ".T." } else { ".F." }
+        let uk = stpx_nums(s.uknots)
+        let vk = stpx_nums(s.vknots)
+        let ucn = stpx_ones(s.uknots.len())
+        let vcn = stpx_ones(s.vknots.len())
+        if s.w.len() == 0 {
+            return f.add("B_SPLINE_SURFACE_WITH_KNOTS('',$ud,$vd,$rows,.UNSPECIFIED.,$uc,$vc,.F.,$ucn,$vcn,$uk,$vk,.UNSPECIFIED.)")
+        }
+        let wr = stpx_wrows(s.w, s.nv)
+        return f.add("(BOUNDED_SURFACE() B_SPLINE_SURFACE($ud,$vd,$rows,.UNSPECIFIED.,$uc,$vc,.F.) B_SPLINE_SURFACE_WITH_KNOTS($ucn,$vcn,$uk,$vk,.UNSPECIFIED.) SURFACE() GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_SURFACE($wr) REPRESENTATION_ITEM(''))")
+    }
+    let ax = stpx_axis(mut f, s.o, s.z, s.x)
+    if s.kind == BRL_PLANE { return f.add("PLANE('',#$ax)") }
+    if s.kind == BRL_CYL { return f.add("CYLINDRICAL_SURFACE('',#$ax,${stpx_num(s.r)})") }
+    if s.kind == BRL_CONE {
+        let zz = if s.r2 < 0.0 { v3(0.0 - s.z.x, 0.0 - s.z.y, 0.0 - s.z.z) } else { s.z }
+        let axc = stpx_axis(mut f, s.o, zz, s.x)
+        let w = std.f64.atan(absf(s.r2))
+        return f.add("CONICAL_SURFACE('',#$axc,${stpx_num(s.r)},${stpx_num(w)})")
+    }
+    if s.kind == BRL_SPHERE { return f.add("SPHERICAL_SURFACE('',#$ax,${stpx_num(s.r)})") }
+    f.add("TOROIDAL_SURFACE('',#$ax,${stpx_num(s.r)},${stpx_num(s.r2)})")
+}
+
+/// One exact body as one solid: the points, the curves, the edges, the faces, the shells and the
+/// solid itself (rules 1 to 5 of 3.13). Gives the number of the solid.
+priv fn stpx_body(mut f: StpoFile, b: ExBody, name: str) -> u64 {
+    let m = b.m
+    // Rule 1: one VERTEX_POINT for each point.
+    let vid: Vec<u64> = Vec.filled<u64>(m.points.len(), 0)
+    for i in 0..m.points.len() {
+        let at = stpx_point(mut f, m.points[i])
+        vid[i] = f.add("VERTEX_POINT('',#$at)")
+    }
+    // Rule 2: one EDGE_CURVE for each edge; a straight edge takes its line from a to b, and the
+    // flag is .T. when the edge is straight or runs forward. Each curve and surface stands once.
+    let cids: Vec<u64> = Vec.filled<u64>(m.curves.len(), 0)
+    let eid: Vec<u64> = Vec.filled<u64>(m.edges.len(), 0)
+    for i in 0..m.edges.len() {
+        let e = m.edges[i]
+        let curve: u64 = 0
+        if e.curve == NONE {
+            let d = m.points[e.b].sub(m.points[e.a])
+            let dir = stpx_dir(mut f, if d.len() > 0.000000000001 { d.norm() } else { v3(0.0, 0.0, 1.0) })
+            let vec = f.add("VECTOR('',#$dir,1.)")
+            let at = stpx_point(mut f, m.points[e.a])
+            curve = f.add("LINE('',#$at,#$vec)")
+        } else {
+            if cids[e.curve] == 0 { cids[e.curve] = stpx_curve(mut f, m.curves[e.curve]) }
+            curve = cids[e.curve]
+        }
+        let s = if e.curve == NONE || e.t1 > e.t0 { ".T." } else { ".F." }
+        eid[i] = f.add("EDGE_CURVE('',#${vid[e.a]},#${vid[e.b]},#$curve,$s)")
+    }
+    // Rules 3 and 4: the loops, the bounds and the faces. A seam edge stands twice because its
+    // loop carries it twice; loop 0 is the outer bound and the rest are bounds of holes.
+    let sids: Vec<u64> = Vec.filled<u64>(m.surfs.len(), 0)
+    let fids: Vec<u64> = Vec.filled<u64>(m.faces.len(), 0)
+    for i in 0..m.faces.len() {
+        let face = m.faces[i]
+        let bounds: Vec<u64> = []
+        for l in 0..face.loops.len() {
+            let uses: Vec<u64> = []
+            for k in 0..face.loops[l].len() {
+                let us = face.loops[l][k]
+                let d = if us.rev { ".F." } else { ".T." }
+                uses.push(f.add("ORIENTED_EDGE('',*,*,#${eid[us.edge]},$d)"))
+            }
+            let lp = f.add("EDGE_LOOP('',${stpo_refs(uses)})")
+            bounds.push(f.add(if l == 0 { "FACE_OUTER_BOUND('',#$lp,.T.)" } else { "FACE_BOUND('',#$lp,.T.)" }))
+        }
+        if sids[face.surf] == 0 { sids[face.surf] = stpx_surf(mut f, m.surfs[face.surf]) }
+        let surf = sids[face.surf]
+        let s = if face.sense == 1 { ".T." } else { ".F." }
+        fids[i] = f.add("ADVANCED_FACE('',${stpo_refs(bounds)},#$surf,$s)")
+    }
+    // Rule 5: one CLOSED_SHELL per shell; one shell is a solid, and the hollows of more stand
+    // turned in with their flag .T. inside one solid with voids.
+    let shells = m.bodies[0].shells
+    let sids: Vec<u64> = Vec.filled<u64>(shells.len(), 0)
+    for j in 0..shells.len() {
+        let fs: Vec<u64> = []
+        for k in 0..shells[j].len() { fs.push(fids[shells[j][k]]) }
+        sids[j] = f.add("CLOSED_SHELL('',${stpo_refs(fs)})")
+    }
+    if shells.len() == 1 { return f.add("MANIFOLD_SOLID_BREP('$name',#${sids[0]})") }
+    let outer = ex_outer(b.clone())
+    let voids: Vec<u64> = []
+    for j in 0..shells.len() {
+        if j == outer { continue }
+        voids.push(f.add("ORIENTED_CLOSED_SHELL('',*,#${sids[j]},.T.)"))
+    }
+    f.add("BREP_WITH_VOIDS('$name',#${sids[outer]},${stpo_refs(voids)})")
+}
+
+// ---- Tests (P7) ----
+
+/// FNV-1a over the bytes of `s`: the digest the tests pin.
+@overflow(wrap)
+priv fn stpo_t_mix(h: u64, x: u64) -> u64 {
+    let a = (h ^ x) * 1099511628211
+    a ^ (a >> 29)
+}
+
+priv fn stpo_t_digest(s: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..s.len() { h = stpo_t_mix(h, s.byte(i).to_u64()) }
+    h
+}
+
+/// How many times `needle` occurs in `text`.
+priv fn stpo_t_count(text: str, needle: str) -> u64 {
+    let n: u64 = 0
+    let k = needle.len()
+    if k == 0 { return 0 }
+    for i in 0..text.len() {
+        if i + k > text.len() { break }
+        let same = true
+        for j in 0..k { if text.byte(i + j) != needle.byte(j) { same = false } }
+        if same { n += 1 }
+    }
+    n
+}
+
+/// The tilted frame of 3.17.
+priv fn stpo_t_frame() -> Frame { Frame.from_normal(v3(5.0, -7.0, 3.0), v3(0.3, 0.5, 0.8)) }
+
+priv fn stpo_t_new() -> BrlModel {
+    BrlModel { points: Vec.new(), curves: Vec.new(), surfs: Vec.new(), edges: Vec.new(), faces: Vec.new(),
+        bodies: Vec.new(), skipped: Vec.new(), nest: false, places: Vec.new(), name: "", main: 0 }
+}
+
+/// Tags and one shell per piece, as exm_finish does.
+priv fn stpo_t_end(move m: BrlModel, nfaces: u64) -> ExBody {
+    let tags: Vec<ExTag> = Vec.new()
+    for i in 0..nfaces { tags.push(ExTag { feat: 0, local: i }) }
+    m.bodies = Vec.new()
+    m.bodies.push(BrlBody { shells: ex_pieces(m) })
+    ExBody { m, tags, tol: EX_TOL }
+}
+
+/// The slot of 3.17 between (0, 0) and (20, 0) with radius 5, walked by hand.
+priv fn stpo_t_slot() -> Vec<ExSide> {
+    let s: Vec<ExSide> = Vec.new()
+    s.push(ExSide { id: 0, p: v2(0.0, -5.0), r: 0.0, c: v2(0.0, 0.0), a0: 0.0, sw: 0.0 })
+    s.push(ExSide { id: 1, p: v2(20.0, -5.0), r: 5.0, c: v2(20.0, 0.0), a0: 0.0 - 0.5 * PI, sw: PI })
+    s.push(ExSide { id: 2, p: v2(20.0, 5.0), r: 0.0, c: v2(0.0, 0.0), a0: 0.0, sw: 0.0 })
+    s.push(ExSide { id: 3, p: v2(0.0, 5.0), r: 5.0, c: v2(0.0, 0.0), a0: 0.5 * PI, sw: PI })
+    s
+}
+
+/// The plate with its round and square holes, by hand: the rounded rect, the circle, the square.
+priv fn stpo_t_plate() -> Vec<Vec<ExSide>> {
+    let rr: Vec<ExSide> = Vec.new()
+    rr.push(ExSide { id: 0, p: v2(5.0, 0.0), r: 0.0, c: v2(0.0, 0.0), a0: 0.0, sw: 0.0 })
+    rr.push(ExSide { id: 1, p: v2(35.0, 0.0), r: 5.0, c: v2(35.0, 5.0), a0: 0.0 - 0.5 * PI, sw: 0.5 * PI })
+    rr.push(ExSide { id: 2, p: v2(40.0, 5.0), r: 0.0, c: v2(0.0, 0.0), a0: 0.0, sw: 0.0 })
+    rr.push(ExSide { id: 3, p: v2(40.0, 25.0), r: 5.0, c: v2(35.0, 25.0), a0: 0.0, sw: 0.5 * PI })
+    rr.push(ExSide { id: 4, p: v2(35.0, 30.0), r: 0.0, c: v2(0.0, 0.0), a0: 0.0, sw: 0.0 })
+    rr.push(ExSide { id: 5, p: v2(5.0, 30.0), r: 5.0, c: v2(5.0, 25.0), a0: 0.5 * PI, sw: 0.5 * PI })
+    rr.push(ExSide { id: 6, p: v2(0.0, 25.0), r: 0.0, c: v2(0.0, 0.0), a0: 0.0, sw: 0.0 })
+    rr.push(ExSide { id: 7, p: v2(0.0, 5.0), r: 5.0, c: v2(5.0, 5.0), a0: PI, sw: 0.5 * PI })
+    let ho: Vec<ExSide> = Vec.new()
+    ho.push(ExSide { id: 8, p: v2(16.0, 15.0), r: 4.0, c: v2(12.0, 15.0), a0: 0.0, sw: 0.0 - TAU })
+    let sq: Vec<ExSide> = Vec.new()
+    sq.push(ExSide { id: 9, p: v2(20.0, 10.0), r: 0.0, c: v2(0.0, 0.0), a0: 0.0, sw: 0.0 })
+    sq.push(ExSide { id: 10, p: v2(20.0, 20.0), r: 0.0, c: v2(0.0, 0.0), a0: 0.0, sw: 0.0 })
+    sq.push(ExSide { id: 11, p: v2(30.0, 20.0), r: 0.0, c: v2(0.0, 0.0), a0: 0.0, sw: 0.0 })
+    sq.push(ExSide { id: 12, p: v2(30.0, 10.0), r: 0.0, c: v2(0.0, 0.0), a0: 0.0, sw: 0.0 })
+    let pl: Vec<Vec<ExSide>> = Vec.new()
+    pl.push(rr)
+    pl.push(ho)
+    pl.push(sq)
+    pl
+}
+
+/// Outline 1 of 3.17 with its round hole, verbatim from the P4 test.
+priv fn stpo_t_o1() -> Vec<Vec<ExSide>> {
+    let o1: Vec<ExSide> = Vec.new()
+    o1.push(ExSide { id: 0, p: v2(10.0, 0.0), r: 0.0, c: v2(0.0, 0.0), a0: 0.0, sw: 0.0 })
+    o1.push(ExSide { id: 1, p: v2(25.0, 0.0), r: 0.0, c: v2(0.0, 0.0), a0: 0.0, sw: 0.0 })
+    o1.push(ExSide { id: 2, p: v2(30.0, 8.0), r: 0.0, c: v2(0.0, 0.0), a0: 0.0, sw: 0.0 })
+    o1.push(ExSide { id: 3, p: v2(30.0, 15.0), r: 5.0, c: v2(25.0, 15.0), a0: 0.0, sw: PI / 2.0 })
+    o1.push(ExSide { id: 4, p: v2(25.0, 20.0), r: 0.0, c: v2(0.0, 0.0), a0: 0.0, sw: 0.0 })
+    o1.push(ExSide { id: 5, p: v2(23.0, 20.0), r: 3.0, c: v2(20.0, 20.0), a0: 0.0, sw: 0.0 - PI })
+    o1.push(ExSide { id: 6, p: v2(17.0, 20.0), r: 0.0, c: v2(0.0, 0.0), a0: 0.0, sw: 0.0 })
+    o1.push(ExSide { id: 7, p: v2(10.0, 20.0), r: 0.0, c: v2(0.0, 0.0), a0: 0.0, sw: 0.0 })
+    let h1: Vec<ExSide> = Vec.new()
+    h1.push(ExSide { id: 8, p: v2(22.0, 9.0), r: 2.0, c: v2(20.0, 9.0), a0: 0.0, sw: 0.0 - TAU })
+    let rv: Vec<Vec<ExSide>> = Vec.new()
+    rv.push(o1)
+    rv.push(h1)
+    rv
+}
+
+/// Outline 2 of 3.17, verbatim from the P4 test.
+priv fn stpo_t_o2() -> Vec<Vec<ExSide>> {
+    let o2: Vec<ExSide> = Vec.new()
+    o2.push(ExSide { id: 0, p: v2(0.0, -10.0), r: 0.0, c: v2(0.0, 0.0), a0: 0.0, sw: 0.0 })
+    o2.push(ExSide { id: 1, p: v2(8.0, 0.0), r: 0.0, c: v2(0.0, 0.0), a0: 0.0, sw: 0.0 })
+    o2.push(ExSide { id: 2, p: v2(8.0, 12.0), r: 8.0, c: v2(0.0, 12.0), a0: 0.0, sw: PI / 2.0 })
+    o2.push(ExSide { id: 3, p: v2(0.0, 20.0), r: 0.0, c: v2(0.0, 0.0), a0: 0.0, sw: 0.0 })
+    let rx: Vec<Vec<ExSide>> = Vec.new()
+    rx.push(o2)
+    rx
+}
+
+/// The cylinder of radius r about z cut by the plane z = h + k*x, with its circles split at the
+/// angles 0, a quarter turn and 1 radian and one seam edge at the first angle; built by hand
+/// (3.17). For r 5, h 10, k 1/2 the volume is 785.398163 and there are three faces.
+priv fn stpo_t_cut(f: Frame, r: f64, h: f64, k: f64) -> ExBody fails { ExError } {
+    let m = stpo_t_new()
+    let cuts = [0.0f64, 0.5 * PI, 1.0]
+    for i in 0..3u64 { m.points.push(Frame.at(f, r * std.f64.cos(cuts[i]), r * std.f64.sin(cuts[i]), 0.0)) }
+    for i in 0..3u64 {
+        m.points.push(Frame.at(f, r * std.f64.cos(cuts[i]), r * std.f64.sin(cuts[i]), h + k * r * std.f64.cos(cuts[i])))
+    }
+    m.curves.push(brl_ellipse(f.o, f.x.scale(r), f.y.scale(r)))
+    let ot = Frame.at(f, 0.0, 0.0, h)
+    m.curves.push(brl_ellipse(ot, f.x.scale(r).madd(f.z, k * r), f.y.scale(r)))
+    m.edges.push(BrlEdge { curve: 0, t0: 0.0, t1: 0.5 * PI, a: 0, b: 1 })
+    m.edges.push(BrlEdge { curve: 0, t0: 0.5 * PI, t1: 1.0, a: 1, b: 2 })
+    m.edges.push(BrlEdge { curve: 0, t0: 1.0, t1: TAU, a: 2, b: 0 })
+    m.edges.push(BrlEdge { curve: 1, t0: 0.0, t1: 0.5 * PI, a: 3, b: 4 })
+    m.edges.push(BrlEdge { curve: 1, t0: 0.5 * PI, t1: 1.0, a: 4, b: 5 })
+    m.edges.push(BrlEdge { curve: 1, t0: 1.0, t1: TAU, a: 5, b: 3 })
+    m.edges.push(BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a: 0, b: 3 })
+    m.surfs.push(brl_surf_frame(BRL_CYL, f.o, f.x, f.y, f.z, r, 0.0))
+    m.surfs.push(brl_surf_frame(BRL_PLANE, f.o, f.x, f.y.neg(), f.x.cross(f.y.neg()), 0.0, 0.0))
+    let n = f.x.scale(0.0 - k).madd(f.z, 1.0).norm()
+    m.surfs.push(brl_surf_frame(BRL_PLANE, ot, f.y, n.cross(f.y), n, 0.0, 0.0))
+    let side: Vec<BrlUse> = Vec.new()
+    side.push(BrlUse { edge: 0, rev: false })
+    side.push(BrlUse { edge: 1, rev: false })
+    side.push(BrlUse { edge: 2, rev: false })
+    side.push(BrlUse { edge: 6, rev: false })
+    side.push(BrlUse { edge: 5, rev: true })
+    side.push(BrlUse { edge: 4, rev: true })
+    side.push(BrlUse { edge: 3, rev: true })
+    side.push(BrlUse { edge: 6, rev: true })
+    let loops: Vec<Vec<BrlUse>> = Vec.new()
+    loops.push(move side)
+    m.faces.push(BrlFace { surf: 0, sense: 1, loops })
+    let bot: Vec<BrlUse> = Vec.new()
+    bot.push(BrlUse { edge: 2, rev: true })
+    bot.push(BrlUse { edge: 1, rev: true })
+    bot.push(BrlUse { edge: 0, rev: true })
+    let lb: Vec<Vec<BrlUse>> = Vec.new()
+    lb.push(move bot)
+    m.faces.push(BrlFace { surf: 1, sense: 1, loops: lb })
+    let top: Vec<BrlUse> = Vec.new()
+    top.push(BrlUse { edge: 3, rev: false })
+    top.push(BrlUse { edge: 4, rev: false })
+    top.push(BrlUse { edge: 5, rev: false })
+    let lt: Vec<Vec<BrlUse>> = Vec.new()
+    lt.push(move top)
+    m.faces.push(BrlFace { surf: 2, sense: 1, loops: lt })
+    stpo_t_end(move m, 3)
+}
+
+/// The y > 0 half of stpo_t_cut: four faces. `swap` names the axes of the top ellipse the other
+/// way (y the longer one); 1 runs its edges with t0 < t1 and 2 with t1 < t0.
+priv fn stpo_t_cuthalf(f: Frame, r: f64, h: f64, k: f64, swap: u64) -> ExBody fails { ExError } {
+    let m = stpo_t_new()
+    let angs = [0.0f64, 0.5 * PI, 1.0, PI]
+    for i in 0..4u64 { m.points.push(Frame.at(f, r * std.f64.cos(angs[i]), r * std.f64.sin(angs[i]), 0.0)) }
+    for i in 0..4u64 {
+        m.points.push(Frame.at(f, r * std.f64.cos(angs[i]), r * std.f64.sin(angs[i]), h + k * r * std.f64.cos(angs[i])))
+    }
+    m.curves.push(brl_ellipse(f.o, f.x.scale(r), f.y.scale(r)))
+    let ot = Frame.at(f, 0.0, 0.0, h)
+    if swap == 0 {
+        m.curves.push(brl_ellipse(ot, f.x.scale(r).madd(f.z, k * r), f.y.scale(r)))
+    } else {
+        m.curves.push(brl_ellipse(ot, f.y.scale(r), f.x.scale(r).madd(f.z, k * r)))
+    }
+    // The bottom arcs, the diameter, the top arcs, the chord and the two seam lines.
+    m.edges.push(BrlEdge { curve: 0, t0: 0.0, t1: 0.5 * PI, a: 0, b: 1 })
+    m.edges.push(BrlEdge { curve: 0, t0: 0.5 * PI, t1: 1.0, a: 1, b: 2 })
+    m.edges.push(BrlEdge { curve: 0, t0: 1.0, t1: PI, a: 2, b: 3 })
+    m.edges.push(BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a: 3, b: 0 })
+    let c1 = 0.5 * PI - 1.0
+    if swap == 0 {
+        m.edges.push(BrlEdge { curve: 1, t0: 0.0, t1: 0.5 * PI, a: 4, b: 5 })
+        m.edges.push(BrlEdge { curve: 1, t0: 0.5 * PI, t1: 1.0, a: 5, b: 6 })
+        m.edges.push(BrlEdge { curve: 1, t0: 1.0, t1: PI, a: 6, b: 7 })
+    } else if swap == 1 {
+        m.edges.push(BrlEdge { curve: 1, t0: 0.0 - 0.5 * PI, t1: c1, a: 7, b: 6 })
+        m.edges.push(BrlEdge { curve: 1, t0: c1, t1: 0.0, a: 6, b: 5 })
+        m.edges.push(BrlEdge { curve: 1, t0: 0.0, t1: 0.5 * PI, a: 5, b: 4 })
+    } else {
+        m.edges.push(BrlEdge { curve: 1, t0: c1, t1: 0.0 - 0.5 * PI, a: 6, b: 7 })
+        m.edges.push(BrlEdge { curve: 1, t0: 0.0, t1: c1, a: 5, b: 6 })
+        m.edges.push(BrlEdge { curve: 1, t0: 0.5 * PI, t1: 0.0, a: 4, b: 5 })
+    }
+    m.edges.push(BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a: 4, b: 7 })
+    m.edges.push(BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a: 0, b: 4 })
+    m.edges.push(BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a: 3, b: 7 })
+    m.surfs.push(brl_surf_frame(BRL_CYL, f.o, f.x, f.y, f.z, r, 0.0))
+    m.surfs.push(brl_surf_frame(BRL_PLANE, f.o, f.x, f.y.neg(), f.x.cross(f.y.neg()), 0.0, 0.0))
+    let n = f.x.scale(0.0 - k).madd(f.z, 1.0).norm()
+    m.surfs.push(brl_surf_frame(BRL_PLANE, ot, f.y, n.cross(f.y), n, 0.0, 0.0))
+    m.surfs.push(brl_surf_frame(BRL_PLANE, f.o, f.x, f.z, f.y.neg(), 0.0, 0.0))
+    // The side: bottom arcs forward, the seam at pi up, the top arcs back, the seam at 0 down.
+    let side: Vec<BrlUse> = Vec.new()
+    side.push(BrlUse { edge: 0, rev: false })
+    side.push(BrlUse { edge: 1, rev: false })
+    side.push(BrlUse { edge: 2, rev: false })
+    side.push(BrlUse { edge: 9, rev: false })
+    if swap == 0 {
+        side.push(BrlUse { edge: 6, rev: true })
+        side.push(BrlUse { edge: 5, rev: true })
+        side.push(BrlUse { edge: 4, rev: true })
+    } else if swap == 1 {
+        side.push(BrlUse { edge: 4, rev: false })
+        side.push(BrlUse { edge: 5, rev: false })
+        side.push(BrlUse { edge: 6, rev: false })
+    } else {
+        side.push(BrlUse { edge: 4, rev: true })
+        side.push(BrlUse { edge: 5, rev: true })
+        side.push(BrlUse { edge: 6, rev: true })
+    }
+    side.push(BrlUse { edge: 8, rev: true })
+    let loops: Vec<Vec<BrlUse>> = Vec.new()
+    loops.push(move side)
+    m.faces.push(BrlFace { surf: 0, sense: 1, loops })
+    // The bottom half-disc, the tilted top and the flat y = 0 face.
+    let bot: Vec<BrlUse> = Vec.new()
+    bot.push(BrlUse { edge: 2, rev: true })
+    bot.push(BrlUse { edge: 1, rev: true })
+    bot.push(BrlUse { edge: 0, rev: true })
+    bot.push(BrlUse { edge: 3, rev: true })
+    let lb: Vec<Vec<BrlUse>> = Vec.new()
+    lb.push(move bot)
+    m.faces.push(BrlFace { surf: 1, sense: 1, loops: lb })
+    let top: Vec<BrlUse> = Vec.new()
+    if swap == 1 {
+        top.push(BrlUse { edge: 6, rev: true })
+        top.push(BrlUse { edge: 5, rev: true })
+        top.push(BrlUse { edge: 4, rev: true })
+    } else {
+        top.push(BrlUse { edge: 4, rev: false })
+        top.push(BrlUse { edge: 5, rev: false })
+        top.push(BrlUse { edge: 6, rev: false })
+    }
+    top.push(BrlUse { edge: 7, rev: true })
+    let lt: Vec<Vec<BrlUse>> = Vec.new()
+    lt.push(move top)
+    m.faces.push(BrlFace { surf: 2, sense: 1, loops: lt })
+    let flat: Vec<BrlUse> = Vec.new()
+    flat.push(BrlUse { edge: 3, rev: false })
+    flat.push(BrlUse { edge: 8, rev: false })
+    flat.push(BrlUse { edge: 7, rev: false })
+    flat.push(BrlUse { edge: 9, rev: true })
+    let lf: Vec<Vec<BrlUse>> = Vec.new()
+    lf.push(move flat)
+    m.faces.push(BrlFace { surf: 3, sense: 1, loops: lf })
+    stpo_t_end(move m, 4)
+}
+
+/// The horn of 3.17: r0 at the bottom to r1 at the top over h, side one closed rational B-spline
+/// surface like the tube's.
+priv fn stpo_t_horn(f: Frame, r0: f64, r1: f64, h: f64) -> ExBody fails { ExError } {
+    let m = stpo_t_new()
+    m.points.push(Frame.at(f, r0, 0.0, 0.0))
+    m.points.push(Frame.at(f, r1, 0.0, h))
+    let xy0 = [v2(r0, 0.0), v2(r0, r0), v2(0.0, r0), v2(-r0, r0), v2(-r0, 0.0), v2(-r0, -r0), v2(0.0, -r0), v2(r0, -r0), v2(r0, 0.0)]
+    let xy1 = [v2(r1, 0.0), v2(r1, r1), v2(0.0, r1), v2(-r1, r1), v2(-r1, 0.0), v2(-r1, -r1), v2(0.0, -r1), v2(r1, -r1), v2(r1, 0.0)]
+    let wq = 0.7071067811865476
+    let cps: Vec<V3> = Vec.new()
+    let ws: Vec<f64> = Vec.new()
+    for i in 0..9u64 {
+        let wz = if i % 2 == 0 { 1.0 } else { wq }
+        cps.push(Frame.at(f, xy0[i].x, xy0[i].y, 0.0))
+        cps.push(Frame.at(f, xy1[i].x, xy1[i].y, h))
+        ws.push(wz)
+        ws.push(wz)
+    }
+    let ukv = [0.0f64, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0]
+    let vkv = [0.0f64, 0.0, 1.0, 1.0]
+    let uk: Vec<f64> = Vec.new()
+    for i in 0..12u64 { uk.push(ukv[i]) }
+    let vk: Vec<f64> = Vec.new()
+    for i in 0..4u64 { vk.push(vkv[i]) }
+    let surf = brl_bsurf(2, 1, 9, 2, move uk, move vk, move cps, move ws) catch { IoError { msg } => fail ExError { msg } }
+    m.surfs.push(surf)
+    let si = 0
+    let st = m.surfs[si]
+    st.uclosed = true
+    m.surfs[si] = st
+    m.curves.push(brl_ellipse(f.o, f.x.scale(r0), f.y.scale(r0)))
+    m.curves.push(brl_ellipse(Frame.at(f, 0.0, 0.0, h), f.x.scale(r1), f.y.scale(r1)))
+    m.edges.push(BrlEdge { curve: 0, t0: 0.0, t1: TAU, a: 0, b: 0 })
+    m.edges.push(BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a: 0, b: 1 })
+    m.edges.push(BrlEdge { curve: 1, t0: 0.0, t1: TAU, a: 1, b: 1 })
+    m.surfs.push(brl_surf_frame(BRL_PLANE, f.o, f.x, f.y.neg(), f.x.cross(f.y.neg()), 0.0, 0.0))
+    m.surfs.push(brl_surf_frame(BRL_PLANE, Frame.at(f, 0.0, 0.0, h), f.x, f.y, f.z, 0.0, 0.0))
+    let bot: Vec<BrlUse> = Vec.new()
+    bot.push(BrlUse { edge: 0, rev: true })
+    let lb: Vec<Vec<BrlUse>> = Vec.new()
+    lb.push(move bot)
+    m.faces.push(BrlFace { surf: 1, sense: 1, loops: lb })
+    let top: Vec<BrlUse> = Vec.new()
+    top.push(BrlUse { edge: 2, rev: false })
+    let lt: Vec<Vec<BrlUse>> = Vec.new()
+    lt.push(move top)
+    m.faces.push(BrlFace { surf: 2, sense: 1, loops: lt })
+    let side: Vec<BrlUse> = Vec.new()
+    side.push(BrlUse { edge: 0, rev: false })
+    side.push(BrlUse { edge: 1, rev: false })
+    side.push(BrlUse { edge: 2, rev: true })
+    side.push(BrlUse { edge: 1, rev: true })
+    let ls: Vec<Vec<BrlUse>> = Vec.new()
+    ls.push(move side)
+    m.faces.push(BrlFace { surf: 0, sense: 1, loops: ls })
+    stpo_t_end(move m, 3)
+}
+
+/// Every body of tests 2 and 7 in order: the 16 shapes, their moved copies, the hard shapes and
+/// their mirror images, each with its face count.
+priv fn stpo_t_all() -> Vec<(str, ExBody, u64)> fails { ExError } {
+    let f = stpo_t_frame()
+    let wb = EX_WORK
+    let all: Vec<(str, ExBody, u64)> = Vec.new()
+    all.push(("Box", exm_box(v3(0.0, 0.0, 0.0), v3(40.0, 30.0, 20.0), f)?, 6))
+    all.push(("Cylinder", exm_cylinder(f, 10.0, 25.0)?, 3))
+    all.push(("Cone", exm_cone(f, 10.0, 4.0, 25.0)?, 3))
+    all.push(("ConeUp", exm_cone(f, 4.0, 10.0, 25.0)?, 3))
+    all.push(("Tip", exm_cone(f, 10.0, 0.0, 25.0)?, 2))
+    all.push(("TipDown", exm_cone(f, 0.0, 10.0, 25.0)?, 2))
+    all.push(("Ball", exm_sphere(f.o, 15.0)?, 1))
+    all.push(("Ring", exm_ring(f, 20.0, 5.0)?, 1))
+    let sl: Vec<Vec<ExSide>> = Vec.new()
+    sl.push(stpo_t_slot())
+    all.push(("Slot", exm_extrude(sl, f, 0.0, 6.0, mut wb)?, 6))
+    all.push(("Plate", exm_extrude(stpo_t_plate(), f, -4.0, 9.0, mut wb)?, 15))
+    all.push(("RevFull", exm_revolve(stpo_t_o1(), f, TAU, mut wb)?, 9))
+    all.push(("Rev100", exm_revolve(stpo_t_o1(), f, deg(100.0), mut wb)?, 11))
+    all.push(("Rev300", exm_revolve(stpo_t_o1(), f, deg(300.0), mut wb)?, 11))
+    all.push(("RevAxis", exm_revolve(stpo_t_o2(), f, TAU, mut wb)?, 3))
+    all.push(("RevAxis90", exm_revolve(stpo_t_o2(), f, deg(90.0), mut wb)?, 5))
+    all.push(("RevAxis270", exm_revolve(stpo_t_o2(), f, deg(270.0), mut wb)?, 5))
+    // The moved copies: a turn about the frame z and the scale 1.5 about the origin.
+    let mt = M4.scale_about(f.o, v3(1.5, 1.5, 1.5)).mul(M4.rotate_about(f.o, f.z, deg(30.0)))
+    for i in 0..16u64 {
+        let t = all[i]
+        all.push(("${t.0}Moved", ex_xf(t.1.clone(), mt)?, t.2))
+    }
+    // The hard shapes and their mirror images.
+    let mm = M4.mirror(f.o, f.x)
+    let cut = stpo_t_cut(f, 5.0, 10.0, 0.5)?
+    all.push(("Cut", cut.clone(), 3))
+    all.push(("CutMirror", ex_xf(cut.clone(), mm)?, 3))
+    let hf = stpo_t_cuthalf(f, 5.0, 10.0, 0.5, 0)?
+    all.push(("Half", hf.clone(), 4))
+    all.push(("HalfMirror", ex_xf(hf.clone(), mm)?, 4))
+    let ha = stpo_t_cuthalf(f, 5.0, 10.0, 0.5, 1)?
+    all.push(("HalfA", ha.clone(), 4))
+    all.push(("HalfAMirror", ex_xf(ha.clone(), mm)?, 4))
+    let hb = stpo_t_cuthalf(f, 5.0, 10.0, 0.5, 2)?
+    all.push(("HalfB", hb.clone(), 4))
+    all.push(("HalfBMirror", ex_xf(hb.clone(), mm)?, 4))
+    let tu = ext_t_tube(f, 10.0, 25.0)?
+    all.push(("Tube", tu.clone(), 3))
+    all.push(("TubeMirror", ex_xf(tu.clone(), mm)?, 3))
+    let ts = ex_xf(tu.clone(), M4.rotate_about(f.o, f.z, 0.7))?
+    all.push(("TubeSeam", ts.clone(), 3))
+    all.push(("TubeSeamMirror", ex_xf(ts.clone(), mm)?, 3))
+    let hn = stpo_t_horn(f, 10.0, 4.0, 25.0)?
+    all.push(("Horn", hn.clone(), 3))
+    all.push(("HornMirror", ex_xf(hn.clone(), mm)?, 3))
+    all
+}
+
+test "exact2: p7 a file without exact bodies keeps the bytes of today" {
+    let box = prim_box(v3(0.0, 0.0, 0.0), v3(10.0, 5.0, 10.0))
+    let cyl = prim_cylinder(Frame.world(), 5.0, 20.0)
+    let parts = [XPart { name: "Box", color: 16711680, solid: box }, XPart { name: "Cylinder", color: 255, solid: cyl }]
+    let text = stpo_encode(parts)
+    // Pinned before the writer changed: the faceted path must not move one byte.
+    assert stpo_t_digest(text) == 14447505199046338779
+}
+
+test "exact2: p7 every shape gives one face per body face and one solid" {
+    let ds = prim_box(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0))
+    let all = stpo_t_all()?
+    for i in 0..all.len() {
+        let t = all[i]
+        let part = XPart { name: t.0, color: 16711680, solid: ds.clone(), exact: .Some(t.1.clone()) }
+        let text = stpo_encode([part])
+        assert stpo_t_count(text, "ADVANCED_FACE") == t.2
+        assert stpo_t_count(text, "MANIFOLD_SOLID_BREP") + stpo_t_count(text, "BREP_WITH_VOIDS") == 1
+    }
+    // The kinds the spec singles out.
+    let f = stpo_t_frame()
+    let bl = exm_sphere(f.o, 15.0)?
+    let part = XPart { name: "Ball", color: 255, solid: ds.clone(), exact: .Some(bl) }
+    let text = stpo_encode([part])
+    assert stpo_t_count(text, "SPHERICAL_SURFACE(''") == 1 && stpo_t_count(text, "PLANE(''") == 0
+    let rg = exm_ring(f, 20.0, 5.0)?
+    let part = XPart { name: "Ring", color: 255, solid: ds.clone(), exact: .Some(rg) }
+    let text = stpo_encode([part])
+    assert stpo_t_count(text, "TOROIDAL_SURFACE(''") == 1 && stpo_t_count(text, "PLANE(''") == 0
+    let cy = exm_cylinder(f, 10.0, 25.0)?
+    let part = XPart { name: "Cylinder", color: 255, solid: ds.clone(), exact: .Some(cy) }
+    let text = stpo_encode([part])
+    assert stpo_t_count(text, "CYLINDRICAL_SURFACE(''") == 1 && stpo_t_count(text, "PLANE(''") == 2
+    let tu = ext_t_tube(f, 10.0, 25.0)?
+    let part = XPart { name: "Tube", color: 255, solid: ds.clone(), exact: .Some(tu) }
+    let text = stpo_encode([part])
+    assert stpo_t_count(text, "RATIONAL_B_SPLINE_SURFACE") == 1
+    let ct = stpo_t_cut(f, 5.0, 10.0, 0.5)?
+    let part = XPart { name: "Cut", color: 255, solid: ds.clone(), exact: .Some(ct) }
+    let text = stpo_encode([part])
+    assert stpo_t_count(text, "CYLINDRICAL_SURFACE(''") == 1 && stpo_t_count(text, "CIRCLE(''") == 1
+    let hf = stpo_t_cuthalf(f, 5.0, 10.0, 0.5, 1)?
+    let part = XPart { name: "HalfA", color: 255, solid: ds.clone(), exact: .Some(hf) }
+    let text = stpo_encode([part])
+    assert stpo_t_count(text, "ELLIPSE(''") == 1 && stpo_t_count(text, "CIRCLE(''") == 1
+}
+
+test "exact2: p7 a hollow body gives one solid with one void" {
+    let f = stpo_t_frame()
+    let b0 = exm_box(v3(0.0, 0.0, 0.0), v3(40.0, 30.0, 20.0), f)?
+    let fo = Frame { o: f.at(15.0, 10.0, 5.0), x: f.x, y: f.y, z: f.z }
+    let b1 = exm_box(v3(0.0, 0.0, 0.0), v3(10.0, 10.0, 10.0), fo)?
+    ex_flip(mut b1)
+    let m = b0.m
+    let dp = m.points.len()
+    let de = m.edges.len()
+    let ds = m.surfs.len()
+    for i in 0..b1.m.points.len() { m.points.push(b1.m.points[i]) }
+    for i in 0..b1.m.curves.len() { m.curves.push(b1.m.curves[i].clone()) }
+    for i in 0..b1.m.surfs.len() { m.surfs.push(b1.m.surfs[i].clone()) }
+    for i in 0..b1.m.edges.len() {
+        let e = b1.m.edges[i]
+        m.edges.push(BrlEdge { curve: e.curve, t0: e.t0, t1: e.t1, a: e.a + dp, b: e.b + dp })
+    }
+    for i in 0..b1.m.faces.len() {
+        let fc = b1.m.faces[i]
+        let ls: Vec<Vec<BrlUse>> = Vec.new()
+        for j in 0..fc.loops.len() {
+            let l = fc.loops[j]
+            let us: Vec<BrlUse> = Vec.new()
+            for k in 0..l.len() { us.push(BrlUse { edge: l[k].edge + de, rev: l[k].rev }) }
+            ls.push(us)
+        }
+        m.faces.push(BrlFace { surf: fc.surf + ds, sense: fc.sense, loops: ls })
+    }
+    let ho = stpo_t_end(move m, 12)
+    let ds2 = prim_box(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0))
+    let part = XPart { name: "Hollow", color: 255, solid: ds2, exact: .Some(ho) }
+    let text = stpo_encode([part])
+    assert stpo_t_count(text, "BREP_WITH_VOIDS") == 1
+    assert stpo_t_count(text, "MANIFOLD_SOLID_BREP") == 0
+    assert stpo_t_count(text, "ORIENTED_CLOSED_SHELL") == 1
+    assert stpo_t_count(text, "ADVANCED_FACE") == 12
+    assert text.contains("ORIENTED_CLOSED_SHELL('',*,#")
+}
+
+test "exact2: p7 an exact part and a faceted part stand side by side" {
+    let f = stpo_t_frame()
+    let b = exm_box(v3(0.0, 0.0, 0.0), v3(40.0, 30.0, 20.0), f)?
+    let parts = [
+        XPart { name: "Exact", color: 16711680, solid: prim_box(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0)), exact: .Some(b) },
+        XPart { name: "Rough", color: 255, solid: prim_box(v3(0.0, 0.0, 0.0), v3(10.0, 5.0, 10.0)) },
+    ]
+    let text = stpo_encode(parts)
+    assert stpo_t_count(text, "MANIFOLD_SOLID_BREP") == 2
+    assert text.contains("'Exact'") && text.contains("'Rough'")
+    assert stpo_t_count(text, "COLOUR_RGB") == 2
+    // The tolerance of the exact body is EX_TOL, so the file says 1.E-05 (rule 6).
+    assert text.contains("LENGTH_MEASURE(1.E-05)")
+}
+
+/// Writes one exact body, reads it back and meshes it: the faces stand, the mesh is closed and
+/// the volume holds within two percent.
+priv fn stpo_t_round(move name: str, b: ExBody, nfaces: u64) fails { IoError } {
+    assert ex_problem(b) == ""
+    let vol = ex_volume(b)
+    assert vol > 0.0
+    let part = XPart { name, color: 255, solid: prim_box(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0)), exact: .Some(b.clone()) }
+    let text = stpo_encode([part])
+    let m = stpi_decode(std.bytes.of_str(text))?
+    assert m.faces.len() == nfaces
+    let wb = EX_WORK
+    let r = brl_mesh_in(m, 0.02, mut wb)?
+    assert r.solids.len() == 1 && r.solids[0].problem() == ""
+    assert absf(r.solids[0].volume() - vol) <= 0.02 * vol
+}
+
+test "exact2: p7 the reader brings the bodies back" {
+    let f = stpo_t_frame()
+    stpo_t_round("Box", exm_box(v3(0.0, 0.0, 0.0), v3(40.0, 30.0, 20.0), f)?, 6)?
+    stpo_t_round("Cylinder", exm_cylinder(f, 10.0, 25.0)?, 3)?
+    stpo_t_round("Tube", ext_t_tube(f, 10.0, 25.0)?, 3)?
+    stpo_t_round("Cut", stpo_t_cut(f, 5.0, 10.0, 0.5)?, 3)?
+    stpo_t_round("HalfA", stpo_t_cuthalf(f, 5.0, 10.0, 0.5, 1)?, 4)?
+    stpo_t_round("Horn", stpo_t_horn(f, 10.0, 4.0, 25.0)?, 3)?
+}
+
+test "exact2: p7 the files land in out/exact2" provide { std.sys.Host } {
+    std.sys.Fs.make_dir_all("out/exact2")?
+    let ds = prim_box(v3(0.0, 0.0, 0.0), v3(1.0, 1.0, 1.0))
+    let all = stpo_t_all()?
+    for i in 0..all.len() {
+        let t = all[i]
+        let nm: str = t.0
+        let part = XPart { name: nm.clone(), color: 16711680, solid: ds.clone(), exact: .Some(t.1.clone()) }
+        std.sys.Fs.write("out/exact2/${nm}.step", std.bytes.of_str(stpo_encode([part])))?
+    }
+    // The hollow of test 3 lands too.
+    let f = stpo_t_frame()
+    let b0 = exm_box(v3(0.0, 0.0, 0.0), v3(40.0, 30.0, 20.0), f)?
+    let fo = Frame { o: f.at(15.0, 10.0, 5.0), x: f.x, y: f.y, z: f.z }
+    let b1 = exm_box(v3(0.0, 0.0, 0.0), v3(10.0, 10.0, 10.0), fo)?
+    ex_flip(mut b1)
+    let m = b0.m
+    let dp = m.points.len()
+    let de = m.edges.len()
+    let dss = m.surfs.len()
+    for i in 0..b1.m.points.len() { m.points.push(b1.m.points[i]) }
+    for i in 0..b1.m.curves.len() { m.curves.push(b1.m.curves[i].clone()) }
+    for i in 0..b1.m.surfs.len() { m.surfs.push(b1.m.surfs[i].clone()) }
+    for i in 0..b1.m.edges.len() {
+        let e = b1.m.edges[i]
+        m.edges.push(BrlEdge { curve: e.curve, t0: e.t0, t1: e.t1, a: e.a + dp, b: e.b + dp })
+    }
+    for i in 0..b1.m.faces.len() {
+        let fc = b1.m.faces[i]
+        let ls: Vec<Vec<BrlUse>> = Vec.new()
+        for j in 0..fc.loops.len() {
+            let l = fc.loops[j]
+            let us: Vec<BrlUse> = Vec.new()
+            for k in 0..l.len() { us.push(BrlUse { edge: l[k].edge + de, rev: l[k].rev }) }
+            ls.push(us)
+        }
+        m.faces.push(BrlFace { surf: fc.surf + dss, sense: fc.sense, loops: ls })
+    }
+    let ho = stpo_t_end(move m, 12)
+    let part = XPart { name: "Hollow", color: 255, solid: ds, exact: .Some(ho) }
+    std.sys.Fs.write("out/exact2/Hollow.step", std.bytes.of_str(stpo_encode([part])))?
 }
