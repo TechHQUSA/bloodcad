@@ -1,0 +1,175 @@
+/// The graphics chip behind a Blood service, and what the window asks of it. Stage 0 of the GPU view
+/// (design doc 4.2): the services, the layers, `ShgView`, `shg_start`, `shg_view` and `shg_done`.
+namespace bw
+
+/// The C functions of `gpu_mac.m`. Only `ShgChip.Live` calls them.
+pub extern service ShgMetal {
+    fn start() -> u64 = "bgx_start"
+    fn state() -> u64 = "bgx_state"
+    fn mesh(key: u64, pos: [f32], nrm: [f32], face: [u32], ends: [f32]) -> u64 = "bgx_mesh"
+    fn draw(w: u64, h: u64, samples: u64, cmds: [u32], items: [f32], draws: [f32], states: [u8], keys: [u64]) -> u64 = "bgx_draw"
+    fn finish(limit_ms: u64) -> u64 = "bgx_finish"
+    fn text(mut out: [u8]) -> u64 = "bgx_text"
+    fn stop() = "bgx_stop"
+}
+
+/// What the window asks of the graphics chip.
+pub service ShgChip {
+    fn start() -> bool
+    fn state() -> u64
+    fn mesh(m: RenderMesh) -> bool
+    fn draw(l: DrawList, w: u64, h: u64, samples: u64) -> u64
+    fn show(mut sh: ui.Window, slot: ui.ExternalSlot, texture: u64) -> bool
+    fn hide(mut sh: ui.Window, slot: ui.ExternalSlot)
+    fn finish(limit_ms: u64) -> bool
+    fn text() -> str
+    fn stop()
+}
+
+pub layer ShgChip.Live: ShgChip needs { ShgMetal, ui.WindowHost, ui.MacUnsafeHost } {
+    fn start() -> bool { ShgMetal.start() == 1 }
+    fn state() -> u64 { ShgMetal.state() }
+    fn mesh(m: RenderMesh) -> bool { ShgMetal.mesh(m.key, m.pos.view_of(), m.nrm.view_of(), m.face.view_of(), m.edges.view_of()) == 1 }
+    fn draw(l: DrawList, w: u64, h: u64, samples: u64) -> u64 {
+        ShgMetal.draw(w, h, samples, l.cmds.view_of(), l.items.view_of(), l.draws.view_of(), l.states.view_of(), l.keys.view_of())
+    }
+    fn show(mut sh: ui.Window, slot: ui.ExternalSlot, texture: u64) -> bool { sh.bind_external(slot, .MetalTexture, texture, true) }
+    fn hide(mut sh: ui.Window, slot: ui.ExternalSlot) { sh.clear_external(slot) }
+    fn finish(limit_ms: u64) -> bool { ShgMetal.finish(limit_ms) == 1 }
+    fn text() -> str {
+        let bytes: Vec<u8> = Vec.filled<u8>(512, 0u8)
+        let n: u64 = 0
+        {
+            let all = bytes.slice_mut(0, 512)
+            n = ShgMetal.text(mut all)
+        }
+        std.text.from_utf8_lossy(bytes.view_of()[0..n])
+    }
+    fn stop() { ShgMetal.stop() }
+}
+
+/// No chip: every call says "no".
+pub layer ShgChip.Off: ShgChip {
+    fn start() -> bool { false }
+    fn state() -> u64 { 0 }
+    fn mesh(m: RenderMesh) -> bool { false }
+    fn draw(l: DrawList, w: u64, h: u64, samples: u64) -> u64 { 0 }
+    fn show(mut sh: ui.Window, slot: ui.ExternalSlot, texture: u64) -> bool { false }
+    fn hide(mut sh: ui.Window, slot: ui.ExternalSlot) { () }
+    fn finish(limit_ms: u64) -> bool { false }
+    fn text() -> str { "" }
+    fn stop() { () }
+}
+
+/// The slot of the picture of the chip (design doc 2.2): BloodCAD uses slot 1.
+const SHG_SLOT: u32 = 1
+/// How long a turn waits for the picture (design doc 2.8): 500 ms.
+const SHG_WAIT_MS: u64 = 500
+
+/// What the window knows about the chip: the field `chip` of `Shell`.
+pub struct ShgView {
+    /// The chip draws the view.
+    pub on: bool = false
+    /// The keys of the meshes on the chip.
+    pub sent: Vec<u64> = []
+    /// The picture of this turn is not complete yet.
+    pub waits: bool = false
+    /// Why the chip failed, for the error stream. "" = it did not.
+    pub why: str = ""
+}
+
+/// Starts the chip; the software draws until it is ready. False when there is no chip to start.
+pub fn shg_start(mut s: Shell) -> bool needs { ShgChip } {
+    let ok = ShgChip.start()
+    // The shader compiler runs on its own thread (design doc 2.2). Wait for it here, at most 3 s: a picture of
+    // the first turns must not fall back to software because the chip was still compiling.
+    let limit = std.perf.now_ns() + 3_000_000_000
+    while ok && ShgChip.state() == 1 && std.perf.now_ns() < limit {}
+    s.chip.on = ok && ShgChip.state() == 2
+    s.chip.on
+}
+
+/// Sends each mesh of the list that the chip does not have yet, draws the list and binds it. True when bound.
+priv fn shg_send(mut s: Shell, mut sh: ui.Window) -> bool needs { ShgChip, ui.WindowHost } {
+    let .Some(slot) = ui.ExternalSlot.new(SHG_SLOT) else { return false }
+    // The keys the chip does not have yet; a mesh goes over once and stays until the window closes (design doc 2.7).
+    let keys: Vec<u64> = []
+    for i in 0..s.ses.sheet.dl.keys.len() {
+        let k = s.ses.sheet.dl.keys[i]
+        let known = s.chip.sent.contains(k)
+        if !known { keys.push(k) }
+    }
+    for i in 0..keys.len() {
+        let m = match_shg_body(s.ses, keys[i])
+        if !ShgChip.mesh(m) { return false }
+        s.chip.sent.push(keys[i])
+    }
+    let ok = ShgChip.draw(s.ses.sheet.dl, s.ses.sheet.w, s.ses.sheet.h, SHG_SAMPLES)
+    if ok == 0 { return false }
+    ShgChip.show(mut sh, slot, ok)
+}
+
+/// The mesh of `key`. A key of the list always names a body, so this cannot fail on a good picture.
+priv fn match_shg_body(ses: Session, key: u64) -> RenderMesh {
+    for i in 0..ses.meshes.len() { if ses.meshes[i].mesh.key == key { return ses.meshes[i].mesh.clone() } }
+    for i in 0..ses.live.base_meshes.len() { if ses.live.base_meshes[i].mesh.key == key { return ses.live.base_meshes[i].mesh.clone() } }
+    RenderMesh.build(Solid.new())
+}
+
+/// How many samples per pixel a picture takes (design doc 2.3): stage 0 sends 1; MSAA is a later gate.
+const SHG_SAMPLES: u64 = 1
+
+/// `shg_view` when the chip runs (design doc 2.4). False otherwise; the layer is wired at `main`.
+pub fn shg_live(mut s: Shell, mut sh: ui.Window) -> bool needs { ShgChip, ui.WindowHost } {
+    if !s.chip.on { return false }
+    shg_view(mut s, mut sh)
+}
+
+/// `shg_done` when the chip runs (design doc 2.8). True when it failed; the layer is wired at `main`.
+pub fn shg_settle_live(mut s: Shell, mut sh: ui.Window) -> bool needs { ShgChip, ui.WindowHost } {
+    if !s.chip.waits { return false }
+    shg_done(mut s, mut sh)
+}
+
+/// The view, by the renderer of this run. True when `s.img` is a new picture.
+pub fn shg_view(mut s: Shell, mut sh: ui.Window) -> bool needs { ShgChip, ui.WindowHost } {
+    if !s.chip.on {
+        // No chip: every software path as before.
+        if !s.ses.render(false) { return false }
+        shell_upload(mut s, mut sh)
+        return true
+    }
+    if !s.ses.record() { return false }
+    if shg_send(mut s, mut sh) {
+        let .Some(slot) = ui.ExternalSlot.new(SHG_SLOT) else { return true }
+        s.img = ui.ImageId.external(slot)
+        s.has_img = true
+        s.n_img += 1
+        s.chip.waits = true
+    } else {
+        shg_fall(mut s, mut sh)
+    }
+    true
+}
+
+/// Waits for the picture of this turn. True when it failed: the software picture is in `s.img` then, and the panels need
+/// one more step. `shell_turn_close` calls it after its step and before `shell_show`.
+pub fn shg_done(mut s: Shell, mut sh: ui.Window) -> bool needs { ShgChip, ui.WindowHost } {
+    if !s.chip.waits { return false }
+    s.chip.waits = false
+    if ShgChip.finish(SHG_WAIT_MS) { return false }
+    shg_fall(mut s, mut sh)
+    true
+}
+
+/// Back to the software in the same turn (design doc 2.2).
+priv fn shg_fall(mut s: Shell, mut sh: ui.Window) needs { ShgChip, ui.WindowHost } {
+    s.chip.why = ShgChip.text()
+    s.chip.on = false
+    s.chip.sent.clear()
+    s.ses.view_dirty = true
+    let _ = s.ses.render(false)
+    shell_upload(mut s, mut sh)
+    if ui.ExternalSlot.new(SHG_SLOT) is .Some(slot) { ShgChip.hide(mut sh, slot) }
+    ShgChip.stop()
+}

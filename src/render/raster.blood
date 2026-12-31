@@ -25,6 +25,9 @@ pub struct Canvas {
     pub id: Vec<u32>
     /// The colours the drawing calls use. The theme sets it.
     pub look: RsLook
+    /// Record mode: the calls push to the list and draw nothing.
+    pub rec: bool
+    pub dl: DrawList
 }
 
 /// Colours and shine of the 3D view. `gloss` is the strength of the highlight, 0..1.
@@ -41,7 +44,7 @@ priv fn rs_fit<T: std.Copy>(mut v: Vec<T>, n: u64, x: T) {
 }
 
 pub fn Canvas.new(w: u64, h: u64) -> Canvas {
-    let cv = Canvas { w: 0, h: 0, rgba: [], depth: [], id: [], look: rs_look_default() }
+    let cv = Canvas { w: 0, h: 0, rgba: [], depth: [], id: [], look: rs_look_default(), rec: false, dl: dl_new() }
     cv.resize(w, h)
     cv
 }
@@ -50,6 +53,7 @@ pub fn Canvas.new(w: u64, h: u64) -> Canvas {
 pub fn Canvas.resize(mut cv: Canvas, w: u64, h: u64) {
     cv.w = w
     cv.h = h
+    if cv.rec { return }
     let n = w * h
     rs_fit(mut cv.rgba, n * 4, 0u8)
     rs_fit(mut cv.depth, n, RS_EMPTY)
@@ -60,6 +64,10 @@ priv fn rs_chan(c: u32, shift: u32) -> f64 { ((c >> shift) & 0xFF).to_f64() }
 
 /// Vertical gradient of 0xRRGGBB colours; resets depth and id.
 pub fn Canvas.clear(mut cv: Canvas, top: u32, bottom: u32) {
+    if cv.rec {
+        dl_mark(mut cv.dl, DL_SKY, top, 255, 0.0, [bottom.to_f64()])
+        return
+    }
     let span = if cv.h > 1 { (cv.h - 1).to_f64() } else { 1.0 }
     for y in 0..cv.h {
         let t = y.to_f64() / span
@@ -281,10 +289,10 @@ priv fn rs_tri(mut cv: Canvas, v: RsView, a: RsVert, b: RsVert, c: RsVert, mode:
     let s0 = rs_screen(v, poly[0])
     let s1 = rs_screen(v, poly[1])
     let s2 = rs_screen(v, poly[2])
-    rs_fill(mut cv, s0, s1, s2, v.persp, mode, alpha, id, bias_k)
+    if cv.rec { rs_dl_tri(mut cv.dl, v, s0, s1, s2, mode, alpha, bias_k) } else { rs_fill(mut cv, s0, s1, s2, v.persp, mode, alpha, id, bias_k) }
     if n == 4 {
         let s3 = rs_screen(v, poly[3])
-        rs_fill(mut cv, s0, s2, s3, v.persp, mode, alpha, id, bias_k)
+        if cv.rec { rs_dl_tri(mut cv.dl, v, s0, s2, s3, mode, alpha, bias_k) } else { rs_fill(mut cv, s0, s2, s3, v.persp, mode, alpha, id, bias_k) }
     }
 }
 
@@ -299,6 +307,8 @@ pub struct RenderMesh {
     /// Per triangle.
     pub face: Vec<u32>
     pub nfaces: u64
+    /// Names this version of the draw data; 0 = not known.
+    pub key: u64 = 0u64
     /// 6 per feature-edge segment (ax ay az bx by bz).
     pub edges: Vec<f32>
     /// 2 per segment: the two face indices.
@@ -379,7 +389,22 @@ pub fn RenderMesh.build(s: Solid) -> RenderMesh {
         edge_f.push(e.f.to_u32())
         edge_f.push(e.g.to_u32())
     }
-    RenderMesh { pos, nrm, face, nfaces: s.faces.len(), edges, edge_f, bbox: s.bbox() }
+    RenderMesh { pos, nrm, face, nfaces: s.faces.len(), key: 0, edges, edge_f, bbox: s.bbox() }
+}
+
+/// The key by content: 64 bits over the numbers of the draw data.
+@overflow(wrap)
+pub fn rs_mesh_key(m: RenderMesh) -> u64 {
+    let h: u64 = 0x9E3779B97F4A7C15 ^ m.face.len()
+    let k: u64 = 0xA0761D6478BD642F
+    let n = m.pos.len() / 2
+    for i in 0..n { h = std.hash.wymix(h ^ (m.pos[i * 2].to_bits().to_u64() | (m.pos[i * 2 + 1].to_bits().to_u64() << 32)), k) }
+    if m.pos.len() % 2 == 1 { h = std.hash.wymix(h ^ m.pos[m.pos.len() - 1].to_bits().to_u64(), k) }
+    for i in 0..m.nrm.len() / 2 { h = std.hash.wymix(h ^ (m.nrm[i * 2].to_bits().to_u64() | (m.nrm[i * 2 + 1].to_bits().to_u64() << 32)), k) }
+    if m.nrm.len() % 2 == 1 { h = std.hash.wymix(h ^ m.nrm[m.nrm.len() - 1].to_bits().to_u64(), k) }
+    for i in 0..m.face.len() { h = std.hash.wymix(h ^ m.face[i].to_u64(), k) }
+    for i in 0..m.edges.len() / 2 { h = std.hash.wymix(h ^ (m.edges[i * 2].to_bits().to_u64() | (m.edges[i * 2 + 1].to_bits().to_u64() << 32)), k) }
+    h ^ (m.edges.len() * 0x100000001B3)
 }
 
 /// Highlight state for one drawn body.
@@ -532,6 +557,10 @@ pub fn Canvas.draw_mesh(mut cv: Canvas, m: RenderMesh, model: M4, cam: Camera, c
     if cv.w == 0 || cv.h == 0 { return }
     let v = rs_view(cam, cv.w.to_f64(), cv.h.to_f64())
     if rs_beside(v, m.bbox, model, cv.w.to_f64(), cv.h.to_f64(), 2.0) { return }
+    if cv.rec {
+        dl_mesh(mut cv.dl, v, m, model, color, cv.look, tint)
+        return
+    }
     let lt = rs_lights(v, color, cv.look)
     let sign = if model.det() < 0.0 { 0.0 - 1.0 } else { 1.0 }
     // Normals transform by the cofactor matrix of the linear part.
@@ -643,6 +672,16 @@ pub fn Canvas.glow3(mut cv: Canvas, cam: Camera, c: V3, ux: V3, uy: V3, radius: 
             let p01 = v.local(c.madd(d1, radius * t0))
             let p10 = v.local(c.madd(d0, radius * t1))
             let p11 = v.local(c.madd(d1, radius * t1))
+            if cv.rec {
+                let c1 = color.to_f64()
+                let g00 = RsVert { x: p00.x, y: p00.y, z: p00.z, r: k0, g: c1, b: 0.0 }
+                let g01 = RsVert { x: p01.x, y: p01.y, z: p01.z, r: k0, g: c1, b: 0.0 }
+                let g10 = RsVert { x: p10.x, y: p10.y, z: p10.z, r: k1, g: c1, b: 0.0 }
+                let g11 = RsVert { x: p11.x, y: p11.y, z: p11.z, r: k1, g: c1, b: 0.0 }
+                if ring > 0 { rs_tri(mut cv, v, g00, g10, g01, RS_ADD, 255, 0, 1.0 / v.scale) }
+                rs_tri(mut cv, v, g01, g10, g11, RS_ADD, 255, 0, 1.0 / v.scale)
+                continue
+            }
             let v00 = RsVert { x: p00.x, y: p00.y, z: p00.z, r: r * k0, g: g * k0, b: bl * k0 }
             let v01 = RsVert { x: p01.x, y: p01.y, z: p01.z, r: r * k0, g: g * k0, b: bl * k0 }
             let v10 = RsVert { x: p10.x, y: p10.y, z: p10.z, r: r * k1, g: g * k1, b: bl * k1 }
@@ -678,6 +717,40 @@ priv fn rs_no_test() -> RsTest { RsTest { on: false, persp: false, mul: 1.0, bia
 /// The usual line test: allows `width` pixels of depth so edges beat their own surface.
 priv fn rs_line_test(v: RsView, width: f64) -> RsTest {
     RsTest { on: true, persp: v.persp, mul: 1.0005, bias_k: maxf(width, 1.0) / v.scale }
+}
+
+/// One triangle of the list while recording.
+priv fn rs_dl_tri(mut l: DrawList, v: RsView, s0: RsScr, s1: RsScr, s2: RsScr, mode: u8, alpha: u32, bias_k: f64) {
+    let add = mode == RS_ADD
+    let color = if add { s0.g.to_u32() } else { (s0.r.to_u32() << 16) | (s0.g.to_u32() << 8) | s0.b.to_u32() }
+    let d0 = dl_depth(l, s0.q, bias_k)
+    let d1 = dl_depth(l, s1.q, bias_k)
+    let d2 = dl_depth(l, s2.q, bias_k)
+    let k0 = if add { s0.r } else { 1.0 }
+    let k1 = if add { s1.r } else { 1.0 }
+    let k2 = if add { s2.r } else { 1.0 }
+    dl_mark(mut l, if add { DL_ADD } else { DL_TRI }, color, alpha, 0.0, [s0.x, s0.y, d0, s1.x, s1.y, d1, s2.x, s2.y, d2, k0, k1, k2])
+}
+
+/// One stroke of the list while recording.
+priv fn rs_dl_stroke(mut l: DrawList, m0: f64, major: f64, n0: f64, minor: f64, q0: f64, q1: f64, lo: i64, hi: i64, run: i64, wide: f64, steep: bool, color: u32, alpha: u32, dt: RsTest) {
+    if lo > hi { return }
+    // The line at the centres of its first and its last pixel, and from there half a pixel further.
+    let ka = lo.to_f64() + 0.5
+    let kb = hi.to_f64() + 0.5
+    let ua = if major == 0.0 { 0.0 } else { (ka - m0) / major }
+    let ub = if major == 0.0 { 0.0 } else { (kb - m0) / major }
+    // The middle follows the line itself, also beyond its ends. The depth stops at the ends.
+    let ca = n0 + minor * ua
+    let cb = n0 + minor * ub
+    let ta = clampf(ua, 0.0, 1.0)
+    let tb = clampf(ub, 0.0, 1.0)
+    let qa = q0 + (q1 - q0) * ta
+    let qb = q0 + (q1 - q0) * tb
+    let g = if hi > lo { 0.5 / (kb - ka) } else { 0.0 }
+    let da = if dt.on { dl_depth(l, qa - (qb - qa) * g, dt.bias_k) } else { 1.0 }
+    let db = if dt.on { dl_depth(l, qb + (qb - qa) * g, dt.bias_k) } else { 1.0 }
+    dl_mark(mut l, DL_STROKE, color, alpha, run.to_f64(), [lo.to_f64(), (hi + 1).to_f64(), ca - (cb - ca) * g, cb + (cb - ca) * g, da, db, if steep { 1.0 } else { 0.0 }, wide, m0, major, n0, minor])
 }
 
 /// Liang-Barsky step: narrows [t0, t1] to where p*t <= q.
@@ -733,6 +806,10 @@ priv fn rs_stroke(mut cv: Canvas, a: RsScr, b: RsScr, color: u32, alpha: u8, wid
     let cg = (color >> 8) & 0xFF
     let cb = color & 0xFF
     let al = alpha.to_u32()
+    if cv.rec {
+        rs_dl_stroke(mut cv.dl, m0, major, n0, minor, q0, q1, lo, hi, run, wd * stretch, steep, color, al, dt)
+        return
+    }
     let k = lo
     while k <= hi {
         let t = if major == 0.0 { 0.0 } else { clampf((k.to_f64() + 0.5 - m0) / major, 0.0, 1.0) }
@@ -768,6 +845,10 @@ pub fn Canvas.draw_edges(mut cv: Canvas, m: RenderMesh, model: M4, cam: Camera, 
     let v = rs_view(cam, cv.w.to_f64(), cv.h.to_f64())
     // As far as `rs_stroke` looks beside the picture.
     if rs_beside(v, m.bbox, model, cv.w.to_f64(), cv.h.to_f64(), clampf(width, 1.0, 64.0) + 2.0) { return }
+    if cv.rec {
+        dl_edges(mut cv.dl, v, m, model, color, width)
+        return
+    }
     let dt = rs_line_test(v, width)
     for e in 0..m.edge_f.len() / 2 {
         let a = model.point(rs_load(m.edges, e * 6))
@@ -835,6 +916,10 @@ pub fn Canvas.line2(mut cv: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, color: u
 /// Anti-aliased annulus between radii `inner` and `outer`.
 priv fn rs_annulus(mut cv: Canvas, x: f64, y: f64, inner: f64, outer: f64, color: u32, alpha: u8) {
     if !(outer > 0.0 && absf(x) + absf(y) + outer < 1000000000.0) { return }
+    if cv.rec {
+        dl_mark(mut cv.dl, DL_RING, color, alpha.to_u32(), 0.0, [x, y, inner, outer])
+        return
+    }
     let x0 = rs_first(x - outer - 1.0, cv.w)
     let x1 = rs_first(x + outer + 1.0, cv.w)
     let y0 = rs_first(y - outer - 1.0, cv.h)
@@ -864,6 +949,10 @@ pub fn Canvas.rect2(mut cv: Canvas, x0: f64, y0: f64, x1: f64, y1: f64, color: u
     let bx = rs_first(maxf(x0, x1), cv.w)
     let ay = rs_first(minf(y0, y1), cv.h)
     let by = rs_first(maxf(y0, y1), cv.h)
+    if cv.rec {
+        if ax < bx && ay < by { dl_mark(mut cv.dl, DL_RECT, color, alpha.to_u32(), 0.0, [ax.to_f64(), ay.to_f64(), bx.to_f64(), by.to_f64()]) }
+        return
+    }
     for py in ay..by {
         for px in ax..bx {
             rs_put(mut cv, py * cv.w + px, (color >> 16) & 0xFF, (color >> 8) & 0xFF, color & 0xFF, alpha.to_u32())

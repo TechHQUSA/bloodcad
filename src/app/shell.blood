@@ -201,6 +201,10 @@ pub struct Shell {
     pub log: Vec<str> = []
     /// How many pictures of the view the window took (`shell_upload`).
     pub n_img: u64 = 0
+    /// The image handle `shell_upload` reuses for its pixel pictures (design doc 2.2).
+    pub own: ui.ImageId = ui.ImageId.none()
+    /// What the window knows about the graphics chip (`shell_gpu.blood`).
+    pub chip: ShgView = ShgView {}
     /// How many frames the window's loop showed (`shell_show`). A frame that the window did not take does not count.
     pub n_frame: u64 = 0
     /// When the window had no place for a frame, 0 = it took the last one (`shell_show`).
@@ -2911,12 +2915,13 @@ fn shell_hover_tip(mut s: Shell, w: ui.Scene<ShellMsg>) -> bool {
 
 // ---- the picture -------------------------------------------------------------
 
-/// Uploads `ses.canvas` as the viewport image.
+/// Uploads `ses.canvas` as the viewport image, reusing the handle in `own` (design doc 2.2).
 fn shell_upload(mut s: Shell, mut sh: ui.Window) needs { ui.WindowHost } {
     let w = s.ses.canvas.w
     let h = s.ses.canvas.h
     if w == 0 || h == 0 || s.ses.canvas.rgba.len() != w * h * 4 { return }
-    s.img = sh.replace_image(s.img, s.ses.canvas.rgba.view_of(), w, h)
+    s.own = sh.replace_image(s.own, s.ses.canvas.rgba.view_of(), w, h)
+    s.img = s.own
     s.has_img = true
     if !s.img.is_none() { s.n_img += 1 }
 }
@@ -3775,7 +3780,7 @@ fn shell_slow(s: Shell, rests: bool) -> bool {
 }
 
 /// One turn of the window's loop, after the events of the hand. `offscreen`: as in `shell_show`.
-fn shell_turn(mut l: ShellLoop, mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, offscreen: bool) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
+fn shell_turn(mut l: ShellLoop, mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, offscreen: bool) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Threads, std.tasks.Tasks, ShgChip } {
     let from = std.perf.now_ns()
     let changed = false
     // One answer for the whole turn: the panels show before the sharp picture, or that picture waits for the next turn.
@@ -3801,7 +3806,13 @@ fn shell_turn(mut l: ShellLoop, mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh:
             changed = true
         }
         if !s.ses.photo_on() { changed = true }
+    } else if s.chip.on && shg_live(mut s, mut sh) {
+        // The moving picture, by the chip when it runs (`shell_gpu.blood`, design doc 2.4).
+        l.soft_since = now
+        s.fps.drew = FPS_MOVE
+        changed = true
     } else if s.ses.render(false) {
+        // The software moving picture, as before the chip (design doc 1, second point).
         shell_upload(mut s, mut sh)
         l.soft_since = now
         s.fps.drew = FPS_MOVE
@@ -3845,6 +3856,8 @@ fn shell_turn(mut l: ShellLoop, mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh:
         l.title = move t
         changed = true
     }
+    // The picture of this turn is complete before the frame shows (design doc 2.8).
+    let _ = shg_settle_live(mut s, mut sh)
     let _ = shell_turn_close(mut s, mut w, mut sh, offscreen, changed)
     fps_end(mut s.fps, from, std.perf.now_ns())
 }
@@ -3872,7 +3885,7 @@ fn shell_quality_keep(s: Session, dir: str, mut saved: str) needs { std.sys.Fs }
 /// True when the arguments are one project file and nothing else: the window opens it.
 pub fn app_opens(args: [str]) -> bool { args.len() == 1 && !args[0].starts_with("-") && doc_is_project(args[0]) }
 
-fn shell_live(file: str, own: bool, capture: str) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
+fn shell_live(file: str, own: bool, capture: str, gpu: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Threads, std.tasks.Tasks, ShgChip } {
     // A script that measures the loop below (`turn_bench.blood`).
     let bench = tub_new(file)
     if bench.no != "" {
@@ -3889,6 +3902,13 @@ fn shell_live(file: str, own: bool, capture: str) -> u8 needs { ui.WindowHost, u
     if !sh.is_open() { return 2u8 }
     let _ = sh.set_min_size(1000.0, 640.0)
     let s = shell_new(Session.new())
+    // The graphics chip when this run asks for it (`--gpu`, design doc 4.1). Where there is no chip it stays off
+    // and every path below draws in software, as before (design doc 1, second point).
+    if gpu {
+        s.chip.on = shg_start(mut s)
+        // One line of proof that the run asked the chip and what came of it (design doc 4.1).
+        std.sys.Stdio.eprintln(if s.chip.on { "gpu: chip on (${ShgChip.text()})" } else { "gpu: software (${ShgChip.text()})" })
+    }
     s.ses.theme = thm_named(theme_name)
     if layout_name == "quiet" { s.ses.quiet = true }
     let quality = shell_quality_load(mut s.ses, dir)
@@ -3979,18 +3999,43 @@ fn shell_live(file: str, own: bool, capture: str) -> u8 needs { ui.WindowHost, u
 
 /// The window application. `args` are the program's arguments without its name: none, `--shot ...`,
 /// `--trace ...`, `--window-shot PATH [--no-worker]`, or one project file.
-pub fn app_run(args: [str]) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
-    if args.len() > 0 && args[0] == "--window-shot" {
-        if args.len() < 2 || args[1].starts_with("--") || args.len() > 3 || (args.len() == 3 && args[2] != "--no-worker") {
-            std.sys.Stdio.eprintln("usage: bloodcad --window-shot PATH [--no-worker]")
+pub fn app_run(args: [str]) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Threads, std.tasks.Tasks, ShgChip } {
+    // `--gpu` asks the window for the graphics chip; `--renderer sw|gl|metal` names it. Stage 0 has software and
+    // Metal only; both stay in software where there is no Apple chip. They may stand before any other argument.
+    let gpu = false
+    let own = false
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--gpu" {
+            gpu = true
+        } else if args[i] == "--no-worker" {
+            // `--no-worker`: all steps run in the window's process. It may stand anywhere now.
+            own = true
+        } else if args[i] == "--renderer" {
+            let name = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+            if name == "sw" {
+            } else if name == "metal" {
+                gpu = true
+            } else if name == "gl" {
+                std.sys.Stdio.eprintln("--renderer gl: the OpenGL chip is a later stage; this run stays in software")
+            } else {
+                std.sys.Stdio.eprintln("--renderer takes sw, gl or metal")
+                return 2u8
+            }
+            i += 1
+        } else {
+            rest.push(args[i].clone())
+        }
+        i += 1
+    }
+    if rest.len() > 0 && rest[0] == "--window-shot" {
+        if rest.len() < 2 || rest[1].starts_with("--") || rest.len() > 3 {
+            std.sys.Stdio.eprintln("usage: bloodcad --window-shot PATH [--gpu]")
             return 2u8
         }
-        let own = args.len() == 3
-        return shell_live("", own, args[1].clone())
+        return shell_live("", own, rest[1].clone(), gpu)
     }
-    if args.len() > 0 && (args[0] == "--shot" || args[0] == "--trace") { return shell_shot(args) }
-    // `--no-worker`: all steps run in the window's own process.
-    let own = args.len() > 0 && args[0] == "--no-worker"
-    let rest = if own { args[1..args.len()].to_vec() } else { args.to_vec() }
-    shell_live(if app_opens(rest) { rest[0].clone() } else { "" }, own, "")
+    if rest.len() > 0 && (rest[0] == "--shot" || rest[0] == "--trace") { return shell_shot(args) }
+    shell_live(if app_opens(rest.view_of()) { rest[0].clone() } else { "" }, own, "", gpu)
 }
