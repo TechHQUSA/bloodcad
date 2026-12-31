@@ -12,7 +12,9 @@ OpenCASCADE. The shapes are exact triangle meshes that stay closed (watertight),
 
 ## Build and run
 
-Needs Blood 0.0.23 (`~/.blood/bin/blood`). Built and tested on macOS 15+ (Apple Silicon). Linux is not tested: the buttons take their icons from macOS system symbols.
+Needs Blood 0.0.23 (`~/.blood/bin/blood`). Built and tested on macOS 15+ (Apple Silicon) and Linux x86_64.
+The GPU view is a macOS slice: elsewhere the window keeps its software picture. The buttons take their icons
+from macOS system symbols; other hosts draw them from the ui package's Unicode table, so some read as plain glyphs.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
