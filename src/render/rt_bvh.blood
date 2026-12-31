@@ -57,6 +57,11 @@ pub struct RtBvh {
     pub nodes: Vec<RtNode>
     /// 9 per triangle: the corners a, b, c in world space. `build` puts them in leaf order.
     pub pos: Vec<f32>
+    /// One per triangle in the same leaf order as `pos`: the sum of the six parts of |e1|
+    /// and |e2| that `rt_quick` spends as slack. `build` computes it once so the walk reads
+    /// four numbers instead of taking six absolute values and five sums per leaf; the
+    /// arithmetic is the same in the same order, so the bits are the same bits.
+    pub sides: Vec<f32>
     /// The box of all triangles, a little too large, and its middle.
     pub lo: V3
     pub hi: V3
@@ -77,7 +82,7 @@ pub struct RtHit { pub t: f64, pub u: f64, pub v: f64, pub tri: u64 }
 @derive(Copy)
 priv struct RtJob { node: u64, first: u64, count: u64, depth: u64 }
 
-pub fn RtBvh.new() -> RtBvh { RtBvh { nodes: [], pos: [], lo: zero3(), hi: zero3(), mid: zero3(), room: 0.0 } }
+pub fn RtBvh.new() -> RtBvh { RtBvh { nodes: [], pos: [], sides: [], lo: zero3(), hi: zero3(), mid: zero3(), room: 0.0 } }
 pub fn RtBvh.ntri(b: RtBvh) -> u64 { b.pos.len() / 9 }
 
 priv fn rt_min32(a: f32, b: f32) -> f32 { if b < a { b } else { a } }
@@ -123,9 +128,10 @@ pub fn RtBvh.build(mut b: RtBvh) -> Vec<u32> {
     for i in 0..n { order.push(i.to_u32()) }
     if n == 0 { return order }
 
-    // Per triangle: its box (6) and the centre of that box (3).
+    // Per triangle: its box (6), the centre of that box (3) and the quick-test slack (1).
     let tb: Vec<f32> = Vec.with_capacity<f32>(n * 6)
     let tc: Vec<f32> = Vec.with_capacity<f32>(n * 3)
+    let sd: Vec<f32> = Vec.with_capacity<f32>(n)
     let all: [f32; 6] = [0.0f32; 6]
     rt_box_reset(mut all, 0)
     for t in 0..n {
@@ -133,6 +139,14 @@ pub fn RtBvh.build(mut b: RtBvh) -> Vec<u32> {
         for k in 0..3u64 { tb.push(rt_min32(b.pos[o + k], rt_min32(b.pos[o + 3 + k], b.pos[o + 6 + k]))) }
         for k in 0..3u64 { tb.push(rt_max32(b.pos[o + k], rt_max32(b.pos[o + 3 + k], b.pos[o + 6 + k]))) }
         for k in 0..3u64 { tc.push((tb[t * 6 + k] + tb[t * 6 + 3 + k]) * 0.5) }
+        // The same six parts and the same left-to-right sum `rt_quick` computes per leaf visit.
+        let e1x = b.pos[o + 3] - b.pos[o + 0]
+        let e1y = b.pos[o + 4] - b.pos[o + 1]
+        let e1z = b.pos[o + 5] - b.pos[o + 2]
+        let e2x = b.pos[o + 6] - b.pos[o + 0]
+        let e2y = b.pos[o + 7] - b.pos[o + 1]
+        let e2z = b.pos[o + 8] - b.pos[o + 2]
+        sd.push(e1x.abs() + e1y.abs() + e1z.abs() + e2x.abs() + e2y.abs() + e2z.abs())
         rt_box_join(mut all, 0, tb, t * 6)
     }
     let two: Vec<RtPair> = Vec.with_capacity<RtPair>(n)
@@ -244,6 +258,9 @@ pub fn RtBvh.build(mut b: RtBvh) -> Vec<u32> {
         for k in 0..9u64 { np.push(b.pos[o + k]) }
     }
     b.pos = np
+    let ns: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n { ns.push(sd[order[i].to_u64()]) }
+    b.sides = ns
 
     // Boxes grow by a little, so a ray that runs along a box side still enters it, and the rounding of
     // single precision never takes a ray past a box that it meets.
@@ -357,6 +374,10 @@ priv struct RtWalk {
     iz: simd<f32, 4>
     /// The room for rounding in the quick test, per length of the sides of a triangle.
     room: simd<f32, 4>
+    /// `mid` in f32, once per ray: the quick test subtracts it from every corner it loads.
+    midx: simd<f32, 4>
+    midy: simd<f32, 4>
+    midz: simd<f32, 4>
     down_x: bool
     down_y: bool
     down_z: bool
@@ -386,6 +407,7 @@ priv fn rt_walk(b: RtBvh, o: V3, d: V3, tmax: f64) -> RtWalk {
         dx: std.simd.f32x4.splat(d.x.to_f32()), dy: std.simd.f32x4.splat(d.y.to_f32()), dz: std.simd.f32x4.splat(d.z.to_f32()),
         room: std.simd.f32x4.splat(b.room * (d.x.abs() + d.y.abs() + d.z.abs()).to_f32()),
         ix: std.simd.f32x4.splat(ix.to_f32()), iy: std.simd.f32x4.splat(iy.to_f32()), iz: std.simd.f32x4.splat(iz.to_f32()),
+        midx: std.simd.f32x4.splat(b.mid.x.to_f32()), midy: std.simd.f32x4.splat(b.mid.y.to_f32()), midz: std.simd.f32x4.splat(b.mid.z.to_f32()),
         down_x: ix < 0.0, down_y: iy < 0.0, down_z: iz < 0.0,
         t0: if meets { tn } else { RT_FAR },
     }
@@ -451,16 +473,16 @@ priv fn rt_tri_t(pos: Vec<f32>, t: u64, o: V3, d: V3, tmin: f64, tmax: f64, mut 
 /// by side. It has the sums of `rt_tri_t` in single precision, with room for their rounding: `rt_tri_t` misses
 /// every triangle that has no bit here, and it decides on the others.
 @inline(always)
-priv fn rt_quick(pos: Vec<f32>, mid: V3, w: RtWalk, first: u64, count: u64) -> u32 {
+priv fn rt_quick(b: RtBvh, w: RtWalk, first: u64, count: u64) -> u32 {
     if count < 2 { return 1 }
     // A place without a triangle repeats the first one; the last line drops its bit.
     let i1 = first + 1
     let i2 = if count > 2 { first + 2 } else { first }
     let i3 = if count > 3 { first + 3 } else { first }
-    let c0 = pos.view_of()[first * 9..first * 9 + 9]
-    let c1 = pos.view_of()[i1 * 9..i1 * 9 + 9]
-    let c2 = pos.view_of()[i2 * 9..i2 * 9 + 9]
-    let c3 = pos.view_of()[i3 * 9..i3 * 9 + 9]
+    let c0 = b.pos.view_of()[first * 9..first * 9 + 9]
+    let c1 = b.pos.view_of()[i1 * 9..i1 * 9 + 9]
+    let c2 = b.pos.view_of()[i2 * 9..i2 * 9 + 9]
+    let c3 = b.pos.view_of()[i3 * 9..i3 * 9 + 9]
     let ax = std.simd.f32x4.from_array([c0[0], c1[0], c2[0], c3[0]])
     let ay = std.simd.f32x4.from_array([c0[1], c1[1], c2[1], c3[1]])
     let az = std.simd.f32x4.from_array([c0[2], c1[2], c2[2], c3[2]])
@@ -473,9 +495,9 @@ priv fn rt_quick(pos: Vec<f32>, mid: V3, w: RtWalk, first: u64, count: u64) -> u
     let px = w.dy * e2z - w.dz * e2y
     let py = w.dz * e2x - w.dx * e2z
     let pz = w.dx * e2y - w.dy * e2x
-    let sx = w.ox - (ax - std.simd.f32x4.splat(mid.x.to_f32()))
-    let sy = w.oy - (ay - std.simd.f32x4.splat(mid.y.to_f32()))
-    let sz = w.oz - (az - std.simd.f32x4.splat(mid.z.to_f32()))
+    let sx = w.ox - (ax - w.midx)
+    let sy = w.oy - (ay - w.midy)
+    let sz = w.oz - (az - w.midz)
     let qx = sy * e1z - sz * e1y
     let qy = sz * e1x - sx * e1z
     let qz = sx * e1y - sy * e1x
@@ -487,7 +509,8 @@ priv fn rt_quick(pos: Vec<f32>, mid: V3, w: RtWalk, first: u64, count: u64) -> u
     let v = w.dx * qx + w.dy * qy + w.dz * qz
     u = std.simd.f32x4.select(back, zero - u, u)
     v = std.simd.f32x4.select(back, zero - v, v)
-    let sides = std.simd.f32x4.abs(e1x) + std.simd.f32x4.abs(e1y) + std.simd.f32x4.abs(e1z) + std.simd.f32x4.abs(e2x) + std.simd.f32x4.abs(e2y) + std.simd.f32x4.abs(e2z)
+    // Built once per triangle in `build`, the same sums in the same order as the parts above.
+    let sides = std.simd.f32x4.from_array([b.sides[first], b.sides[i1], b.sides[i2], b.sides[i3]])
     let room = sides * w.room
     // Asked this way round, a sum that is no number is not a miss.
     let miss = (u < zero - room) | (v < zero - room) | (u + v > std.simd.f32x4.abs(det) + room)
@@ -545,7 +568,7 @@ pub fn RtBvh.hit_with(b: RtBvh, o: V3, d: V3, tmin: f64, tmax: f64, mut st: RtSt
         } else {
             let first = (at & (RT_LEAF_ONE - 1)).to_u64()
             let count = ((at - RT_LEAF_BIT) / RT_LEAF_ONE).to_u64()
-            let can = rt_quick(b.pos, b.mid, w, first, count)
+            let can = rt_quick(b, w, first, count)
             while can != 0 {
                 let k = first + can.trailing_zeros().to_u64()
                 can = can & (can - 1)
@@ -593,7 +616,7 @@ pub fn RtBvh.occluded_with(b: RtBvh, o: V3, d: V3, tmin: f64, tmax: f64, mut st:
             let kid = b.nodes[ni].kid[leaves.trailing_zeros().to_u64()]
             leaves = leaves & (leaves - 1)
             let first = (kid & (RT_LEAF_ONE - 1)).to_u64()
-            let can = rt_quick(b.pos, b.mid, w, first, ((kid - RT_LEAF_BIT) / RT_LEAF_ONE).to_u64())
+            let can = rt_quick(b, w, first, ((kid - RT_LEAF_BIT) / RT_LEAF_ONE).to_u64())
             while can != 0 {
                 let k = first + can.trailing_zeros().to_u64()
                 can = can & (can - 1)
@@ -704,7 +727,7 @@ test "the quick test of a leaf keeps every triangle that the exact test meets" {
                 let first: u64 = 0
                 while first < n {
                     let take = if n - first < 4 { n - first } else { 4u64 }
-                    let can = rt_quick(b.pos, b.mid, w, first, take)
+                    let can = rt_quick(b, w, first, take)
                     for k in 0..take {
                         let bit = (can >> k.to_u32()) & 1 == 1
                         if rt_tri_t(b.pos, first + k, from, d, 0.0, RT_FAR, mut uv) < RT_FAR {
