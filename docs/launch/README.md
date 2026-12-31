@@ -52,11 +52,11 @@ The program:
 
 - [x] Fix F1 to F4 in `docs/click-through.md`. They lose work or make a wrong shape without a message. (Fixed, 2026-12-28.)
 - [x] Run the command pass again (`tools/check/pass/`) and write the new counts in `docs/click-through.md`. (2026-12-28. After a later change of the program, run it again.)
-- [ ] Finish the new window layout. All pictures of the window show the old one.
+- [x] Finish the new window layout. All pictures of the window show the old one. (Done, 2026-12-30: the Quiet layout is in, and the pictures now show it.)
 
 The material:
 
-- [ ] Make the pictures again with `docs/launch/pictures.sh`, and look at each one. The crops fit the old layout, so change their numbers in the script.
+- [x] Make the pictures again with `docs/launch/pictures.sh`, and look at each one. The crops fit the old layout, so change their numbers in the script. (Done, 2026-12-30: all eleven remade for the Quiet layout, crops retuned in the script, each picture looked at.)
 - [ ] Change the numbers in the next table. Take the fixed faults out of "Does not work yet" on the page, out of the answers in `hn.md` and out of `social.md`.
 - [ ] Read each text, and change it until it is yours. An AI wrote all of it.
 - [ ] Open the page in Safari, Firefox and Chrome, and on a phone.
