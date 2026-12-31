@@ -1714,8 +1714,9 @@ test "exact2: p11a the budget spends once and marks a rough result" {
     assert st2.set[0].exact.is_none() && st2.set[0].faceted == "Move took too long as exact" && st2.rough
 }
 
-test "exact2: p11a extrude and revolve wait for the seed of P5" {
-    // No sketch seed exists until P5 lands, so both kinds say so honestly.
+test "exact2: p11a extrude and revolve report the missing seed until P5 lands" {
+    // This pins a KNOWN GAP, not the end state: the stage is partial until P5 (sketch sides and
+    // seeds) lands, so both kinds say so honestly instead of building an exact body.
     let st = DocStep { set: [DocSet { id: 0, solid: Solid.new() }], del: [], err: "", note: "", tris: [], want: true, ex_work: EX_WORK }
     dex_finish(feat_new(FK_EXTRUDE), [10.0], [], [], mut st)
     assert st.set[0].exact.is_none() && st.set[0].faceted == "Extrude could not do this exactly: the outline is missing"
@@ -1768,4 +1769,223 @@ test "exact2: p11a the text helpers drop, cut, hash and switch" {
     assert doc.exact
     // It does not replay: the bodies keep what the last replay gave them.
     assert doc.bodies.len() == 1 && doc.bodies[0].faceted == ""
+}
+
+// ---- P11b: the walk and the replay keep the exact path ----
+
+/// True when two meshes hold the same bytes: positions, triangles and faces in the same order.
+priv fn dex_same_solid(a: Solid, b: Solid) -> bool {
+    if a.pos.len() != b.pos.len() || a.tri.len() != b.tri.len() || a.tface.len() != b.tface.len() || a.faces.len() != b.faces.len() { return false }
+    for i in 0..a.pos.len() {
+        let p = a.pos[i]
+        let q = b.pos[i]
+        if p.x != q.x || p.y != q.y || p.z != q.z { return false }
+    }
+    for i in 0..a.tri.len() { if a.tri[i] != b.tri[i] { return false } }
+    for i in 0..a.tface.len() { if a.tface[i] != b.tface[i] { return false } }
+    for i in 0..a.faces.len() {
+        let f = a.faces[i]
+        let g = b.faces[i]
+        if f.feat != g.feat || f.local != g.local || f.kind != g.kind || f.r != g.r { return false }
+        let p = f.o
+        let q = g.o
+        if p.x != q.x || p.y != q.y || p.z != q.z { return false }
+        let p2 = f.n
+        let q2 = g.n
+        if p2.x != q2.x || p2.y != q2.y || p2.z != q2.z { return false }
+    }
+    true
+}
+
+/// A document with the switch on and one box step: the base of the replay tests.
+priv fn dex_doc_on(w: str, d: str, h: str) -> Doc {
+    let doc = Doc.new()
+    dex_switch(mut doc, true)
+    let b = feat_new(FK_BOX)
+    b.x = [w.clone(), d.clone(), h.clone()]
+    let _ = doc.push(move b)
+    doc
+}
+
+test "exact2: p11b box then move replay with the switch on keeps the exact body" {
+    let doc = dex_doc_on("20", "10", "20")
+    assert doc.error_count() == 0 && doc.bodies.len() == 1
+    let bid = doc.bodies[0].id
+    let m = feat_new(FK_MOVE)
+    m.body = bid
+    m.x[0] = "5"
+    let _ = doc.push(move m)
+    assert doc.error_count() == 0 && doc.bodies.len() == 1
+    let bd = doc.bodies[0].clone()
+    assert bd.id == bid && bd.exact.is_some() && bd.faceted == ""
+    // The mesh volume and the exact volume are the box they came from, before and after the move.
+    let mv = Solid.volume(bd.solid.clone())
+    let ev = 0.0 - 1.0
+    if bd.exact is .Some(e) { ev = ex_volume(e) }
+    let d = ev - mv
+    assert d < 0.000001 && d > 0.0 - 0.000001
+    assert ev > 3999.999 && ev < 4000.001
+}
+
+test "exact2: p11b a second replay from the cache keeps the exact" {
+    let doc = dex_doc_on("20", "10", "20")
+    let m = feat_new(FK_MOVE)
+    m.body = doc.bodies[0].id
+    m.x[0] = "5"
+    let _ = doc.push(move m)
+    assert doc.error_count() == 0 && doc.regen_ran >= 1
+    // Nothing changed: the replay serves the cache and the last bodies, and runs no step.
+    doc.regen()
+    assert doc.regen_ran == 0 && doc.error_count() == 0
+    assert doc.bodies.len() == 1
+    let bd = doc.bodies[0].clone()
+    assert bd.exact.is_some() && bd.faceted == "" && !bd.solid.is_empty()
+}
+
+test "exact2: p11b a switch flip leaves exact and text consistent" {
+    let doc = dex_doc_on("20", "10", "20")
+    // Off: the plain keys run the step again, with no exact and no text.
+    dex_switch(mut doc, false)
+    doc.regen()
+    assert doc.error_count() == 0 && doc.bodies.len() == 1
+    assert doc.bodies[0].exact.is_none() && doc.bodies[0].faceted == "" && !doc.bodies[0].solid.is_empty()
+    // On again: the exact keys are still in the cache, so the exact body comes back from it.
+    dex_switch(mut doc, true)
+    doc.regen()
+    assert doc.regen_ran == 0 && doc.error_count() == 0
+    let bd = doc.bodies[0].clone()
+    assert bd.exact.is_some() && bd.faceted == ""
+}
+
+test "exact2: p11b a stripped mesh leaves the walk consistent and the exact comes back" {
+    let doc = dex_doc_on("20", "10", "20")
+    let keys = doc.recent[doc.recent.len() - 1].clone()
+    assert keys.len() == 1
+    // The last replay kept no mesh: adoption cannot serve it, so the cache has to answer.
+    doc.bodies[0].solid = Solid.new()
+    doc_cache_strip(mut doc, keys[0], 0)
+    doc.regen()
+    assert doc.error_count() == 0 && doc.regen_ran >= 1
+    assert doc.bodies.len() == 1 && !doc.bodies[0].solid.is_empty()
+    let bd = doc.bodies[0].clone()
+    assert bd.exact.is_some() && bd.faceted == ""
+    // The cache holds the mesh and its cost again.
+    let n = 0u64
+    if doc.cache.get_view(keys[0]) is .Some(st) { n = doc_step_tris(st) }
+    assert n > 0
+}
+
+test "exact2: p11b the walk marks a rough result when a read body was rough" {
+    let doc = Doc.new()
+    dex_switch(mut doc, true)
+    doc.ex_work = 100
+    let b = feat_new(FK_BOX)
+    b.x = ["20", "10", "20"]
+    let bid = doc.push(move b)
+    assert doc.error_count() == 0 && doc.bodies.len() == 1
+    // The box ran out of budget: reason 4, no exact, and its step is rough.
+    assert doc.bodies[0].exact.is_none()
+    let c = feat_new(FK_COPY)
+    c.body = bid
+    let _ = doc.push(move c)
+    assert doc.error_count() == 0 && doc.bodies.len() == 2
+    // The copy carries the first body's text, and the walk sets its rough flag from the cache.
+    let cp = doc.bodies[1].clone()
+    assert cp.faceted == "Step Box 1: Box took too long as exact"
+    let keys = doc.recent[doc.recent.len() - 1].clone()
+    // The row leads with the key the walk asked for again; the bodies end in step order.
+    assert keys.len() == 3
+    let box_key = keys[keys.len() - 2]
+    let copy_key = keys[keys.len() - 1]
+    assert box_key != copy_key
+    let rough_box = false
+    if doc.cache.get_view(box_key) is .Some(st) { rough_box = st.rough }
+    let rough_copy = false
+    if doc.cache.get_view(copy_key) is .Some(st) { rough_copy = st.rough }
+    assert rough_box && rough_copy
+}
+
+test "exact2: p11b doc_drop_rough drops the rough results and keeps the rest" {
+    let doc = Doc.new()
+    dex_switch(mut doc, true)
+    let c = feat_new(FK_CYLINDER)
+    c.x = ["8", "12"]
+    let _ = doc.push(move c)
+    assert doc.error_count() == 0 && doc.bodies.len() == 1 && doc.bodies[0].exact.is_some()
+    doc.ex_work = 100
+    let b = feat_new(FK_BOX)
+    b.x = ["20", "10", "20"]
+    let _ = doc.push(move b)
+    assert doc.error_count() == 0 && doc.bodies.len() == 2
+    let keys = doc.recent[doc.recent.len() - 1].clone()
+    assert keys.len() == 2
+    // The cylinder stays (its step was not rough); the box goes, and its count leaves with it.
+    let n_box = 0u64
+    if doc.cache.get_view(keys[1]) is .Some(st) { n_box = doc_step_tris(st) }
+    let before = doc.cache_tris
+    let dropped = doc_drop_rough(mut doc)
+    assert dropped && doc.cache_tris == before - n_box
+    assert !doc.cache.contains(keys[1]) && doc.cache.contains(keys[0])
+}
+
+test "exact2: the geo wire take counts the exact cost and keeps it with its mesh" {
+    let bv = [20.0f64, 10.0, 20.0]
+    let mesh = dex_mesh_box(bv)?
+    let ex = dex_exact_box(bv)?
+    let key = 4242u64
+    let doc = Doc.new()
+    let full = DocStep { set: [DocSet { id: 5, solid: mesh.clone(), exact: .Some(ex), faceted: "" }], del: [], err: "", note: "", tris: [] }
+    let n = doc_step_tris(full.clone())
+    // The exact body joins the count, so the strip and the wire path take the same number off.
+    assert n > mesh.ntri()
+    doc.cache.insert(key, full)
+    doc.cache_tris = n
+    // The worker answers the step with an empty mesh: the entry keeps mesh, exact and text.
+    let empty = GeoStep { key, st: DocStep { set: [DocSet { id: 5, solid: Solid.new() }], del: [], err: "", note: "", tris: [] } }
+    let ans = GeoAns { n: 1, ms: 0.0, ran: 0, far: [], planes: [], curves: [], steps: [empty] }
+    geo_take(mut doc, ans)
+    assert doc.cache_tris == n
+    let kept = false
+    let has_ex = false
+    if doc.cache.get_view(key) is .Some(st) {
+        kept = !st.set[0].solid.is_empty()
+        has_ex = st.set[0].exact.is_some()
+    }
+    assert kept && has_ex
+    // A new mesh replaces it: the old exact does not survive a mesh it no longer describes.
+    let mesh2 = dex_mesh_box([10.0f64, 10.0, 10.0])?
+    let fresh = GeoStep { key, st: DocStep { set: [DocSet { id: 5, solid: mesh2.clone() }], del: [], err: "", note: "", tris: [] } }
+    let ans2 = GeoAns { n: 1, ms: 0.0, ran: 0, far: [], planes: [], curves: [], steps: [fresh] }
+    geo_take(mut doc, ans2)
+    assert doc.cache_tris == mesh2.ntri()
+    let still_ex = true
+    if doc.cache.get_view(key) is .Some(st) { still_ex = st.set[0].exact.is_some() }
+    assert !still_ex
+}
+
+test "exact2: p11b an exact-off replay matches a document that never saw the switch" {
+    let da = Doc.new()
+    let ba = feat_new(FK_BOX)
+    ba.x = ["20", "10", "20"]
+    let ida = da.push(move ba)
+    let ma = feat_new(FK_MOVE)
+    ma.body = ida
+    ma.x[0] = "5"
+    let _ = da.push(move ma)
+    let db = Doc.new()
+    dex_switch(mut db, true)
+    let bb = feat_new(FK_BOX)
+    bb.x = ["20", "10", "20"]
+    let idb = db.push(move bb)
+    let mb = feat_new(FK_MOVE)
+    mb.body = idb
+    mb.x[0] = "5"
+    let _ = db.push(move mb)
+    // The switch goes off again: the replay runs as if it had never been on.
+    dex_switch(mut db, false)
+    db.regen()
+    assert da.error_count() == 0 && db.error_count() == 0
+    assert da.bodies.len() == 1 && db.bodies.len() == 1
+    assert db.bodies[0].exact.is_none() && db.bodies[0].faceted == ""
+    assert dex_same_solid(da.bodies[0].solid.clone(), db.bodies[0].solid.clone())
 }
