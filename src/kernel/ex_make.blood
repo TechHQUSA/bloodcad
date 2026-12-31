@@ -1,0 +1,602 @@
+// The exact primitive builders (spec 3.5, P4).
+//
+// Each builder makes one ExBody: a BrlModel in the normal form (rule 5 of 3.4), its tags, and one shell per
+// piece (D4). They set feat to 0 and local to the number the mesh tool gives (the table of 3.5). They do not run
+// ex_check: the caller does.
+
+namespace bw
+
+/// One side of an outline: the line from p to the start of the next side (or an arc of radius r about c from a0
+/// through sw).
+@derive(Copy)
+pub struct ExSide { pub id: u64, pub p: V2, pub r: f64, pub c: V2, pub a0: f64, pub sw: f64 }
+
+/// A new empty model.
+priv fn exm_new() -> BrlModel {
+    BrlModel { points: Vec.new(), curves: Vec.new(), surfs: Vec.new(), edges: Vec.new(), faces: Vec.new(),
+        bodies: Vec.new(), skipped: Vec.new(), nest: false, places: Vec.new(), name: "", main: 0 }
+}
+
+/// Tags for a face list with the given locals, and the shells of its pieces.
+priv fn exm_finish(move m: BrlModel, locals: Vec<u64>) -> ExBody {
+    let tags: Vec<ExTag> = Vec.new()
+    for i in 0..locals.len() { tags.push(ExTag { feat: 0, local: locals[i] }) }
+    m.bodies = Vec.new()
+    m.bodies.push(BrlBody { shells: ex_pieces(m) })
+    ExBody { m, tags, tol: EX_TOL }
+}
+
+/// Adds the point, returns its number.
+priv fn exm_pt(mut pts: Vec<V3>, p: V3) -> u64 { pts.push(p) ; pts.len() - 1 }
+
+/// Adds a straight edge between two points.
+priv fn exm_line(mut me: Vec<BrlEdge>, a: u64, b: u64) -> u64 {
+    me.push(BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a, b })
+    me.len() - 1
+}
+
+/// The arc edge of one side at height h from point a to point b: rule 2 of 3.5. Gains the curve and the edge.
+priv fn exm_arc(mut mc: Vec<BrlCurve>, mut me: Vec<BrlEdge>, f: Frame, s: ExSide, h: f64, a: u64, b: u64) -> u64 {
+    let o = Frame.at(f, s.c.x, s.c.y, h)
+    if s.sw > 0.0 {
+        mc.push(brl_ellipse(o, f.x.scale(s.r), f.y.scale(s.r)))
+        me.push(BrlEdge { curve: mc.len() - 1, t0: s.a0, t1: s.a0 + s.sw, a, b })
+    } else {
+        mc.push(brl_ellipse(o, f.x.scale(s.r), f.y.neg().scale(s.r)))
+        me.push(BrlEdge { curve: mc.len() - 1, t0: -s.a0, t1: -s.a0 - s.sw, a, b })
+    }
+    me.len() - 1
+}
+
+/// The extrude core (rule 5 of 3.5: the box uses it without a budget). lo is below hi.
+priv fn exm_ext_core(loops: Vec<Vec<ExSide>>, f: Frame, lo: f64, hi: f64) -> ExBody {
+    let no = loops.len()
+    // The points: one at lo and one at hi for every point of an outline.
+    let pts: Vec<V3> = Vec.new()
+    let lo_i: Vec<Vec<u64>> = Vec.new()
+    for o in 0..no {
+        let lp = loops[o]
+        let a: Vec<u64> = Vec.new()
+        for i in 0..lp.len() { a.push(exm_pt(mut pts, Frame.at(f, lp[i].p.x, lp[i].p.y, lo))) }
+        lo_i.push(a)
+    }
+    let hi_i: Vec<Vec<u64>> = Vec.new()
+    for o in 0..no {
+        let lp = loops[o]
+        let a: Vec<u64> = Vec.new()
+        for i in 0..lp.len() { a.push(exm_pt(mut pts, Frame.at(f, lp[i].p.x, lp[i].p.y, hi))) }
+        hi_i.push(a)
+    }
+    // The edges: the ups, then the bottom and top edges of every side.
+    let ed: Vec<BrlEdge> = Vec.new()
+    let cu: Vec<BrlCurve> = Vec.new()
+    let up: Vec<Vec<u64>> = Vec.new()
+    for o in 0..no {
+        let a: Vec<u64> = Vec.new()
+        for i in 0..loops[o].len() { a.push(exm_line(mut ed, lo_i[o][i], hi_i[o][i])) }
+        up.push(a)
+    }
+    let bot: Vec<Vec<u64>> = Vec.new()
+    let top: Vec<Vec<u64>> = Vec.new()
+    for o in 0..no {
+        let lp = loops[o]
+        let n = lp.len()
+        let ab: Vec<u64> = Vec.new()
+        let at: Vec<u64> = Vec.new()
+        for i in 0..n {
+            let j = if i + 1 == n { 0 } else { i + 1 }
+            let s = lp[i]
+            if s.r > 0.0 {
+                ab.push(exm_arc(mut cu, mut ed, f, s, lo, lo_i[o][i], lo_i[o][j]))
+                at.push(exm_arc(mut cu, mut ed, f, s, hi, hi_i[o][i], hi_i[o][j]))
+            } else {
+                ab.push(exm_line(mut ed, lo_i[o][i], lo_i[o][j]))
+                at.push(exm_line(mut ed, hi_i[o][i], hi_i[o][j]))
+            }
+        }
+        bot.push(ab)
+        top.push(at)
+    }
+    // The faces: bottom, top, then the sides in the order of the outlines, a side with its id.
+    let su: Vec<BrlSurf> = Vec.new()
+    let fa: Vec<BrlFace> = Vec.new()
+    let loc: Vec<u64> = Vec.new()
+    loc.push(0)
+    loc.push(1)
+    for o in 0..no {
+        let lp = loops[o]
+        let n = lp.len()
+        for i in 0..n {
+            let j = if i + 1 == n { 0 } else { i + 1 }
+            let s = lp[i]
+            let (surf, sense) = if s.r > 0.0 {
+                (brl_surf_frame(BRL_CYL, Frame.at(f, s.c.x, s.c.y, lo), f.x, f.y, f.z, s.r, 0.0), if s.sw > 0.0 { 1u8 } else { 2u8 })
+            } else {
+                let d = Frame.at(f, lp[j].p.x, lp[j].p.y, lo).sub(Frame.at(f, s.p.x, s.p.y, lo)).norm()
+                (brl_surf_frame(BRL_PLANE, Frame.at(f, s.p.x, s.p.y, lo), d, f.z, d.cross(f.z), 0.0, 0.0), 1u8)
+            }
+            su.push(surf)
+            fa.push(BrlFace { surf: su.len() - 1, sense, loops: vec4_use(bot[o][i], false, up[o][j], false, top[o][i], true, up[o][i], true) })
+            loc.push(s.id)
+        }
+    }
+    // The bottom face has x = f.x, y = -f.y; its loops are the bottom edges in the opposite order, each reversed.
+    let ob = Frame.at(f, 0.0, 0.0, lo)
+    let sb = brl_surf_frame(BRL_PLANE, ob, f.x, f.y.neg(), f.z, 0.0, 0.0)
+    su.push(sb)
+    let bl: Vec<Vec<BrlUse>> = Vec.new()
+    for o in 0..no {
+        let n = loops[o].len()
+        let l: Vec<BrlUse> = Vec.new()
+        for k in 0..n { l.push(BrlUse { edge: bot[o][n - 1 - k], rev: true }) }
+        bl.push(l)
+    }
+    fa.push(BrlFace { surf: su.len() - 1, sense: 1, loops: bl })
+    // The top face has x = f.x, y = f.y; its loops are the top edges as they run.
+    let ot = Frame.at(f, 0.0, 0.0, hi)
+    let st = brl_surf_frame(BRL_PLANE, ot, f.x, f.y, f.z, 0.0, 0.0)
+    su.push(st)
+    let tl: Vec<Vec<BrlUse>> = Vec.new()
+    for o in 0..no {
+        let l: Vec<BrlUse> = Vec.new()
+        for k in 0..loops[o].len() { l.push(BrlUse { edge: top[o][k], rev: false }) }
+        tl.push(l)
+    }
+    fa.push(BrlFace { surf: su.len() - 1, sense: 1, loops: tl })
+    let m = exm_new()
+    m.points = pts
+    m.curves = cu
+    m.surfs = su
+    m.edges = ed
+    m.faces = fa
+    exm_finish(move m, loc)
+}
+
+/// One loop with one use.
+priv fn vec1_use(e: u64, r: bool) -> Vec<Vec<BrlUse>> {
+    let l: Vec<BrlUse> = Vec.new()
+    l.push(BrlUse { edge: e, rev: r })
+    let o: Vec<Vec<BrlUse>> = Vec.new()
+    o.push(move l)
+    o
+}
+
+/// One loop with four uses.
+priv fn vec4_use(e0: u64, r0: bool, e1: u64, r1: bool, e2: u64, r2: bool, e3: u64, r3: bool) -> Vec<Vec<BrlUse>> {
+    let l: Vec<BrlUse> = Vec.new()
+    l.push(BrlUse { edge: e0, rev: r0 })
+    l.push(BrlUse { edge: e1, rev: r1 })
+    l.push(BrlUse { edge: e2, rev: r2 })
+    l.push(BrlUse { edge: e3, rev: r3 })
+    let o: Vec<Vec<BrlUse>> = Vec.new()
+    o.push(move l)
+    o
+}
+
+/// One loop from a list of uses.
+priv fn vecloop(l: Vec<BrlUse>) -> Vec<Vec<BrlUse>> {
+    let o: Vec<Vec<BrlUse>> = Vec.new()
+    o.push(l.clone())
+    o
+}
+
+/// Three faces in a list.
+priv fn faces3(a: BrlFace, b: BrlFace, c: BrlFace) -> Vec<BrlFace> {
+    let o: Vec<BrlFace> = Vec.new()
+    o.push(a.clone())
+    o.push(b.clone())
+    o.push(c.clone())
+    o
+}
+
+/// The box of lo and hi in the frame f (rule 5 of 3.5).
+pub fn exm_box(lo: V3, hi: V3, f: Frame) -> ExBody fails { ExError } {
+    let p = [V2 { x: lo.x, y: lo.y }, V2 { x: hi.x, y: lo.y }, V2 { x: hi.x, y: hi.y }, V2 { x: lo.x, y: hi.y }]
+    let z2 = V2 { x: 0.0, y: 0.0 }
+    let sides: Vec<ExSide> = Vec.new()
+    for i in 0..4u64 { sides.push(ExSide { id: i, p: p[i], r: 0.0, c: z2, a0: 0.0, sw: 0.0 }) }
+    let loops: Vec<Vec<ExSide>> = Vec.new()
+    loops.push(sides)
+    let b = exm_ext_core(loops, f, minf(lo.z, hi.z), maxf(lo.z, hi.z))
+    // The faces in the order 5, 3, 2, 4, 0, 1 of the extrude, with the locals 0 to 5.
+    let order = [5u64, 3u64, 2u64, 4u64, 0u64, 1u64]
+    let m = b.m
+    let ofa = m.faces
+    let fa: Vec<BrlFace> = Vec.new()
+    for i in 0..6u64 { fa.push(ofa[order[i]].clone()) }
+    m.faces = fa
+    m.bodies = Vec.new()
+    let loc: Vec<u64> = Vec.new()
+    for i in 0..6u64 { loc.push(i) }
+    exm_finish(move m, loc)
+}
+
+/// The cylinder of radius r and height h on f (3.5).
+pub fn exm_cylinder(f: Frame, r: f64, h: f64) -> ExBody fails { ExError } {
+    let pts: Vec<V3> = Vec.new()
+    let p0 = exm_pt(mut pts, Frame.at(f, r, 0.0, 0.0))
+    let p1 = exm_pt(mut pts, Frame.at(f, r, 0.0, h))
+    let cu: Vec<BrlCurve> = Vec.new()
+    let ed: Vec<BrlEdge> = Vec.new()
+    cu.push(brl_ellipse(f.o, f.x.scale(r), f.y.scale(r)))
+    ed.push(BrlEdge { curve: 0, t0: 0.0, t1: TAU, a: p0, b: p0 })
+    let seam = exm_line(mut ed, p0, p1)
+    cu.push(brl_ellipse(Frame.at(f, 0.0, 0.0, h), f.x.scale(r), f.y.scale(r)))
+    ed.push(BrlEdge { curve: 1, t0: 0.0, t1: TAU, a: p1, b: p1 })
+    let su: Vec<BrlSurf> = Vec.new()
+    su.push(brl_surf_frame(BRL_CYL, f.o, f.x, f.y, f.z, r, 0.0))
+    // The side: bottom circle, seam, top circle reversed, seam reversed.
+    let side = BrlFace { surf: 0, sense: 1, loops: vec4_use(0, false, seam, false, 2, true, seam, true) }
+    // The bottom plane has x = f.x, y = -f.y, and its loop is the bottom circle reversed.
+    su.push(brl_surf_frame(BRL_PLANE, f.o, f.x, f.y.neg(), f.z, 0.0, 0.0))
+    let bot = BrlFace { surf: 1, sense: 1, loops: vec1_use(0, true) }
+    // The top plane has x = f.x, y = f.y, and its loop is the top circle.
+    su.push(brl_surf_frame(BRL_PLANE, Frame.at(f, 0.0, 0.0, h), f.x, f.y, f.z, 0.0, 0.0))
+    let topf = BrlFace { surf: 2, sense: 1, loops: vec1_use(2, false) }
+    let m = exm_new()
+    m.points = pts
+    m.curves = cu
+    m.surfs = su
+    m.edges = ed
+    m.faces = faces3(bot, topf, side)
+    let loc: Vec<u64> = Vec.new()
+    loc.push(0)
+    loc.push(1)
+    loc.push(2)
+    exm_finish(move m, loc)
+}
+
+/// The cone from radius r0 at the bottom to r1 at the top, height h (3.5). A radius of at most 1e-9 gives no
+/// flat face there.
+pub fn exm_cone(f: Frame, r0: f64, r1: f64, h: f64) -> ExBody fails { ExError } {
+    let pts: Vec<V3> = Vec.new()
+    let p0 = exm_pt(mut pts, Frame.at(f, r0, 0.0, 0.0))
+    let p1 = exm_pt(mut pts, Frame.at(f, r1, 0.0, h))
+    let has0 = r0 > 1e-9
+    let has1 = r1 > 1e-9
+    let cu: Vec<BrlCurve> = Vec.new()
+    let ed: Vec<BrlEdge> = Vec.new()
+    let e0 = NONE
+    if has0 {
+        cu.push(brl_ellipse(f.o, f.x.scale(r0), f.y.scale(r0)))
+        ed.push(BrlEdge { curve: 0, t0: 0.0, t1: TAU, a: p0, b: p0 })
+        e0 = 0
+    }
+    let seam = exm_line(mut ed, p0, p1)
+    let e1 = NONE
+    if has1 {
+        cu.push(brl_ellipse(Frame.at(f, 0.0, 0.0, h), f.x.scale(r1), f.y.scale(r1)))
+        ed.push(BrlEdge { curve: cu.len() - 1, t0: 0.0, t1: TAU, a: p1, b: p1 })
+        e1 = cu.len() - 1
+    }
+    let surf = if absf(r0 - r1) < 1e-9 {
+        brl_surf_frame(BRL_CYL, f.o, f.x, f.y, f.z, r0, 0.0)
+    } else {
+        brl_surf_frame(BRL_CONE, f.o, f.x, f.y, f.z, r0, (r1 - r0) / h)
+    }
+    // The side loop: bottom circle, seam, top circle reversed, seam reversed; a circle at a tip is left out.
+    let side_l: Vec<BrlUse> = Vec.new()
+    if has0 { side_l.push(BrlUse { edge: e0, rev: false }) }
+    side_l.push(BrlUse { edge: seam, rev: false })
+    if has1 { side_l.push(BrlUse { edge: e1, rev: true }) }
+    side_l.push(BrlUse { edge: seam, rev: true })
+    let su: Vec<BrlSurf> = Vec.new()
+    let fa: Vec<BrlFace> = Vec.new()
+    let loc: Vec<u64> = Vec.new()
+    su.push(surf)
+    let side_n = 0
+    if has0 {
+        su.push(brl_surf_frame(BRL_PLANE, f.o, f.x, f.y.neg(), f.z, 0.0, 0.0))
+        fa.push(BrlFace { surf: su.len() - 1, sense: 1, loops: vec1_use(e0, true) })
+        loc.push(0)
+    }
+    fa.push(BrlFace { surf: side_n, sense: 1, loops: vecloop(side_l) })
+    loc.push(2)
+    if has1 {
+        su.push(brl_surf_frame(BRL_PLANE, Frame.at(f, 0.0, 0.0, h), f.x, f.y, f.z, 0.0, 0.0))
+        fa.push(BrlFace { surf: su.len() - 1, sense: 1, loops: vec1_use(e1, false) })
+        loc.push(1)
+    }
+    let m = exm_new()
+    m.points = pts
+    m.curves = cu
+    m.surfs = su
+    m.edges = ed
+    m.faces = fa
+    exm_finish(move m, loc)
+}
+
+/// The ball of centre c and radius r on the world axes (3.5).
+pub fn exm_sphere(c: V3, r: f64) -> ExBody fails { ExError } {
+    let z = V3.axis(2)
+    let pts: Vec<V3> = Vec.new()
+    let south = exm_pt(mut pts, c.sub(z.scale(r)))
+    let north = exm_pt(mut pts, c.add(z.scale(r)))
+    let cu: Vec<BrlCurve> = Vec.new()
+    cu.push(brl_ellipse(c, V3.axis(0).scale(r), z.scale(r)))
+    let ed: Vec<BrlEdge> = Vec.new()
+    ed.push(BrlEdge { curve: 0, t0: -PI / 2.0, t1: PI / 2.0, a: south, b: north })
+    let su = brl_surf_frame(BRL_SPHERE, c, V3.axis(0), V3.axis(1), z, r, 0.0)
+    let l: Vec<BrlUse> = Vec.new()
+    l.push(BrlUse { edge: 0, rev: false })
+    l.push(BrlUse { edge: 0, rev: true })
+    let m = exm_new()
+    m.points = pts
+    m.curves = cu
+    m.surfs = vec1_surf(su)
+    m.edges = ed
+    m.faces = vec1_face(BrlFace { surf: 0, sense: 1, loops: vecloop(l) })
+    exm_finish(move m, loc1())
+}
+
+/// The ring of the frame f: big to the axis, small the tube (3.5).
+pub fn exm_ring(f: Frame, big: f64, small: f64) -> ExBody fails { ExError } {
+    let pts: Vec<V3> = Vec.new()
+    let p0 = exm_pt(mut pts, Frame.at(f, big + small, 0.0, 0.0))
+    let cu: Vec<BrlCurve> = Vec.new()
+    cu.push(brl_ellipse(f.o, f.x.scale(big + small), f.y.scale(big + small)))
+    cu.push(brl_ellipse(Frame.at(f, big, 0.0, 0.0), f.x.scale(small), f.z.scale(small)))
+    let ed: Vec<BrlEdge> = Vec.new()
+    ed.push(BrlEdge { curve: 0, t0: 0.0, t1: TAU, a: p0, b: p0 })
+    ed.push(BrlEdge { curve: 1, t0: 0.0, t1: TAU, a: p0, b: p0 })
+    let su = brl_surf_frame(BRL_TORUS, f.o, f.x, f.y, f.z, big, small)
+    let m = exm_new()
+    m.points = pts
+    m.curves = cu
+    m.surfs = vec1_surf(su)
+    m.edges = ed
+    m.faces = vec1_face(BrlFace { surf: 0, sense: 1, loops: vec4_use(0, false, 1, false, 0, true, 1, true) })
+    exm_finish(move m, loc1())
+}
+
+/// An extrude of the outlines from z0 to z1 (3.5). It spends 100 for each side first.
+pub fn exm_extrude(loops: Vec<Vec<ExSide>>, f: Frame, z0: f64, z1: f64, mut left: u64) -> ExBody fails { ExError } {
+    let nsides = 0u64
+    for o in 0..loops.len() { nsides += loops[o].len() }
+    ex_spend(mut left, 100 * nsides)?
+    let nfaces = 2 + nsides
+    if nfaces > EX_MAX_FACES { fail ExError { msg: "the body has ${nfaces} faces, the limit is ${EX_MAX_FACES}" } }
+    exm_ext_core(loops, f, minf(z0, z1), maxf(z0, z1))
+}
+
+/// The revolve of the outlines about f.z through `turn` radians (3.5). A turn from TAU - 0.000001 is full.
+/// When the volume of the finished body is under 0 it is turned over once with ex_flip.
+pub fn exm_revolve(loops: Vec<Vec<ExSide>>, f: Frame, turn: f64, mut left: u64) -> ExBody fails { ExError } {
+    let full = turn >= TAU - 0.000001
+    let x1 = f.x.scale(turn.cos()).madd(f.y, turn.sin())
+    // The cases that fail, all with reason 5.
+    for o in 0..loops.len() {
+        let lp = loops[o]
+        let n = lp.len()
+        for i in 0..n {
+            let s = lp[i]
+            let ra = absf(s.p.x)
+            if ra >= 1e-9 && ra < 0.0001 { fail ExError { msg: "a point is too near the turning axis" } }
+            let j = if i + 1 == n { 0 } else { i + 1 }
+            let t2 = lp[j]
+            let dx = t2.p.x - s.p.x
+            let dy = t2.p.y - s.p.y
+            if (dx * dx + dy * dy).sqrt() < 1e-9 { fail ExError { msg: "the outline has a side without a length" } }
+            if s.r > 0.0 && absf(s.c.x) >= 1e-9 && absf(s.c.x) < s.r + 0.0001 {
+                fail ExError { msg: "an arc reaches the turning axis" }
+            }
+        }
+    }
+    // Spend 100 for each side, then compare the face count with EX_MAX_FACES.
+    let nsides = 0u64
+    let nsurf = 0u64
+    for o in 0..loops.len() {
+        let lp = loops[o]
+        let n = lp.len()
+        nsides += n
+        for i in 0..n {
+            let j = if i + 1 == n { 0 } else { i + 1 }
+            if !(absf(lp[i].p.x) < 1e-9 && absf(lp[j].p.x) < 1e-9) { nsurf += 1 }
+        }
+    }
+    ex_spend(mut left, 100 * nsides)?
+    let nfaces = nsurf + (if full { 0 } else { 2 })
+    if nfaces > EX_MAX_FACES { fail ExError { msg: "the body has ${nfaces} faces, the limit is ${EX_MAX_FACES}" } }
+    let pts: Vec<V3> = Vec.new()
+    let cu: Vec<BrlCurve> = Vec.new()
+    let ed: Vec<BrlEdge> = Vec.new()
+    // The points: one at angle 0 for every point, and one at the end angle for a part turn off the axis.
+    let p0i: Vec<Vec<u64>> = Vec.new()
+    let p1i: Vec<Vec<u64>> = Vec.new()
+    for o in 0..loops.len() {
+        let lp = loops[o]
+        let a: Vec<u64> = Vec.new()
+        let b: Vec<u64> = Vec.new()
+        for i in 0..lp.len() {
+            let i0 = exm_pt(mut pts, Frame.at(f, lp[i].p.x, 0.0, lp[i].p.y))
+            a.push(i0)
+            if !full && absf(lp[i].p.x) >= 1e-9 {
+                b.push(exm_pt(mut pts, f.o.madd(x1, lp[i].p.x).madd(f.z, lp[i].p.y)))
+            } else {
+                b.push(i0)
+            }
+        }
+        p0i.push(a)
+        p1i.push(b)
+    }
+    // One circle edge per point off the axis.
+    let ci: Vec<Vec<u64>> = Vec.new()
+    for o in 0..loops.len() {
+        let lp = loops[o]
+        let a: Vec<u64> = Vec.new()
+        for i in 0..lp.len() {
+            if absf(lp[i].p.x) < 1e-9 {
+                a.push(NONE)
+                continue
+            }
+            cu.push(brl_ellipse(Frame.at(f, 0.0, 0.0, lp[i].p.y), f.x.scale(lp[i].p.x), f.y.scale(lp[i].p.x)))
+            ed.push(BrlEdge { curve: cu.len() - 1, t0: 0.0, t1: turn, a: p0i[o][i], b: p0i[o][i] })
+            a.push(ed.len() - 1)
+        }
+        ci.push(a)
+    }
+    // The meridian edges: at angle 0 (m0), and at the end angle (m1) when the turn is not full. A full turn
+    // uses the same edge as its seam.
+    let m0i: Vec<Vec<u64>> = Vec.new()
+    let m1i: Vec<Vec<u64>> = Vec.new()
+    for o in 0..loops.len() {
+        let lp = loops[o]
+        let n = lp.len()
+        let a: Vec<u64> = Vec.new()
+        let b: Vec<u64> = Vec.new()
+        for i in 0..n {
+            let j = if i + 1 == n { 0 } else { i + 1 }
+            let s = lp[i]
+            let on_axis = absf(s.p.x) < 1e-9 && absf(lp[j].p.x) < 1e-9
+            if full && on_axis {
+                a.push(NONE)
+                b.push(NONE)
+                continue
+            }
+            a.push(exm_merid(mut cu, mut ed, f, x1, s, p0i[o][i], p0i[o][j], false))
+            if full {
+                b.push(ed.len() - 1)
+            } else {
+                b.push(exm_merid(mut cu, mut ed, f, x1, s, p1i[o][i], p1i[o][j], true))
+            }
+        }
+        m0i.push(a)
+        m1i.push(b)
+    }
+    // The side faces, in the order of the outlines, a side with its id.
+    let su: Vec<BrlSurf> = Vec.new()
+    let fa: Vec<BrlFace> = Vec.new()
+    let loc: Vec<u64> = Vec.new()
+    for o in 0..loops.len() {
+        let lp = loops[o]
+        let n = lp.len()
+        for i in 0..n {
+            let j = if i + 1 == n { 0 } else { i + 1 }
+            let s = lp[i]
+            let t2 = lp[j]
+            if absf(s.p.x) < 1e-9 && absf(t2.p.x) < 1e-9 { continue }
+            let ra = s.p.x
+            let ha = s.p.y
+            let rb = t2.p.x
+            let hb = t2.p.y
+            let flat = absf(hb - ha) <= 1e-9
+            let sense_up = if hb > ha { 1u8 } else { 2u8 }
+            let (surf, sense) = if s.r > 0.0 {
+                let o2 = Frame.at(f, 0.0, 0.0, s.c.y)
+                let sw_up = if s.sw > 0.0 { 1u8 } else { 2u8 }
+                if absf(s.c.x) < 1e-9 {
+                    (brl_surf_frame(BRL_SPHERE, o2, f.x, f.y, f.z, s.r, 0.0), sw_up)
+                } else {
+                    (brl_surf_frame(BRL_TORUS, o2, f.x, f.y, f.z, s.c.x, s.r), sw_up)
+                }
+            } else if flat {
+                let ye = if rb > ra { f.y.neg() } else { f.y }
+                (brl_surf_frame(BRL_PLANE, Frame.at(f, 0.0, 0.0, ha), f.x, ye, f.x.cross(ye), 0.0, 0.0), 1u8)
+            } else if absf(rb - ra) <= 1e-9 {
+                (brl_surf_frame(BRL_CYL, Frame.at(f, 0.0, 0.0, ha), f.x, f.y, f.z, ra, 0.0), sense_up)
+            } else {
+                let (ho, rr) = if ra >= rb { (ha, ra) } else { (hb, rb) }
+                (brl_surf_frame(BRL_CONE, Frame.at(f, 0.0, 0.0, ho), f.x, f.y, f.z, rr, (rb - ra) / (hb - ha)), sense_up)
+            }
+            su.push(surf)
+            if flat && full {
+                // A plane with one loop for each circle and no seam; the larger circle comes first, it runs
+                // forward, the other reversed.
+                let (bi, bi2) = if absf(ra) >= absf(rb) { (i, j) } else { (j, i) }
+                fa.push(BrlFace { surf: su.len() - 1, sense: 1, loops: vec2_use(ci[o][bi], false, ci[o][bi2], true) })
+            } else {
+                let l: Vec<BrlUse> = Vec.new()
+                if ci[o][i] != NONE { l.push(BrlUse { edge: ci[o][i], rev: false }) }
+                l.push(BrlUse { edge: m1i[o][i], rev: false })
+                if ci[o][j] != NONE { l.push(BrlUse { edge: ci[o][j], rev: true }) }
+                l.push(BrlUse { edge: m0i[o][i], rev: true })
+                fa.push(BrlFace { surf: su.len() - 1, sense, loops: vecloop(l) })
+            }
+            loc.push(s.id)
+        }
+    }
+    // The two flat ends when the turn is not full.
+    if !full {
+        su.push(brl_surf_frame(BRL_PLANE, f.o, f.x, f.z, f.x.cross(f.z), 0.0, 0.0))
+        let ls: Vec<Vec<BrlUse>> = Vec.new()
+        for o in 0..loops.len() {
+            let l: Vec<BrlUse> = Vec.new()
+            for i in 0..m0i[o].len() { l.push(BrlUse { edge: m0i[o][i], rev: false }) }
+            ls.push(l)
+        }
+        fa.push(BrlFace { surf: su.len() - 1, sense: 1, loops: ls })
+        loc.push(0)
+        let xe = x1.neg()
+        su.push(brl_surf_frame(BRL_PLANE, f.o, xe, f.z, xe.cross(f.z), 0.0, 0.0))
+        let ls: Vec<Vec<BrlUse>> = Vec.new()
+        for o in 0..loops.len() {
+            let n = m1i[o].len()
+            let l: Vec<BrlUse> = Vec.new()
+            for k in 0..n { l.push(BrlUse { edge: m1i[o][n - 1 - k], rev: true }) }
+            ls.push(l)
+        }
+        fa.push(BrlFace { surf: su.len() - 1, sense: 1, loops: ls })
+        loc.push(1)
+    }
+    let m = exm_new()
+    m.points = pts
+    m.curves = cu
+    m.surfs = su
+    m.edges = ed
+    m.faces = fa
+    let tmp = ExBody { m, tags: Vec.new(), tol: EX_TOL }
+    if ex_volume(tmp) < 0.0 { ex_flip(mut tmp) }
+    let tags: Vec<ExTag> = Vec.new()
+    for i in 0..loc.len() { tags.push(ExTag { feat: 0, local: loc[i] }) }
+    tmp.tags = tags
+    tmp.m.bodies.push(BrlBody { shells: ex_pieces(tmp.m) })
+    tmp
+}
+
+/// One surface in a list.
+priv fn vec1_surf(s: BrlSurf) -> Vec<BrlSurf> {
+    let o: Vec<BrlSurf> = Vec.new()
+    o.push(s.clone())
+    o
+}
+
+/// One face in a list.
+priv fn vec1_face(f: BrlFace) -> Vec<BrlFace> {
+    let o: Vec<BrlFace> = Vec.new()
+    o.push(f.clone())
+    o
+}
+
+/// The locals of the one-face builders.
+priv fn loc1() -> Vec<u64> {
+    let o: Vec<u64> = Vec.new()
+    o.push(0)
+    o
+}
+
+/// One loop with two uses.
+priv fn vec2_use(e0: u64, r0: bool, e1: u64, r1: bool) -> Vec<Vec<BrlUse>> {
+    let l: Vec<BrlUse> = Vec.new()
+    l.push(BrlUse { edge: e0, rev: r0 })
+    l.push(BrlUse { edge: e1, rev: r1 })
+    let o: Vec<Vec<BrlUse>> = Vec.new()
+    o.push(move l)
+    o
+}
+
+/// The meridian edge of one side of a revolve outline, in the plane (f.o, f.x, f.z), or in the plane
+/// (f.o, x1, f.z) when `end` is true. From point a to point b.
+priv fn exm_merid(mut cu: Vec<BrlCurve>, mut ed: Vec<BrlEdge>, f: Frame, x1: V3, s: ExSide, a: u64, b: u64, end: bool) -> u64 {
+    if s.r <= 0.0 {
+        return exm_line(mut ed, a, b)
+    }
+    let xx = if end { x1 } else { f.x }
+    let oc = if end { f.o.madd(x1, s.c.x).madd(f.z, s.c.y) } else { Frame.at(f, s.c.x, 0.0, s.c.y) }
+    if s.sw > 0.0 {
+        cu.push(brl_ellipse(oc, xx.scale(s.r), f.z.scale(s.r)))
+    } else {
+        cu.push(brl_ellipse(oc, xx.scale(s.r), f.z.neg().scale(s.r)))
+    }
+    ed.push(BrlEdge { curve: cu.len() - 1, t0: if s.sw > 0.0 { s.a0 } else { -s.a0 }, t1: if s.sw > 0.0 { s.a0 + s.sw } else { -s.a0 - s.sw }, a, b })
+    ed.len() - 1
+}

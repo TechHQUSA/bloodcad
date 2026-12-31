@@ -1,0 +1,1778 @@
+/// The exact kernel body (stage 2): one solid with its true surfaces, its measure, its checks and
+/// its moves. The mesh on the screen stays the mesh of today's tools (decision 1.5); an `ExBody`
+/// proves it is the same shape with `ex_agree`.
+namespace bw
+
+// ---- The numbers of 3.3 ----
+
+/// The tolerance of a body that the program makes.
+pub const EX_TOL: f64 = 0.00001
+/// An import with larger gaps is faceted.
+pub const EX_MAX_TOL: f64 = 0.01
+/// Faces of one body.
+pub const EX_MAX_FACES: u64 = 20000
+/// Control points of all curves and surfaces of one body.
+pub const EX_MAX_POLES: u64 = 200000
+/// Points, curves and edges of one body: this many of each.
+pub const EX_MAX_EDGES: u64 = 200000
+/// The budget of one step, and of one body of a file (about 1 s).
+pub const EX_WORK: u64 = 1000000000
+/// The budget of one step during a drag (about 30 ms).
+pub const EX_WORK_DRAG: u64 = 30000000
+
+// ---- The types of 3.4 ----
+
+/// The step that made a face and its number in that step: the same pair as in the face table of the mesh.
+@derive(Copy)
+pub struct ExTag { pub feat: u64, pub local: u64 }
+
+/// One solid with its true surfaces. `m` holds this body and nothing else.
+/// Face `i` of `m` is entry `i` of the face table of its mesh.
+pub struct ExBody { pub m: BrlModel, pub tags: Vec<ExTag>, pub tol: f64 }
+
+/// Why an exact function stopped. `spent`: the budget was used up (reason 4). Else reason 5.
+pub struct ExError { pub msg: str, pub spent: bool = false }
+
+/// Volume and area of the body, then for each face its area and the length of its edges, and the volume of each shell.
+pub struct ExSize { pub vol: f64, pub area: f64, pub face: Vec<f64>, pub len: Vec<f64>, pub shell: Vec<f64> }
+
+/// One sample on a loop: use `at`, parameter `t` of its edge, the point, its derivative along the use,
+/// its (u, v), and its weight in an integral along the loop (0 for even steps).
+@derive(Copy)
+pub struct ExSpot { pub at: u64, pub t: f64, pub p: V3, pub dp: V3, pub uv: V2, pub w: f64 }
+
+/// Use `at` starts at a pole of a ball or at the tip of a cone. There u goes from `u0` to `u1` at the height `v`.
+@derive(Copy)
+pub struct ExPole { pub at: u64, pub u0: f64, pub u1: f64, pub v: f64 }
+
+/// A loop in (u, v). `turn_u`, `turn_v`: how far u and v are from their first values after one whole
+/// way around. Both are 0 for a loop that closes in (u, v). One of them is a whole period for a rim.
+pub struct ExWay { pub spot: Vec<ExSpot>, pub pole: Vec<ExPole>, pub turn_u: f64, pub turn_v: f64 }
+
+// ---- Work, cost and chord ----
+
+/// Takes `n` from `left`. When `left` is smaller it sets `left` to 0 and fails with `spent`.
+pub fn ex_spend(mut left: u64, n: u64) fails { ExError } {
+    if left < n {
+        left = 0
+        fail ExError { msg: "spent", spent: true }
+    }
+    left -= n
+}
+
+/// The height of the chords that the tools of today use on a circle of radius `r`.
+pub fn ex_chord(r: f64) -> f64 {
+    if !(r > 0.0) { return 0.0 }
+    let k = circle_segments(r, CHORD_TOL)
+    r * (1.0 - (PI / k.to_f64()).cos())
+}
+
+/// What one exact body costs in the cache: 30 for each face and 1 for each control point.
+pub fn ex_cost(b: ExBody) -> u64 {
+    let n = 30 * b.m.faces.len()
+    for i in 0..b.m.curves.len() { n += b.m.curves[i].cps.len() }
+    for i in 0..b.m.surfs.len() { n += b.m.surfs[i].cps.len() }
+    n
+}
+
+// ---- The normal form: rules 1 to 9 (ex_shape_problem), and a few helpers ----
+
+/// True when the surface kind is one the exact kernel knows.
+priv fn ex_kind_ok(kind: u8) -> bool {
+    kind == BRL_PLANE || kind == BRL_CYL || kind == BRL_CONE || kind == BRL_SPHERE || kind == BRL_TORUS || kind == BRL_BSURF
+}
+
+/// True when the axes of `s` have length 1, are square within 1e-9 and are right-handed.
+priv fn ex_frame_ok(s: BrlSurf) -> bool {
+    if s.kind == BRL_BSURF { return true }
+    if absf(s.x.len() - 1.0) > 1e-9 || absf(s.y.len() - 1.0) > 1e-9 || absf(s.z.len() - 1.0) > 1e-9 { return false }
+    if absf(s.x.dot(s.y)) > 1e-9 || absf(s.x.dot(s.z)) > 1e-9 || absf(s.y.dot(s.z)) > 1e-9 { return false }
+    s.x.cross(s.y).dot(s.z) > 0.0
+}
+
+/// The first vertex of a use.
+priv fn ex_use_start(m: BrlModel, us: BrlUse) -> u64 { if us.rev { m.edges[us.edge].b } else { m.edges[us.edge].a } }
+/// The last vertex of a use.
+priv fn ex_use_end(m: BrlModel, us: BrlUse) -> u64 { if us.rev { m.edges[us.edge].a } else { m.edges[us.edge].b } }
+
+/// Rules 1 to 9 of the normal form and the text of the first that fails, "" when they hold.
+/// It takes no budget, because it only counts.
+pub fn ex_shape_problem(b: ExBody) -> str fails { IoError } {
+    let m = b.m
+    // Rule 1: at least one face, and the limits of 3.3.
+    if m.faces.len() == 0 { return "the body has no face" }
+    let poles = 0
+    for i in 0..m.curves.len() { poles += m.curves[i].cps.len() }
+    for i in 0..m.surfs.len() { poles += m.surfs[i].cps.len() }
+    if m.faces.len() > EX_MAX_FACES { return "the body has ${m.faces.len()} faces, the limit is 20000" }
+    if m.surfs.len() > EX_MAX_FACES { return "the body has ${m.surfs.len()} surfaces, the limit is 20000" }
+    if poles > EX_MAX_POLES { return "the body has ${poles} control points, the limit is 200000" }
+    if m.points.len() > EX_MAX_EDGES { return "the body has ${m.points.len()} points, the limit is 200000" }
+    if m.curves.len() > EX_MAX_EDGES { return "the body has ${m.curves.len()} curves, the limit is 200000" }
+    if m.edges.len() > EX_MAX_EDGES { return "the body has ${m.edges.len()} edges, the limit is 200000" }
+    // Rule 2: one tag for each face, and the tolerance in range.
+    if b.tags.len() != m.faces.len() { return "the tags do not fit the faces" }
+    if !(b.tol >= EX_TOL && b.tol <= EX_MAX_TOL) { return "the tolerance is out of range" }
+    // Rule 3: the model check.
+    brl_model_check(m)?
+    // Rule 4: the frame of each surface that is no B-spline.
+    for i in 0..m.surfs.len() { if !ex_frame_ok(m.surfs[i]) { return "surface ${i + 1} has a wrong frame" } }
+    // Rule 5: one body, no places, nest false; each face in exactly one shell; shells in rising order.
+    if m.bodies.len() != 1 || m.places.len() > 0 || m.nest { return "the body is not one solid" }
+    let seen: Map<u64, u64> = Map.new()
+    for j in 0..m.bodies[0].shells.len() {
+        let last = NONE
+        for k in 0..m.bodies[0].shells[j].len() {
+            let fi = m.bodies[0].shells[j][k]
+            if seen.contains(fi) { return "the shells do not fit the faces" }
+            seen.insert(fi, k)
+            if last != NONE && fi <= last { return "the shells do not fit the faces" }
+            last = fi
+        }
+    }
+    if seen.len() != m.faces.len() { return "the shells do not fit the faces" }
+    // Rule 6: sense, surface kind, and loops that are not empty.
+    for i in 0..m.faces.len() {
+        let f = m.faces[i]
+        if f.sense != 1u8 && f.sense != 2u8 { return "face ${i + 1} has no direction" }
+        if !ex_kind_ok(m.surfs[f.surf].kind) { return "face ${i + 1} has a surface of a kind that is not exact" }
+        if f.loops.len() == 0 { return "face ${i + 1} has an empty loop" }
+        for j in 0..f.loops.len() { if f.loops[j].len() == 0 { return "face ${i + 1} has an empty loop" } }
+    }
+    // Rule 7: the curve of each edge, and square axes of an ellipse.
+    for i in 0..m.edges.len() {
+        let e = m.edges[i]
+        if e.curve == NONE { continue }
+        let c = m.curves[e.curve]
+        if c.kind != BRL_LINE && c.kind != BRL_ELLIPSE && c.kind != BRL_BSPLINE {
+            return "edge ${i + 1} has a curve of a kind that is not exact"
+        }
+        if c.kind == BRL_ELLIPSE && absf(c.x.dot(c.y)) > 1e-9 * c.x.len() * c.y.len() {
+            return "edge ${i + 1} has a curve of a kind that is not exact"
+        }
+    }
+    // Rule 8: each edge has exactly two uses, one each way.
+    let fwd: Map<u64, u64> = Map.new()
+    let rev: Map<u64, u64> = Map.new()
+    for i in 0..m.faces.len() {
+        for j in 0..m.faces[i].loops.len() {
+            for k in 0..m.faces[i].loops[j].len() {
+                let us = m.faces[i].loops[j][k]
+                if us.rev {
+                    let n = rev.get(us.edge) ?? 0
+                    rev.insert(us.edge, n + 1)
+                } else {
+                    let n = fwd.get(us.edge) ?? 0
+                    fwd.insert(us.edge, n + 1)
+                }
+            }
+        }
+    }
+    for i in 0..m.edges.len() {
+        if (fwd.get(i) ?? 0) != 1 || (rev.get(i) ?? 0) != 1 { return "edge ${i + 1} is not used once each way" }
+    }
+    // Rule 9: each loop is head to tail and closes.
+    for i in 0..m.faces.len() {
+        for j in 0..m.faces[i].loops.len() {
+            let lp = m.faces[i].loops[j]
+            for k in 0..lp.len() {
+                if ex_use_end(m, lp[k]) != ex_use_start(m, lp[(k + 1) % lp.len()]) { return "a loop of face ${i + 1} does not close" }
+            }
+        }
+    }
+    ""
+}
+
+/// Runs `ex_check` with the full budget and gives "" or the message.
+pub fn ex_problem(b: ExBody) -> str {
+    let w = EX_WORK
+    let _r = ex_check(b, mut w) catch { ExError { msg } => return msg }
+    ""
+}
+
+// ---- The measure of 3.4 ----
+
+/// One u Gauss node of a B-spline face: span `ku`, parameter `t`, weight `w` (A.9).
+@derive(Copy)
+priv struct ExBNode { pub ku: u64, pub t: f64, pub w: f64 }
+
+/// The u nodes of one B-spline face: 5 per knot span, two pieces of 5 with weights.
+priv fn ex_bspl_nodes(s: BrlSurf) -> Vec<ExBNode> {
+    let rat = s.w.len() == s.cps.len() && s.w.len() > 0
+    let out: Vec<ExBNode> = Vec.new()
+    for k in s.udeg..s.nu {
+        let a = s.uknots[k]
+        let b = s.uknots[k + 1]
+        let np: u64 = if rat { 2 } else { 1 }
+        for pi in 0..np {
+            let pa = a + (b - a) * pi.to_f64() / np.to_f64()
+            let pb = a + (b - a) * (pi + 1).to_f64() / np.to_f64()
+            let wid = pb - pa
+            for j in 0..5u64 { out.push(ExBNode { ku: k, t: pa + ex_gx(j) * wid, w: ex_gw(j) * wid }) }
+        }
+    }
+    out
+}
+
+/// G and H of one surface point (the table of 3.4), `area` picks H.
+priv fn ex_gh(s: BrlSurf, ox: f64, oy: f64, oz: f64, u: f64, v: f64, area: bool) -> f64 {
+    let k = ox * u.sin() - oy * u.cos()
+    if s.kind == BRL_PLANE { return if area { u } else { oz * u } }
+    if s.kind == BRL_CYL { return if area { s.r * u } else { s.r * (k + s.r * u) } }
+    if s.kind == BRL_CONE {
+        let r = s.r + v * s.r2
+        if area { return r * (1.0 + s.r2 * s.r2).sqrt() * u }
+        return r * (k + (r - s.r2 * (oz + v)) * u)
+    }
+    if s.kind == BRL_SPHERE {
+        let cv = v.cos()
+        if area { return s.r * s.r * cv * u }
+        return s.r * s.r * cv * (cv * k + (v.sin() * oz + s.r) * u)
+    }
+    // TORUS
+    let cv = v.cos()
+    let r = s.r + s.r2 * cv
+    if area { return r * s.r2 * u }
+    r * s.r2 * (cv * k + (v.sin() * oz + s.r * cv + s.r2) * u)
+}
+
+/// dv/dt of a point moving along `dp` on a surface that is no B-spline (3.4).
+priv fn ex_dvdt(s: BrlSurf, p: V3, dp: V3) -> f64 {
+    if s.kind == BRL_PLANE { return dp.dot(s.y) }
+    if s.kind == BRL_CYL || s.kind == BRL_CONE { return dp.dot(s.z) }
+    let q0 = p.sub(s.o)
+    let x = q0.dot(s.x)
+    let y = q0.dot(s.y)
+    let z = q0.dot(s.z)
+    let rho = (x * x + y * y).sqrt()
+    let dx = dp.dot(s.x)
+    let dy = dp.dot(s.y)
+    let dz = dp.dot(s.z)
+    let dr = if rho < 1e-300 { 0.0 } else { (x * dx + y * dy) / rho }
+    let q = if s.kind == BRL_SPHERE { rho } else { rho - s.r }
+    let den = q * q + z * z
+    if !(absf(den) > 0.0) { return 0.0 }
+    (q * dz - z * dr) / den
+}
+
+/// The rows of one sample: A_i, B_i (v derivative), W_i, Wv_i over the control rows (A.9 steps 1 and 2).
+/// A column of a row is reduced along v; its derivative column is the difference of the column with the
+/// degree `vdeg - 1` basis, as nb_local does for curves.
+priv fn ex_bspl_rows(s: BrlSurf, v: f64, rat: bool) -> (Vec<V3>, Vec<V3>, Vec<f64>, Vec<f64>) {
+    let vv = brl_fold(v, s.vknots[s.vdeg], s.vknots[s.nv], s.vclosed)
+    let kv = brl_span(s.vknots, s.vdeg, s.nv, vv)
+    let nb = brl_basis(s.vknots, s.vdeg, kv, vv)
+    let g = s.vdeg - 1
+    let nd = brl_basis(s.vknots, g, kv, vv)
+    // The difference factors of order 1.
+    let fac: Vec<f64> = Vec.new()
+    for j in 0..(g + 1) {
+        let den = s.vknots[kv + j + 1] - s.vknots[kv + j - g]
+        fac.push(if den > 0.0 { (g + 1).to_f64() / den } else { 0.0 })
+    }
+    let nu = s.nu
+    let nv = s.nv
+    let a: Vec<V3> = Vec.new()
+    let b: Vec<V3> = Vec.new()
+    let w: Vec<f64> = Vec.new()
+    let wv: Vec<f64> = Vec.new()
+    for i in 0..nu {
+        let off = i * nv + kv - s.vdeg
+        let ai = zero3()
+        let wi = 0.0
+        let dp: Vec<V3> = Vec.new()
+        let dw: Vec<f64> = Vec.new()
+        for j in 0..(s.vdeg + 1) {
+            let p = s.cps[off + j]
+            let wt = if rat { s.w[off + j] } else { 1.0 }
+            ai = ai.madd(p.scale(wt), nb[j])
+            wi += wt * nb[j]
+            if j <= g {
+                let pn = s.cps[off + j + 1]
+                let wn = if rat { s.w[off + j + 1] } else { 1.0 }
+                dp.push(pn.scale(wn).sub(p.scale(wt)).scale(fac[j]))
+                dw.push((wn - wt) * fac[j])
+            }
+        }
+        let bi = zero3()
+        let wvi = 0.0
+        for j in 0..(g + 1) {
+            bi = bi.madd(dp[j], nd[j])
+            wvi += dw[j] * nd[j]
+        }
+        a.push(ai)
+        b.push(bi)
+        w.push(wi)
+        wv.push(wvi)
+    }
+    (a, b, w, wv)
+}
+
+/// S, Su and Sv of one B-spline sample at parameter t in span ku, from the rows (A.9 steps 3 to 5).
+priv fn ex_bspl_suv(s: BrlSurf, ku: u64, t: f64, rat: bool, a: Vec<V3>, b: Vec<V3>, w: Vec<f64>, wv: Vec<f64>) -> (V3, V3, V3) {
+    let off = ku - s.udeg
+    let nb = brl_basis(s.uknots, s.udeg, ku, t)
+    let g2 = s.udeg - 1
+    let nd = brl_basis(s.uknots, g2, ku, t)
+    // The value basis on the numerator, the v-derivative rows and the weight row; the difference factors.
+    let av = zero3()
+    let bv = zero3()
+    let wv0 = 0.0
+    let wvv = 0.0
+    for j in 0..(s.udeg + 1) {
+        av = av.madd(a[off + j], nb[j])
+        bv = bv.madd(b[off + j], nb[j])
+        wv0 += nb[j] * w[off + j]
+        wvv += nb[j] * wv[off + j]
+    }
+    let fac: Vec<f64> = Vec.new()
+    for j in 0..(g2 + 1) {
+        let den = s.uknots[ku + j + 1] - s.uknots[ku + j - g2]
+        fac.push(if den > 0.0 { (g2 + 1).to_f64() / den } else { 0.0 })
+    }
+    // The u derivative of the numerator and of the weight row.
+    let du = zero3()
+    let dw = 0.0
+    for j in 0..(g2 + 1) {
+        du = du.madd(a[off + j + 1].sub(a[off + j]).scale(fac[j]), nd[j])
+        if rat { dw += (w[off + j + 1] - w[off + j]) * fac[j] * nd[j] }
+    }
+    if !rat { return (av, du, bv) }
+    let sw = if absf(wv0) > 1e-300 { 1.0 / wv0 } else { 0.0 }
+    let sv = av.scale(sw)
+    let suu = du.scale(sw).madd(sv, 0.0 - dw * sw)
+    let svv = bv.scale(sw).madd(sv, 0.0 - wvv * sw)
+    (sv, suu, svv)
+}
+
+/// G, H and dv/dt of one B-spline sample (A.9): the partial u integral at the kept nodes and the
+/// piece of the span of u, plus whole periods when u runs around a closed surface.
+priv fn ex_bspl_gh(s: BrlSurf, c: V3, sp: ExSpot, rat: bool, nodes: Vec<ExBNode>) -> (f64, f64, f64) {
+    let (a, b, w, wv) = ex_bspl_rows(s, sp.uv.y, rat)
+    let start = s.uknots[s.udeg]
+    let per = brl_surf_pu(s, [])
+    let turns = 0.0
+    let u2 = if per > 0.0 { turns = ((sp.uv.x - start) / per).floor(); sp.uv.x - turns * per } else { sp.uv.x }
+    let ku2 = brl_span(s.uknots, s.udeg, s.nu, u2)
+    // dv/dt from S, Su and Sv at u itself.
+    let r0 = ex_bspl_suv(s, ku2, u2, rat, a, b, w, wv)
+    let su = r0.1
+    let sv2 = r0.2
+    let aa = su.dot(su)
+    let bb = su.dot(sv2)
+    let ee = sv2.dot(sv2)
+    let den = aa * ee - bb * bb
+    let dt = if !(absf(den) > 1e-300) { 0.0 } else { (aa * sp.dp.dot(sv2) - bb * sp.dp.dot(su)) / den }
+    // The integrals over the kept nodes of the spans below u, and the piece of the span of u.
+    let tot_g = 0.0
+    let tot_h = 0.0
+    let bl_g = 0.0
+    let bl_h = 0.0
+    for nd in nodes {
+        let r = ex_bspl_suv(s, nd.ku, nd.t, rat, a, b, w, wv)
+        let cr = r.1.cross(r.2)
+        let fg = r.0.sub(c).dot(cr)
+        let fh = cr.len()
+        tot_g += nd.w * fg
+        tot_h += nd.w * fh
+        if nd.ku < ku2 { bl_g += nd.w * fg ; bl_h += nd.w * fh }
+    }
+    let wid = u2 - s.uknots[ku2]
+    if wid > 0.0 {
+        for jk in 0..5u64 {
+            let t = s.uknots[ku2] + ex_gx(jk) * wid
+            let wg = ex_gw(jk) * wid
+            let r = ex_bspl_suv(s, ku2, t, rat, a, b, w, wv)
+            let cr = r.1.cross(r.2)
+            bl_g += wg * r.0.sub(c).dot(cr)
+            bl_h += wg * cr.len()
+        }
+    }
+    (turns * tot_g + bl_g, turns * tot_h + bl_h, dt)
+}
+
+/// Volume and area of the body, the face table and the shell volumes (3.4).
+pub fn ex_measure(b: ExBody, mut left: u64) -> ExSize fails { ExError } {
+    let m = b.m
+    if m.faces.len() == 0 || m.bodies.len() != 1 { fail ExError { msg: "the body is not one solid" } }
+    // c is the centre of the box of the points.
+    let c = zero3()
+    let bb = Aabb.empty()
+    for i in 0..m.points.len() { bb = Aabb.add(bb, m.points[i]) }
+    if !Aabb.is_empty(bb) { c = Aabb.center(bb) }
+    let nf = m.faces.len()
+    let face_area: Vec<f64> = Vec.filled(nf, 0.0)
+    let face_len: Vec<f64> = Vec.filled(nf, 0.0)
+    let face_vol: Vec<f64> = Vec.filled(nf, 0.0)
+    for i in 0..nf {
+        let f = m.faces[i]
+        let s = m.surfs[f.surf]
+        let o = s.o.sub(c)
+        let ox = o.dot(s.x)
+        let oy = o.dot(s.y)
+        let oz = o.dot(s.z)
+        let rat = s.w.len() == s.cps.len() && s.w.len() > 0
+        let nodes = if s.kind == BRL_BSURF { ex_bspl_nodes(s) } else { Vec.new() }
+        let ih_face = 0.0
+        for j in 0..f.loops.len() {
+            let way = ex_follow(m, i, j, 0, mut left)?
+            let ig = 0.0
+            let ih = 0.0
+            for sp in way.spot {
+                ex_spend(mut left, 10)?
+                if s.kind == BRL_BSURF {
+                    let (g, h, dt) = ex_bspl_gh(s, c, sp, rat, nodes)
+                    ig += g * dt * sp.w
+                    ih += h * dt * sp.w
+                } else {
+                    let g = ex_gh(s, ox, oy, oz, sp.uv.x, sp.uv.y, false)
+                    let h = ex_gh(s, ox, oy, oz, sp.uv.x, sp.uv.y, true)
+                    let dt = ex_dvdt(s, sp.p, sp.dp)
+                    ig += g * dt * sp.w
+                    ih += h * dt * sp.w
+                }
+                face_len[i] += sp.dp.len() * absf(sp.w)
+            }
+            face_vol[i] += ig / 3.0
+            ih_face += ih
+        }
+        face_area[i] = absf(ih_face)
+    }
+    let vol = 0.0
+    for i in 0..nf { vol += face_vol[i] }
+    let area = 0.0
+    for i in 0..nf { area += face_area[i] }
+    let shells = m.bodies[0].shells
+    let shell: Vec<f64> = Vec.new()
+    for j in 0..shells.len() {
+        let sv = 0.0
+        for k in 0..shells[j].len() { sv += face_vol[shells[j][k]] }
+        shell.push(sv)
+    }
+    ExSize { vol, area, face: face_area, len: face_len, shell }
+}
+
+/// An empty measure, for the functions that give 0 when the body fails.
+priv fn ex_size0() -> ExSize { ExSize { vol: 0.0, area: 0.0, face: Vec.new(), len: Vec.new(), shell: Vec.new() } }
+
+/// The volume of the body. 0.0 when `ex_measure` fails.
+pub fn ex_volume(b: ExBody) -> f64 {
+    let w = EX_WORK
+    let r = ex_measure(b, mut w) catch { ExError { .. } => ex_size0() }
+    r.vol
+}
+
+/// The area of the body. 0.0 when `ex_measure` fails.
+pub fn ex_area(b: ExBody) -> f64 {
+    let w = EX_WORK
+    let r = ex_measure(b, mut w) catch { ExError { .. } => ex_size0() }
+    r.area
+}
+
+/// The outer shell: 0 when there is one shell, else the shell whose volume is above 0 (3.4).
+pub fn ex_outer(b: ExBody) -> u64 {
+    if b.m.bodies.len() <= 1 { return 0 }
+    let w = EX_WORK
+    let r = ex_measure(b, mut w) catch { ExError { .. } => ex_size0() }
+    for j in 0..r.shell.len() { if r.shell[j] > 0.0 { return j } }
+    0
+}
+
+// ---- The checks of rules 10 to 15, and ex_check ----
+
+/// The distance from a point to a surface, found as rule 11 does. A B-spline uses the grid search.
+priv fn ex_dist_surf(s: BrlSurf, p: V3, f: u64, mut left: u64) -> f64 fails { ExError } {
+    if s.kind != BRL_BSURF {
+        let uv = brl_surf_uv(s, [], p, v2(0.0, 0.0))
+    return brl_surf_at(s, [], uv.x, uv.y).dist(p)
+    }
+    let ma = ex_marks(s.uknots, s.udeg, s.nu)
+    let mb = ex_marks(s.vknots, s.vdeg, s.nv)
+    ex_spend(mut left, ma.len() * mb.len() * 2)?
+    let best: Option<V2> = .None
+    let bd = 1e300
+    for i in 0..ma.len() {
+        for j in 0..mb.len() {
+            let uv = V2 { x: ma[i], y: mb[j] }
+            let d = brl_surf_at(s, [], uv.x, uv.y).dist(p)
+            if d < bd { bd = d ; best = .Some(uv) }
+        }
+    }
+    if best.is_some() {
+        let cand = nb_nearest_surf(s, [], p, (best ?? v2(0.0, 0.0)), mut left)
+        if cand.is_some() { let cu = cand ?? v2(0.0, 0.0); return brl_surf_at(s, [], cu.x, cu.y).dist(p) }
+    }
+    fail ExError { msg: "the search on face ${f + 1} did not end" }
+}
+
+/// The integral of u dv along one loop, from the same samples as the measure.
+priv fn ex_udv(s: BrlSurf, c: V3, way: ExWay, rat: bool, nodes: Vec<ExBNode>) -> f64 {
+    let sum = 0.0
+    for sp in way.spot {
+        let dt = if s.kind == BRL_BSURF { ex_bspl_gh(s, c, sp, rat, nodes).2 } else { ex_dvdt(s, sp.p, sp.dp) }
+        sum += sp.uv.x * dt * sp.w
+    }
+    sum
+}
+
+/// Rules 1 to 15 in order; the sizes it measured for rules 14 and 15 come back with it.
+pub fn ex_check(b: ExBody, mut left: u64) -> ExSize fails { ExError } {
+    let sp = ex_shape_problem(b) catch { IoError { msg } => fail ExError { msg } }
+    if sp != "" { fail ExError { msg: sp } }
+    let m = b.m
+    let tol = b.tol
+    // Rule 10: the curve of each edge ends at its points within tol.
+    for i in 0..m.edges.len() {
+        let e = m.edges[i]
+        if e.curve == NONE { continue }
+        let c = m.curves[e.curve]
+        let d0 = nb_curve_d(c, e.t0, 1)[0].dist(m.points[e.a])
+        let d1 = nb_curve_d(c, e.t1, 1)[0].dist(m.points[e.b])
+        if d0 > tol || d1 > tol { fail ExError { msg: "edge ${i + 1} does not end at its points" } }
+    }
+    // Rule 11: each point of each use at k/8 lies on the surface within tol.
+    for i in 0..m.faces.len() {
+        let f = m.faces[i]
+        let s = m.surfs[f.surf]
+        for j in 0..f.loops.len() {
+            for k in 0..f.loops[j].len() {
+                let us = f.loops[j][k]
+                let e = m.edges[us.edge]
+                let (sa, se) = ex_span_of(e, us.rev)
+                for q in 0..9u64 {
+                    let t = sa + (se - sa) * q.to_f64() / 8.0
+                    let p = ex_pt(e, m, t).0
+                    let d = ex_dist_surf(s, p, i, mut left)?
+                    if d > tol { fail ExError { msg: "an edge of face ${i + 1} does not lie on its surface" } }
+                }
+            }
+        }
+    }
+    // Rule 12: each shell is one connected piece (faces that share an edge).
+    let ef: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..m.faces.len() {
+        for j in 0..m.faces[i].loops.len() {
+            for k in 0..m.faces[i].loops[j].len() {
+                let eid = m.faces[i].loops[j][k].edge
+                let v = ef.get(eid) ?? Vec.new()
+                v.push(i)
+                ef.insert(eid, v)
+            }
+        }
+    }
+    let adj: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..m.edges.len() {
+        let v = ef.get(i) ?? Vec.new()
+        for a in 0..v.len() {
+            for c2 in (a + 1)..v.len() {
+                let w = adj.get(v[a]) ?? Vec.new()
+                w.push(v[c2])
+                adj.insert(v[a], w)
+                let w2 = adj.get(v[c2]) ?? Vec.new()
+                w2.push(v[a])
+                adj.insert(v[c2], w2)
+            }
+        }
+    }
+    for j in 0..m.bodies[0].shells.len() {
+        let sh = m.bodies[0].shells[j]
+        if sh.len() == 0 { continue }
+        let seen: Vec<bool> = Vec.filled(m.faces.len(), false)
+        let stack: Vec<u64> = Vec.new()
+        stack.push(sh[0])
+        seen[sh[0]] = true
+        let count: u64 = 1
+        while stack.len() > 0 {
+            let f = stack.pop() ?? 0u64
+            for g in adj.get(f) ?? Vec.new() {
+                if !seen[g] { seen[g] = true ; count += 1 ; stack.push(g) }
+            }
+        }
+        if count != sh.len() { fail ExError { msg: "a shell is not in one piece" } }
+    }
+    // Rules 13 and 14: the loops close in (u, v), and each runs the right way.
+    let c = zero3()
+    let bb = Aabb.empty()
+    for i in 0..m.points.len() { bb = Aabb.add(bb, m.points[i]) }
+    if !Aabb.is_empty(bb) { c = Aabb.center(bb) }
+    let turns: Vec<(f64, f64)> = Vec.new()
+    let udvs: Vec<f64> = Vec.new()
+    for i in 0..m.faces.len() {
+        let f = m.faces[i]
+        let s = m.surfs[f.surf]
+        let rat = s.w.len() == s.cps.len() && s.w.len() > 0
+        let nodes = if s.kind == BRL_BSURF { ex_bspl_nodes(s) } else { Vec.new() }
+        for j in 0..f.loops.len() {
+            let way = ex_follow(m, i, j, 0, mut left)?
+            turns.push((way.turn_u, way.turn_v))
+            udvs.push(ex_udv(s, c, way, rat, nodes))
+        }
+    }
+    let n = 0
+    for i in 0..m.faces.len() {
+        for j in 0..m.faces[i].loops.len() {
+            if !(absf(turns[n].0) < 0.000001) || !(absf(turns[n].1) < 0.000001) {
+                fail ExError { msg: "a loop of face ${i + 1} does not close in (u, v)" }
+            }
+            n += 1
+        }
+    }
+    n = 0
+    for i in 0..m.faces.len() {
+        let sense = m.faces[i].sense
+        for j in 0..m.faces[i].loops.len() {
+            let want_up = if j == 0 { sense == 1 } else { sense == 2 }
+            let up = udvs[n] > 0.0
+            if up != want_up { fail ExError { msg: "a loop of face ${i + 1} runs the wrong way" } }
+            n += 1
+        }
+    }
+    // Rule 15 and the sizes.
+    let size = ex_measure(b, mut left)?
+    let outside: u64 = 0
+    for j in 0..size.shell.len() { if size.shell[j] > 0.0 { outside += 1 } }
+    if outside == 0 { fail ExError { msg: "the body has no outside" } }
+    if outside > 1 { fail ExError { msg: "the body has more than one outside" } }
+    size
+}
+
+/// The largest distance that rules 10 and 11 find. It needs rules 3 to 9 and does not look at tol.
+pub fn ex_gap(b: ExBody, mut left: u64) -> f64 fails { ExError } {
+    let sp = ex_shape_problem(b) catch { IoError { msg } => fail ExError { msg } }
+    if sp != "" { fail ExError { msg: sp } }
+    let m = b.m
+    let g = 0.0
+    for i in 0..m.edges.len() {
+        let e = m.edges[i]
+        if e.curve == NONE { continue }
+        let c = m.curves[e.curve]
+        g = maxf(g, maxf(nb_curve_d(c, e.t0, 1)[0].dist(m.points[e.a]), nb_curve_d(c, e.t1, 1)[0].dist(m.points[e.b])))
+    }
+    for i in 0..m.faces.len() {
+        let f = m.faces[i]
+        let s = m.surfs[f.surf]
+        for j in 0..f.loops.len() {
+            for k in 0..f.loops[j].len() {
+                let us = f.loops[j][k]
+                let e = m.edges[us.edge]
+                let (sa, se) = ex_span_of(e, us.rev)
+                for q in 0..9u64 {
+                    let t = sa + (se - sa) * q.to_f64() / 8.0
+                    g = maxf(g, ex_dist_surf(s, ex_pt(e, m, t).0, i, mut left)?)
+                }
+            }
+        }
+    }
+    g
+}
+
+// ---- Moves and pieces ----
+
+/// The connected pieces of the model, each a rising list of faces, in the order of their lowest face.
+pub fn ex_pieces(m: BrlModel) -> Vec<Vec<u64>> {
+    let ef: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..m.faces.len() {
+        for j in 0..m.faces[i].loops.len() {
+            for k in 0..m.faces[i].loops[j].len() {
+                let eid = m.faces[i].loops[j][k].edge
+                let v = ef.get(eid) ?? Vec.new()
+                v.push(i)
+                ef.insert(eid, v)
+            }
+        }
+    }
+    let adj: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..m.edges.len() {
+        let v = ef.get(i) ?? Vec.new()
+        for a in 0..v.len() {
+            for c2 in (a + 1)..v.len() {
+                if v[a] != v[c2] {
+                    let w = adj.get(v[a]) ?? Vec.new()
+                    w.push(v[c2])
+                    adj.insert(v[a], w)
+                    let w2 = adj.get(v[c2]) ?? Vec.new()
+                    w2.push(v[a])
+                    adj.insert(v[c2], w2)
+                }
+            }
+        }
+    }
+    let seen: Vec<bool> = Vec.filled(m.faces.len(), false)
+    let out: Vec<Vec<u64>> = Vec.new()
+    for i in 0..m.faces.len() {
+        if seen[i] { continue }
+        let piece: Vec<u64> = Vec.new()
+        let stack: Vec<u64> = Vec.new()
+        stack.push(i)
+        seen[i] = true
+        while stack.len() > 0 {
+            let f = stack.pop() ?? 0u64
+            piece.push(f)
+            for g in adj.get(f) ?? Vec.new() { if !seen[g] { seen[g] = true ; stack.push(g) } }
+        }
+        piece.sort()
+        out.push(piece)
+    }
+    out
+}
+
+/// The uses of each loop of face `f` in the opposite order, each with `rev` turned over.
+pub fn ex_turn_loops(mut m: BrlModel, f: u64) {
+    for j in 0..m.faces[f].loops.len() {
+        let lp = m.faces[f].loops[j]
+        let rev: Vec<BrlUse> = Vec.new()
+        for k in 0..lp.len() {
+            let q = lp[lp.len() - 1 - k]
+            rev.push(BrlUse { edge: q.edge, rev: !q.rev })
+        }
+        m.faces[f].loops[j] = rev
+    }
+}
+
+/// Each left-handed surface gets y = -y, and each face on it the other sense. The loops stay.
+pub fn ex_right(mut m: BrlModel) {
+    for i in 0..m.surfs.len() {
+        let s = m.surfs[i]
+        if s.kind != BRL_BSURF && s.x.cross(s.y).dot(s.z) < 0.0 {
+            m.surfs[i].y = s.y.neg()
+            for j in 0..m.faces.len() { if m.faces[j].surf == i { m.faces[j].sense = 3 - m.faces[j].sense } }
+        }
+    }
+}
+
+/// Turns the body inside out: every loop over, and every sense turned.
+pub fn ex_flip(mut b: ExBody) {
+    for i in 0..b.m.faces.len() {
+        ex_turn_loops(mut b.m, i)
+        b.m.faces[i].sense = 3 - b.m.faces[i].sense
+    }
+}
+
+/// The uniform scale of `by`: the three columns have the same length k and are square to each other.
+pub fn ex_scale_of(by: M4) -> Option<f64> {
+    let c0 = V3 { x: by.m[0], y: by.m[4], z: by.m[8] }
+    let c1 = V3 { x: by.m[1], y: by.m[5], z: by.m[9] }
+    let c2 = V3 { x: by.m[2], y: by.m[6], z: by.m[10] }
+    let k = c0.len()
+    if !(k > 0.0) { return .None }
+    if absf(c1.len() - k) > 1e-9 || absf(c2.len() - k) > 1e-9 { return .None }
+    let e = 1e-9 * k * k
+    if absf(c0.dot(c1)) > e || absf(c0.dot(c2)) > e || absf(c1.dot(c2)) > e { return .None }
+    .Some(k)
+}
+
+/// The turned-over 3 by 3 part divided by k * k, and the shift that belongs to it.
+pub fn ex_inverse(by: M4) -> Option<M4> {
+    let k = ex_scale_of(by) ?? return .None
+    let k2 = k * k
+    // The linear part: inv(i, j) = by(j, i) / k2. The shift: -inv * t.
+    let m: [f64; 12] = [0.0; 12]
+    for i in 0..3u64 {
+        for j in 0..3u64 { m[4 * i + j] = by.m[4 * j + i] / k2 }
+        m[4 * i + 3] = -(by.m[3] * m[4 * i] + by.m[7] * m[4 * i + 1] + by.m[11] * m[4 * i + 2])
+    }
+    m[11] = 1.0
+    .Some(M4 { m })
+}
+
+/// Moves the body by `by` (3.4, Moves).
+pub fn ex_xf(b: ExBody, by: M4) -> ExBody fails { ExError } {
+    let k = ex_scale_of(by) ?? fail ExError { msg: "the scale is not the same in all directions" }
+    let m = b.m.clone()
+    // Move each point, curve and surface.
+    let np: Vec<V3> = Vec.new()
+    for i in 0..m.points.len() { np.push(by.point(m.points[i])) }
+    m.points = np
+    let nc: Vec<BrlCurve> = Vec.new()
+    for i in 0..m.curves.len() { nc.push(brl_curve_xf(m.curves[i], by)) }
+    m.curves = nc
+    let ns: Vec<BrlSurf> = Vec.new()
+    for i in 0..m.surfs.len() { ns.push(brl_surf_xf(m.surfs[i], by)) }
+    m.surfs = ns
+    // A turned-over matrix turns the loops and the senses.
+    if by.det() < 0.0 {
+        for i in 0..m.faces.len() {
+            ex_turn_loops(mut m, i)
+            m.faces[i].sense = 3 - m.faces[i].sense
+        }
+    }
+    ex_right(mut m)
+    // The tolerance of a move with scale k (rule 3 of 3.3).
+    let t2 = maxf(EX_TOL, k * b.tol)
+    if t2 > EX_MAX_TOL { fail ExError { msg: "the scale makes the gaps larger than 0.01 mm" } }
+    brl_model_check(m) catch { IoError { msg } => fail ExError { msg } }
+    ExBody { m, tags: b.tags.clone(), tol: t2 }
+}
+
+// ---- Agreement with the mesh ----
+
+/// "" when the face count fits and every point of the body lies in the mesh box grown by `more`.
+pub fn ex_beside(b: ExBody, s: Solid, more: f64) -> str {
+    if s.faces.len() != b.m.faces.len() {
+        return "the mesh has ${s.faces.len()} faces and the exact body has ${b.m.faces.len()}"
+    }
+    let bb = Aabb.grow(s.bbox(), 0.01 + more)
+    for i in 0..b.m.points.len() {
+        let p = b.m.points[i]
+        if p.x < bb.lo.x || p.x > bb.hi.x || p.y < bb.lo.y || p.y > bb.hi.y || p.z < bb.lo.z || p.z > bb.hi.z {
+            return "a corner lies outside the mesh"
+        }
+    }
+    ""
+}
+
+/// The largest radius of the points of mesh face `i` around the axis of a cone surface.
+priv fn ex_cone_radius(s: BrlSurf, solid: Solid, fi: u64) -> f64 {
+    let rmax = 0.0
+    for t in 0..solid.ntri() {
+        if solid.tface[t] != fi { continue }
+        for q in 0..3u64 {
+            let p = solid.pos[solid.tri[3 * t + q]]
+            let d = p.sub(s.o)
+            let h = d.dot(s.z)
+            let rho = d.sub(s.z.scale(h)).len()
+            rmax = maxf(rmax, rho)
+        }
+    }
+    rmax
+}
+
+/// "" when the exact body and the mesh are the same shape within the limits of 3.4 (Agreement).
+pub fn ex_agree(b: ExBody, size: ExSize, s: Solid, h: Option<f64>) -> str {
+    let w = EX_WORK
+    let more = if h.is_some() { 3.0 * (h ?? 0.0) } else { 0.0 }
+    let bp = ex_beside(b, s, more)
+    if bp != "" { return bp }
+    let m = b.m
+    let nf = m.faces.len()
+    let c = zero3()
+    let bb = Aabb.empty()
+    for i in 0..m.points.len() { bb = Aabb.add(bb, m.points[i]) }
+    if !Aabb.is_empty(bb) { c = Aabb.center(bb) }
+    // The height of each face, from the table of 3.4.
+    let hf: Vec<f64> = Vec.filled(nf, 0.0)
+    for i in 0..nf {
+        let srf = m.surfs[m.faces[i].surf]
+        if h.is_some() {
+            hf[i] = if srf.kind == BRL_PLANE { 0.0 } else { (h ?? 0.0) }
+        } else if srf.kind == BRL_CYL {
+            hf[i] = ex_chord(srf.r)
+        } else if srf.kind == BRL_SPHERE {
+            hf[i] = 2.0 * ex_chord(srf.r)
+        } else if srf.kind == BRL_TORUS {
+            hf[i] = ex_chord(srf.r + srf.r2) + ex_chord(srf.r2)
+        } else if srf.kind == BRL_CONE {
+            hf[i] = ex_chord(ex_cone_radius(srf, s, i))
+        } else if srf.kind == BRL_BSURF {
+            // Not in the table: the chord of the largest distance of its points from o.
+            let rmax = 0.0
+            for t in 0..s.ntri() {
+                if s.tface[t] != i { continue }
+                for q in 0..3u64 { rmax = maxf(rmax, s.pos[s.tri[3 * t + q]].sub(srf.o).len()) }
+            }
+            hf[i] = ex_chord(rmax)
+        }
+    }
+    // Placement: every vertex of every triangle of mesh face i lies on surface i within hf.
+    for i in 0..nf {
+        let srf = m.surfs[m.faces[i].surf]
+        for t in 0..s.ntri() {
+            if s.tface[t] != i { continue }
+            for q in 0..3u64 {
+                let p = s.pos[s.tri[3 * t + q]]
+                let d = ex_dist_surf(srf, p, i, mut w) catch { ExError { .. } => return "a point of the mesh does not lie on its surface" }
+                if d > hf[i] { return "a point of the mesh does not lie on its surface" }
+            }
+        }
+    }
+    // The volume limit.
+    let hsum = 0.0
+    for i in 0..nf { hsum += size.face[i] * hf[i] }
+    let lim = 2.0 * hsum + 0.000001 * absf(size.vol)
+    if absf(size.vol - s.volume()) > lim { return "the volume does not fit the mesh" }
+    // The area of each face.
+    for i in 0..nf {
+        let srf = m.surfs[m.faces[i].surf]
+        let am = 0.0
+        for t in 0..s.ntri() { if s.tface[t] == i { am += s.tri_area(t) } }
+        // he: the largest ex_chord of the circles on its border.
+        let he = 0.0
+        for j in 0..m.faces[i].loops.len() {
+            for k in 0..m.faces[i].loops[j].len() {
+                let e = m.edges[m.faces[i].loops[j][k].edge]
+                if e.curve == NONE { continue }
+                let c2 = m.curves[e.curve]
+                if c2.kind == BRL_ELLIPSE && absf(c2.x.len() - c2.y.len()) <= 1e-9 * c2.x.len() { he = maxf(he, ex_chord(c2.x.len())) }
+            }
+        }
+        let a = size.face[i]
+        let l = size.len[i]
+        let lim2 = if h.is_some() { 0.1 * a + 2.0 * (h ?? 0.0) * l } else { 0.05 * a + (hf[i] + he) * l }
+        if absf(a - am) > lim2 { return "the area of face ${i + 1} does not fit the mesh" }
+    }
+    ""
+}
+
+/// The mesh of the body at `chord` (3.4): one solid, no face left out, and a sound problem().
+pub fn ex_mesh(b: ExBody, chord: f64, mut left: u64) -> Solid fails { ExError } {
+    // A body in the normal form has one shell with its faces in rising order, so the tessellator's
+    // face order is already the face table of b, and the tags of b go with it entry for entry.
+    let r = brl_mesh_in(b.m, chord, mut left) catch { IoError { msg } => fail ExError { msg } }
+    if r.solids.len() != 1 || r.skipped.len() > 0 || r.cut.len() > 0 || r.far > 0 || r.over > 0 {
+        fail ExError { msg: "the mesh does not cover the body" }
+    }
+    let s = r.solids[0].clone()
+    let p = s.problem()
+    if p != "" { fail ExError { msg: p } }
+    s
+}
+
+// ===================== Tests (P1, P2) =====================
+// The bodies are made by hand as BrlModel after the rules of 3.5; the builders come in P4.
+// They stand on the frame with the origin (5, -7, 3) and the normal (0.3, 0.5, 0.8).
+
+/// The tilted frame of 3.17.
+priv fn ext_t_f() -> Frame { Frame.from_normal(v3(5.0, -7.0, 3.0), v3(0.3, 0.5, 0.8)) }
+
+/// A new empty model for the tests.
+priv fn ext_t_new() -> BrlModel {
+    BrlModel { points: Vec.new(), curves: Vec.new(), surfs: Vec.new(), edges: Vec.new(), faces: Vec.new(),
+        bodies: Vec.new(), skipped: Vec.new(), nest: false, places: Vec.new(), name: "", main: 0 }
+}
+
+/// Tags and one shell per piece, as exm_finish does.
+priv fn ext_t_end(move m: BrlModel, nfaces: u64) -> ExBody {
+    let tags: Vec<ExTag> = Vec.new()
+    for i in 0..nfaces { tags.push(ExTag { feat: 0, local: i }) }
+    m.bodies = Vec.new()
+    m.bodies.push(BrlBody { shells: ex_pieces(m) })
+    ExBody { m, tags, tol: EX_TOL }
+}
+
+/// The box of the frame sizes (a, b, c) by hand: six planes, twelve lines.
+priv fn ext_t_box(f: Frame, a: f64, b: f64, c: f64) -> ExBody {
+    let p = [Frame.at(f, 0.0, 0.0, 0.0), Frame.at(f, a, 0.0, 0.0), Frame.at(f, a, b, 0.0), Frame.at(f, 0.0, b, 0.0)]
+    let q = [Frame.at(f, 0.0, 0.0, c), Frame.at(f, a, 0.0, c), Frame.at(f, a, b, c), Frame.at(f, 0.0, b, c)]
+    let m = ext_t_new()
+    for i in 0..4u64 { m.points.push(p[i]) ; m.points.push(q[i]) }
+    // The vertical edges 0..3, the bottom edges 4..7, the top edges 8..11.
+    for i in 0..4u64 { m.edges.push(BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a: 2 * i, b: 2 * i + 1 }) }
+    for i in 0..4u64 {
+        let j = if i + 1 == 4 { 0 } else { i + 1 }
+        m.edges.push(BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a: 2 * i, b: 2 * j })
+        m.edges.push(BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a: 2 * i + 1, b: 2 * j + 1 })
+    }
+    // The four side planes, then the bottom and the top.
+    for i in 0..4u64 {
+        let j = if i + 1 == 4 { 0 } else { i + 1 }
+        let d = p[j].sub(p[i]).norm()
+        m.surfs.push(brl_surf_frame(BRL_PLANE, p[i], d, f.z, d.cross(f.z), 0.0, 0.0))
+    }
+    m.surfs.push(brl_surf_frame(BRL_PLANE, f.o, f.x, f.y.neg(), f.z, 0.0, 0.0))
+    m.surfs.push(brl_surf_frame(BRL_PLANE, Frame.at(f, 0.0, 0.0, c), f.x, f.y, f.z, 0.0, 0.0))
+    for i in 0..4u64 {
+        let j = if i + 1 == 4 { 0 } else { i + 1 }
+        m.faces.push(BrlFace { surf: i, sense: 1, loops: vec4t(4 + i, false, 2 * j + 1, false, 8 + i, true, 2 * i + 1, true) })
+    }
+    let bl: Vec<Vec<BrlUse>> = Vec.new()
+    let l: Vec<BrlUse> = Vec.new()
+    for k in [3u64, 2u64, 1u64, 0u64] { l.push(BrlUse { edge: 4 + k, rev: true }) }
+    bl.push(l)
+    m.faces.push(BrlFace { surf: 4, sense: 1, loops: bl })
+    let tl: Vec<Vec<BrlUse>> = Vec.new()
+    let t: Vec<BrlUse> = Vec.new()
+    for k in 0..4u64 { t.push(BrlUse { edge: 8 + k, rev: false }) }
+    tl.push(t)
+    m.faces.push(BrlFace { surf: 5, sense: 1, loops: tl })
+    ext_t_end(move m, 6)
+}
+
+/// One loop with four uses.
+priv fn vec4t(e0: u64, r0: bool, e1: u64, r1: bool, e2: u64, r2: bool, e3: u64, r3: bool) -> Vec<Vec<BrlUse>> {
+    let l: Vec<BrlUse> = Vec.new()
+    l.push(BrlUse { edge: e0, rev: r0 })
+    l.push(BrlUse { edge: e1, rev: r1 })
+    l.push(BrlUse { edge: e2, rev: r2 })
+    l.push(BrlUse { edge: e3, rev: r3 })
+    let o: Vec<Vec<BrlUse>> = Vec.new()
+    o.push(move l)
+    o
+}
+
+/// The cylinder of radius r and height h on f by hand: bottom, top, side.
+priv fn ext_t_cyl(f: Frame, r: f64, h: f64) -> ExBody {
+    let m = ext_t_new()
+    m.points.push(Frame.at(f, r, 0.0, 0.0))
+    m.points.push(Frame.at(f, r, 0.0, h))
+    m.curves.push(brl_ellipse(f.o, f.x.scale(r), f.y.scale(r)))
+    m.curves.push(brl_ellipse(Frame.at(f, 0.0, 0.0, h), f.x.scale(r), f.y.scale(r)))
+    m.edges.push(BrlEdge { curve: 0, t0: 0.0, t1: TAU, a: 0, b: 0 })
+    m.edges.push(BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a: 0, b: 1 })
+    m.edges.push(BrlEdge { curve: 1, t0: 0.0, t1: TAU, a: 1, b: 1 })
+    m.surfs.push(brl_surf_frame(BRL_CYL, f.o, f.x, f.y, f.z, r, 0.0))
+    m.surfs.push(brl_surf_frame(BRL_PLANE, f.o, f.x, f.y.neg(), f.z, 0.0, 0.0))
+    m.surfs.push(brl_surf_frame(BRL_PLANE, Frame.at(f, 0.0, 0.0, h), f.x, f.y, f.z, 0.0, 0.0))
+    m.faces.push(BrlFace { surf: 1, sense: 1, loops: vec1t(0, true) })
+    m.faces.push(BrlFace { surf: 2, sense: 1, loops: vec1t(2, false) })
+    m.faces.push(BrlFace { surf: 0, sense: 1, loops: vec4t(0, false, 1, false, 2, true, 1, true) })
+    ext_t_end(move m, 3)
+}
+
+/// One loop with one use.
+priv fn vec1t(e: u64, r: bool) -> Vec<Vec<BrlUse>> {
+    let l: Vec<BrlUse> = Vec.new()
+    l.push(BrlUse { edge: e, rev: r })
+    let o: Vec<Vec<BrlUse>> = Vec.new()
+    o.push(move l)
+    o
+}
+
+/// An empty body, for the tests that capture a failure of `ex_xf`.
+priv fn ext_void() -> ExBody { ExBody { m: ext_t_new(), tags: Vec.new(), tol: EX_TOL } }
+
+/// The cone on f by hand: bottom, side, top; a tip leaves its circle out. Locals 0, 2, 1.
+priv fn ext_t_cone(f: Frame, r0: f64, r1: f64, h: f64) -> ExBody {
+    let has0 = r0 > 1e-9
+    let has1 = r1 > 1e-9
+    let m = ext_t_new()
+    m.points.push(Frame.at(f, r0, 0.0, 0.0))
+    m.points.push(Frame.at(f, r1, 0.0, h))
+    let surf = if absf(r0 - r1) < 1e-9 {
+        brl_surf_frame(BRL_CYL, f.o, f.x, f.y, f.z, r0, 0.0)
+    } else {
+        brl_surf_frame(BRL_CONE, f.o, f.x, f.y, f.z, r0, (r1 - r0) / h)
+    }
+    m.surfs.push(surf)
+    let e0 = NONE
+    if has0 {
+        m.curves.push(brl_ellipse(f.o, f.x.scale(r0), f.y.scale(r0)))
+        m.edges.push(BrlEdge { curve: 0, t0: 0.0, t1: TAU, a: 0, b: 0 })
+        e0 = 0
+    }
+    m.edges.push(BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a: 0, b: 1 })
+    let seam = 1
+    let e1 = NONE
+    if has1 {
+        m.curves.push(brl_ellipse(Frame.at(f, 0.0, 0.0, h), f.x.scale(r1), f.y.scale(r1)))
+        m.edges.push(BrlEdge { curve: 1, t0: 0.0, t1: TAU, a: 1, b: 1 })
+        e1 = 1
+    }
+    // The side loop: bottom circle, seam, top circle reversed, seam reversed.
+    let l: Vec<BrlUse> = Vec.new()
+    if has0 { l.push(BrlUse { edge: e0, rev: false }) }
+    l.push(BrlUse { edge: seam, rev: false })
+    if has1 { l.push(BrlUse { edge: e1, rev: true }) }
+    l.push(BrlUse { edge: seam, rev: true })
+    let fa: Vec<BrlFace> = Vec.new()
+    let loc: Vec<u64> = Vec.new()
+    if has0 {
+        m.surfs.push(brl_surf_frame(BRL_PLANE, f.o, f.x, f.y.neg(), f.z, 0.0, 0.0))
+        fa.push(BrlFace { surf: m.surfs.len() - 1, sense: 1, loops: vec1t(e0, true) })
+        loc.push(0)
+    }
+    fa.push(BrlFace { surf: 0, sense: 1, loops: vecloop_t(l) })
+    loc.push(2)
+    if has1 {
+        m.surfs.push(brl_surf_frame(BRL_PLANE, Frame.at(f, 0.0, 0.0, h), f.x, f.y, f.z, 0.0, 0.0))
+        fa.push(BrlFace { surf: m.surfs.len() - 1, sense: 1, loops: vec1t(e1, false) })
+        loc.push(1)
+    }
+    m.faces = fa
+    let tags: Vec<ExTag> = Vec.new()
+    for i in 0..loc.len() { tags.push(ExTag { feat: 0, local: loc[i] }) }
+    m.bodies = Vec.new()
+    m.bodies.push(BrlBody { shells: ex_pieces(m) })
+    ExBody { m, tags, tol: EX_TOL }
+}
+
+/// One loop from a list of uses.
+priv fn vecloop_t(l: Vec<BrlUse>) -> Vec<Vec<BrlUse>> {
+    let o: Vec<Vec<BrlUse>> = Vec.new()
+    o.push(l.clone())
+    o
+}
+
+/// The ball of centre c and radius r on the world axes by hand.
+priv fn ext_t_ball(c: V3, r: f64) -> ExBody {
+    let z = V3.axis(2)
+    let m = ext_t_new()
+    m.points.push(c.sub(z.scale(r)))
+    m.points.push(c.add(z.scale(r)))
+    m.curves.push(brl_ellipse(c, V3.axis(0).scale(r), z.scale(r)))
+    m.edges.push(BrlEdge { curve: 0, t0: -PI / 2.0, t1: PI / 2.0, a: 0, b: 1 })
+    m.surfs.push(brl_surf_frame(BRL_SPHERE, c, V3.axis(0), V3.axis(1), z, r, 0.0))
+    let l: Vec<BrlUse> = Vec.new()
+    l.push(BrlUse { edge: 0, rev: false })
+    l.push(BrlUse { edge: 0, rev: true })
+    m.faces.push(BrlFace { surf: 0, sense: 1, loops: vecloop_t(l) })
+    ext_t_end(move m, 1)
+}
+
+/// The ring on f by hand: big to the axis, small the tube.
+priv fn ext_t_ring(f: Frame, big: f64, small: f64) -> ExBody {
+    let m = ext_t_new()
+    m.points.push(Frame.at(f, big + small, 0.0, 0.0))
+    m.curves.push(brl_ellipse(f.o, f.x.scale(big + small), f.y.scale(big + small)))
+    m.curves.push(brl_ellipse(Frame.at(f, big, 0.0, 0.0), f.x.scale(small), f.z.scale(small)))
+    m.edges.push(BrlEdge { curve: 0, t0: 0.0, t1: TAU, a: 0, b: 0 })
+    m.edges.push(BrlEdge { curve: 1, t0: 0.0, t1: TAU, a: 0, b: 0 })
+    m.surfs.push(brl_surf_frame(BRL_TORUS, f.o, f.x, f.y, f.z, big, small))
+    m.faces.push(BrlFace { surf: 0, sense: 1, loops: vec4t(0, false, 1, false, 0, true, 1, true) })
+    ext_t_end(move m, 1)
+}
+
+/// The box of f with a 10 x 10 x 10 hollow in its middle: the outer shell and the turned inner one.
+priv fn ext_t_hollow(f: Frame) -> ExBody {
+    let b0 = ext_t_box(f, 40.0, 30.0, 20.0)
+    let fo = Frame { o: f.at(15.0, 10.0, 5.0), x: f.x, y: f.y, z: f.z }
+    let b1 = ext_t_box(fo, 10.0, 10.0, 10.0)
+    ex_flip(mut b1)
+    let m = b0.m
+    let dp = m.points.len()
+    let de = m.edges.len()
+    let ds = m.surfs.len()
+    for i in 0..b1.m.points.len() { m.points.push(b1.m.points[i]) }
+    for i in 0..b1.m.curves.len() { m.curves.push(b1.m.curves[i].clone()) }
+    for i in 0..b1.m.surfs.len() { m.surfs.push(b1.m.surfs[i].clone()) }
+    for i in 0..b1.m.edges.len() {
+        let e = b1.m.edges[i]
+        m.edges.push(BrlEdge { curve: e.curve, t0: e.t0, t1: e.t1, a: e.a + dp, b: e.b + dp })
+    }
+    for i in 0..b1.m.faces.len() {
+        let fc = b1.m.faces[i]
+        let ls: Vec<Vec<BrlUse>> = Vec.new()
+        for j in 0..fc.loops.len() {
+            let l = fc.loops[j]
+            let us: Vec<BrlUse> = Vec.new()
+            for k in 0..l.len() { us.push(BrlUse { edge: l[k].edge + de, rev: l[k].rev }) }
+            ls.push(us)
+        }
+        m.faces.push(BrlFace { surf: fc.surf + ds, sense: fc.sense, loops: ls })
+    }
+    ext_t_end(move m, 12)
+}
+
+/// The cylinder of radius r and height h on f whose side is one closed rational B-spline surface:
+/// degree 2 x 1, nine control points in four quarter arcs, weights alternating 1 and sqrt(0.5).
+priv fn ext_t_tube(f: Frame, r: f64, h: f64) -> ExBody fails { ExError } {
+    let m = ext_t_new()
+    m.points.push(Frame.at(f, r, 0.0, 0.0))
+    m.points.push(Frame.at(f, r, 0.0, h))
+    // The control points of the circle: on it at 0, 90, 180, 270 and 360 degrees, between them the
+    // tangent points at radius r * sqrt 2.
+    let xy = [v2(r, 0.0), v2(r, r), v2(0.0, r), v2(-r, r), v2(-r, 0.0), v2(-r, -r), v2(0.0, -r), v2(r, -r), v2(r, 0.0)]
+    let wq = 0.7071067811865476
+    let cps: Vec<V3> = Vec.new()
+    let ws: Vec<f64> = Vec.new()
+    for i in 0..9u64 {
+        let wz = if i % 2 == 0 { 1.0 } else { wq }
+        cps.push(Frame.at(f, xy[i].x, xy[i].y, 0.0))
+        cps.push(Frame.at(f, xy[i].x, xy[i].y, h))
+        ws.push(wz)
+        ws.push(wz)
+    }
+    let uk = vec_f64([0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0])
+    let vk = vec_f64_4([0.0, 0.0, 1.0, 1.0])
+    let surf = brl_bsurf(2, 1, 9, 2, move uk, move vk, move cps, move ws) catch { IoError { msg } => fail ExError { msg } }
+    m.surfs.push(surf)
+    let si = 0
+    let st = m.surfs[si]
+    st.uclosed = true
+    m.surfs[si] = st
+    m.curves.push(brl_ellipse(Frame.at(f, r, 0.0, 0.0), f.x.scale(r), f.y.scale(r)))
+    m.curves.push(brl_ellipse(Frame.at(f, r, 0.0, h), f.x.scale(r), f.y.scale(r)))
+    m.edges.push(BrlEdge { curve: 0, t0: 0.0, t1: TAU, a: 0, b: 0 })
+    m.edges.push(BrlEdge { curve: NONE, t0: 0.0, t1: 1.0, a: 0, b: 1 })
+    m.edges.push(BrlEdge { curve: 1, t0: 0.0, t1: TAU, a: 1, b: 1 })
+    m.surfs.push(brl_surf_frame(BRL_PLANE, f.o, f.x, f.y.neg(), f.z, 0.0, 0.0))
+    m.surfs.push(brl_surf_frame(BRL_PLANE, Frame.at(f, 0.0, 0.0, h), f.x, f.y, f.z, 0.0, 0.0))
+    m.faces.push(BrlFace { surf: 1, sense: 1, loops: vec1t(0, true) })
+    m.faces.push(BrlFace { surf: 3, sense: 1, loops: vec1t(2, false) })
+    m.faces.push(BrlFace { surf: 0, sense: 1, loops: vec4t(0, false, 1, false, 2, true, 1, true) })
+    ext_t_end(move m, 3)
+}
+
+/// A Vec<f64> from an array literal.
+priv fn vec_f64(a: [f64; 12]) -> Vec<f64> {
+    let o: Vec<f64> = Vec.new()
+    for i in 0..12u64 { o.push(a[i]) }
+    o
+}
+
+/// A Vec<f64> of four.
+priv fn vec_f64_4(a: [f64; 4]) -> Vec<f64> {
+    let o: Vec<f64> = Vec.new()
+    for i in 0..4u64 { o.push(a[i]) }
+    o
+}
+
+test "exact2: p1 the volumes and areas of the eight bodies" {
+    let f = ext_t_f()
+    let bx = ext_t_box(f, 40.0, 30.0, 20.0)
+    assert absf(ex_volume(bx) - 24000.0) <= 1e-10 * 24000.0
+    assert absf(ex_area(bx) - 5200.0) <= 1e-10 * 5200.0
+    let cy = ext_t_cyl(f, 10.0, 25.0)
+    assert absf(ex_volume(cy) - 7853.981633974483) <= 1e-10 * 7853.981633974483
+    assert absf(ex_area(cy) - 2199.114857512855) <= 1e-10 * 2199.114857512855
+    let cn = ext_t_cone(f, 10.0, 4.0, 25.0)
+    assert absf(ex_volume(cn) - 4084.0704496667313) <= 1e-10 * 4084.0704496667313
+    assert absf(ex_area(cn) - 1495.2061005931291) <= 1e-10 * 1495.2061005931291
+    let tp = ext_t_cone(f, 10.0, 0.0, 25.0)
+    assert absf(ex_volume(tp) - 2617.993877991494) <= 1e-10 * 2617.993877991494
+    assert absf(ex_area(tp) - 1160.058975182182) <= 1e-10 * 1160.058975182182
+    let bl = ext_t_ball(f.o, 15.0)
+    assert absf(ex_volume(bl) - 14137.166941154068) <= 1e-10 * 14137.166941154068
+    assert absf(ex_area(bl) - 2827.4333882308138) <= 1e-10 * 2827.4333882308138
+    let rg = ext_t_ring(f, 20.0, 5.0)
+    assert absf(ex_volume(rg) - 9869.604401089358) <= 1e-10 * 9869.604401089358
+    assert absf(ex_area(rg) - 3947.8417604357437) <= 1e-10 * 3947.8417604357437
+    let ho = ext_t_hollow(f)
+    assert absf(ex_volume(ho) - 23000.0) <= 1e-10 * 23000.0
+    assert absf(ex_area(ho) - 5800.0) <= 1e-10 * 5800.0
+    let tu = ext_t_tube(f, 10.0, 25.0)?
+    let vt = ex_volume(tu)
+    assert absf(vt - 7853.98) <= 1e-6 * 7853.98
+}
+
+test "exact2: p1 every body has no problem and a sound mesh" {
+    let f = ext_t_f()
+    let w = EX_WORK
+    let bs: Vec<ExBody> = Vec.new()
+    bs.push(ext_t_box(f, 40.0, 30.0, 20.0))
+    bs.push(ext_t_cyl(f, 10.0, 25.0))
+    bs.push(ext_t_cone(f, 10.0, 4.0, 25.0))
+    bs.push(ext_t_cone(f, 10.0, 0.0, 25.0))
+    bs.push(ext_t_ball(f.o, 15.0))
+    bs.push(ext_t_ring(f, 20.0, 5.0))
+    bs.push(ext_t_hollow(f))
+    bs.push(ext_t_tube(f, 10.0, 25.0)?)
+    for i in 0..bs.len() {
+        assert ex_problem(bs[i]) == ""
+        let s = ex_mesh(bs[i], EX_TOL / 2.0, mut w)?
+        assert s.problem() == ""
+    }
+}
+
+test "exact2: p1 the follow of the poles and the rim turn" {
+    let f = ext_t_f()
+    let w = EX_WORK
+    // The tip cone has one pole, and u goes once around it.
+    let tp = ext_t_cone(f, 10.0, 0.0, 25.0)
+    let way = ex_follow(tp.m, 1, 0, 8, mut w)?
+    assert way.pole.len() == 1
+    assert absf(absf(way.pole[0].u1 - way.pole[0].u0) - TAU) <= 1e-6
+    // The ball has two poles, each a whole turn.
+    let bl = ext_t_ball(f.o, 15.0)
+    let way = ex_follow(bl.m, 0, 0, 8, mut w)?
+    assert way.pole.len() == 2
+    for k in 0..2u64 { assert absf(absf(way.pole[k].u1 - way.pole[k].u0) - TAU) <= 1e-6 }
+    // A loop that is only the top circle of the cylinder turns u by TAU.
+    let cy = ext_t_cyl(f, 10.0, 25.0)
+    let m2 = cy.m
+    m2.faces[2].loops = vec1t(2, false)
+    let way = ex_follow(m2, 2, 0, 8, mut w)?
+    assert absf(absf(way.turn_u) - TAU) <= 1e-6
+}
+
+test "exact2: p1 the seam of the tube lies on its B-spline side" {
+    let f = ext_t_f()
+    let tu = ext_t_tube(f, 10.0, 25.0)?
+    let s = tu.m.surfs[0]
+    let pa = tu.m.points[0]
+    let pb = tu.m.points[1]
+    for k in 0..=10u64 {
+        let t = k.to_f64() / 10.0
+        let pe = pa.madd(pb.sub(pa), t)
+        let sp = brl_surf_at(s, [], 0.0, t)
+        assert sp.dist(pe) <= 1e-9
+    }
+}
+
+test "exact2: p1 the measure stops at a small budget" {
+    let f = ext_t_f()
+    let cy = ext_t_cyl(f, 10.0, 25.0)
+    let lft = 1000u64
+    let hit = false
+    let _s = ex_measure(cy, mut lft) catch { ExError { msg, spent } => { assert msg != "" ; assert spent ; hit = true ; ex_size0() } }
+    assert hit
+    assert lft == 0
+}
+
+test "exact2: p2 the problem texts of rules 10 to 15" {
+    let f = ext_t_f()
+    // An edge end moved by 0.001 mm: rule 10.
+    let b = ext_t_cyl(f, 10.0, 25.0)
+    b.m.points[0] = b.m.points[0].add(f.x.scale(0.001))
+    assert ex_problem(b).contains("does not end at its points")
+    // A radius of the side changed by 0.001 mm: rule 11.
+    let b = ext_t_cyl(f, 10.0, 25.0)
+    let sr = b.m.surfs[0]
+    sr.r += 0.001
+    b.m.surfs[0] = sr
+    assert ex_problem(b).contains("does not lie on its surface")
+    // Two boxes in one shell: rule 12.
+    let b0 = ext_t_box(f, 20.0, 20.0, 20.0)
+    let fo = Frame { o: f.at(60.0, 0.0, 0.0), x: f.x, y: f.y, z: f.z }
+    let b1 = ext_t_box(fo, 20.0, 20.0, 20.0)
+    let m = b0.m
+    let dp = m.points.len()
+    let de = m.edges.len()
+    let ds = m.surfs.len()
+    for i in 0..b1.m.points.len() { m.points.push(b1.m.points[i]) }
+    for i in 0..b1.m.surfs.len() { m.surfs.push(b1.m.surfs[i].clone()) }
+    for i in 0..b1.m.edges.len() {
+        let e = b1.m.edges[i]
+        m.edges.push(BrlEdge { curve: e.curve, t0: e.t0, t1: e.t1, a: e.a + dp, b: e.b + dp })
+    }
+    for i in 0..b1.m.faces.len() {
+        let fc = b1.m.faces[i]
+        let ls: Vec<Vec<BrlUse>> = Vec.new()
+        for j in 0..fc.loops.len() {
+            let l = fc.loops[j]
+            let us: Vec<BrlUse> = Vec.new()
+            for k in 0..l.len() { us.push(BrlUse { edge: l[k].edge + de, rev: l[k].rev }) }
+            ls.push(us)
+        }
+        m.faces.push(BrlFace { surf: fc.surf + ds, sense: fc.sense, loops: ls })
+    }
+    let sh: Vec<u64> = Vec.new()
+    for i in 0..m.faces.len() { sh.push(i) }
+    m.bodies = Vec.new()
+    m.bodies.push(BrlBody { shells: vecloop_u(sh) })
+    let tags: Vec<ExTag> = Vec.new()
+    for i in 0..12u64 { tags.push(ExTag { feat: 0, local: i }) }
+    assert ex_problem(ExBody { m, tags, tol: EX_TOL }).contains("not in one piece")
+    // A cylinder without its seam uses: rule 8.
+    let b = ext_t_cyl(f, 10.0, 25.0)
+    b.m.faces[2].loops = vecloop_t(vec_use2(0, false, 2, true))
+    assert ex_problem(b).contains("is not used once each way")
+    // All loops of the side face turned over: rule 14.
+    let b = ext_t_cyl(f, 10.0, 25.0)
+    ex_turn_loops(mut b.m, 2)
+    assert ex_problem(b).contains("runs the wrong way")
+    // A hollow without its outer shell: rule 15.
+    let b = ext_t_box(f, 10.0, 10.0, 10.0)
+    ex_flip(mut b)
+    assert ex_problem(b).contains("the body has no outside")
+}
+
+/// One shell from a list of faces.
+priv fn vecloop_u(sh: Vec<u64>) -> Vec<Vec<u64>> {
+    let o: Vec<Vec<u64>> = Vec.new()
+    o.push(sh.clone())
+    o
+}
+
+/// One loop with two uses.
+priv fn vec_use2(e0: u64, r0: bool, e1: u64, r1: bool) -> Vec<BrlUse> {
+    let l: Vec<BrlUse> = Vec.new()
+    l.push(BrlUse { edge: e0, rev: r0 })
+    l.push(BrlUse { edge: e1, rev: r1 })
+    l
+}
+
+test "exact2: p2 the moves keep the body exact" {
+    let f = ext_t_f()
+    let cy = ext_t_cyl(f, 10.0, 25.0)
+    let v0 = ex_volume(cy)
+    // A turn and a shift.
+    let m1 = M4.translate(v3(3.0, -2.0, 7.0)).mul(M4.rotate(v3(0.0, 0.0, 1.0), 0.7))
+    let b1 = ex_xf(cy, m1)?
+    assert ex_problem(b1) == ""
+    assert absf(ex_volume(b1) - v0) <= 1e-12 * absf(v0)
+    assert absf(b1.tol - EX_TOL) <= 1e-15
+    // The scale 1.5.
+    let b2 = ex_xf(cy, M4.scale(v3(1.5, 1.5, 1.5)))?
+    assert ex_problem(b2) == ""
+    assert absf(ex_volume(b2) - v0 * 3.375) <= 1e-12 * absf(v0 * 3.375)
+    assert absf(b2.tol - 1.5 * EX_TOL) <= 1e-15
+    // A mirror: the volume changes by k * k * k, which is -1 here.
+    let b3 = ex_xf(cy, M4.scale(v3(-1.0, 1.0, 1.0)))?
+    assert ex_problem(b3) == ""
+    assert absf(ex_volume(b3) + v0) <= 1e-12 * absf(v0)
+}
+
+test "exact2: p2 the moves that fail" {
+    let f = ext_t_f()
+    let cy = ext_t_cyl(f, 10.0, 25.0)
+    // The scale (1, 1, 2).
+    let bad = ""
+    let _v = ex_xf(cy, M4.scale(v3(1.0, 1.0, 2.0))) catch { ExError { msg } => { bad = msg ; ext_void() } }
+    assert bad == "the scale is not the same in all directions"
+    // A shift by 2 km.
+    let bad2 = ""
+    let _w = ex_xf(cy, M4.translate(v3(2000.0, 0.0, 0.0))) catch { ExError { msg } => { bad2 = msg ; ext_void() } }
+    assert bad2 == "the model has a point that is not finite or is farther than 1 km"
+}
+
+test "exact2: p2 a left-handed frame passes after ex_right" {
+    let f = ext_t_f()
+    let fl = Frame { o: f.o, x: f.x, y: f.y.neg(), z: f.z }
+    let b = ext_t_cyl(fl, 10.0, 25.0)
+    assert ex_problem(b) != ""
+    let m = b.m
+    ex_right(mut m)
+    let b2 = ExBody { m, tags: b.tags, tol: b.tol }
+    assert ex_problem(b2) == ""
+    let v0 = ex_volume(ext_t_cyl(f, 10.0, 25.0))
+    assert absf(ex_volume(b2) - v0) <= 1e-12 * absf(v0)
+}
+
+test "exact2: p2 the agreement with the prim meshes" {
+    let f = ext_t_f()
+    let w = EX_WORK
+    let fi = Frame { o: v3(0.0, 0.0, 0.0), x: V3.axis(0), y: V3.axis(1), z: V3.axis(2) }
+    // The five primitives agree with the mesh of prim_*.
+    let bx = ext_t_box(fi, 40.0, 30.0, 20.0)
+    assert ex_agree(bx, ex_measure(bx, mut w)?, prim_box(v3(0.0, 0.0, 0.0), v3(40.0, 30.0, 20.0)), .None) == ""
+    let cy = ext_t_cyl(f, 10.0, 25.0)
+    assert ex_agree(cy, ex_measure(cy, mut w)?, prim_cylinder(f, 10.0, 25.0), .None) == ""
+    let cn = ext_t_cone(f, 10.0, 4.0, 25.0)
+    assert ex_agree(cn, ex_measure(cn, mut w)?, prim_cone(f, 10.0, 4.0, 25.0), .None) == ""
+    let bl = ext_t_ball(f.o, 15.0)
+    assert ex_agree(bl, ex_measure(bl, mut w)?, prim_sphere(f.o, 15.0), .None) == ""
+    let rg = ext_t_ring(f, 20.0, 5.0)
+    assert ex_agree(rg, ex_measure(rg, mut w)?, prim_torus(f, 20.0, 5.0), .None) == ""
+    // The radius 2 % larger: the volume does not fit.
+    let cy2 = ext_t_cyl(f, 10.2, 25.0)
+    assert ex_agree(cy2, ex_measure(cy2, mut w)?, prim_cylinder(f, 10.0, 25.0), .None) != ""
+    // A box in place of a cylinder: the face count differs.
+    let bx2 = ext_t_box(f, 20.0, 20.0, 20.0)
+    assert ex_agree(bx2, ex_measure(bx2, mut w)?, prim_cylinder(f, 10.0, 25.0), .None) != ""
+    // ex_flip of the body: the volume does not fit.
+    let cy3 = ext_t_cyl(f, 10.0, 25.0)
+    ex_flip(mut cy3)
+    assert ex_agree(cy3, ex_measure(cy3, mut w)?, prim_cylinder(f, 10.0, 25.0), .None) != ""
+    // A ball shifted 1 mm inside the box of the mesh: only the placement rule sees it.
+    let bl2 = ext_t_ball(f.o.add(v3(1.0, 0.0, 0.0)), 15.0)
+    assert ex_agree(bl2, ex_measure(bl2, mut w)?, prim_sphere(f.o, 15.0), .None) != ""
+    // A ring tilted by 10 degrees about the world z.
+    let a: f64 = 0.17453292519943295
+    let ca = a.cos()
+    let sa = a.sin()
+    let rx = V3 { x: f.x.x * ca - f.x.y * sa, y: f.x.x * sa + f.x.y * ca, z: f.x.z }
+    let ry = V3 { x: f.y.x * ca - f.y.y * sa, y: f.y.x * sa + f.y.y * ca, z: f.y.z }
+    let ft = Frame { o: f.o, x: rx, y: ry, z: f.z }
+    let rg2 = ext_t_ring(ft, 20.0, 5.0)
+    assert ex_agree(rg2, ex_measure(rg2, mut w)?, prim_torus(f, 20.0, 5.0), .None) != ""
+    // The mirrored L in place and the swapped Align matrices need the Profile and dsh_align
+    // machinery of P11a; they come with that package.
+}
+
+test "exact2: p2 the mesh of a box, a cylinder and a ball at 0.02 mm" {
+    let f = ext_t_f()
+    let w = EX_WORK
+    let bs: Vec<ExBody> = Vec.new()
+    bs.push(ext_t_box(f, 40.0, 30.0, 20.0))
+    bs.push(ext_t_cyl(f, 10.0, 25.0))
+    bs.push(ext_t_ball(f.o, 15.0))
+    for i in 0..bs.len() {
+        let s = ex_mesh(bs[i], 0.02, mut w)?
+        assert s.is_closed()
+        assert s.problem() == ""
+        assert s.faces.len() == bs[i].m.faces.len()
+        for k in 0..s.faces.len() {
+            assert s.faces[k].feat == 0
+            assert s.faces[k].local == bs[i].tags[k].local
+        }
+    }
+}
+
+test "exact2: p2 the check stops at a small budget" {
+    let f = ext_t_f()
+    let cy = ext_t_cyl(f, 10.0, 25.0)
+    let hit = false
+    let _s = ex_check(cy, mut 1000) catch { ExError { msg, spent } => { assert msg != "" ; assert spent ; hit = true ; ex_size0() } }
+    assert hit
+}
+
+// ---- The loop following of 3.4 ----
+
+/// Gauss-Lobatto node k of one piece (3.4).
+priv fn ex_gx(k: u64) -> f64 {
+    if k == 0 { 0.046910077030668 } else if k == 1 { 0.2307653449471584 } else if k == 2 { 0.5 } else if k == 3 { 0.7692346550528415 } else { 0.953089922969332 }
+}
+
+/// Gauss-Lobatto weight k of one piece (3.4).
+priv fn ex_gw(k: u64) -> f64 {
+    if k == 0 || k == 4 { 0.1184634425280945 } else if k == 1 || k == 3 { 0.2393143352496832 } else { 0.2844444444444444 }
+}
+
+/// Moves `x` by whole periods of `per` to the value nearest `to`. A period of 0 leaves x.
+priv fn ex_near(x: f64, to: f64, per: f64) -> f64 {
+    if !(per > 0.0) { return x }
+    x + per * ((to - x) / per + 0.5).floor()
+}
+
+/// The parameter span of a use: forward runs t0 to t1, a reversed use runs t1 to t0.
+priv fn ex_span_of(e: BrlEdge, rev: bool) -> (f64, f64) {
+    if rev { (e.t1, e.t0) } else { (e.t0, e.t1) }
+}
+
+/// Splits [a, b] into n equal pieces.
+priv fn ex_split(a: f64, b: f64, n: u64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = Vec.new()
+    for i in 0..n {
+        out.push((a + (b - a) * i.to_f64() / n.to_f64(), a + (b - a) * (i + 1).to_f64() / n.to_f64()))
+    }
+    out
+}
+
+/// True when the surface or the curve has weights.
+priv fn ex_rational(s: BrlSurf, c: BrlCurve) -> bool {
+    (s.w.len() == s.cps.len() && s.w.len() > 0) || (c.w.len() == c.cps.len() && c.w.len() > 0)
+}
+
+/// The parameter pieces of one use (the sampling rules of 3.4).
+priv fn ex_use_pieces(m: BrlModel, s: BrlSurf, e: BrlEdge, us: BrlUse) -> Vec<(f64, f64)> {
+    let (sa, se) = ex_span_of(e, us.rev)
+    if e.curve == NONE {
+        // A straight edge: 1 piece, or 8 on a B-spline surface.
+        return ex_split(sa, se, if s.kind == BRL_BSURF { 8 } else { 1 })
+    }
+    let c = m.curves[e.curve]
+    if c.kind == BRL_ELLIPSE {
+        // ceil(sweep / (PI/8)) pieces over the whole sweep.
+        let np = (absf(e.t1 - e.t0) / (PI / 8.0)).ceil().to_u64()
+        if np < 1 { np = 1 }
+        return ex_split(sa, se, np)
+    }
+    // A B-spline: each knot span between the two ends, two per span with weights, at least 4 in all.
+    let lo = minf(sa, se)
+    let hi = maxf(sa, se)
+    let bnds: Vec<f64> = Vec.new()
+    bnds.push(lo)
+    for j in c.degree..(c.cps.len() + 1) {
+        let v = c.knots[j]
+        if v > lo && v < hi { bnds.push(v) }
+    }
+    bnds.push(hi)
+    bnds.sort()
+    let pieces: Vec<(f64, f64)> = Vec.new()
+    for i in 0..(bnds.len() - 1) {
+        let a = bnds[i]
+        let b = bnds[i + 1]
+        if ex_rational(s, c) {
+            pieces.push((a, (a + b) / 2.0))
+            pieces.push(((a + b) / 2.0, b))
+        } else {
+            pieces.push((a, b))
+        }
+    }
+    while pieces.len() < 4 {
+        let half: Vec<(f64, f64)> = Vec.new()
+        for p in pieces {
+            half.push((p.0, (p.0 + p.1) / 2.0))
+            half.push(((p.0 + p.1) / 2.0, p.1))
+        }
+        pieces = half
+    }
+    pieces
+}
+
+/// The point and its derivative along t on an edge of a use.
+priv fn ex_pt(e: BrlEdge, m: BrlModel, t: f64) -> (V3, V3) {
+    if e.curve == NONE {
+        let pa = m.points[e.a]
+        let ba = m.points[e.b].sub(pa)
+        let den = e.t1 - e.t0
+        if !(absf(den) > 0.0) { return (pa, zero3()) }
+        return (pa.madd(ba, (t - e.t0) / den), ba.scale(1.0 / den))
+    }
+    let d = nb_curve_d(m.curves[e.curve], t, 1)
+    (d[0], d[1])
+}
+
+/// Marks of one axis of the grid: ends and middles of each knot span, at most 64 (3.4).
+priv fn ex_marks(knots: [f64], deg: u64, n: u64) -> Vec<f64> {
+    let all: Vec<f64> = Vec.new()
+    for k in deg..n {
+        let a = knots[k]
+        let b = knots[k + 1]
+        all.push(a)
+        all.push((a + b) / 2.0)
+        all.push(b)
+    }
+    all.sort()
+    let vals: Vec<f64> = Vec.new()
+    for v in all {
+        if vals.len() == 0 || absf(v - vals[vals.len() - 1]) > 1e-12 * maxf(1.0, absf(v)) { vals.push(v) }
+    }
+    if vals.len() <= 64 { return vals }
+    let out: Vec<f64> = Vec.new()
+    let last = (vals.len() - 1).to_f64()
+    let seen = NONE
+    for i in 0..64u64 {
+        let j = (i.to_f64() * last / 63.0).to_u64()
+        if j != seen { out.push(vals[j]) ; seen = j }
+    }
+    out
+}
+
+/// The (u, v) of a point on the surface: the search of 3.4 for a B-spline face.
+priv fn ex_search(m: BrlModel, s: BrlSurf, p: V3, last: Option<V2>, f: u64, mut left: u64) -> V2 fails { ExError } {
+    if s.kind != BRL_BSURF { return brl_surf_uv(s, [], p, v2(0.0, 0.0)) }
+    // 1. With a last sample: brl_surf_uv from it, within 0.00001 mm.
+    if last.is_some() {
+        let uv = brl_surf_uv(s, [], p, last ?? v2(0.0, 0.0))
+        if brl_surf_at(s, [], uv.x, uv.y).dist(p) <= 0.00001 { return uv }
+    }
+    // 2. With a last sample: nb_nearest_surf from it, within 0.01 mm.
+    if last.is_some() {
+        let cand = nb_nearest_surf(s, [], p, (last ?? v2(0.0, 0.0)), mut left)
+        if cand.is_some() {
+            let uv = cand ?? v2(0.0, 0.0)
+            if brl_surf_at(s, [], uv.x, uv.y).dist(p) <= 0.01 { return uv }
+        }
+    }
+    // 3. The grid of the knot spans, at most 64 marks each way.
+    let ma = ex_marks(s.uknots, s.udeg, s.nu)
+    let mb = ex_marks(s.vknots, s.vdeg, s.nv)
+    ex_spend(mut left, ma.len() * mb.len() * 2)?
+    let best: Option<V2> = .None
+    let bd = 1e300
+    for i in 0..ma.len() {
+        for j in 0..mb.len() {
+            let uv = V2 { x: ma[i], y: mb[j] }
+            let d = brl_surf_at(s, [], uv.x, uv.y).dist(p)
+            if d < bd { bd = d ; best = .Some(uv) }
+        }
+    }
+    if best.is_some() {
+        let cand = nb_nearest_surf(s, [], p, (best ?? v2(0.0, 0.0)), mut left)
+        if cand.is_some() { return cand ?? v2(0.0, 0.0) }
+    }
+    // 4. Nothing converged.
+    fail ExError { msg: "the search on face ${f + 1} did not end" }
+}
+
+/// Follows one loop of one face with `n` even steps per use, or the Gauss points of pieces when n is 0.
+pub fn ex_follow(m: BrlModel, f: u64, l: u64, n: u64, mut left: u64) -> ExWay fails { ExError } {
+    let face = m.faces[f]
+    let s = m.surfs[face.surf]
+    let sense = face.sense
+    let lp = face.loops[l]
+    // The samples of every use, in order.
+    let at: Vec<u64> = Vec.new()
+    let tp: Vec<f64> = Vec.new()
+    let pts: Vec<V3> = Vec.new()
+    let dps: Vec<V3> = Vec.new()
+    let ws: Vec<f64> = Vec.new()
+    for k in 0..lp.len() {
+        let us = lp[k]
+        let e = m.edges[us.edge]
+        let (sa, se) = ex_span_of(e, us.rev)
+        let cost = if e.curve == NONE { 0 } else { brl_curve_cost(m.curves[e.curve]) } + brl_surf_cost(s, []) + 10
+        ex_spend(mut left, cost)?
+        if n > 0 {
+            for j in 0..=n {
+                let t = sa + (se - sa) * j.to_f64() / n.to_f64()
+                let (p, dp) = ex_pt(e, m, t)
+                at.push(k); tp.push(t); pts.push(p); dps.push(dp); ws.push(0.0)
+            }
+        } else {
+            let pieces = ex_use_pieces(m, s, e, us)
+            for pc in pieces {
+                let wid = pc.1 - pc.0
+                for j in 0..5u64 {
+                    let t = pc.0 + ex_gx(j) * wid
+                    let (p, dp) = ex_pt(e, m, t)
+                    at.push(k); tp.push(t); pts.push(p); dps.push(dp); ws.push(ex_gw(j) * wid)
+                }
+            }
+        }
+    }
+    // The (u, v) of every sample, with the search and the periods.
+    let raw: Vec<V2> = Vec.new()
+    let pole: Vec<bool> = Vec.new()
+    let uu: Vec<f64> = Vec.new()
+    let vv: Vec<f64> = Vec.new()
+    let last: Option<V2> = .None
+    let poles: Vec<ExPole> = Vec.new()
+    let pu = brl_surf_pu(s, [])
+    let pv = brl_surf_pv(s, [])
+    for i in 0..at.len() {
+        let uv = ex_search(m, s, pts[i], last, f, mut left)?
+        if s.kind == BRL_BSURF && brl_surf_pole(s, pts[i], uv) != 0 { fail ExError { msg: "face ${f + 1} has a pole" } }
+        let is_pole = brl_surf_pole(s, pts[i], uv) != 0
+        let is_start = i == 0 || at[i] != at[i - 1]
+        if !last.is_some() {
+            // The first sample sets the start values.
+            last = .Some(uv)
+            uu.push(uv.x)
+            vv.push(uv.y)
+            if is_pole && is_start && (s.kind == BRL_SPHERE || s.kind == BRL_CONE) {
+                let kind: u64 = if s.kind == BRL_SPHERE { if pts[i].sub(s.o).dot(s.z) > 0.0 { 1 } else { 2 } } else { if s.r2 < 0.0 { 1 } else { 2 } }
+                let u0 = uv.x
+                let d = uv.x - u0
+                d -= TAU * (d / TAU).floor()
+                if d < 0.000001 { d += TAU }
+                let grows = (kind == 2) == (sense == 1)
+                let u1 = if grows { u0 + d } else { if absf(d - TAU) < 1e-12 { u0 - TAU } else { u0 + d - TAU } }
+                uu[0] = u1
+                poles.push(ExPole { at: at[i], u0, u1, v: vv[0] })
+            }
+            raw.push(uv)
+            pole.push(is_pole)
+            continue
+        }
+        let lu = (last ?? v2(0.0, 0.0)).x
+        if is_pole && is_start && (s.kind == BRL_SPHERE || s.kind == BRL_CONE) {
+            let kind: u64 = if s.kind == BRL_SPHERE { if pts[i].sub(s.o).dot(s.z) > 0.0 { 1 } else { 2 } } else { if s.r2 < 0.0 { 1 } else { 2 } }
+            let u0 = lu
+            let d = uv.x - lu
+            d -= TAU * (d / TAU).floor()
+            if d < 0.000001 { d += TAU }
+            let grows = (kind == 2) == (sense == 1)
+            let u1 = if grows { lu + d } else { if absf(d - TAU) < 1e-12 { lu - TAU } else { lu + d - TAU } }
+            uu.push(u1)
+            vv.push(ex_near(uv.y, (last ?? v2(0.0, 0.0)).y, pv))
+            poles.push(ExPole { at: at[i], u0, u1, v: vv[vv.len() - 1] })
+        } else {
+            uu.push(ex_near(uv.x, lu, pu))
+            vv.push(ex_near(uv.y, (last ?? v2(0.0, 0.0)).y, pv))
+        }
+        last = .Some(V2 { x: uu[uu.len() - 1], y: vv[vv.len() - 1] })
+        raw.push(uv)
+        pole.push(is_pole)
+    }
+    // Even steps on a pole have no angle: the u of the next sample of the same use.
+    if n > 0 {
+        for i in 0..at.len() {
+            if !pole[i] || i == 0 || at[i] == at[i - 1] { continue }
+            let j = i + 1
+            while j < at.len() && at[j] == at[i] { j += 1 }
+            if j < at.len() { uu[i] = uu[j] } else if i > 0 { uu[i] = uu[i - 1] }
+        }
+    }
+    // The way back: one more step from the last sample to the first one (rules 4 and 5).
+    let f0 = pts[0]
+    let uv0 = ex_search(m, s, f0, last, f, mut left)?
+    let ru = ex_near(uv0.x, uu[uu.len() - 1], pu)
+    let rv = ex_near(uv0.y, vv[vv.len() - 1], pv)
+    if brl_surf_pole(s, f0, uv0) != 0 && (s.kind == BRL_SPHERE || s.kind == BRL_CONE) {
+        let kind: u64 = if s.kind == BRL_SPHERE { if f0.sub(s.o).dot(s.z) > 0.0 { 1 } else { 2 } } else { if s.r2 < 0.0 { 1 } else { 2 } }
+        let d = uv0.x - uu[uu.len() - 1]
+        d -= TAU * (d / TAU).floor()
+        if d < 0.000001 { d += TAU }
+        let grows = (kind == 2) == (sense == 1)
+        ru = if grows { uu[uu.len() - 1] + d } else { if absf(d - TAU) < 1e-12 { uu[uu.len() - 1] - TAU } else { uu[uu.len() - 1] + d - TAU } }
+    }
+    // Rule 6: a step of more than a quarter period without a pole vertex.
+    for i in 1..uu.len() {
+        if ex_too_near(pu, uu[i] - uu[i - 1], pole[i], pole[i - 1]) || ex_too_near(pv, vv[i] - vv[i - 1], pole[i], pole[i - 1]) {
+            fail ExError { msg: "a loop of face ${f + 1} passes too near a pole" }
+        }
+    }
+    if ex_too_near(pu, ru - uu[uu.len() - 1], false, pole[pole.len() - 1]) || ex_too_near(pv, rv - vv[vv.len() - 1], false, pole[pole.len() - 1]) {
+        fail ExError { msg: "a loop of face ${f + 1} passes too near a pole" }
+    }
+    let spot: Vec<ExSpot> = Vec.new()
+    for i in 0..at.len() { spot.push(ExSpot { at: at[i], t: tp[i], p: pts[i], dp: dps[i], uv: V2 { x: uu[i], y: vv[i] }, w: ws[i] }) }
+    ExWay { spot, pole: poles, turn_u: ru - uu[0], turn_v: rv - vv[0] }
+}
+
+/// True when a step is more than a quarter of the period and no end is a pole vertex.
+priv fn ex_too_near(per: f64, step: f64, pa: bool, pb: bool) -> bool {
+    per > 0.0 && absf(step) > per / 4.0 && !pa && !pb
+}
