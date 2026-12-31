@@ -137,7 +137,7 @@ Short names: **layout** is `docs/superpowers/specs/2026-12-27-quiet-layout-desig
 | 71 commands in eight views | `docs/click-through.md:169-170` |
 | 399 of 693 extra scripts have only general checks | `docs/click-through.md:172` |
 | 53 of the 63 faults are fixed since then | The section "Result" of `docs/click-through.md`, the file of today. `mkdoc.py` counts them in a run. |
-| "Does not work yet": screen readers can press only one button | F23 in `docs/click-through.md`, the file of today: it is open. The one button is Front (`src/app/btn.blood`). Only a press in a live window can prove that it works. |
+| "Does not work yet": screen readers can press only one button | F23 in `docs/click-through.md`: in code three old-layout buttons are now one node with a name — Front, Print check and Commands (`src/app/btn.blood`, branch `fix/F23-a11y-live-proof`) — and every Quiet button is one node. A live-window press still has to prove it: run `tools/check/a11y-live-probe.sh` on the Mac (it needs assistive access for osascript). Regenerating the fault table belongs to the docs card. |
 | "Does not work yet": slow with more than 500,000 triangles | The processor draws the view: `README.md:5`. No measurement in this repository gives the number. |
 | "Does not work yet": STEP export of an assembly, a settings window | `docs/roadmap.md`, parts 4 and 5, the file of today |
 | Same volume within 0.05 % after save and open | `docs/click-through.md:29` |
