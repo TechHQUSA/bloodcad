@@ -1,7 +1,7 @@
 /// IGES reader (fixed 80-column text). It reads trimmed surfaces (entity 144) and solids (entity
 /// 186 with 514, 510, 508, 504, 502) on planes, cylinders, cones, spheres, tori, NURBS surfaces,
-/// surfaces of revolution and tabulated cylinders, with edges that are lines, arcs, NURBS curves
-/// and polylines. Trimmed surfaces have no shared edges: two outline curves are paired when their
+/// surfaces of revolution and tabulated cylinders, with edges that are lines, arcs, conic arcs
+/// (type 104), NURBS curves and polylines. Trimmed surfaces have no shared edges: two outline curves are paired when their
 /// ends and their middle agree within 0.01 mm, and faces that share an edge make one body.
 /// Lengths come out in millimetres.
 namespace bw
@@ -233,10 +233,72 @@ priv fn igsi_xf(f: IgsiFile, mut left: BrlBudget, i: u64) -> IgsiXf fails { IoEr
 /// One curve entity with the part of it in use. `ok` false: the type is not read.
 priv struct IgsiCurve { c: BrlCurve, t0: f64, t1: f64, ok: bool }
 
+/// The unit vector of the eigen value `l` of [[ca, b2], [b2, cc]]; any direction for a circle.
+priv fn igsi_eig(b2: f64, l: f64, ca: f64, cc: f64) -> (f64, f64) {
+    let vx = b2
+    let vy = l - ca
+    let wx = l - cc
+    let wy = b2
+    if wx * wx + wy * wy > vx * vx + vy * vy { vx = wx; vy = wy }
+    let n = (vx * vx + vy * vy).sqrt()
+    if !(n > 0.0) { return (1.0, 0.0) }
+    (vx / n, vy / n)
+}
+
+/// The conic arc of type 104: `A x^2 + B xy + C y^2 + D x + E y + F = 0` on the plane `z = ZT`,
+/// from `(X1, Y1)` to `(X2, Y2)` counter-clockwise, as in a type 100 arc. An ellipse becomes an
+/// exact `BRL_ELLIPSE`; anything else (a parabola, a hyperbola, a degenerate conic) is `ok` false
+/// and stays left out with a note.
+priv fn igsi_conic104(p: [f64]) -> IgsiCurve {
+    let out = IgsiCurve { c: brl_line(zero3(), V3.axis(0)), t0: 0.0, t1: 1.0, ok: false }
+    if p.len() < 12 { return out }
+    let ca = p[1]
+    let cb = p[2]
+    let cc = p[3]
+    let cd = p[4]
+    let ce = p[5]
+    let cf = p[6]
+    let zt = p[7]
+    let b2 = cb / 2.0
+    // The centre of the conic: the gradient vanishes there.
+    let det = ca * cc - b2 * b2
+    if !(det > 0.0) { return out }
+    let h = (b2 * ce - cc * cd) / det
+    let k2 = (b2 * cd - ca * ce) / det
+    if !(brl_fin(h) && brl_fin(k2) && brl_fin(zt)) { return out }
+    // The conic at its centre decides the two semi-axes: they are sqrt(-F0 / eigen value).
+    let f0 = ca * h * h + cb * h * k2 + cc * k2 * k2 + cd * h + ce * k2 + cf
+    let tr = (ca + cc) / 2.0
+    let du = (ca - cc) / 2.0
+    let rad = (du * du + b2 * b2).sqrt()
+    let r1 = (0.0 - f0) / (tr + rad)
+    let r2 = (0.0 - f0) / (tr - rad)
+    if !(r1 > 0.0 && r2 > 0.0) { return out }
+    let s1 = r1.sqrt()
+    let s2 = r2.sqrt()
+    let e1 = igsi_eig(b2, tr + rad, ca, cc)
+    let ee = igsi_eig(b2, tr - rad, ca, cc)
+    let e2x = ee.0
+    let e2y = ee.1
+    // The frame must be right-handed so that the parameter runs counter-clockwise seen from +ZT.
+    let cr = e1.0 * e2y - e1.1 * e2x
+    if cr == 0.0 { e2x = 0.0 - e1.1; e2y = e1.0 } else if cr < 0.0 { e2x = 0.0 - e2x; e2y = 0.0 - e2y }
+    out.c = brl_ellipse(v3(h, k2, zt), v3(e1.0 * s1, e1.1 * s1, 0.0), v3(e2x * s2, e2y * s2, 0.0))
+    let ax = p[8] - h
+    let ay = p[9] - k2
+    let bx = p[10] - h
+    let by = p[11] - k2
+    out.t0 = std.f64.atan2(ax * e2x + ay * e2y, ax * e1.0 + ay * e1.1)
+    out.t1 = std.f64.atan2(bx * e2x + by * e2y, bx * e1.0 + by * e1.1)
+    if out.t1 <= out.t0 + 0.000000001 { out.t1 += TAU }
+    out.ok = true
+    out
+}
+
 priv fn igsi_curve(f: IgsiFile, mut left: BrlBudget, i: u64) -> IgsiCurve fails { IoError } {
     let kind = f.des[i].kind
     let out = IgsiCurve { c: brl_line(zero3(), V3.axis(0)), t0: 0.0, t1: 1.0, ok: false }
-    if kind != 110 && kind != 100 && kind != 126 { return out }
+    if kind != 110 && kind != 100 && kind != 104 && kind != 126 { return out }
     let p = igsi_params(f, mut left, i)?
     if kind == 110 {
         let a = igsi_v3(p, 1)?
@@ -256,6 +318,12 @@ priv fn igsi_curve(f: IgsiFile, mut left: BrlBudget, i: u64) -> IgsiCurve fails 
         out.t0 = std.f64.atan2(sy, sx)
         out.t1 = std.f64.atan2(ey, ex)
         if out.t1 <= out.t0 + 0.000000001 { out.t1 += TAU }
+    } else if kind == 104 {
+        let cc = igsi_conic104(p)
+        if !cc.ok { return out }
+        out.c = cc.c
+        out.t0 = cc.t0
+        out.t1 = cc.t1
     } else {
         let n = igsi_count(p, 1, BRL_MAX_POLES)? + 1
         let deg = igsi_count(p, 2, BRL_MAX_DEGREE)?
@@ -988,4 +1056,119 @@ test "igsi says when a file places parts in a way that is not read" {
         // It comes before the notes on single shapes.
         assert igsi_more(143, "1,0,1", true) == "$note | entities of the IGES type 143 are not read"
     }
+}
+
+/// A directory line of the small test files below: entity number `seq` (from 1), type `kind`, parameter record `pd`.
+priv fn igsi_dir(kind: u64, pd: u64, seq: u64) -> str {
+    let blank = "                                                                        "
+    let sn = ""
+    while sn.len() < 6 { sn.push("0") }
+    sn.push("$seq")
+    let line = igsi_cols(igsi_cols(igsi_cols("${blank}D$sn", 8, kind), 16, pd), 32, 1)
+    line
+}
+
+/// One parameter record line: up to 64 characters of data, then P and the record number.
+priv fn igsi_rec(chunk: str, rec: u64) -> str {
+    let s = "$chunk"
+    while s.len() < 64 { s.push(" ") }
+    let rn = ""
+    while rn.len() < 6 { rn.push("0") }
+    rn.push("$rec")
+    "${s}        P$rn"
+}
+
+/// A small IGES file in memory: one plane face whose outline is the conic arc `$params` of type `kind`.
+/// A parameter body runs over records of 64 columns; the directory points at its first record.
+priv fn igsi_conic_file(kind: u64, params: str) -> str {
+    let kinds: Vec<u64> = []
+    kinds.push(144)
+    kinds.push(108)
+    kinds.push(142)
+    kinds.push(kind)
+    let pars: Vec<str> = []
+    pars.push("3,1,0,5")
+    pars.push("0.,0.,1.,0.,0.,0.,0.,0.,0.")
+    pars.push("0,3,0,7,2")
+    pars.push(params.clone())
+    let bodies: Vec<str> = []
+    for i in 0..4u64 { bodies.push("${kinds[i]},${pars[i]};") }
+    let starts: Vec<u64> = []
+    let rec: u64 = 1
+    for i in 0..4u64 {
+        starts.push(rec)
+        rec += (bodies[i].len() + 63) / 64
+    }
+    let text = ""
+    for i in 0..4u64 {
+        text.push("${igsi_dir(kinds[i], starts[i], 2 * i + 1)}\n")
+        text.push("${igsi_dir(kinds[i], starts[i], 2 * i + 2)}\n")
+    }
+    let rn: u64 = 1
+    for i in 0..4u64 {
+        let b = bodies[i]
+        let at: u64 = 0
+        while at < b.len() {
+            let end = minf((at + 64).to_f64(), b.len().to_f64()).to_u64()
+            text.push("${igsi_rec(b[at..end], rn)}\n")
+            rn += 1
+            at = end
+        }
+    }
+    text.push("T\n")
+    text
+}
+
+/// The bodies and the notes of the small file whose outline is the conic arc `$params`.
+priv fn igsi_conic_notes(kind: u64, params: str) -> str {
+    let m = igsi_decode(std.bytes.of_str(igsi_conic_file(kind, params))) catch { IoError { msg } => return "FAIL $msg" }
+    let s = "${m.bodies.len()}"
+    for i in 0..m.skipped.len() { s.push(" | ${m.skipped[i]}") }
+    s
+}
+
+test "igsi reads conic arcs (type 104)" {
+    // A whole ellipse 4x^2 + 9y^2 = 3600, semi-axes 30 and 20, on the plane z = 0.
+    assert igsi_conic_notes(104, "4.,0.,9.,0.,0.,-3600.,0.,30.,0.,30.,0.") == "1"
+    // The same ellipse turned by 30 degrees (the conic scaled by 14400), a quarter of it from
+    // (30 cos 30, 15) to (-10, 20 cos 30).
+    let turn = "21.,-17.320508,31.,0.,0.,-14400.,0.,25.9807621,15.,-10.,17.320508"
+    assert igsi_conic_notes(104, turn) == "1"
+    // A hyperbola is no ellipse: its face stays left out; alone in a file that leaves nothing to read.
+    assert igsi_conic_notes(104, "1.,0.,-1.,0.,0.,-1.,0.,1.,0.,2.,1.7320508075688772") == "FAIL IGES: the file has no trimmed surface (type 144) and no solid (type 186) that can be read"
+    // On its own the curve says the type is not read, as igsi_segments reports it for other kinds.
+    let cp: Vec<f64> = []
+    cp.push(104.0)
+    cp.push(1.0)
+    cp.push(0.0)
+    cp.push(0.0 - 1.0)
+    cp.push(0.0)
+    cp.push(0.0)
+    cp.push(0.0 - 1.0)
+    cp.push(0.0)
+    cp.push(1.0)
+    cp.push(0.0)
+    cp.push(2.0)
+    cp.push(1.7320508075688772)
+    assert !igsi_conic104(cp).ok
+}
+
+test "igsi reads a conic arc as an exact ellipse" {
+    let m = igsi_decode(std.bytes.of_str(igsi_conic_file(104, "4.,0.,9.,0.,0.,-3600.,0.,30.,0.,30.,0.")))?
+    assert m.bodies.len() == 1 && m.faces.len() == 1 && m.edges.len() == 1 && m.curves.len() == 1
+    let c = m.curves[0].clone()
+    assert c.kind == BRL_ELLIPSE && c.closed
+    assert c.o.len() < 0.000000001
+    assert (c.x.len() - 20.0).abs() < 0.000000001 || (c.y.len() - 20.0).abs() < 0.000000001
+    let pa = brl_curve_at(c, m.edges[0].t0)
+    assert pa.dist(v3(30.0, 0.0, 0.0)) < 0.000000001
+    assert (m.edges[0].t1 - m.edges[0].t0 - TAU).abs() < 0.000000001
+    // The quarter of the turned ellipse runs from (30 cos 30, 15) to (-10, 20 cos 30).
+    let turn = "21.,-17.320508,31.,0.,0.,-14400.,0.,25.9807621,15.,-10.,17.320508"
+    let m2 = igsi_decode(std.bytes.of_str(igsi_conic_file(104, turn)))?
+    let e = m2.edges[0]
+    let c2 = m2.curves[0].clone()
+    assert brl_curve_at(c2, e.t0).dist(v3(25.9807621, 15.0, 0.0)) < 0.000001
+    assert brl_curve_at(c2, e.t1).dist(v3(-10.0, 17.320508, 0.0)) < 0.000001
+    assert (e.t1 - e.t0 - PI / 2.0).abs() < 0.000001
 }
