@@ -1,0 +1,456 @@
+/// Mates: constraints between two bodies of an assembly, as in Onshape. One mate joins one point of each
+/// body (a "mate connector") with a kind: fastened, revolute, slider, cylindrical, planar or ball. A connector
+/// is built from a face or edge reference (`FRef`, `ERef`) and stored in the body's own coordinates, so it
+/// survives replay; the placement moves it into world space. Dragging a part projects its motion through the
+/// mates: it moves only as the mates allow. Mates live in `DocData` beside the group placements, not in the
+/// step history: they constrain bodies, they make no geometry.
+namespace bw
+
+/// The mate kinds, named as Onshape names them.
+pub const MATE_FASTENED: u64 = 0
+pub const MATE_REVOLUTE: u64 = 1
+pub const MATE_SLIDER: u64 = 2
+pub const MATE_CYLINDRICAL: u64 = 3
+pub const MATE_PLANAR: u64 = 4
+pub const MATE_BALL: u64 = 5
+/// One past the last kind.
+pub const MATE_KINDS: u64 = 6
+
+/// What a mate allows, for the panel and the help. The projection knows the kind itself.
+/// ROT turns about the connector axis (a ball turns about any axis through its point);
+/// AXIS slides along the connector axis; PLANE slides in the plane of the connector.
+pub const MATE_DOF_ROT: u64 = 1
+pub const MATE_DOF_AXIS: u64 = 2
+pub const MATE_DOF_PLANE: u64 = 4
+
+priv const MATE_EPS: f64 = 0.000000001
+
+/// The name of a kind, or "" when `k` is no kind.
+pub fn mate_kind_name(k: u64) -> str {
+    if k == MATE_FASTENED { "fastened" } else if k == MATE_REVOLUTE { "revolute" } else if k == MATE_SLIDER { "slider" } else if k == MATE_CYLINDRICAL { "cylindrical" } else if k == MATE_PLANAR { "planar" } else if k == MATE_BALL { "ball" } else { "" }
+}
+
+/// The degrees of freedom a kind allows, as flags of `MATE_DOF_*`. Fastened allows none.
+pub fn mate_dofs(k: u64) -> u64 {
+    if k == MATE_REVOLUTE { MATE_DOF_ROT } else if k == MATE_SLIDER { MATE_DOF_AXIS } else if k == MATE_CYLINDRICAL { MATE_DOF_ROT | MATE_DOF_AXIS } else if k == MATE_PLANAR { MATE_DOF_ROT | MATE_DOF_PLANE } else if k == MATE_BALL { MATE_DOF_ROT } else { 0 }
+}
+
+/// One end of a mate: a point and an axis on one body, in that body's own coordinates (before its placement).
+@derive(Copy, std.Json)
+pub struct MateConnector { pub body: u64, pub o: V3, pub z: V3, pub x: V3 }
+
+/// A mate between two bodies: the kind, the two connectors, and an offset `d` in mm along the connector axis
+/// (a gap for planar, a shift for the rest; fastened and ball ignore it). There is no angle value yet: the
+/// animation studio will key one when it comes.
+@derive(std.Json)
+pub struct Mate { pub kind: u64, pub a: MateConnector, pub b: MateConnector, pub d: f64 }
+
+/// "" when the mate can go into a document, or why it cannot.
+pub fn mate_check(m: Mate) -> str {
+    if m.kind >= MATE_KINDS { return "No such mate kind" }
+    if m.a.body == 0 || m.b.body == 0 { return "A mate connector needs a body" }
+    if m.a.body == m.b.body { return "A mate joins two bodies, not one" }
+    if m.a.z.len() < MATE_EPS || m.b.z.len() < MATE_EPS { return "A mate connector axis has no direction" }
+    ""
+}
+
+/// The connector of a face reference: a plane gives its normal, a cylinder its axis, a free face its stored
+/// normal. The point lies on the surface, or on the axis of a cylinder, nearest the reference point.
+pub fn mate_conn_fref(s: Solid, body: u64, r: FRef) -> Option<MateConnector> {
+    let found = doc_find_face(s, r)
+    if found is .None { return .None }
+    let .Some(fi) = found else { return .None }
+    let f = s.faces[fi]
+    let n = f.n.norm()
+    if n.len() < MATE_EPS { return .None }
+    let t = r.p.sub(f.o).dot(n)
+    let o = if f.kind == CYL { f.o.madd(n, t) } else { r.p.sub(n.scale(t)) }
+    let fr = Frame.from_normal(o, n)
+    .Some(MateConnector { body: body, o: o, z: n, x: fr.x })
+}
+
+/// The connector of an edge reference: the point is on the edge and the axis runs along it. An edge has no
+/// preferred twist, so `x` comes from a frame built around the axis; a drag projection sets the twist.
+pub fn mate_conn_eref(s: Solid, body: u64, r: ERef) -> Option<MateConnector> {
+    if r.fa == NONE || r.fb == NONE { return .None }
+    let es = s.feature_edges()
+    let bd = 1000000000000000000.0
+    let dir = zero3()
+    let found = false
+    for i in 0..es.len() {
+        let a = s.faces[es[i].f]
+        let c = s.faces[es[i].g]
+        let ok1 = a.feat == r.fa && a.local == r.la && c.feat == r.fb && c.local == r.lb
+        let ok2 = a.feat == r.fb && a.local == r.lb && c.feat == r.fa && c.local == r.la
+        if !ok1 && !ok2 { continue }
+        let va = s.pos[es[i].a]
+        let vb = s.pos[es[i].b]
+        let d = va.lerp(vb, 0.5).dist(r.p)
+        if d >= bd { continue }
+        let t = vb.sub(va)
+        if t.len() < MATE_EPS { continue }
+        bd = d
+        dir = t.norm()
+        found = true
+    }
+    if !found { return .None }
+    let fr = Frame.from_normal(r.p, dir)
+    .Some(MateConnector { body: body, o: r.p, z: dir, x: fr.x })
+}
+
+/// The connector in world coordinates, with the body's placement applied.
+pub fn mate_world(c: MateConnector, place: Frame) -> Frame {
+    let m = place.matrix()
+    let x = m.dir(c.x)
+    let z = m.dir(c.z)
+    Frame { o: m.point(c.o), x: x, y: z.cross(x).norm(), z: z }
+}
+
+/// The body placement that puts a connector (in the body's own coordinates) at the world frame `target`.
+pub fn mate_place_for(c: MateConnector, target: Frame) -> Frame {
+    let local = Frame { o: c.o, x: c.x, y: c.z.cross(c.x).norm(), z: c.z }
+    let m = M4.mul(target.matrix(), mate_rigid_inv(local.matrix()))
+    Frame { o: v3(m.m[3], m.m[7], m.m[11]), x: v3(m.m[0], m.m[4], m.m[8]), y: v3(m.m[1], m.m[5], m.m[9]), z: v3(m.m[2], m.m[6], m.m[10]) }
+}
+
+/// The inverse of a rigid transform: rows are the columns turned, and the origin comes back through them.
+priv fn mate_rigid_inv(m: M4) -> M4 {
+    M4 { m: [
+        m.m[0], m.m[4], m.m[8], 0.0 - (m.m[0] * m.m[3] + m.m[4] * m.m[7] + m.m[8] * m.m[11]),
+        m.m[1], m.m[5], m.m[9], 0.0 - (m.m[1] * m.m[3] + m.m[5] * m.m[7] + m.m[9] * m.m[11]),
+        m.m[2], m.m[6], m.m[10], 0.0 - (m.m[2] * m.m[3] + m.m[6] * m.m[7] + m.m[10] * m.m[11])] }
+}
+
+/// `want` without its part along `z`, as a unit vector; then `alt` the same way; then any perpendicular.
+priv fn mate_twist(z: V3, want: V3, alt: V3) -> V3 {
+    let a = want.sub(z.scale(want.dot(z)))
+    if a.len() > MATE_EPS { return a.norm() }
+    let b = alt.sub(z.scale(alt.dot(z)))
+    if b.len() > MATE_EPS { return b.norm() }
+    V3.any_perp(z)
+}
+
+/// The projected world frame of a dragged connector: `fa` is the fixed end, `fc` where it stands now, and
+/// `fd` where the drag delta would put it. The answer is the closest frame the kind allows, keeping the
+/// twist of `fd` when the kind lets it turn about its axis, and of `fc` when it locks the twist (slider).
+pub fn mate_project(kind: u64, d: f64, fa: Frame, fc: Frame, fd: Frame) -> Frame {
+    if kind == MATE_FASTENED { return fc }
+    if kind == MATE_BALL { return Frame { o: fa.o, x: fd.x, y: fd.y, z: fd.z } }
+    let n = fa.z.norm()
+    let sgn = if fc.z.dot(n) >= 0.0 { 1.0 } else { -1.0 }
+    let z = n.scale(sgn)
+    if kind == MATE_PLANAR {
+        // The point drops onto the plane of the fixed connector; the offset is a gap along the normal.
+        let o = fd.o.sub(n.scale(fd.o.sub(fa.o).dot(n))).madd(z, d)
+        let x = mate_twist(z, fd.x, fc.x)
+        return Frame { o: o, x: x, y: z.cross(x).norm(), z: z }
+    }
+    // Revolute, slider, cylindrical: the point rides the axis line of the fixed connector. A revolute holds
+    // its place on the axis (only the offset `d` shifts it); the others slide along it.
+    let t = if kind == MATE_REVOLUTE { d } else { fd.o.sub(fa.o).dot(n) + d }
+    let o = fa.o.madd(n, t)
+    let x = if kind == MATE_SLIDER { mate_twist(z, fc.x, fc.x) } else { mate_twist(z, fd.x, fc.x) }
+    Frame { o: o, x: x, y: z.cross(x).norm(), z: z }
+}
+
+/// One mate under a drag: the new placement of the moving body so that its connector obeys the mate against
+/// the fixed end. `swap` is true when the moving body carries connector `a`. `place_orig` is where the moving
+/// body stood before the drag, so every mate of one drag reads the same requested motion and none compounds.
+pub fn mate_step(m: Mate, swap: bool, place_fixed: Frame, place_orig: Frame, delta: M4) -> Frame {
+    let fc_fix = mate_world(if swap { m.b } else { m.a }, place_fixed)
+    let fc_mov = mate_world(if swap { m.a } else { m.b }, place_orig)
+    let fd = Frame { o: delta.point(fc_mov.o), x: delta.dir(fc_mov.x), y: delta.dir(fc_mov.y), z: delta.dir(fc_mov.z) }
+    let target = mate_project(m.kind, m.d, fc_fix, fc_mov, fd)
+    mate_place_for(if swap { m.a } else { m.b }, target)
+}
+
+/// Adds a mate to the document. Returns "" or why it was refused. Undo covers it like any other change.
+pub fn Doc.mate_add(mut doc: Doc, m: Mate) -> str {
+    let why = mate_check(m)
+    if why != "" { return why }
+    let ls = doc.d.mates.clone() ?? []
+    ls.push(m.clone())
+    doc.d.mates = .Some(ls)
+    ""
+}
+
+/// Removes the mate at index `i` of the list. Returns "" or why there is no such mate.
+pub fn Doc.mate_remove(mut doc: Doc, i: u64) -> str {
+    let ls = doc.d.mates.clone() ?? []
+    if i >= ls.len() { return "No such mate" }
+    let out: Vec<Mate> = []
+    for k in 0..ls.len() { if k != i { out.push(ls[k].clone()) } }
+    doc.d.mates = .Some(out)
+    ""
+}
+
+/// The indices of the mates that touch body `id`, in order.
+pub fn Doc.mates_of(doc: Doc, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let ls = doc.d.mates ?? []
+    for k in 0..ls.len() { if ls[k].a.body == id || ls[k].b.body == id { out.push(k) } }
+    out
+}
+
+/// Constrained dragging on the document: body `id` moves by the world motion `delta`, projected through every
+/// mate that touches it. The other end of each mate is held where it stands; when two mates pull one body to
+/// different places, the last one in the list wins (a joint solver over all mates comes with the animation
+/// studio). Returns "" or why nothing moved.
+pub fn Doc.mate_drag(mut doc: Doc, id: u64, delta: M4) -> str {
+    let found = doc.body_index(id)
+    if found is .None { return "No such body" }
+    let .Some(bi) = found else { return "No such body" }
+    let touch = doc.mates_of(id)
+    if touch.len() == 0 { return "This body has no mates" }
+    let ls = doc.d.mates.clone() ?? []
+    let orig = doc.bodies[bi].place
+    let place = orig
+    for i in 0..touch.len() {
+        let m = ls[touch[i]]
+        let swap = m.a.body == id
+        let other = if swap { m.b.body } else { m.a.body }
+        let ofound = doc.body_index(other)
+        if ofound is .None { continue }
+        let .Some(oi) = ofound else { continue }
+        place = mate_step(m, swap, doc.bodies[oi].place, orig, delta)
+    }
+    doc.try_place(id, place)
+}
+
+test "mates: kinds and their degrees of freedom" {
+    assert mate_kind_name(MATE_FASTENED) == "fastened"
+    assert mate_kind_name(MATE_REVOLUTE) == "revolute"
+    assert mate_kind_name(MATE_SLIDER) == "slider"
+    assert mate_kind_name(MATE_CYLINDRICAL) == "cylindrical"
+    assert mate_kind_name(MATE_PLANAR) == "planar"
+    assert mate_kind_name(MATE_BALL) == "ball"
+    assert mate_kind_name(99) == ""
+    assert mate_dofs(MATE_FASTENED) == 0
+    assert mate_dofs(MATE_REVOLUTE) == MATE_DOF_ROT
+    assert mate_dofs(MATE_SLIDER) == MATE_DOF_AXIS
+    assert mate_dofs(MATE_CYLINDRICAL) == MATE_DOF_ROT | MATE_DOF_AXIS
+    assert mate_dofs(MATE_PLANAR) == MATE_DOF_ROT | MATE_DOF_PLANE
+    assert mate_dofs(MATE_BALL) == MATE_DOF_ROT
+    let _ = ()
+}
+
+test "mates: a face reference gives the plane normal or the cylinder axis" {
+    let s = prim_box(v3(0.0, 0.0, 0.0), v3(10.0, 20.0, 30.0))
+    let plain = -1i64
+    for i in 0..s.faces.len() { if s.faces[i].kind == PLANE && plain < 0 { plain = i.to_i64() } }
+    assert plain >= 0
+    let f = s.faces[plain.to_u64()]
+    let r = FRef { body: 7, feat: f.feat, local: f.local, p: v3(3.0, 4.0, 31.5), n: f.n }
+    let c = mate_conn_fref(s, 7, r)
+    assert c is .Some(_)
+    let .Some(cc) = c else { return }
+    assert cc.body == 7
+    assert cc.z.dot(f.n.norm()) > 0.999999
+    // The point lies on the plane of the face, not off it by the stray height above.
+    assert cc.o.sub(f.o).dot(f.n.norm()).abs() < MATE_EPS
+    let cyl = prim_cylinder(Frame.world(), 5.0, 10.0)
+    let side = -1i64
+    for i in 0..cyl.faces.len() { if cyl.faces[i].kind == CYL && side < 0 { side = i.to_i64() } }
+    assert side >= 0
+    let g = cyl.faces[side.to_u64()]
+    let r3 = FRef { body: 8, feat: g.feat, local: g.local, p: v3(5.0, 0.0, 4.0), n: v3(1.0, 0.0, 0.0) }
+    let c2 = mate_conn_fref(cyl, 8, r3)
+    assert c2 is .Some(_)
+    let .Some(cc2) = c2 else { return }
+    // On the axis: the distance from the axis line through the face point is nothing.
+    let ax = g.n.norm()
+    let away = cc2.o.sub(g.o).sub(ax.scale(cc2.o.sub(g.o).dot(ax)))
+    assert away.len() < MATE_EPS
+    assert cc2.z.dot(ax).abs() > 0.999999
+    let _ = ()
+}
+
+test "mates: an edge reference runs along the edge" {
+    let s = prim_box(v3(0.0, 0.0, 0.0), v3(10.0, 20.0, 30.0))
+    let es = s.feature_edges()
+    assert es.len() > 0
+    let e = es[0]
+    let fa = s.faces[e.f]
+    let fb = s.faces[e.g]
+    let mid = s.pos[e.a].lerp(s.pos[e.b], 0.5)
+    let r = ERef { body: 3, fa: fa.feat, la: fa.local, fb: fb.feat, lb: fb.local, p: mid }
+    let c = mate_conn_eref(s, 3, r)
+    assert c is .Some(_)
+    let .Some(cc) = c else { return }
+    let dir = s.pos[e.b].sub(s.pos[e.a]).norm()
+    assert cc.z.dot(dir).abs() > 0.999999
+    assert cc.o.dist(mid) < MATE_EPS
+    // An edge that matches no faces gives nothing.
+    let bad = ERef { body: 3, fa: NONE, la: NONE, fb: NONE, lb: NONE, p: mid }
+    assert mate_conn_eref(s, 3, bad) is .None
+    let _ = ()
+}
+
+test "mates: fastened holds and ball keeps its point" {
+    let fa = Frame { o: v3(1.0, 2.0, 3.0), ..Frame.world() }
+    let fc = Frame { o: v3(9.0, 0.0, 0.0), ..Frame.world() }
+    let fd = Frame { o: v3(50.0, 50.0, 50.0), x: v3(0.0, 1.0, 0.0), y: v3(0.0, 0.0, 1.0), z: v3(1.0, 0.0, 0.0) }
+    let held = mate_project(MATE_FASTENED, 0.0, fa, fc, fd)
+    assert held.o.dist(fc.o) < MATE_EPS && held.z.dot(fc.z) > 0.999999
+    let ball = mate_project(MATE_BALL, 0.0, fa, fc, fd)
+    assert ball.o.dist(fa.o) < MATE_EPS
+    assert ball.x.dot(fd.x) > 0.999999 && ball.z.dot(fd.z) > 0.999999
+    let _ = ()
+}
+
+test "mates: revolute turns about the axis only" {
+    let fa = Frame { o: zero3(), ..Frame.world() }
+    let fc = Frame { o: zero3(), ..Frame.world() }
+    // A drag that tilts the axis and slides it away: only the turn about z may survive.
+    let fd = Frame { o: v3(4.0, -2.0, 7.0), x: v3(0.5, 0.8660254037844386, 0.0), y: v3(-0.8660254037844386, 0.5, 0.0), z: v3(0.0, 0.0, 1.0) }
+    let out = mate_project(MATE_REVOLUTE, 2.0, fa, fc, fd)
+    assert out.o.dist(v3(0.0, 0.0, 2.0)) < MATE_EPS
+    assert out.z.dot(fa.z) > 0.999999
+    assert out.x.dot(fd.x) > 0.999999
+    let _ = ()
+}
+
+test "mates: slider slides along the axis and keeps its twist" {
+    let fa = Frame { o: zero3(), ..Frame.world() }
+    let fc = Frame { o: v3(0.0, 0.0, 5.0), ..Frame.world() }
+    // Sideways drag plus a spin about x: the body may only run along z.
+    let fd = Frame { o: v3(30.0, 0.0, 12.0), x: v3(1.0, 0.0, 0.0), y: v3(0.0, 0.0, 1.0), z: v3(0.0, -1.0, 0.0) }
+    let out = mate_project(MATE_SLIDER, 0.0, fa, fc, fd)
+    assert out.o.dist(v3(0.0, 0.0, 12.0)) < MATE_EPS
+    assert out.z.dot(fa.z) > 0.999999
+    // The twist stays where it stood: x did not follow the dragged frame.
+    assert out.x.dot(fc.x) > 0.999999
+    let _ = ()
+}
+
+test "mates: cylindrical rides the axis and turns freely" {
+    let fa = Frame { o: zero3(), ..Frame.world() }
+    let fc = Frame { o: zero3(), ..Frame.world() }
+    let fd = Frame { o: v3(-1.0, 9.0, -6.0), x: v3(-0.7071067811865476, 0.7071067811865476, 0.0), y: v3(-0.7071067811865476, -0.7071067811865476, 0.0), z: v3(0.0, 0.0, 1.0) }
+    let out = mate_project(MATE_CYLINDRICAL, 0.0, fa, fc, fd)
+    assert out.o.dist(v3(0.0, 0.0, -6.0)) < MATE_EPS
+    assert out.z.dot(fa.z) > 0.999999
+    assert out.x.dot(fd.x) > 0.999999
+    let _ = ()
+}
+
+test "mates: planar drops the point onto the plane" {
+    let fa = Frame { o: zero3(), ..Frame.world() }
+    let fc = Frame { o: v3(2.0, 3.0, 0.0), ..Frame.world() }
+    // Lifted off the plane and pushed sideways: only the slide in the plane survives, with a gap of 1.5.
+    let fd = Frame { o: v3(8.0, -4.0, 20.0), x: v3(0.0, 1.0, 0.0), y: v3(-1.0, 0.0, 0.0), z: v3(0.0, 0.0, 1.0) }
+    let out = mate_project(MATE_PLANAR, 1.5, fa, fc, fd)
+    assert out.o.dist(v3(8.0, -4.0, 1.5)) < MATE_EPS
+    assert out.z.dot(fa.z) > 0.999999
+    assert out.x.dot(fd.x) > 0.999999
+    let _ = ()
+}
+
+test "mates: world frame and placement solve round-trip" {
+    let c = MateConnector { body: 3, o: v3(1.0, 2.0, 3.0), z: v3(0.0, 0.0, 1.0), x: v3(1.0, 0.0, 0.0) }
+    let place = Frame { o: v3(4.0, 5.0, 6.0), x: v3(1.0, 0.0, 0.0), y: v3(0.0, 0.0, -1.0), z: v3(0.0, 1.0, 0.0) }
+    let target = Frame { o: v3(7.0, 8.0, 9.0), x: v3(0.0, 1.0, 0.0), y: v3(0.0, 0.0, 1.0), z: v3(1.0, 0.0, 0.0) }
+    let back = mate_world(c, mate_place_for(c, target))
+    assert back.o.dist(target.o) < MATE_EPS
+    assert back.x.dot(target.x) > 0.999999 && back.y.dot(target.y) > 0.999999 && back.z.dot(target.z) > 0.999999
+    // The world frame of a connector under a placement moves with the body.
+    let w = mate_world(c, place)
+    assert w.o.dist(place.at(1.0, 2.0, 3.0)) < MATE_EPS
+    assert w.z.dot(place.z) > 0.999999
+    let _ = ()
+}
+
+test "mates: one step of a drag projects through the mate" {
+    // A slider along z: connector b stands at (5, 0, 0); the hand drags by (0, 7, 3), so only the 3 mm
+    // along the axis may survive.
+    let m = Mate {
+        kind: MATE_SLIDER
+        a: MateConnector { body: 1, o: zero3(), z: v3(0.0, 0.0, 1.0), x: v3(1.0, 0.0, 0.0) }
+        b: MateConnector { body: 2, o: v3(5.0, 0.0, 0.0), z: v3(0.0, 0.0, 1.0), x: v3(1.0, 0.0, 0.0) }
+        d: 0.0
+    }
+    let delta = M4.translate(v3(0.0, 7.0, 3.0))
+    let out = mate_step(m, false, Frame.world(), Frame.world(), delta)
+    // The connector rides to (0, 0, 3); its body follows, keeping the offset of the connector.
+    assert out.o.dist(v3(-5.0, 0.0, 3.0)) < MATE_EPS
+    // Swapped sides: the moving connector a rides the axis line of the fixed b, which runs through (5, 0, 0).
+    let out2 = mate_step(m, true, Frame.world(), Frame.world(), delta)
+    assert out2.o.dist(v3(5.0, 0.0, 3.0)) < MATE_EPS
+    let _ = ()
+}
+
+test "mates: checks refuse bad mates" {
+    let good = Mate {
+        kind: MATE_SLIDER
+        a: MateConnector { body: 1, o: zero3(), z: v3(0.0, 0.0, 1.0), x: v3(1.0, 0.0, 0.0) }
+        b: MateConnector { body: 2, o: v3(5.0, 0.0, 0.0), z: v3(0.0, 0.0, 1.0), x: v3(1.0, 0.0, 0.0) }
+        d: 0.0
+    }
+    assert mate_check(good) == ""
+    let bad = good.clone()
+    bad.kind = 9
+    assert mate_check(bad) == "No such mate kind"
+    bad = good.clone()
+    bad.b.body = 1
+    assert mate_check(bad) == "A mate joins two bodies, not one"
+    bad = good.clone()
+    bad.a.z = zero3()
+    assert mate_check(bad) == "A mate connector axis has no direction"
+    let _ = ()
+}
+
+test "mates: a project file keeps its mates and an old file still opens" {
+    let doc = Doc.new()
+    let a = doc.push(feat_new(FK_BOX))
+    let b = doc.push(feat_new(FK_CYLINDER))
+    let m = Mate {
+        kind: MATE_REVOLUTE
+        a: MateConnector { body: a, o: v3(0.0, 0.0, 5.0), z: v3(0.0, 0.0, 1.0), x: v3(1.0, 0.0, 0.0) }
+        b: MateConnector { body: b, o: v3(2.0, 0.0, 0.0), z: v3(0.0, 1.0, 0.0), x: v3(0.0, 0.0, 1.0) }
+        d: 1.0
+    }
+    assert doc.mate_add(m.clone()) == ""
+    assert doc.mate_add(m) == ""
+    let two = doc.mates_of(a)
+    assert two.len() == 2 && two[0] == 0 && two[1] == 1
+    assert doc.mates_of(a + b + 77).len() == 0
+    let text = std.json.encode(doc.d)
+    let back: DocData = std.json.decode(text)?
+    let ls = back.mates ?? []
+    assert ls.len() == 2
+    assert ls[0].kind == MATE_REVOLUTE && ls[0].d == 1.0
+    assert ls[1].a.body == a && ls[1].b.body == b
+    assert ls[1].a.o.dist(v3(0.0, 0.0, 5.0)) < MATE_EPS
+    assert doc.mate_remove(0) == ""
+    assert doc.mate_remove(9) == "No such mate"
+    assert (doc.d.mates ?? []).len() == 1
+    // A file from before mates carries no list, and the document opens with none.
+    let old = """
+{"format": 2, "features": [], "params": [], "props": [], "next_id": 1, "cursor": 0, "printer": "", "material": "", "refs": []}
+"""
+    let legacy: DocData = std.json.decode(old)?
+    assert legacy.mates is .None
+    let _ = ()
+}
+
+test "mates: dragging a body moves it only as its mates allow" {
+    let doc = Doc.new()
+    let a = doc.push(feat_new(FK_BOX))
+    let b = doc.push(feat_new(FK_CYLINDER))
+    let m = Mate {
+        kind: MATE_SLIDER
+        a: MateConnector { body: a, o: zero3(), z: v3(0.0, 0.0, 1.0), x: v3(1.0, 0.0, 0.0) }
+        b: MateConnector { body: b, o: zero3(), z: v3(0.0, 0.0, 1.0), x: v3(1.0, 0.0, 0.0) }
+        d: 0.0
+    }
+    assert doc.mate_add(m) == ""
+    // No mate on a third body: dragging it says so and moves nothing.
+    let far = M4.translate(v3(100.0, 0.0, 0.0))
+    assert doc.mate_drag(a + b + 1000, far) == "No such body"
+    let delta = M4.translate(v3(6.0, 9.0, 2.5))
+    assert doc.mate_drag(b, delta) == ""
+    assert doc.bodies[1].place.o.dist(v3(0.0, 0.0, 2.5)) < MATE_EPS
+    // The fixed end stands where it stood.
+    assert doc.bodies[0].place.o.dist(zero3()) < MATE_EPS
+    let _ = ()
+}

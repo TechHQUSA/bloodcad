@@ -1,0 +1,494 @@
+/// The animation studio: key frames on top of the document. A track keys one thing over time — the offset
+/// `d` of a mate, the orbit camera, the visibility of a body, or the global explode factor — and the play head
+/// reads every track at one time. Values between two keys run linearly (a visibility key steps: it holds its
+/// value until the next one). The turntable and the exploded view are tracks like any other: the turntable
+/// keys the camera a full turn, the explode track keys the factor 0 to 1. Mates move their body through
+/// `Doc.mate_set`, which re-projects the placement just like a constrained drag does. Everything here is
+/// plain data on `DocData`: older projects open without a track, and undo covers the changes like any other.
+namespace bw
+
+/// The kinds of track, in the order the panel lists them.
+pub const ANIM_MATE: u64 = 0
+pub const ANIM_CAM: u64 = 1
+pub const ANIM_VIS: u64 = 2
+pub const ANIM_EXPLODE: u64 = 3
+/// One past the last kind.
+pub const ANIM_KINDS: u64 = 4
+
+/// The length of a turntable turn and of an explode ramp, in ns.
+pub const ANIM_TT_DUR_NS: u64 = 6000000000
+/// The golden angle, so bodies that sit at the centre still fan out in distinct directions.
+priv const ANIM_GOLDEN: f64 = 2.399963229728653
+
+/// The name of a kind, or "" when `k` is no kind.
+pub fn anim_kind_name(k: u64) -> str {
+    if k == ANIM_MATE { "mate" } else if k == ANIM_CAM { "camera" } else if k == ANIM_VIS { "visibility" } else if k == ANIM_EXPLODE { "explode" } else { "" }
+}
+
+/// One value key: `v` at `t_ns`.
+@derive(Copy, std.Json)
+pub struct AnimKey { pub t_ns: u64, pub v: f64 }
+
+/// One camera key: the orbit parameters at `t_ns`. The field of view and ortho stay as the base camera has them.
+@derive(Copy, std.Json)
+pub struct AnimCamKey { pub t_ns: u64, pub target: V3, pub yaw: f64, pub pitch: f64, pub dist: f64 }
+
+/// One track: the kind, what it keys (a mate index, a body id; 0 for the camera and the explode), the value
+/// keys, and — for the camera kind only — the camera keys.
+@derive(std.Json)
+pub struct AnimTrack { pub kind: u64, pub target: u64, pub keys: Vec<AnimKey>, pub cams: Vec<AnimCamKey> }
+
+/// One placement taken by the exploded view: body `id` moved to `place`.
+pub struct AnimPlace { pub id: u64, pub place: Frame }
+
+/// `a` to `b` at `u` of the way; callers clamp `u` or pick the ends themselves.
+pub fn anim_lerp(a: f64, b: f64, u: f64) -> f64 { a + (b - a) * u }
+
+/// The index of the last key at or before `t_ns`; 0 when all are later (the value clamps to the first).
+priv fn anim_frac(keys: Vec<AnimKey>, t_ns: u64) -> u64 {
+    let out = 0u64
+    for i in 0..keys.len() { if keys[i].t_ns <= t_ns { out = i } }
+    out
+}
+
+/// The value of a track at `t_ns`: linear between the keys for the mate and the explode, stepped for the
+/// visibility. Empty keys give 0.0.
+pub fn anim_val(tr: AnimTrack, t_ns: u64) -> f64 {
+    if tr.keys.len() == 0 { return 0.0 }
+    let i = anim_frac(tr.keys, t_ns)
+    if tr.kind == ANIM_VIS { return tr.keys[i].v }
+    if i + 1 >= tr.keys.len() { return tr.keys[i].v }
+    let a = tr.keys[i]
+    let b = tr.keys[i + 1]
+    if t_ns <= a.t_ns { return a.v }
+    let span = (b.t_ns - a.t_ns).to_f64()
+    if span <= 0.0 { return b.v }
+    anim_lerp(a.v, b.v, (t_ns - a.t_ns).to_f64() / span)
+}
+
+/// Two camera keys mixed at `u`, with the fov and ortho of `base`.
+priv fn anim_cam_mix(a: AnimCamKey, b: AnimCamKey, u: f64, base: Camera) -> Camera {
+    Camera { target: a.target.lerp(b.target, u), yaw: anim_lerp(a.yaw, b.yaw, u), pitch: anim_lerp(a.pitch, b.pitch, u), dist: anim_lerp(a.dist, b.dist, u), fov: base.fov, ortho: base.ortho }
+}
+
+/// The camera of a track at `t_ns`, mixed over the two keys around it; the fov and ortho come from `base`.
+/// A track without camera keys gives `base` back.
+pub fn anim_cam_at(tr: AnimTrack, t_ns: u64, base: Camera) -> Camera {
+    if tr.kind != ANIM_CAM || tr.cams.len() == 0 { return base }
+    let cs = tr.cams
+    if cs.len() == 1 || t_ns <= cs[0].t_ns { return anim_cam_mix(cs[0], cs[0], 0.0, base) }
+    let last = cs.len() - 1
+    if t_ns >= cs[last].t_ns { return anim_cam_mix(cs[last], cs[last], 0.0, base) }
+    for i in 0..last {
+        let a = cs[i]
+        let b = cs[i + 1]
+        if t_ns <= b.t_ns {
+            let span = (b.t_ns - a.t_ns).to_f64()
+            let u = if span <= 0.0 { 1.0 } else { (t_ns - a.t_ns).to_f64() / span }
+            return anim_cam_mix(a, b, u, base)
+        }
+    }
+    anim_cam_mix(cs[last], cs[last], 0.0, base)
+}
+
+/// The keys of a track in time order (an insertion sort: tracks hold a handful of keys).
+priv fn anim_sorted(keys: Vec<AnimKey>) -> Vec<AnimKey> {
+    let out: Vec<AnimKey> = []
+    for k in 0..keys.len() {
+        let key = keys[k]
+        // Where it goes: past every key at its time or earlier.
+        let at = 0u64
+        for i in 0..out.len() { if out[i].t_ns <= key.t_ns { at = i + 1 } }
+        let _ = out.insert(at, key) ?? ()
+    }
+    out
+}
+
+/// The camera keys of a track in time order.
+priv fn anim_cams_sorted(cams: Vec<AnimCamKey>) -> Vec<AnimCamKey> {
+    let out: Vec<AnimCamKey> = []
+    for k in 0..cams.len() {
+        let key = cams[k]
+        let at = 0u64
+        for i in 0..out.len() { if out[i].t_ns <= key.t_ns { at = i + 1 } }
+        let _ = out.insert(at, key) ?? ()
+    }
+    out
+}
+
+/// The turntable: the camera one full turn about its own target in `dur_ns` (a full circle by default).
+pub fn anim_turntable(cam: Camera, dur_ns: u64) -> AnimTrack {
+    let d = if dur_ns == 0 { ANIM_TT_DUR_NS } else { dur_ns }
+    let a = AnimCamKey { t_ns: 0, target: cam.target, yaw: cam.yaw, pitch: cam.pitch, dist: cam.dist }
+    let b = AnimCamKey { t_ns: d, target: cam.target, yaw: cam.yaw + TAU, pitch: cam.pitch, dist: cam.dist }
+    AnimTrack { kind: ANIM_CAM, target: 0, keys: [], cams: [a, b] }
+}
+
+/// The explode ramp: still at 0 for the first half of `dur_ns`, fully open at the end, and held.
+pub fn anim_explode_track(dur_ns: u64) -> AnimTrack {
+    let d = if dur_ns == 0 { ANIM_TT_DUR_NS } else { dur_ns }
+    AnimTrack { kind: ANIM_EXPLODE, target: 0, keys: [AnimKey { t_ns: 0, v: 0.0 }, AnimKey { t_ns: d / 2, v: 1.0 }, AnimKey { t_ns: d, v: 1.0 }], cams: [] }
+}
+
+/// How far the exploded view pushes a body at factor 1: half the diagonal of the model box.
+pub fn anim_spread(bb: Aabb) -> f64 {
+    if bb.is_empty() { return 0.0 }
+    bb.hi.sub(bb.lo).len() * 0.5
+}
+
+/// The placements of the exploded view at `factor`: every placed body moves away from `center` by
+/// `factor * spread` along its own direction; a body at the centre fans out by its index instead.
+pub fn anim_exploded(props: Vec<DocBodyProp>, center: V3, spread: f64, factor: f64) -> Vec<AnimPlace> {
+    let out: Vec<AnimPlace> = []
+    if factor <= 0.0 || spread <= 0.0 { return out }
+    let ring = 0u64
+    for i in 0..props.len() {
+        let .Some(p) = props[i].place else { continue }
+        let dir = p.o.sub(center)
+        if dir.len() > 0.000000001 {
+            let off = dir.norm().scale(factor * spread)
+            out.push(AnimPlace { id: props[i].id, place: Frame { o: p.o.add(off), x: p.x, y: p.y, z: p.z } })
+        } else {
+            let ang = ring.to_f64() * ANIM_GOLDEN
+            let unit = V3 { x: ang.cos(), y: ang.sin(), z: 0.0 }
+            let off = unit.scale(factor * spread)
+            out.push(AnimPlace { id: props[i].id, place: Frame { o: p.o.add(off), x: p.x, y: p.y, z: p.z } })
+            ring += 1
+        }
+    }
+    out
+}
+
+/// "" when the track can go into a document, or why it cannot.
+pub fn anim_check(doc: Doc, tr: AnimTrack) -> str {
+    if tr.kind >= ANIM_KINDS { return "No such animation track" }
+    if tr.kind == ANIM_MATE {
+        if tr.keys.len() == 0 { return "A mate key needs a value and a time" }
+        let ls = doc.d.mates ?? []
+        if tr.target >= ls.len() { return "No such mate" }
+        return ""
+    }
+    if tr.kind == ANIM_VIS {
+        if tr.keys.len() == 0 { return "A visibility key needs a value and a time" }
+        if doc.body_index(tr.target) is .None { return "No such body" }
+        return ""
+    }
+    if tr.kind == ANIM_CAM {
+        if tr.cams.len() == 0 { return "A camera key needs a time" }
+        return ""
+    }
+    if tr.keys.len() == 0 { return "An explode key needs a value and a time" }
+    ""
+}
+
+/// Adds a track to the document. Returns "" or why it was refused. Undo covers it like any other change.
+pub fn Doc.anim_add(mut doc: Doc, tr: AnimTrack) -> str {
+    let why = anim_check(doc, tr)
+    if why != "" { return why }
+    let fixed = if tr.kind == ANIM_CAM { AnimTrack { kind: tr.kind, target: 0, keys: [], cams: anim_cams_sorted(tr.cams) } } else { AnimTrack { kind: tr.kind, target: tr.target, keys: anim_sorted(tr.keys), cams: [] } }
+    let ls = doc.d.anim.clone() ?? []
+    ls.push(fixed)
+    doc.d.anim = .Some(ls)
+    ""
+}
+
+/// Replaces every track of one kind and target with `tr` (the turntable and the explode keep one each).
+/// Returns "" or why the track was refused; then the old track stays.
+pub fn Doc.anim_set_one(mut doc: Doc, tr: AnimTrack) -> str {
+    let why = anim_check(doc, tr)
+    if why != "" { return why }
+    let ls = doc.d.anim.clone() ?? []
+    let out: Vec<AnimTrack> = []
+    for i in 0..ls.len() { if !(ls[i].kind == tr.kind && ls[i].target == tr.target) { out.push(ls[i].clone()) } }
+    doc.d.anim = .Some(out)
+    doc.anim_add(tr)
+}
+
+/// Removes the track at index `i`. Returns "" or why there is no such track.
+pub fn Doc.anim_remove(mut doc: Doc, i: u64) -> str {
+    let ls = doc.d.anim.clone() ?? []
+    if i >= ls.len() { return "No such animation track" }
+    let out: Vec<AnimTrack> = []
+    for k in 0..ls.len() { if k != i { out.push(ls[k].clone()) } }
+    doc.d.anim = .Some(out)
+    ""
+}
+
+/// The tracks of the document, in order. An older project has none.
+pub fn Doc.anim_tracks(doc: Doc) -> Vec<AnimTrack> { doc.d.anim.clone() ?? [] }
+
+/// Keys one value on the track of kind `kind` and target `target` at `t_ns`: makes the track when it is not
+/// there yet and replaces any key already at that time. Returns "" or why it was refused.
+pub fn Doc.anim_key(mut doc: Doc, kind: u64, target: u64, t_ns: u64, v: f64) -> str {
+    if kind != ANIM_MATE && kind != ANIM_VIS && kind != ANIM_EXPLODE { return "" }
+    let ls = doc.d.anim.clone() ?? []
+    let keys: Vec<AnimKey> = []
+    let found = false
+    for i in 0..ls.len() {
+        if ls[i].kind == kind && ls[i].target == target {
+            found = true
+            for j in 0..ls[i].keys.len() { let kj = ls[i].keys[j]; if kj.t_ns != t_ns { keys.push(kj) } }
+        }
+    }
+    keys.push(AnimKey { t_ns, v })
+    let tr = AnimTrack { kind, target, keys: anim_sorted(keys), cams: [] }
+    if !found {
+        let why = anim_check(doc, tr)
+        if why != "" { return why }
+    }
+    let out: Vec<AnimTrack> = []
+    let done = false
+    for i in 0..ls.len() {
+        if ls[i].kind == kind && ls[i].target == target && !done { out.push(tr.clone()); done = true } else { out.push(ls[i].clone()) }
+    }
+    if !done { out.push(tr) }
+    doc.d.anim = .Some(out)
+    ""
+}
+
+/// Keys the camera on the camera track at `t_ns`, replacing any key already at that time.
+pub fn Doc.anim_cam_key(mut doc: Doc, t_ns: u64, cam: Camera) -> str {
+    let k = AnimCamKey { t_ns, target: cam.target, yaw: cam.yaw, pitch: cam.pitch, dist: cam.dist }
+    let ls = doc.d.anim.clone() ?? []
+    let cams: Vec<AnimCamKey> = []
+    for i in 0..ls.len() {
+        if ls[i].kind == ANIM_CAM {
+            for j in 0..ls[i].cams.len() { let kj = ls[i].cams[j]; if kj.t_ns != t_ns { cams.push(kj) } }
+        }
+    }
+    cams.push(k)
+    let tr = AnimTrack { kind: ANIM_CAM, target: 0, keys: [], cams: anim_cams_sorted(cams) }
+    let out: Vec<AnimTrack> = []
+    let done = false
+    for i in 0..ls.len() {
+        if ls[i].kind == ANIM_CAM && !done { out.push(tr.clone()); done = true } else { out.push(ls[i].clone()) }
+    }
+    if !done { out.push(tr) }
+    doc.d.anim = .Some(out)
+    ""
+}
+
+/// The last time any track reaches: the loop length of a playback. 0 when there is no track.
+pub fn anim_span(tracks: Vec<AnimTrack>) -> u64 {
+    let out = 0u64
+    for i in 0..tracks.len() {
+        let tr = tracks[i].clone()
+        for k in 0..tr.keys.len() { if tr.keys[k].t_ns > out { out = tr.keys[k].t_ns } }
+        for k in 0..tr.cams.len() { if tr.cams[k].t_ns > out { out = tr.cams[k].t_ns } }
+    }
+    out
+}
+
+/// Sets the offset `d` of the mate at index `i` and re-projects the moving body's placement through it, so
+/// the body obeys the new value just like a constrained drag. Returns "" or why nothing moved.
+pub fn Doc.mate_set(mut doc: Doc, i: u64, d: f64) -> str {
+    let ls = doc.d.mates.clone() ?? []
+    if i >= ls.len() { return "No such mate" }
+    let m0 = ls[i].clone()
+    let m = Mate { kind: m0.kind, a: m0.a, b: m0.b, d }
+    ls[i] = m.clone()
+    doc.d.mates = .Some(ls)
+    let af = doc.body_index(m.a.body)
+    let bf = doc.body_index(m.b.body)
+    if af is .None || bf is .None { return "A mate body is gone" }
+    let .Some(ai) = af else { return "A mate body is gone" }
+    let .Some(bi) = bf else { return "A mate body is gone" }
+    // The body that carries connector b moves; the one that carries a holds. An identity delta reads the
+    // current placement as the request, so the projection only enforces the constraint at the new offset.
+    let place = mate_step(m, false, doc.bodies[ai].place, doc.bodies[bi].place, M4.identity())
+    doc.try_place(m.b.body, place)
+}
+
+/// Applies every mate and visibility track at `t_ns`. The camera and the explode are view effects: the
+/// session keys them from `anim_cam_at` and `anim_exploded`. Returns "" or why a track found no mate.
+pub fn Doc.anim_apply(mut doc: Doc, t_ns: u64) -> str {
+    let tracks = doc.d.anim.clone() ?? []
+    for i in 0..tracks.len() {
+        let tr = tracks[i].clone()
+        if tr.kind == ANIM_MATE {
+            let why = doc.mate_set(tr.target, anim_val(tr, t_ns))
+            if why != "" { return why }
+        } else if tr.kind == ANIM_VIS {
+            doc.set_body_hidden(tr.target, anim_val(tr, t_ns) >= 0.5)
+        }
+    }
+    ""
+}
+
+test "anim: kinds and names" {
+    assert anim_kind_name(ANIM_MATE) == "mate"
+    assert anim_kind_name(ANIM_CAM) == "camera"
+    assert anim_kind_name(ANIM_VIS) == "visibility"
+    assert anim_kind_name(ANIM_EXPLODE) == "explode"
+    assert anim_kind_name(99) == ""
+    assert ANIM_KINDS == 4
+    let _ = ()
+}
+
+test "anim: values run linearly between keys and clamp at the ends" {
+    let tr = AnimTrack { kind: ANIM_MATE, target: 0, keys: [AnimKey { t_ns: 100, v: 0.0 }, AnimKey { t_ns: 300, v: 20.0 }], cams: [] }
+    assert anim_val(tr, 0) == 0.0
+    assert anim_val(tr, 100) == 0.0
+    assert anim_val(tr, 200) == 10.0
+    assert (anim_val(tr, 250) - 15.0).abs() < 0.0000001
+    assert anim_val(tr, 300) == 20.0
+    assert anim_val(tr, 9000) == 20.0
+    let empty = AnimTrack { kind: ANIM_MATE, target: 0, keys: [], cams: [] }
+    assert anim_val(empty, 5) == 0.0
+    let one = AnimTrack { kind: ANIM_MATE, target: 0, keys: [AnimKey { t_ns: 5, v: 3.0 }], cams: [] }
+    assert anim_val(one, 0) == 3.0 && anim_val(one, 5000) == 3.0
+    let _ = ()
+}
+
+test "anim: visibility steps and never blends" {
+    let tr = AnimTrack { kind: ANIM_VIS, target: 4, keys: [AnimKey { t_ns: 0, v: 1.0 }, AnimKey { t_ns: 100, v: 0.0 }], cams: [] }
+    assert anim_val(tr, 0) == 1.0
+    assert anim_val(tr, 99) == 1.0
+    assert anim_val(tr, 100) == 0.0
+    assert anim_val(tr, 5000) == 0.0
+    let _ = ()
+}
+
+test "anim: the camera mixes over the keys around the time and keeps fov and ortho" {
+    let base = Camera { target: v3(0.0, 0.0, 0.0), yaw: 0.1, pitch: 0.2, dist: 50.0, fov: 42.0, ortho: true }
+    let a = AnimCamKey { t_ns: 0, target: v3(1.0, 0.0, 0.0), yaw: 0.0, pitch: 0.0, dist: 100.0 }
+    let b = AnimCamKey { t_ns: 100, target: v3(3.0, 0.0, 0.0), yaw: 2.0, pitch: 1.0, dist: 200.0 }
+    let tr = AnimTrack { kind: ANIM_CAM, target: 0, keys: [], cams: [a, b] }
+    let mid = anim_cam_at(tr, 50, base)
+    assert (mid.dist - 150.0).abs() < 0.0000001
+    assert (mid.yaw - 1.0).abs() < 0.0000001
+    assert (mid.target.x - 2.0).abs() < 0.0000001
+    assert mid.fov == 42.0 && mid.ortho
+    let before = anim_cam_at(tr, 0, base)
+    assert (before.dist - 100.0).abs() < 0.0000001
+    let after = anim_cam_at(tr, 500, base)
+    assert (after.dist - 200.0).abs() < 0.0000001 && (after.yaw - 2.0).abs() < 0.0000001
+    let none = AnimTrack { kind: ANIM_CAM, target: 0, keys: [], cams: [] }
+    assert anim_cam_at(none, 10, base).dist == 50.0
+    let _ = ()
+}
+
+test "anim: the turntable turns a full circle and keeps the rest of the camera" {
+    let cam = Camera { target: v3(5.0, 5.0, 0.0), yaw: 0.3, pitch: 0.7, dist: 80.0, fov: 35.0, ortho: false }
+    let tr = anim_turntable(cam, 0)
+    assert tr.kind == ANIM_CAM && tr.cams.len() == 2
+    assert tr.cams[0].t_ns == 0 && tr.cams[1].t_ns == ANIM_TT_DUR_NS
+    let end = anim_cam_at(tr, ANIM_TT_DUR_NS, cam)
+    assert (end.yaw - (cam.yaw + TAU)).abs() < 0.0000001
+    assert (end.pitch - 0.7).abs() < 0.0000001 && (end.dist - 80.0).abs() < 0.0000001
+    assert end.target.dist(cam.target) < 0.0000001
+    let half = anim_cam_at(tr, ANIM_TT_DUR_NS / 2, cam)
+    assert (half.yaw - (cam.yaw + TAU / 2.0)).abs() < 0.00001
+    let _ = ()
+}
+
+test "anim: the explode ramp is still, then opens, and holds" {
+    let tr = anim_explode_track(1000)
+    assert anim_val(tr, 0) == 0.0
+    assert anim_val(tr, 500) == 1.0
+    assert anim_val(tr, 1000) == 1.0
+    assert anim_val(tr, 4000) == 1.0
+    let _ = ()
+}
+
+test "anim: keys sort by time and a key at the same time replaces" {
+    let doc = Doc.new()
+    let _ = doc.anim_key(ANIM_EXPLODE, 0, 300, 5.0)
+    let _ = doc.anim_key(ANIM_EXPLODE, 0, 100, 1.0)
+    let ls = doc.anim_tracks()
+    assert ls.len() == 1 && ls[0].keys.len() == 2
+    assert ls[0].keys[0].t_ns == 100 && ls[0].keys[1].t_ns == 300
+    let _ = doc.anim_key(ANIM_EXPLODE, 0, 100, 9.0)
+    let ls2 = doc.anim_tracks()
+    assert ls2[0].keys.len() == 2 && ls2[0].keys[0].v == 9.0
+    let _ = ()
+}
+
+test "anim: a track checks its kind, its mate and its body" {
+    let doc = Doc.new()
+    assert anim_check(doc, AnimTrack { kind: 9, target: 0, keys: [], cams: [] }) != ""
+    assert doc.anim_add(AnimTrack { kind: ANIM_MATE, target: 0, keys: [AnimKey { t_ns: 0, v: 0.0 }], cams: [] }) == "No such mate"
+    assert doc.anim_add(AnimTrack { kind: ANIM_VIS, target: 77, keys: [AnimKey { t_ns: 0, v: 1.0 }], cams: [] }) == "No such body"
+    assert doc.anim_add(AnimTrack { kind: ANIM_CAM, target: 0, keys: [], cams: [] }) == "A camera key needs a time"
+    assert doc.anim_remove(3) == "No such animation track"
+    assert doc.anim_tracks().len() == 0
+    let _ = ()
+}
+
+test "anim: the span is the last time of any track" {
+    assert anim_span([]) == 0
+    let a = AnimTrack { kind: ANIM_MATE, target: 0, keys: [AnimKey { t_ns: 100, v: 0.0 }, AnimKey { t_ns: 400, v: 1.0 }], cams: [] }
+    let b = anim_turntable(Camera.default(), 250)
+    assert anim_span([a, b]) == 400
+    let _ = ()
+}
+
+test "anim: the exploded view pushes placed bodies out and fans the ones at the centre" {
+    let w = Frame.world()
+    let props: Vec<DocBodyProp> = [
+        DocBodyProp { id: 1, name: "a", color: 0, hidden: false, group: .None, place: .Some(Frame { o: v3(10.0, 0.0, 0.0), ..w }) },
+        DocBodyProp { id: 2, name: "b", color: 0, hidden: false, group: .None, place: .Some(w) },
+        DocBodyProp { id: 3, name: "c", color: 0, hidden: false, group: .None, place: .None }
+    ]
+    let out = anim_exploded(props, zero3(), 5.0, 1.0)
+    assert out.len() == 2
+    assert (out[0].place.o.x - 15.0).abs() < 0.0000001 && out[0].place.o.y.abs() < 0.0000001
+    // The body at the centre fans out on its own; the one off-centre keeps its direction.
+    let out2 = anim_exploded([props[0].clone(), props[1].clone()], zero3(), 5.0, 1.0)
+    assert (out2[0].place.o.x - 15.0).abs() < 0.0000001
+    assert out2[1].place.o.len() > 4.9 && out2[1].place.o.len() < 5.1
+    assert out2[0].place.o.sub(out2[1].place.o).len() > 1.0
+    let flat = anim_exploded(props, zero3(), 5.0, 0.0)
+    assert flat.len() == 0
+    let _ = ()
+}
+
+test "anim: mate_set moves the moving body to the new offset and holds the fixed one" {
+    let doc = Doc.new()
+    let _a = doc.push(feat_new(FK_BOX))
+    let b = feat_new(FK_BOX)
+    let _bb = doc.push(b)
+    assert doc.bodies.len() >= 2
+    let id_a = doc.bodies[0].id
+    let id_b = doc.bodies[1].id
+    // A slider along z between the two boxes: connector a on the fixed box at the origin, b on the mover.
+    let ca = MateConnector { body: id_a, o: zero3(), z: v3(0.0, 0.0, 1.0), x: v3(1.0, 0.0, 0.0) }
+    let cb = MateConnector { body: id_b, o: zero3(), z: v3(0.0, 0.0, 1.0), x: v3(1.0, 0.0, 0.0) }
+    let why = doc.mate_add(Mate { kind: MATE_SLIDER, a: ca, b: cb, d: 0.0 })
+    assert why == ""
+    doc.place(id_b, Frame { o: v3(30.0, 0.0, 0.0), ..Frame.world() })
+    let why2 = doc.mate_set(0, 12.0)
+    assert why2 == ""
+    let ml = doc.d.mates ?? []
+    assert ml[0].d == 12.0
+    let bi = doc.body_index(id_b)
+    let .Some(bi2) = bi else { return }
+    // The mover now stands on the axis of the fixed connector, 12 mm along z.
+    assert doc.bodies[bi2].place.o.dist(v3(0.0, 0.0, 12.0)) < 0.000001
+    assert doc.mate_set(9, 0.0) == "No such mate"
+    let _ = ()
+}
+
+test "anim: apply keys mates and visibility at one time" {
+    let doc = Doc.new()
+    let _a = doc.push(feat_new(FK_BOX))
+    let b = feat_new(FK_BOX)
+    let _bb = doc.push(b)
+    let id_a = doc.bodies[0].id
+    let id_b = doc.bodies[1].id
+    let ca = MateConnector { body: id_a, o: zero3(), z: v3(0.0, 0.0, 1.0), x: v3(1.0, 0.0, 0.0) }
+    let cb = MateConnector { body: id_b, o: zero3(), z: v3(0.0, 0.0, 1.0), x: v3(1.0, 0.0, 0.0) }
+    let _ = doc.mate_add(Mate { kind: MATE_SLIDER, a: ca, b: cb, d: 0.0 })
+    let _ = doc.anim_key(ANIM_MATE, 0, 0, 0.0)
+    let _ = doc.anim_key(ANIM_MATE, 0, 1000, 40.0)
+    let _ = doc.anim_key(ANIM_VIS, id_b, 0, 1.0)
+    let _ = doc.anim_key(ANIM_VIS, id_b, 1000, 0.0)
+    assert doc.anim_apply(500) == ""
+    let bi = doc.body_index(id_b)
+    let .Some(bi2) = bi else { return }
+    assert (doc.bodies[bi2].place.o.z - 20.0).abs() < 0.000001
+    assert doc.bodies[bi2].hidden
+    assert doc.anim_apply(2000) == ""
+    assert !doc.bodies[bi2].hidden
+    let _ = ()
+}
