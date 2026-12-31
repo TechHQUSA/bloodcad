@@ -1,0 +1,194 @@
+/// The list a recording Canvas writes: what the chip should draw, in order (design doc 2.3).
+/// Six numbers per command and sixteen per mark; nothing here keeps an allocation between frames.
+namespace bw
+
+// Command kinds the marks carry. One number each, so the list never has to guess.
+pub const DL_TRI: f64 = 0.0
+pub const DL_ADD: f64 = 1.0
+pub const DL_STROKE: f64 = 2.0
+pub const DL_RING: f64 = 3.0
+pub const DL_RECT: f64 = 4.0
+pub const DL_SKY: f64 = 5.0
+pub const DL_VIGN: f64 = 7.0
+/// A command: kind, first, count, mesh number, flags, first state byte.
+pub const DL_CMD_MARKS: u32 = 0
+pub const DL_CMD_MESH: u32 = 1
+pub const DL_CMD_EDGES: u32 = 2
+
+/// What the calls recorded. `cmds`: 6 numbers each: kind, first, count, mesh number, flags, first state byte.
+/// `items`: 16 numbers for each mark. `draws`: 48 numbers for each body or its edges. `states`: 1 byte for each face.
+pub struct DrawList {
+    pub cmds: Vec<u32>,
+    pub items: Vec<f32>,
+    pub draws: Vec<f32>,
+    pub states: Vec<u8>,
+    /// Mesh keys in the order of the numbers in `cmds`.
+    pub keys: Vec<u64>,
+    /// Depth in the buffer: near / z, or a - b * z.
+    pub near: f64,
+    pub a: f64,
+    pub b: f64,
+    pub persp: bool,
+    /// A fault on purpose.
+    pub nobias: bool,
+}
+
+pub fn dl_new() -> DrawList {
+    DrawList { cmds: [], items: [], draws: [], states: [], keys: [], near: 1.0, a: 1.0, b: 0.0, persp: true, nobias: false }
+}
+
+/// Starts a picture. `box` holds all bodies that show.
+pub fn Canvas.record(mut cv: Canvas, cam: Camera, box: Aabb) {
+    cv.rec = true
+    cv.dl.cmds.clear()
+    cv.dl.items.clear()
+    cv.dl.draws.clear()
+    cv.dl.states.clear()
+    cv.dl.keys.clear()
+    let v = rs_view(cam, cv.w.to_f64(), cv.h.to_f64())
+    let far = v.near * 2.0
+    for k in 0..8u64 {
+        let p = V3 { x: if k & 1 == 0 { box.lo.x } else { box.hi.x }, y: if k & 2 == 0 { box.lo.y } else { box.hi.y }, z: if k & 4 == 0 { box.lo.z } else { box.hi.z } }
+        far = maxf(far, v.local(p).z * 1.001 + 1.0)
+    }
+    cv.dl.near = v.near
+    cv.dl.persp = v.persp
+    cv.dl.b = 1.0 / (far - v.near)
+    cv.dl.a = 1.0 + v.near * cv.dl.b
+}
+
+priv fn dl_put(mut out: Vec<f32>, x: f64) { out.push(x.to_f32()) }
+
+/// The depth that a mark with this q must have so that "not behind the buffer" is the test of the software.
+pub fn dl_depth(l: DrawList, q: f64, bias_k: f64) -> f64 {
+    if l.persp { l.near * q * 1.0005 / (1.0 - bias_k) } else { l.a - l.b * (q - bias_k) / 1.0005 }
+}
+
+pub fn dl_mark(mut l: DrawList, kind: f64, color: u32, alpha: u32, extra: f64, data: [f64]) {
+    let n = l.cmds.len()
+    if n >= 6 && l.cmds[n - 6] == DL_CMD_MARKS { l.cmds[n - 4] += 1 } else {
+        l.cmds.push(DL_CMD_MARKS)
+        l.cmds.push((l.items.len() / 16).to_u32())
+        l.cmds.push(1)
+        l.cmds.push(0)
+        l.cmds.push(0)
+        l.cmds.push(0)
+    }
+    dl_put(mut l.items, kind)
+    dl_put(mut l.items, color.to_f64())
+    dl_put(mut l.items, alpha.to_f64())
+    dl_put(mut l.items, extra)
+    for i in 0..12u64 { dl_put(mut l.items, if i < data.len() { data[i] } else { 0.0 }) }
+}
+
+/// The first 48 numbers that a body and its edges share.
+priv fn dl_place(mut l: DrawList, v: RsView, model: M4, color: u32, w: f64, h: f64) {
+    let ax: [V3; 3] = [v.r, v.u, v.f]
+    let off = v.local(V3 { x: model.m[3], y: model.m[7], z: model.m[11] })
+    for i in 0..3u64 {
+        dl_put(mut l.draws, ax[i].x * model.m[0] + ax[i].y * model.m[4] + ax[i].z * model.m[8])
+        dl_put(mut l.draws, ax[i].x * model.m[1] + ax[i].y * model.m[5] + ax[i].z * model.m[9])
+        dl_put(mut l.draws, ax[i].x * model.m[2] + ax[i].y * model.m[6] + ax[i].z * model.m[10])
+        dl_put(mut l.draws, off.get(i))
+    }
+    let sign = if model.det() < 0.0 { 0.0 - 1.0 } else { 1.0 }
+    let row0 = V3 { x: model.m[0], y: model.m[1], z: model.m[2] }
+    let row1 = V3 { x: model.m[4], y: model.m[5], z: model.m[6] }
+    let row2 = V3 { x: model.m[8], y: model.m[9], z: model.m[10] }
+    let c0 = row1.cross(row2).scale(sign)
+    let c1 = row2.cross(row0).scale(sign)
+    let c2 = row0.cross(row1).scale(sign)
+    for i in 0..3u64 {
+        let n = c0.scale(ax[i].x).madd(c1, ax[i].y).madd(c2, ax[i].z)
+        dl_put(mut l.draws, n.x)
+        dl_put(mut l.draws, n.y)
+        dl_put(mut l.draws, n.z)
+    }
+    dl_put(mut l.draws, v.scale)
+    dl_put(mut l.draws, w)
+    dl_put(mut l.draws, h)
+    dl_put(mut l.draws, if v.persp { 1.0 } else { 0.0 })
+    dl_put(mut l.draws, l.near)
+    dl_put(mut l.draws, l.a)
+    dl_put(mut l.draws, l.b)
+    dl_put(mut l.draws, color.to_f64())
+}
+
+priv fn dl_number(mut l: DrawList, key: u64) -> u32 {
+    for i in 0..l.keys.len() { if l.keys[i] == key { return i.to_u32() } }
+    l.keys.push(key)
+    (l.keys.len() - 1).to_u32()
+}
+
+pub fn dl_mesh(mut l: DrawList, v: RsView, m: RenderMesh, model: M4, color: u32, look: RsLook, tint: RsTint) {
+    let at = (l.draws.len() / 48).to_u32()
+    dl_place(mut l, v, model, color, v.cx * 2.0, v.cy * 2.0)
+    // World up, in the view.
+    dl_put(mut l.draws, v.r.z)
+    dl_put(mut l.draws, v.u.z)
+    dl_put(mut l.draws, v.f.z)
+    dl_put(mut l.draws, clampf(look.gloss, 0.0, 1.0) * 150.0)
+    dl_put(mut l.draws, look.hover.to_f64())
+    dl_put(mut l.draws, look.select.to_f64())
+    dl_put(mut l.draws, tint.body.to_f64())
+    dl_put(mut l.draws, if tint.ghost { 128.0 } else { 255.0 })
+    let any = false
+    for i in 0..tint.faces.len() { if tint.faces[i] != 0 { any = true } }
+    dl_put(mut l.draws, if any { tint.faces.len().to_f64() } else { 0.0 })
+    while l.draws.len() < (at.to_u64() + 1) * 48 { l.draws.push(0.0) }
+    let first = l.states.len()
+    if any { for i in 0..tint.faces.len() { l.states.push(tint.faces[i]) } }
+    // Byte offsets of a buffer in the shader: a multiple of 4 is enough on Apple chips, 256 on others.
+    while l.states.len() % 256 != 0 { l.states.push(0u8) }
+    let number = dl_number(mut l, m.key)
+    l.cmds.push(DL_CMD_MESH)
+    l.cmds.push(at)
+    l.cmds.push(m.face.len().to_u32())
+    l.cmds.push(number)
+    l.cmds.push((if tint.ghost { 1u32 } else { 0u32 }) | (if model.det() < 0.0 { 2u32 } else { 0u32 }))
+    l.cmds.push(first.to_u32())
+}
+
+pub fn dl_edges(mut l: DrawList, v: RsView, m: RenderMesh, model: M4, color: u32, width: f64) {
+    if m.edge_f.len() == 0 { return }
+    let at = (l.draws.len() / 48).to_u32()
+    dl_place(mut l, v, model, color, v.cx * 2.0, v.cy * 2.0)
+    let bias_k = if l.nobias { 0.0 } else { maxf(width, 1.0) / v.scale }
+    dl_put(mut l.draws, clampf(width, 1.0, 64.0))
+    // The depth of a point of the line: k / z, or a - b * z.
+    dl_put(mut l.draws, l.near * 1.0005 / (1.0 - bias_k))
+    dl_put(mut l.draws, l.a + l.b * bias_k / 1.0005)
+    dl_put(mut l.draws, l.b / 1.0005)
+    while l.draws.len() < (at.to_u64() + 1) * 48 { l.draws.push(0.0) }
+    let number = dl_number(mut l, m.key)
+    l.cmds.push(DL_CMD_EDGES)
+    l.cmds.push(at)
+    l.cmds.push((m.edge_f.len() / 2).to_u32())
+    l.cmds.push(number)
+    l.cmds.push(0)
+    l.cmds.push(0)
+}
+
+test "a recorded mark carries its kind, colour, alpha and twelve numbers" {
+    let l = dl_new()
+    let col: u32 = 0x123456
+    dl_mark(mut l, DL_TRI, col, 128, 0.0, [1.0, 2.0])
+    assert l.cmds.len() == 6 && l.cmds[0] == DL_CMD_MARKS && l.cmds[2] == 1 && l.items.len() == 16
+    assert l.items[0].to_f64() == DL_TRI && l.items[1].to_f64() == col.to_f64() && l.items[2].to_f64() == 128.0
+    // The extra numbers fill the rest with zeroes.
+    assert l.items[4].to_f64() == 1.0 && l.items[5].to_f64() == 2.0 && l.items[6].to_f64() == 0.0
+    // A second mark joins the same command instead of starting a new one.
+    dl_mark(mut l, DL_RECT, 0, 255, 0.0, [3.0, 4.0, 5.0, 6.0])
+    assert l.cmds.len() == 6 && l.cmds[2] == 2 && l.items.len() == 32
+    let _ = dbg(l.items[20])
+}
+
+test "the depth of a mark grows with its distance" {
+    let l = dl_new()
+    let near = dl_depth(l, 1.0, 0.0)
+    let far = dl_depth(l, 2.0, 0.0)
+    assert far > near && near > 0.0
+    // The bias moves every point by the same rule the software depth uses (`rs_tri` passes `1.0 / v.scale`).
+    assert dl_depth(l, 1.0, 0.25) > dl_depth(l, 1.0, 0.0)
+    let _ = dbg(near)
+}
