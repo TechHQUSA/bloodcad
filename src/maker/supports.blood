@@ -1,0 +1,607 @@
+/// Print supports: fins and wedges under the overhangs, webbed forms that save filament, and a
+/// paint mask for the overhang faces the automatic map lets alone. The bed is z = 0 and "down" is
+/// -Z, as in printcheck.blood. Connected overhang faces form regions; one region takes one shape.
+namespace bw
+
+pub struct SfError { pub msg: str }
+
+/// What a region takes. Auto picks a fin for a long region and a wedge for a small round one.
+pub const SF_AUTO: u8 = 0
+pub const SF_FIN: u8 = 1
+pub const SF_WEDGE: u8 = 2
+
+/// The overhang angle the supports assume, degrees from vertical: the stiffest common material.
+pub const SF_OVERHANG_DEG: f64 = 45.0
+
+@derive(Copy)
+pub struct SfParams {
+    /// SF_AUTO, SF_FIN or SF_WEDGE.
+    pub style: u8
+    /// Fin plate thickness, mm.
+    pub thick: f64
+    /// Web cell size, mm: 0 makes solid fins, otherwise every fin is a frame with a diamond lattice.
+    pub cell: f64
+    /// Clearance between the support tip and the part, mm.
+    pub gap: f64
+}
+
+/// The parameters of a Supports step, as its four slots read them.
+pub fn sf_params(style: f64, thick: f64, cell: f64, gap: f64) -> SfParams {
+    let st = style.to_u8()
+    if st > SF_WEDGE { st = SF_AUTO }
+    SfParams { style: st, thick: maxf(thick, 0.4), cell: maxf(cell, 0.0), gap: maxf(gap, 0.0) }
+}
+
+pub fn sf_default() -> SfParams { sf_params(SF_AUTO.to_f64(), 0.8, 0.0, 0.2) }
+
+/// Faces whose boxes come this close (mm) with a like normal belong to one region.
+const SF_MERGE: f64 = 4.0
+
+/// Fins are at most this far apart (mm), so a wide underside gets more than one plate.
+const SF_SPACING: f64 = 12.0
+
+/// A region narrower than this on its short side takes wedges when the style is Auto.
+const SF_MIN_WEB: f64 = 4.0
+
+/// The width of a web rib and of the fin frame, mm.
+const SF_RIB: f64 = 1.0
+
+/// Plates and wedge feet reach this far (mm) past the overhang faces, so a union overlaps the part.
+const SF_LIP: f64 = 0.2
+
+/// At most this many ribs per family in one fin.
+const SF_MAX_LINES: u64 = 64
+
+/// The radius of a paint brush stroke, mm: how far a painted point reaches over the faces.
+pub const SF_BRUSH: f64 = 5.0
+
+/// Regions are capped so one step cannot run away.
+const SF_MAX_REGIONS: u64 = 64
+
+/// One region of overhang: where it is, how it lies, and how far down it reaches.
+priv struct SfRegion {
+    /// The middle of the face centres.
+    pub c: V3
+    /// The long horizontal direction and its perpendicular.
+    pub u: V3
+    pub v: V3
+    /// Half the extent of the face corners along u and v.
+    pub hu: f64
+    pub hv: f64
+    /// The lowest point of the region, z.
+    pub low: f64
+}
+
+/// The unit Z direction.
+priv fn sf_zhat() -> V3 { v3(0.0, 0.0, 1.0) }
+
+priv fn sf_near(a: f64, b: f64) -> bool { absf(a - b) < 0.000001 }
+
+/// The support solid of every region of `map`, as one piece. Fails when there is nothing to
+/// support, the map does not fit the part, or the shapes are too complex to combine.
+pub fn sf_supports(part: Solid, map: [u8], bed_z: f64, p: SfParams) -> Solid fails { SfError } {
+    if map.len() != part.ntri() { fail SfError { msg: "The overhang map does not fit the part" } }
+    let need = 0u64
+    for t in 0..map.len() { if map[t] == 1u8 { need += 1 } }
+    if need > 20000 { fail SfError { msg: "Too many overhang faces to support at once" } }
+    let regs = sf_regions(part, map)
+    if regs.len() == 0 { fail SfError { msg: "The print check found no overhang to support" } }
+    if regs.len() > SF_MAX_REGIONS { fail SfError { msg: "Too many separate overhang areas to support at once" } }
+    let down = v3(0.0, 0.0, 0.0 - 1.0)
+    let parts: Vec<Solid> = []
+    for ri in 0..regs.len() {
+        let r = regs[ri]
+        // Where the support stands: the lowest surface found below it, or the bed when there is none.
+        let z0 = bed_z
+        let found = false
+        let pts: Vec<V3> = [r.c, r.c.madd(r.u, r.hu * 0.45), r.c.madd(r.u.neg(), r.hu * 0.45), r.c.madd(r.v, r.hv * 0.45), r.c.madd(r.v.neg(), r.hv * 0.45)]
+        for i in 0..pts.len() {
+            let ro = v3(pts[i].x, pts[i].y, r.low - 0.02)
+            if pc_raycast(part, ro, down) is .Some((d, _)) {
+                let lz = ro.z - d
+                if !found { z0 = lz; found = true } else { z0 = minf(z0, lz) }
+            }
+        }
+        let z1 = r.low - p.gap
+        if z1 - z0 < 0.4 { continue }
+        // The shapes stand at absolute z; only the middle in x and y comes from the region.
+        let r0 = SfRegion { c: v3(r.c.x, r.c.y, 0.0), u: r.u, v: r.v, hu: r.hu, hv: r.hv, low: r.low }
+        let long = maxf(r.hu, r.hv) * 2.0
+        let short = minf(r.hu, r.hv) * 2.0
+        let style = if p.style != SF_AUTO { p.style } else if short < SF_MIN_WEB || long / short < 2.0 { SF_WEDGE } else { SF_FIN }
+        if style == SF_FIN {
+            sf_fin_all(r0, z0, z1, p, mut parts)
+        } else {
+            parts.push(sf_wedge(r0.c, r0.u, r0.v, r0.hu, r0.hv, z0, z1, p.thick))
+        }
+    }
+    if parts.len() == 0 { fail SfError { msg: "The print check found no overhang to support" } }
+    if parts.len() == 1 { return parts[0].clone() }
+    let joined = csg_union_all(parts) catch { CsgError { .. } => Solid.new() }
+    if joined.is_empty() { fail SfError { msg: "These supports are too complex to combine" } }
+    joined
+}
+
+/// One region as the parameters ask: a fin (one plate, or a row of plates, solid or webbed) or a wedge.
+priv fn sf_fin_all(r: SfRegion, z0: f64, z1: f64, p: SfParams, mut out: Vec<Solid>) {
+    let h = z1 - z0
+    let hu = r.hu + SF_LIP
+    let nf = ((r.hv * 2.0) / SF_SPACING).ceil().to_u64()
+    if nf < 1 { nf = 1 }
+    if nf > 8 { nf = 8 }
+    let rw = maxf(p.thick, SF_RIB)
+    for i in 0..nf {
+        let vo = 0.0 - r.hv + (i.to_f64() + 0.5) * (r.hv * 2.0 / nf.to_f64())
+        let c = r.c.madd(r.v, vo)
+        if p.cell <= 0.0 || h < 3.0 * rw || minf(r.hu, r.hv) < 2.0 * rw {
+            // A solid plate, when no web is asked for or there is no room to put one in.
+            out.push(sf_prism(c.madd(sf_zhat(), (z0 + z1) * 0.5), r.u.scale(hu), r.v.scale(p.thick * 0.5), sf_zhat().scale(h * 0.5)))
+        } else {
+            sf_webbed_fin(c, r.u, r.v, r.hu, z0, z1, rw, p, mut out)
+        }
+    }
+}
+
+/// An oriented box: half edges `e1`, `e2`, `e3` from the centre `c`. The second edge is turned so the
+/// basis is right-handed first, and the windings below then always face out.
+priv fn sf_prism(c: V3, e1: V3, e2: V3, e3: V3) -> Solid {
+    let a2 = e2
+    if e1.cross(e2).dot(e3) < 0.0 { a2 = e2.neg() }
+    let s = Solid.new()
+    let va = s.vert(c.add(e1).add(a2).add(e3))
+    let vb = s.vert(c.sub(e1).add(a2).add(e3))
+    let vc = s.vert(c.sub(e1).sub(a2).add(e3))
+    let vd = s.vert(c.add(e1).sub(a2).add(e3))
+    let ve = s.vert(c.add(e1).add(a2).sub(e3))
+    let vf = s.vert(c.sub(e1).add(a2).sub(e3))
+    let vg = s.vert(c.sub(e1).sub(a2).sub(e3))
+    let vh = s.vert(c.add(e1).sub(a2).sub(e3))
+    let n1 = e1.norm()
+    let n2 = a2.norm()
+    let n3 = e3.norm()
+    // Each face takes its four corners in the order that winds them out for a right-handed basis.
+    let f1 = s.face(face_plane(0, c, n1))
+    s.add_quad(vd, vh, ve, va, f1)
+    let f2 = s.face(face_plane(1, c, n1.neg()))
+    s.add_quad(vc, vb, vf, vg, f2)
+    let f3 = s.face(face_plane(2, c, n2))
+    s.add_quad(vb, va, ve, vf, f3)
+    let f4 = s.face(face_plane(3, c, n2.neg()))
+    s.add_quad(vd, vc, vg, vh, f4)
+    let f5 = s.face(face_plane(4, c, n3))
+    s.add_quad(vd, va, vb, vc, f5)
+    let f6 = s.face(face_plane(5, c, n3.neg()))
+    s.add_quad(vh, vg, vf, ve, f6)
+    s
+}
+
+/// A wedge: the footprint at the bottom, tapered to a small top at `z1`, sides at most 45 degrees
+/// from vertical. The foot is at least as wide as the fin thickness, so a sliver region still has meat.
+priv fn sf_wedge(c: V3, u: V3, v: V3, hu: f64, hv: f64, z0: f64, z1: f64, thick: f64) -> Solid {
+    let h = z1 - z0
+    let bu = maxf(hu, thick) + SF_LIP
+    let bv = maxf(hv, thick) + SF_LIP
+    let tu = maxf(thick * 0.5, minf(bu, bu - h))
+    let tv = maxf(thick * 0.5, minf(bv, bv - h))
+    let iu = bu - tu
+    let iv = bv - tv
+    let z = sf_zhat()
+    let s = Solid.new()
+    let ab = s.vert(c.madd(u, 0.0 - bu).madd(v, 0.0 - bv).add(v3(0.0, 0.0, z0)))
+    let bb = s.vert(c.madd(u, bu).madd(v, 0.0 - bv).add(v3(0.0, 0.0, z0)))
+    let cb = s.vert(c.madd(u, bu).madd(v, bv).add(v3(0.0, 0.0, z0)))
+    let db = s.vert(c.madd(u, 0.0 - bu).madd(v, bv).add(v3(0.0, 0.0, z0)))
+    let at = s.vert(c.madd(u, 0.0 - tu).madd(v, 0.0 - tv).add(v3(0.0, 0.0, z1)))
+    let bt = s.vert(c.madd(u, tu).madd(v, 0.0 - tv).add(v3(0.0, 0.0, z1)))
+    let ct = s.vert(c.madd(u, tu).madd(v, tv).add(v3(0.0, 0.0, z1)))
+    let dt = s.vert(c.madd(u, 0.0 - tu).madd(v, tv).add(v3(0.0, 0.0, z1)))
+    let f0 = s.face(face_plane(0, c, z.neg()))
+    s.add_quad(ab, db, cb, bb, f0)
+    let f1 = s.face(face_plane(1, c, z))
+    s.add_quad(at, bt, ct, dt, f1)
+    // Each side runs from one bottom corner pair to the next top pair; its normal leans inward by the taper.
+    let m = v.neg().scale(h).add(z.scale(iv)).norm()
+    let f2 = s.face(face_plane(2, c, m))
+    s.add_quad(ab, bb, bt, at, f2)
+    let m2 = u.scale(h).add(z.scale(iu)).norm()
+    let f3 = s.face(face_plane(3, c, m2))
+    s.add_quad(bb, cb, ct, bt, f3)
+    let m3 = v.scale(h).add(z.scale(iv)).norm()
+    let f4 = s.face(face_plane(4, c, m3))
+    s.add_quad(cb, db, dt, ct, f4)
+    let m4 = u.neg().scale(h).add(z.scale(iu)).norm()
+    let f5 = s.face(face_plane(5, c, m4))
+    s.add_quad(db, ab, at, dt, f5)
+    s
+}
+
+/// A fin as a frame with a diamond lattice inside: ribs of width `rw` at `cell` mm apart in the
+/// plane of the plate. Every rib is its own box; the union at the end makes one piece.
+priv fn sf_webbed_fin(c: V3, u: V3, v: V3, hu: f64, z0: f64, z1: f64, rw: f64, p: SfParams, mut out: Vec<Solid>) {
+    let h = z1 - z0
+    let zc = (z0 + z1) * 0.5
+    let t2 = p.thick * 0.5
+    let hu = hu + SF_LIP
+    // The frame around the edge of the plate face.
+    let e_h = u.scale(hu)
+    let e_rw = sf_zhat().scale(rw * 0.5)
+    let e_t = v.scale(t2)
+    out.push(sf_prism(c.madd(sf_zhat(), z0 + rw * 0.5), e_h, e_rw, e_t))
+    out.push(sf_prism(c.madd(sf_zhat(), z1 - rw * 0.5), e_h, e_rw, e_t))
+    let e_v = sf_zhat().scale(h * 0.5)
+    let e_u = u.scale(rw * 0.5)
+    out.push(sf_prism(c.madd(u, 0.0 - hu + rw * 0.5).madd(sf_zhat(), zc), e_u, e_v, e_t))
+    out.push(sf_prism(c.madd(u, hu - rw * 0.5).madd(sf_zhat(), zc), e_u, e_v, e_t))
+    // The lattice inside the frame, in two diagonal families. The ribs reach into the frame bars
+    // by half a rib width, so every union overlaps instead of touching face to face.
+    let iu = hu - rw * 0.5
+    let iz0 = z0 + rw * 0.5
+    let iz1 = z1 - rw * 0.5
+    if iu <= 0.5 || iz1 - iz0 <= 0.5 { return }
+    let root = 0.7071067811865476
+    let dus: Vec<f64> = [root, root]
+    let dzs: Vec<f64> = [root, 0.0 - root]
+    let mus: Vec<f64> = [0.0 - root, root]
+    let mzs: Vec<f64> = [root, root]
+    for fi in 0..2 {
+        let du = dus[fi]
+        let dz = dzs[fi]
+        let mu = mus[fi]
+        let mz = mzs[fi]
+        // The offsets of the lines that still cross the inner rectangle.
+        let kmin = 1.0e300
+        let kmax = 0.0 - 1.0e300
+        for su in [0.0 - iu, iu] {
+            for sz in [iz0, iz1] {
+                let k = su * mu + sz * mz
+                kmin = minf(kmin, k)
+                kmax = maxf(kmax, k)
+            }
+        }
+        let span = kmax - kmin
+        if span <= 0.0 { continue }
+        let cell = p.cell
+        if (span / cell).floor().to_u64() + 1 > SF_MAX_LINES { cell = span / (SF_MAX_LINES - 1).to_f64() }
+        let count = (span / cell).floor().to_u64() + 1
+        for li in 0..count {
+            let k = kmin + li.to_f64() * cell
+            let seg = sf_clip(k * mu, k * mz, du, dz, iu, iz0, iz1)
+            if seg.len() < 2 { continue }
+            let t0 = seg[0]
+            let t1 = seg[1]
+            let midu = k * mu + (t0 + t1) * 0.5 * du
+            let midz = k * mz + (t0 + t1) * 0.5 * dz
+            let rc = c.madd(u, midu).madd(sf_zhat(), midz)
+            let e1 = u.scale(du * (t1 - t0) * 0.5).add(sf_zhat().scale(dz * (t1 - t0) * 0.5))
+            let e2 = u.scale(mu * rw * 0.5).add(sf_zhat().scale(mz * rw * 0.5))
+            out.push(sf_prism(rc, e1, e2, e_t))
+        }
+    }
+}
+
+/// The piece of the line `k*(mu,mz) + t*(du,dz)` inside the rectangle: [t0, t1], or empty when the
+/// line misses it or its piece is shorter than half a millimetre.
+priv fn sf_clip(ku: f64, kz: f64, du: f64, dz: f64, hu: f64, z0: f64, z1: f64) -> Vec<f64> {
+    let t0 = 0.0 - 1.0e300
+    let t1 = 1.0e300
+    if absf(du) < 0.0000000001 {
+        if ku < 0.0 - hu || ku > hu { return [] }
+    } else {
+        let a = (0.0 - hu - ku) / du
+        let b = (hu - ku) / du
+        t0 = maxf(t0, minf(a, b))
+        t1 = minf(t1, maxf(a, b))
+    }
+    if absf(dz) < 0.0000000001 {
+        if kz < z0 || kz > z1 { return [] }
+    } else {
+        let a = (z0 - kz) / dz
+        let b = (z1 - kz) / dz
+        t0 = maxf(t0, minf(a, b))
+        t1 = minf(t1, maxf(a, b))
+    }
+    if t1 - t0 < 0.5 { return [] }
+    [t0, t1]
+}
+
+/// The regions of `map`: the overhang faces grouped by how close their boxes are and how alike
+/// their normals are, each with its middle, axes, extent and lowest point.
+priv fn sf_regions(s: Solid, map: [u8]) -> Vec<SfRegion> {
+    let out: Vec<SfRegion> = []
+    let olist: Vec<u64> = []
+    for t in 0..s.ntri() { if map[t] == 1u8 { olist.push(t) } }
+    let m = olist.len()
+    if m == 0 { return out }
+    let cell = SF_MERGE
+    let bias: i64 = 1048576
+    let parent = Vec.filled<u64>(m, 0u64)
+    for i in 0..m { parent[i] = i }
+    let rank = Vec.filled<u64>(m, 0u64)
+    // The XY box of every face, and the cells it is registered in.
+    let bx0 = Vec.filled<f64>(m, 0.0)
+    let bx1 = Vec.filled<f64>(m, 0.0)
+    let by0 = Vec.filled<f64>(m, 0.0)
+    let by1 = Vec.filled<f64>(m, 0.0)
+    let cells: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..m {
+        let t = olist[i]
+        let a = s.pos[s.tri[t * 3]]
+        let b = s.pos[s.tri[t * 3 + 1]]
+        let c = s.pos[s.tri[t * 3 + 2]]
+        bx0[i] = minf(a.x, minf(b.x, c.x))
+        bx1[i] = maxf(a.x, maxf(b.x, c.x))
+        by0[i] = minf(a.y, minf(b.y, c.y))
+        by1[i] = maxf(a.y, maxf(b.y, c.y))
+        let ix0 = ((bx0[i] / cell).floor()).to_i64() + bias
+        let ix1 = ((bx1[i] / cell).floor()).to_i64() + bias
+        let iy0 = ((by0[i] / cell).floor()).to_i64() + bias
+        let iy1 = ((by1[i] / cell).floor()).to_i64() + bias
+        for cx in ix0..(ix1 + 1) {
+            for cy in iy0..(iy1 + 1) {
+                let key = (cx * 2097152 + cy).to_u64()
+                let l: Vec<u64> = cells.lookup(key) ?? []
+                l.push(i)
+                cells.insert(key, move l)
+            }
+        }
+    }
+    // Unite the faces whose boxes come close and whose normals agree.
+    let lim = SF_MERGE * 1.5
+    for i in 0..m {
+        let ni = s.tri_normal(olist[i]).norm()
+        let ix0 = ((bx0[i] / cell).floor()).to_i64() + bias
+        let iy0 = ((by0[i] / cell).floor()).to_i64() + bias
+        for cx in (ix0 - 1)..(ix0 + 2) {
+            for cy in (iy0 - 1)..(iy0 + 2) {
+                let key = (cx * 2097152 + cy).to_u64()
+                if cells.lookup(key) is .None { continue }
+                let list: Vec<u64> = cells.lookup(key) ?? []
+                for j in list {
+                    if j >= i { continue }
+                    let gx = maxf(0.0, maxf(bx0[i] - bx1[j], bx0[j] - bx1[i]))
+                    let gy = maxf(0.0, maxf(by0[i] - by1[j], by0[j] - by1[i]))
+                    if gx * gx + gy * gy > lim * lim { continue }
+                    let nj = s.tri_normal(olist[j]).norm()
+                    if ni.dot(nj) <= 0.5 { continue }
+                    // Union by the smaller rank, with the path halved on the way.
+                    let ra = i
+                    while parent[ra] != ra {
+                        parent[ra] = parent[parent[ra]]
+                        ra = parent[ra]
+                    }
+                    let rb = j
+                    while parent[rb] != rb {
+                        parent[rb] = parent[parent[rb]]
+                        rb = parent[rb]
+                    }
+                    if ra == rb { continue }
+                    if rank[ra] < rank[rb] {
+                        parent[ra] = rb
+                    } else if rank[ra] > rank[rb] {
+                        parent[rb] = ra
+                    } else {
+                        parent[rb] = ra
+                        rank[ra] += 1
+                    }
+                }
+            }
+        }
+    }
+    // The members of every root, in face order.
+    let marked: Map<u64, u8> = Map.new()
+    let roots: Vec<u64> = []
+    for i in 0..m {
+        let r = i
+        while parent[r] != r {
+            parent[r] = parent[parent[r]]
+            r = parent[r]
+        }
+        if marked.lookup(r) is .None {
+            marked.insert(r, 1u8)
+            roots.push(r)
+        }
+    }
+    let members: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..m {
+        let r = i
+        while parent[r] != r {
+            parent[r] = parent[parent[r]]
+            r = parent[r]
+        }
+        let l: Vec<u64> = members.lookup(r) ?? []
+        l.push(olist[i])
+        members.insert(r, move l)
+    }
+    for ri in 0..roots.len() {
+        let list: Vec<u64> = members.lookup(roots[ri]) ?? []
+        out.push(sf_region_of(s, list))
+    }
+    out
+}
+
+/// One region from its faces: the middle of the centres, the long horizontal axis, the extents.
+priv fn sf_region_of(s: Solid, tris: [u64]) -> SfRegion {
+    let cx = 0.0
+    let cy = 0.0
+    let cz = 0.0
+    let low = 1.0e300
+    for i in 0..tris.len() {
+        let t = tris[i]
+        let c = s.tri_center(t)
+        cx += c.x
+        cy += c.y
+        cz += c.z
+        for k in 0..3u64 { low = minf(low, s.pos[s.tri[t * 3 + k]].z) }
+    }
+    let n = tris.len().to_f64()
+    cx = cx / n
+    cy = cy / n
+    cz = cz / n
+    // The axes of the unique corners: centres alone are too few on a coarse mesh, and a corner
+    // counted twice would lean the axis off the rectangle. Corners are deduped by their position
+    // rounded to an eighth of a millimetre, which is far finer than any feature here.
+    let seen: Map<u64, u8> = Map.new()
+    let corners: Vec<V3> = []
+    for i in 0..tris.len() {
+        let t = tris[i]
+        for k in 0..3u64 {
+            let p = s.pos[s.tri[t * 3 + k]]
+            let qx = (p.x * 8.0 + 0.5).floor().to_i64()
+            let qy = (p.y * 8.0 + 0.5).floor().to_i64()
+            let qz = (p.z * 8.0 + 0.5).floor().to_i64()
+            let key = (((qx + 65536) * 131072 + (qy + 65536)) * 131072 + (qz + 65536)).to_u64()
+            if seen.lookup(key) is .None {
+                seen.insert(key, 1u8)
+                corners.push(p)
+            }
+        }
+    }
+    let sxx = 0.0
+    let syy = 0.0
+    let sxy = 0.0
+    for i in 0..corners.len() {
+        let p = corners[i]
+        let dx = p.x - cx
+        let dy = p.y - cy
+        sxx += dx * dx
+        syy += dy * dy
+        sxy += dx * dy
+    }
+    let ang = if absf(sxx - syy) < 0.000000001 && absf(sxy) < 0.000000001 { 0.0 } else { 0.5 * std.f64.atan2(2.0 * sxy, sxx - syy) }
+    let u = v3(ang.cos(), ang.sin(), 0.0)
+    let v = v3(0.0 - ang.sin(), ang.cos(), 0.0)
+    // How far the face corners reach along the axes.
+    let hu = 0.0
+    let hv = 0.0
+    for i in 0..tris.len() {
+        let t = tris[i]
+        for k in 0..3u64 {
+            let p = s.pos[s.tri[t * 3 + k]]
+            let du = (p.x - cx) * u.x + (p.y - cy) * u.y
+            let dv = (p.x - cx) * v.x + (p.y - cy) * v.y
+            hu = maxf(hu, absf(du))
+            hv = maxf(hv, absf(dv))
+        }
+    }
+    SfRegion { c: v3(cx, cy, cz), u, v, hu, hv, low }
+}
+
+/// The map with the painted spots forced: every fine face whose middle is within `radius` mm of a
+/// painted point counts as needing support, even where the automatic map says it is all right.
+pub fn sf_paint_mask(s: Solid, map: [u8], pts: [V3], radius: f64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(map.len())
+    for t in 0..map.len() { out.push(map[t]) }
+    if radius <= 0.0 { return out }
+    for t in 0..out.len() {
+        if out[t] != 0u8 { continue }
+        // Only a face that looks down can be an overhang; painting never touches the rest.
+        let n = s.tri_normal(t)
+        if n.z > 0.0 - 0.01 { continue }
+        let c = s.tri_center(t)
+        for i in 0..pts.len() {
+            if c.dist(pts[i]) <= radius { out[t] = 1u8; break }
+        }
+    }
+    out
+}
+
+/// The map with the selected faces forced, whatever the automatic map says about them.
+pub fn sf_force_faces(s: Solid, map: [u8], refs: [FRef]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(map.len())
+    for t in 0..map.len() { out.push(map[t]) }
+    for i in 0..refs.len() {
+        let idxs = s.faces_tagged(refs[i].feat, refs[i].local)
+        for fi in idxs {
+            for t in 0..s.ntri() {
+                if s.tface[t] == fi && out[t] == 0u8 { out[t] = 1u8 }
+            }
+        }
+    }
+    out
+}
+
+test "supports: a fin grows under the slab of a T and rests on the bed" {
+    // A narrow column with a wide slab: the undersides take thin plates.
+    let col = prim_box(v3(0.0 - 2.5, 0.0 - 2.5, 0.0), v3(2.5, 2.5, 20.0))
+    let slab = prim_box(v3(0.0 - 15.0, 0.0 - 2.5, 20.0), v3(15.0, 2.5, 25.0))
+    let t = csg_union(col, slab)?
+    let map = pc_overhang_map(t, 45.0)
+    let sup = sf_supports(t, map, 0.0, sf_default())?
+    assert sup.is_closed()
+    assert sf_near(sup.bbox().lo.z, 0.0)
+    assert sf_near(sup.bbox().hi.z, 19.8)
+    // The plate is thin across the slab and as long as its undersides.
+    assert sup.bbox().size().y < 1.0
+    assert sup.bbox().size().x > 28.0
+}
+
+test "supports: a wedge grows under a small floating patch" {
+    let s = prim_box(v3(0.0, 0.0, 5.0), v3(6.0, 6.0, 7.0))
+    let map = pc_overhang_map_at(s, 45.0, 0.0)
+    let sup = sf_supports(s, map, 0.0, sf_default())?
+    assert sup.is_closed()
+    assert sf_near(sup.bbox().lo.z, 0.0)
+    assert sf_near(sup.bbox().hi.z, 4.8)
+    // Tapered: less than the box above it pressed straight down.
+    assert sup.volume() > 0.0 && sup.volume() < 36.0 * 4.8
+}
+
+test "supports: webbed fins use less filament than solid ones" {
+    let col = prim_box(v3(0.0 - 2.5, 0.0 - 2.5, 0.0), v3(2.5, 2.5, 20.0))
+    let slab = prim_box(v3(0.0 - 15.0, 0.0 - 2.5, 20.0), v3(15.0, 2.5, 25.0))
+    let t = csg_union(col, slab)?
+    let map = pc_overhang_map(t, 45.0)
+    let solid = sf_supports(t, map, 0.0, sf_params(SF_AUTO.to_f64(), 0.8, 0.0, 0.2))?
+    let web = sf_supports(t, map, 0.0, sf_params(SF_AUTO.to_f64(), 0.8, 4.0, 0.2))?
+    assert web.is_closed() && solid.is_closed()
+    assert web.volume() > 0.0
+    assert web.volume() < solid.volume() * 0.75
+    assert sf_near(web.bbox().lo.z, 0.0) && sf_near(web.bbox().hi.z, 19.8)
+}
+
+test "supports: a wide underside gets more than one fin" {
+    // A cantilever 30 mm long and 14 wide: two plates across the width at 12 mm spacing.
+    let wall = prim_box(v3(0.0, 0.0 - 7.0, 0.0), v3(4.0, 7.0, 20.0))
+    let slab = prim_box(v3(0.0, 0.0 - 7.0, 20.0), v3(34.0, 7.0, 24.0))
+    let l = csg_union(wall, slab)?
+    let map = pc_overhang_map(l, 45.0)
+    let sup = sf_supports(l, map, 0.0, sf_default())?
+    assert sup.is_closed()
+    assert sf_near(sup.bbox().lo.z, 0.0) && sf_near(sup.bbox().hi.z, 19.8)
+    // Two plates at y = -3.5 and +3.5, each 0.8 thick: the pair spans 7.8 mm; each carries the
+    // 30 mm of underside clear of the wall, plus the lip.
+    assert sf_near(sup.bbox().size().y, 7.8)
+    assert sup.volume() > 900.0 && sup.volume() < 1050.0
+}
+
+test "supports: paint forces faces the automatic map lets alone" {
+    // A 1.5 mm ledge prints as a bridge: the automatic map leaves it alone.
+    let post = prim_box(v3(0.0, 0.0, 0.0), v3(5.0, 40.0, 10.0))
+    let ledge = csg_union(post, prim_box(v3(0.0, 0.0, 10.0), v3(6.5, 40.0, 13.0)))?
+    let map0 = pc_overhang_map_at(ledge, 45.0, 0.0)
+    for c in map0 { assert c != 1u8 }
+    let same = sf_paint_mask(ledge, map0, [v3(5.75, 10.0, 10.0)], 0.0)
+    for i in 0..same.len() { assert same[i] == map0[i] }
+    // Two strokes along the ledge underside: only faces near them are forced.
+    let pts: Vec<V3> = [v3(5.75, 13.3, 10.0), v3(5.75, 26.7, 10.0)]
+    let map1 = sf_paint_mask(ledge, map0, pts, 3.0)
+    let forced = 0u64
+    for t in 0..map1.len() { if map1[t] == 1u8 { forced += 1 } }
+    assert forced >= 1 && forced <= 3
+    let sup = sf_supports(ledge, map1, 0.0, sf_default())?
+    assert sup.is_closed()
+    assert sf_near(sup.bbox().lo.z, 0.0)
+    assert sup.bbox().hi.z < 9.81
+}
+
+test "supports: nothing to do is an error" {
+    let s = prim_box(v3(0.0, 0.0, 0.0), v3(20.0, 20.0, 20.0))
+    let map = pc_overhang_map(s, 45.0)
+    let why = ""
+    let out = sf_supports(s, map, 0.0, sf_default()) catch { SfError { msg } => { why = msg; Solid.new() } }
+    assert why == "The print check found no overhang to support" && out.is_empty()
+    let bad: Vec<u8> = []
+    let why2 = ""
+    let out2 = sf_supports(s, bad, 0.0, sf_default()) catch { SfError { msg } => { why2 = msg; Solid.new() } }
+    assert why2 == "The overhang map does not fit the part" && out2.is_empty()
+}
