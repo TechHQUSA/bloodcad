@@ -215,19 +215,24 @@ priv fn igsi_v3(p: [f64], i: u64) -> V3 fails { IoError } {
 
 priv struct IgsiXf { m: M4, on: bool }
 
-/// The transformation matrix (entity 124) of entity `i`.
-priv fn igsi_xf(f: IgsiFile, mut left: BrlBudget, i: u64) -> IgsiXf fails { IoError } {
-    let x = f.des[i].xf
-    if x == 0 { return IgsiXf { m: M4.identity(), on: false } }
-    let k = (x - 1) / 2
-    if k >= f.des.len() || f.des[k].kind != 124 { fail igsi_bad("an entity has a matrix that is not in the file") }
+/// The matrix of the entity 124 `k`, from its parameter data: three columns of a turn and a move.
+priv fn igsi_m4(f: IgsiFile, mut left: BrlBudget, k: u64) -> M4 fails { IoError } {
     let p = igsi_params(f, mut left, k)?
     let m: [f64; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
     for j in 0..12u64 {
         m[j] = igsi_at(p, j + 1)?
         if !brl_fin(m[j]) { fail igsi_bad("a matrix has a number that is out of range") }
     }
-    IgsiXf { m: M4 { m }, on: true }
+    M4 { m }
+}
+
+/// The transformation matrix (entity 124) of entity `i`.
+priv fn igsi_xf(f: IgsiFile, mut left: BrlBudget, i: u64) -> IgsiXf fails { IoError } {
+    let x = f.des[i].xf
+    if x == 0 { return IgsiXf { m: M4.identity(), on: false } }
+    let k = (x - 1) / 2
+    if k >= f.des.len() || f.des[k].kind != 124 { fail igsi_bad("an entity has a matrix that is not in the file") }
+    IgsiXf { m: igsi_m4(f, mut left, k)?, on: true }
 }
 
 /// One curve entity with the part of it in use. `ok` false: the type is not read.
@@ -849,36 +854,77 @@ priv fn igsi_solid(f: IgsiFile, mut cx: IgsiCtx, de: u64) fails { IoError } {
     if body.shells.len() > 0 { cx.m.bodies.push(move body) }
 }
 
-priv fn igsi_root(mut parent: Vec<u64>, i: u64) -> u64 {
-    let r = i
-    while parent[r] != r { r = parent[r] }
-    let k = i
-    while parent[k] != r {
-        let next = parent[k]
-        parent[k] = r
-        k = next
-    }
-    r
+/// A part of the file that stands at a place: entity `e`, read on its own, at the matrix `m`.
+priv struct IgsiQ { m: M4, e: u64 }
+
+/// What the scan of the copies found: the parts that stand at a place, the entities that exist only
+/// through their places (the file does not read them again as roots), and the placements that could
+/// not be read.
+priv struct IgsiScan { q: Vec<IgsiQ>, managed: Map<u64, bool>, bad: u64 }
+
+/// The matrix of the directory entry of entity `i` (0: the identity). One that cannot be read counts
+/// in `bad` and stands as the identity, so that the part comes in where its points are.
+priv fn igsi_place_of(f: IgsiFile, mut left: BrlBudget, i: u64, mut sc: IgsiScan) -> M4 {
+    if f.des[i].xf == 0 { return M4.identity() }
+    let x = igsi_xf(f, mut left, i) catch { IoError { .. } => IgsiXf { m: M4.identity(), on: false } }
+    if !x.on { sc.bad += 1 }
+    x.m
 }
 
-/// An IGES file as a model. Lengths are in millimetres.
-pub fn igsi_decode(text: [u8]) -> BrlModel fails { IoError } { igsi_decode_in(text, brl_budget())? }
-
-/// The same with limits of its own.
-pub fn igsi_decode_in(text: [u8], left: BrlBudget) -> BrlModel fails { IoError } {
-    let f = igsi_parse(text)?
-    let tol = IGSI_PAIR / f.scale
-    let cx = IgsiCtx { m: brl_model_new(), w: Welder.new(tol), tol, ekey: Map.new(), used: [], lists: Map.new(), vmap: Map.new(), emap: Map.new(), fmap: Map.new(), smap: Map.new(), left: left.clone() }
-    let other: u64 = 0
-    let placed: u64 = 0
-    for i in 0..f.des.len() {
-        let kind = f.des[i].kind
-        if kind == 144 { let _ = igsi_face(f, mut cx, i)? }
-        if kind == 143 { other = kind }
-        // Copies of a group of entities (408, in rows 412 and 414) and of solids (430, 184), and a move of a whole face or solid.
-        if kind == 408 || kind == 412 || kind == 414 || kind == 430 || kind == 184 || ((kind == 144 || kind == 186) && f.des[i].xf != 0) { placed += 1 }
+/// Resolves the solid entity `i` into the parts it places: a 430 names one solid, a 184 names its
+/// items each with a matrix of its own; below them the geometry entities stand at the product of the
+/// matrices, the outermost last. Each geometry entity joins `sc` as a part that exists only through
+/// its place, so that the file does not read it again as a root. A solid of a type that is not read,
+/// or one that repeats too deep, counts in `bad`. The number back is always 0; it is there so that a
+/// failure of one entry can be caught at the caller without losing the rest.
+priv fn igsi_resolve(f: IgsiFile, mut left: BrlBudget, i: u64, m: M4, depth: u64, mut sc: IgsiScan) -> u64 fails { IoError } {
+    let kind = f.des[i].kind
+    if kind == 144 || kind == 186 {
+        let mi = igsi_place_of(f, mut left, i, mut sc)
+        let mm = m.mul(mi)
+        if brl_place_ok(mm) {
+            sc.managed.insert(i, true)
+            sc.q.push(IgsiQ { m: mm, e: i })
+        } else {
+            sc.bad += 1
+        }
+        return 0
     }
-    // Trimmed surfaces that share an edge are one body.
+    if depth > 8 {
+        sc.bad += 1
+        return 0
+    }
+    if kind == 430 {
+        let p = igsi_params(f, mut left, i)?
+        let t = igsi_ptr(f, p, 1)?
+        let mi = igsi_place_of(f, mut left, i, mut sc)
+        return igsi_resolve(f, mut left, t, m.mul(mi), depth + 1, mut sc)?
+    }
+    if kind == 184 {
+        let p = igsi_params(f, mut left, i)?
+        let n = igsi_count(p, 1, BRL_MAX_ENTITIES)?
+        let mi = igsi_place_of(f, mut left, i, mut sc)
+        let base = m.mul(mi)
+        for k in 0..n {
+            let t = igsi_ptr(f, p, 2 + k)?
+            // The matrix of the item (0: none, the identity); it is applied before the ones outside.
+            let mk = M4.identity()
+            let j = 2 + n + k
+            if j < p.len() && p[j] != 0.0 {
+                let km = igsi_ptr(f, p, j)?
+                if f.des[km].kind == 124 { mk = igsi_m4(f, mut left, km)? } else { sc.bad += 1 }
+            }
+            let _ = igsi_resolve(f, mut left, t, base.mul(mk), depth + 1, mut sc)?
+        }
+        return 0
+    }
+    sc.bad += 1
+    0
+}
+
+/// Puts the faces of `cx` that share an edge into bodies: one body per group of faces that are
+/// connected by edges. Solids bring their own bodies and stay apart.
+priv fn igsi_group(mut cx: IgsiCtx) {
     let nf = cx.m.faces.len()
     let parent: Vec<u64> = Vec.with_capacity<u64>(nf)
     for i in 0..nf { parent.push(i) }
@@ -911,18 +957,172 @@ pub fn igsi_decode_in(text: [u8], left: BrlBudget) -> BrlModel fails { IoError }
         }
         cx.m.bodies[bi].shells[0].push(fi)
     }
+}
+
+/// One geometry entity of the file as a model of its own, for a part that stands at a place: its welder
+/// and its caches are its own, so it shares nothing with the rest of the file. `pool` is what is left
+/// of the limits; it comes back with the model.
+priv fn igsi_part(f: IgsiFile, tol: f64, mut pool: BrlBudget, i: u64) -> (BrlModel, BrlBudget) fails { IoError } {
+    let cx = IgsiCtx { m: brl_model_new(), w: Welder.new(tol), tol, ekey: Map.new(), used: [], lists: Map.new(), vmap: Map.new(), emap: Map.new(), fmap: Map.new(), smap: Map.new(), left: pool.clone() }
+    let kind = f.des[i].kind
+    if kind == 144 {
+        let _ = igsi_face(f, mut cx, i)?
+        // Trimmed surfaces that share an edge are one body; solids bring their own and stay apart.
+        igsi_group(mut cx)
+    } else if kind == 186 {
+        igsi_solid(f, mut cx, i)?
+    }
+    cx.m.points = cx.w.pts.clone()
+    let m = std.mem.replace(mut cx.m, brl_model_new())
+    (m, cx.left)
+}
+
+/// Adds the model `sub` of one placed part to the model of the file, with new numbers for all of its
+/// indices, and its notes to the notes of the file. The geometry keeps the numbers of the file: the
+/// place carries the matrix.
+priv fn igsi_merge(mut cx: IgsiCtx, sub: BrlModel) {
+    let pp = cx.m.points.len()
+    let pc = cx.m.curves.len()
+    let ps = cx.m.surfs.len()
+    let pe = cx.m.edges.len()
+    let pf = cx.m.faces.len()
+    for i in 0..sub.points.len() { cx.m.points.push(sub.points[i]) }
+    for i in 0..sub.curves.len() { cx.m.curves.push(sub.curves[i].clone()) }
+    for i in 0..sub.surfs.len() {
+        let s = sub.surfs[i].clone()
+        if s.curve != NONE { s.curve = pc + s.curve }
+        cx.m.surfs.push(move s)
+    }
+    for i in 0..sub.edges.len() {
+        let e = sub.edges[i]
+        let curve = if e.curve == NONE { NONE } else { pc + e.curve }
+        cx.m.edges.push(BrlEdge { curve, a: pp + e.a, b: pp + e.b, ..e })
+    }
+    for i in 0..sub.faces.len() {
+        let fa = sub.faces[i]
+        let loops: Vec<Vec<BrlUse>> = []
+        for j in 0..fa.loops.len() {
+            let uses: Vec<BrlUse> = []
+            for k in 0..fa.loops[j].len() {
+                let u = fa.loops[j][k]
+                uses.push(BrlUse { edge: pe + u.edge, rev: u.rev })
+            }
+            loops.push(move uses)
+        }
+        cx.m.faces.push(BrlFace { surf: ps + fa.surf, sense: fa.sense, loops: move loops })
+    }
+    for i in 0..sub.bodies.len() {
+        let b = sub.bodies[i]
+        let shells: Vec<Vec<u64>> = []
+        for j in 0..b.shells.len() {
+            let sh: Vec<u64> = []
+            for k in 0..b.shells[j].len() { sh.push(pf + b.shells[j][k]) }
+            shells.push(move sh)
+        }
+        cx.m.bodies.push(BrlBody { shells: move shells })
+    }
+    for i in 0..sub.skipped.len() { brl_skip(mut cx.m, sub.skipped[i]) }
+}
+
+priv fn igsi_root(mut parent: Vec<u64>, i: u64) -> u64 {
+    let r = i
+    while parent[r] != r { r = parent[r] }
+    let k = i
+    while parent[k] != r {
+        let next = parent[k]
+        parent[k] = r
+        k = next
+    }
+    r
+}
+
+/// An IGES file as a model. Lengths are in millimetres. A part that the file places — by a matrix on
+/// its directory entry, by a solid instance (430) or by a solid assembly (184) — stands where the file
+/// puts it; the geometry of a part that such an entity names exists only through its places. Groups
+/// (408, in rows 412 and 414) are still not read, and the file says so.
+pub fn igsi_decode(text: [u8]) -> BrlModel fails { IoError } { igsi_decode_in(text, brl_budget())? }
+
+/// The same with limits of its own.
+pub fn igsi_decode_in(text: [u8], left: BrlBudget) -> BrlModel fails { IoError } {
+    let f = igsi_parse(text)?
+    let tol = IGSI_PAIR / f.scale
+    // The copies first, so that their geometry is not read twice below.
+    let room = left.clone()
+    let sc = IgsiScan { q: [], managed: Map.new(), bad: 0 }
+    let other: u64 = 0
+    for i in 0..f.des.len() {
+        let kind = f.des[i].kind
+        if kind == 143 { other = kind }
+        // A group shown once more (408, in rows 412 and 414) is not read; a solid instance or an assembly places its parts.
+        if kind == 408 || kind == 412 || kind == 414 { sc.bad += 1 }
+        if kind == 430 || kind == 184 {
+            let _ = igsi_resolve(f, mut room, i, M4.identity(), 0, mut sc) catch { IoError { .. } => { sc.bad += 1; 0u64 } }
+        }
+    }
+    // A face or a solid with a matrix of its own stands at its place, not where its points are.
+    for i in 0..f.des.len() {
+        let kind = f.des[i].kind
+        if (kind == 144 || kind == 186) && f.des[i].xf != 0 && sc.managed.lookup(i) is .None {
+            let xf = igsi_xf(f, mut room, i) catch { IoError { .. } => IgsiXf { m: M4.identity(), on: false } }
+            if xf.on && brl_place_ok(xf.m) {
+                sc.managed.insert(i, true)
+                sc.q.push(IgsiQ { m: xf.m, e: i })
+            } else {
+                sc.bad += 1
+            }
+        }
+    }
+    let cx = IgsiCtx { m: brl_model_new(), w: Welder.new(tol), tol, ekey: Map.new(), used: [], lists: Map.new(), vmap: Map.new(), emap: Map.new(), fmap: Map.new(), smap: Map.new(), left: room }
+    for i in 0..f.des.len() {
+        let kind = f.des[i].kind
+        if kind == 144 && sc.managed.lookup(i) is .None { let _ = igsi_face(f, mut cx, i)? }
+    }
+    // Trimmed surfaces that share an edge are one body.
+    let nf = cx.m.faces.len()
+    igsi_group(mut cx)
     // Solids bring their own edges and shells.
     for i in 0..f.des.len() {
-        if f.des[i].kind == 186 { igsi_solid(f, mut cx, i)? }
+        let kind = f.des[i].kind
+        if kind == 186 && sc.managed.lookup(i) is .None { igsi_solid(f, mut cx, i)? }
+    }
+    cx.m.points = cx.w.pts.clone()
+    // The placed parts: each on its own, then merged with new numbers, and a place for each of its bodies.
+    let pool = cx.left.clone()
+    let full = false
+    for k in 0..sc.q.len() {
+        let e = sc.q[k].e
+        let mm = sc.q[k].m
+        let (sub, rest) = igsi_part(f, tol, mut pool, e)?
+        pool = rest
+        let b0 = cx.m.bodies.len()
+        igsi_merge(mut cx, sub)
+        for b in b0..cx.m.bodies.len() {
+            if !pool.place() { full = true; break }
+            cx.m.places.push(BrlPlace { body: b, m: mm, name: "" })
+        }
+    }
+    // A body without a place would vanish once the file has places: every one of them stands somewhere.
+    let lost: u64 = 0
+    if cx.m.places.len() > 0 {
+        let there: Vec<bool> = Vec.filled<bool>(cx.m.bodies.len(), false)
+        for i in 0..cx.m.places.len() { there[cx.m.places[i].body] = true }
+        for b in 0..cx.m.bodies.len() {
+            if !there[b] {
+                cx.m.places.push(BrlPlace { body: b, m: M4.identity(), name: "" })
+                lost += 1
+            }
+        }
     }
     if cx.m.bodies.len() == 0 {
         if other != 0 { fail igsi_bad("the file has faces of the type $other only; trimmed surfaces (144) and solids (186) are read") }
         fail igsi_bad("the file has no trimmed surface (type 144) and no solid (type 186) that can be read")
     }
     if other != 0 { brl_skip(mut cx.m, "entities of the IGES type $other are not read") }
-    if placed > 0 { brl_say_first(mut cx.m, ["the file places parts in a way that is not read, so parts can be missing or stand at a wrong place: $placed"]) }
+    let notes: Vec<str> = []
+    if sc.bad > 0 { notes.push("the file places parts in a way that is not read, so parts can be missing or stand at a wrong place: ${sc.bad}") }
+    if full && lost > 0 { notes.push("the file has more placed parts than the limits allow: $lost come in without their placement") }
+    if notes.len() > 0 { brl_say_first(mut cx.m, notes) }
     cx.m.nest = nf > 0
-    cx.m.points = cx.w.pts.clone()
     let m = std.mem.replace(mut cx.m, brl_model_new())
     if f.scale != 1.0 { brl_model_scale(mut m, f.scale) }
     brl_model_check(m)?
@@ -1011,9 +1211,10 @@ priv fn igsi_cols(line: str, end: u64, x: u64) -> str {
     out
 }
 
-/// The notes on the sample `two_solids_solid` with one more entity: its type and its parameters. `moved`: that entity
-/// is the matrix of the first solid.
-priv fn igsi_more(kind: u64, params: str, moved: bool) -> str needs { std.sys.Fs } {
+/// The notes on the sample `two_solids_solid` with two more entities: a matrix (entity 157, from
+/// `mparams`) and an entity of type `kind` with parameters `params`. `moved`: the first solid takes the
+/// matrix as its own, so it stands where the matrix puts it.
+priv fn igsi_more(kind: u64, params: str, mparams: str, moved: bool) -> str needs { std.sys.Fs } {
     let data = std.sys.Fs.read("tests/data/brep/two_solids_solid.igs") catch { std.sys.IoError { .. } => [] }
     let blank = "                                                                        "
     let head = ""
@@ -1026,7 +1227,7 @@ priv fn igsi_more(kind: u64, params: str, moved: bool) -> str needs { std.sys.Fs
         let sec = if line.len() == 80 { line.byte(72) } else { ' ' }
         if sec == 'D' { nd += 1 }
         if sec == 'P' { np += 1 }
-        // The sample has 156 directory lines, so the new entity is number 157.
+        // The sample has 156 directory lines, so the matrix is number 157 and points to entity 78.
         if sec == 'D' && nd % 2 == 1 && !done && line[0..8].contains("186") {
             line = igsi_cols(line, 56, 157)
             done = true
@@ -1035,26 +1236,127 @@ priv fn igsi_more(kind: u64, params: str, moved: bool) -> str needs { std.sys.Fs
         if sec == 'P' { tail.push("$line\n") }
     }
     assert nd == 156 && done
-    let a = igsi_cols(igsi_cols("${blank}D0000157", 8, kind), 16, np + 1)
-    let b = igsi_cols(igsi_cols("${blank}D0000158", 8, kind), 32, 1)
-    let p = "$kind,$params;"
-    let last = "$p${blank[p.len()..72]}P0000084"
-    let m = igsi_decode(std.bytes.of_str("$head$a\n$b\n$tail$last\nT\n")) catch { IoError { msg } => return msg }
+    let a = igsi_new_dir(nd + 1, 124, np + 1, 0)
+    let b = igsi_new_dir(nd + 2, kind, np + 2, 0)
+    let la = "124,$mparams;"
+    let pa_line = "$la${blank[la.len()..72]}P0000084"
+    let lb = "$kind,$params;"
+    let pb_line = "$lb${blank[lb.len()..72]}P0000085"
+    igsi_case_text("$head$a$b$tail$pa_line\n$pb_line\nT\n")
+}
+
+/// What the reader says of this text: the bodies, the notes, and where the places stand (the largest move
+/// of them, on x).
+priv fn igsi_case_text(text: str) -> str {
+    let m = igsi_decode(std.bytes.of_str(text)) catch { IoError { msg } => return msg }
     let s = "${m.bodies.len()}"
     for i in 0..m.skipped.len() { s.push(" | ${m.skipped[i]}") }
+    if m.places.len() > 0 {
+        let mx = 0.0
+        for i in 0..m.places.len() { mx = maxf(mx, absf(m.places[i].m.m[3])) }
+        s.push(" | at ")
+        std.text.push_f64_trimmed(mut s, mx, 3)
+    }
     s
+}
+
+/// The sample `$name` with two new entities after its last directory line: the type, the parameters and
+/// the matrix pointer of each (`0`: no matrix). In the parameters, entity `k` (from 0) is named by the
+/// pointer 2k+1. Gives the text of the result.
+priv fn igsi_case_ents(name: str, ka: u64, pa: str, xa: u64, kb: u64, pb: str, xb: u64) -> str needs { std.sys.Fs } {
+    let data = std.sys.Fs.read("tests/data/brep/$name.igs") catch { std.sys.IoError { .. } => [] }
+    let blank = "                                                                        "
+    let head = ""
+    let tail = ""
+    let nd: u64 = 0
+    let np: u64 = 0
+    for text in std.text.lines(std.text.from_utf8(data) ?? "") {
+        let line = text.clone()
+        let sec = if line.len() == 80 { line.byte(72) } else { ' ' }
+        if sec == 'D' { nd += 1 }
+        if sec == 'P' { np += 1 }
+        if sec == 'S' || sec == 'G' || sec == 'D' { head.push("$line\n") }
+        if sec == 'P' { tail.push("$line\n") }
+    }
+    let a = igsi_new_dir(nd + 1, ka, np + 1, xa)
+    let b = igsi_new_dir(nd + 2, kb, np + 2, xb)
+    let la = "$ka,$pa;"
+    let pa_line = "$la${blank[la.len()..72]}P0000001"
+    let lb = "$kb,$pb;"
+    let pb_line = "$lb${blank[lb.len()..72]}P0000002"
+    "$head$a$b$tail$pa_line\n$pb_line\nT\n"
+}
+
+/// The directory lines of one new entity: its type at the columns 1 to 8, its parameter record at 9 to 16,
+/// its matrix pointer at 49 to 56, and the count line behind it. The numbers are only names here: the
+/// reader pairs the two lines and reads the fields.
+priv fn igsi_new_dir(serial: u64, kind: u64, pd: u64, xf: u64) -> str {
+    let blank = "                                                                        "
+    let n = "$serial"
+    let tag = ""
+    for _ in 0..(7 - n.len()) { tag.push("0") }
+    tag.push(n)
+    let a = igsi_cols(igsi_cols(igsi_cols("${blank}D$tag", 8, kind), 16, pd), 56, xf)
+    let b = igsi_cols(igsi_cols("${blank}D$tag", 8, kind), 32, 1)
+    "$a\n$b\n"
+}
+
+/// The sample `$name` with two new entities after it, as `igsi_case_ents` builds them; gives what the
+/// reader says of the result.
+priv fn igsi_case(name: str, ka: u64, pa: str, xa: u64, kb: u64, pb: str, xb: u64) -> str needs { std.sys.Fs } {
+    igsi_case_text(igsi_case_ents(name, ka, pa, xa, kb, pb, xb))
 }
 
 test "igsi says when a file places parts in a way that is not read" {
     provide { std.sys.Host } {
-        let note = "2 | the file places parts in a way that is not read, so parts can be missing or stand at a wrong place: 1"
-        // A group shown once more, 50 mm to the right; a matrix that no solid has; the same matrix on a solid.
-        assert igsi_more(408, "1,50.,0.,0.,1.", false) == note
+        let note = "the file places parts in a way that is not read, so parts can be missing or stand at a wrong place: 1"
         let move_x = "1.,0.,0.,50.,0.,1.,0.,0.,0.,0.,1.,0."
-        assert igsi_more(124, move_x, false) == "2"
-        assert igsi_more(124, move_x, true) == note
-        // It comes before the notes on single shapes.
-        assert igsi_more(143, "1,0,1", true) == "$note | entities of the IGES type 143 are not read"
+        // A group entity (408) is still not read; a matrix that no solid has changes nothing.
+        assert igsi_more(408, "1,50.,0.,0.,1.", move_x, false) == "2 | $note"
+        assert igsi_more(124, move_x, move_x, false) == "2"
+        // The same matrix on a solid places it now, 50 mm to the right, instead of being left out.
+        let placed = igsi_more(124, move_x, move_x, true)
+        assert placed.starts_with("2 |") && placed.contains("at 50")
+        // The note on the whole file comes before the notes on single shapes.
+        let both = igsi_more(143, "1,0,1", move_x, true)
+        assert both.starts_with("2 | entities of the IGES type 143 are not read") && both.contains("at 50")
+    }
+}
+
+test "igsi places a copy of a solid (entity 430) where the file puts it" {
+    provide { std.sys.Host } {
+        let move_x = "1.,0.,0.,50.,0.,1.,0.,0.,0.,0.,1.,0."
+        // box_hole_solid: its solid is entity 1, named by the pointer 3; the matrix is entity 66, pointer 133.
+        // The solid exists only through its place now: one body, standing 50 mm to the right.
+        let s = igsi_case("box_hole_solid", 124, move_x, 0, 430, "3", 133)
+        assert s.starts_with("1 |") && s.contains("at 50")
+    }
+}
+
+test "igsi counts a placement that it cannot read and keeps the part" {
+    provide { std.sys.Host } {
+        // An instance that names something that is no solid (entity 2 of box_hole_solid is a shell): the
+        // solid comes in as before, at its own points, and the file says what was left out.
+        let s = igsi_case("box_hole_solid", 430, "5", 0, 124, "1.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.", 0)
+        assert s == "1 | the file places parts in a way that is not read, so parts can be missing or stand at a wrong place: 1"
+        // An instance that names itself (entity 66 is named by the pointer 133) goes too deep: counted
+        // once, and nothing else changes.
+        let deep = igsi_case("box_hole_solid", 430, "133", 0, 124, "1.,0.,0.,0.,1.,0.,0.,0.,0.,1.,0.", 0)
+        assert deep.starts_with("1 | the file places parts in a way that is not read")
+    }
+}
+
+test "igsi reads a solid assembly (entity 184) with the place of each item" {
+    provide { std.sys.Host } {
+        // two_solids_solid: its two solids are entities 1 and 58, named by the pointers 3 and 117. The
+        // assembly names both, without matrices of its own for the items, and its matrix (entity 78,
+        // pointer 157) moves the whole thing 40 mm along x. Each solid stands only through its place.
+        let text = igsi_case_ents("two_solids_solid", 124, "1.,0.,0.,40.,0.,1.,0.,0.,0.,0.,1.,0.", 0, 184, "2,3,117,0,0", 157)
+        let m = igsi_decode(std.bytes.of_str(text))?
+        assert m.bodies.len() == 2 && m.places.len() == 2
+        for i in 0..2 { assert absf(m.places[i].m.m[3] - 40.0) < 0.0001 }
+        // The same shapes as before, at their new places.
+        let _ = stpi_model_row("asm", m, 2, 1603.1858, 1002.1239)?
     }
 }
 
