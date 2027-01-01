@@ -111,6 +111,61 @@ it runs no table command by design): Add, Change, Maker, File, View, tab `m6-bol
 Bodies, Steps, Parameters 0, More commands (`NOOP_ALLOW` declares exactly these). Transcript keeps
 the full chain: `DISMISS 'Import a file'`, `MOVED idx=16/17` with drifts, 20x `ESCAPE injected`.
 
+### Post-names-fix verification — 2027-01-01, `fix/F23-a11y-live-proof` @ 9c76c06
+
+After the Quiet accessible-names fix (`d4605ac`, merged via `6896fef`) landed, the assistive path
+was re-proven end to end on the merged build (ancestry checked: `d4605ac` is an ancestor of HEAD).
+Evidence folder on the rig: `/tmp/f23-postfix-verify`. Clean release build sha256
+`bd12616d…469b88`; a rebuild after un-staging the probe reproduced the same hash byte for byte.
+
+1. **Native-diag dump** — the diagnostic probe pattern from `/Users/laptop/bc-diag-wt`
+   (`src/render/a11y_probe_mac.m`: constructor-gated deep walk + real AppKit AX bridge self-walk),
+   staged temporarily into this checkout (registered in `package.blood`, reverted after; tree clean)
+   and run against the live m6-bolt window under an isolated HOME with
+   `BLOODCAD_A11Y_NATIVE_DIAG=1`:
+
+   ```
+   A11Y-PROBE summary els=65 buttons=20 press=20 labeled=0 titled=20
+   A11Y-PROBE ax-bridge buttons=23 titled=20
+   ```
+
+   All 20 buttons carry their found-by word as `accessibilityTitle` (Sketch, Box, Push/Pull, Round
+   edge, Shell, Hole, Move, Add, Change, Maker, File, View, Save, Import, Export, tab
+   `m6-bolt.bloodcad`, Bodies 1, Steps 1, Parameters 0, More commands), every one press-capable,
+   and the external-client view (AXUIElement walk) serves 20 of its 23 buttons with titles.
+
+   **Measurement note (important for reading the old claims):** the pkg bridge serves button names
+   through `accessibilityTitle` and returns nil `accessibilityLabel` for buttons *by design*
+   (pkg/ui `a11y_mac.m`: "buttons speak via accessibilityTitle … avoid duplicate VoiceOver
+   speech"). The original diag probe counted Label only, so its `labeled=0` could not see button
+   names at all — the pre-fix "every label empty" reading measured an attribute that carries no
+   button name by design. The live metric that matches what VoiceOver/AX clients read is Title;
+   the probe used for this verification counts both (`titled=20` here).
+
+2. **Name-resolution trace** — the assistive tool's own view of the window:
+
+   ```sh
+   ./out/bloodcad_next --trace t.jsonl --run 'turns:30:100,say:Save:0,say:Export:0,look' --size 1280x800
+   ```
+
+   `say:` finds a button by the word a person reads of it. Trace lines from this run:
+
+   ```
+   {"n":2,"act":"say:Save:0","miss":"","presses":1,…,"asked":103,"files":[{"kind":"save","title":"Save project",…}]}
+   {"n":3,"act":"say:Export:0","miss":"","presses":1,…,"dialog":"Export",…}
+   {"n":4,"act":"look","miss":"",… texts include Save/Import/Export + the open export menu rows …}
+   ```
+
+   Both `say:` actions resolved by name (`miss:""`) and each press took effect: Save opened the
+   save panel, Export opened the export dialog (visible in the following `look` line). Exit 0.
+   A variant exercised the command-number path too: `voice:102` / `voice:172` both `miss:""`
+   (Save/Export ran; `voice:` targets a command number — `say:` is the by-name action).
+
+Verdict: **PASS** — names reach the native tree and the AX bridge on the merged build, and
+`say:`/`voice:` trace actions resolve. The harness proof above (20/20 presses) plus this label
+verification close the loop: an assistive client finds every button *by the word it speaks* and
+its press reaches the command.
+
 ## What comes out
 
 | file | what it is |
