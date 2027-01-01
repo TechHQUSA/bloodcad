@@ -110,6 +110,12 @@ pub struct Shell {
     pub commands: Vec<SesCmd>
     /// True: `view` holds sample data and `shell_sync` leaves it alone.
     pub fake: bool = false
+    /// The glass look of variant B: translucent surfaces with the frost behind them (`--glass` for the
+    /// pictures; the owner weighs it before anything ships).
+    pub glass: bool = false
+    /// The sidebar candidate of `--side-mock` (1..3), for the pictures only: the rail stands on a sheet
+    /// of textured glass with rounded corners (owner, 31 Dec 2026). 0 keeps today's rail.
+    pub side_mock: u64 = 0
     /// Points kept free at the left of the top bar: the window's own close, minimise and zoom
     /// buttons sit there on macOS.
     pub chrome_left: f32 = 0.0
@@ -228,6 +234,9 @@ pub struct Shell {
     /// The lit row of the fly-out: an index into the rows of its group, the ones in sight first and
     /// the ones under "More" after them while those columns stand.
     pub fly_row: u64 = 0
+    /// The selection as the last `shell_sel_watch` left it (`shell_sel_key`), so a change of the running
+    /// tool or of the sketch state is seen once, wherever it came from (owner rule 2).
+    pub sel_key: u64 = 0
     /// The chips whose lists stand (`QUIET_*` bits in `quiet.blood`). Every start begins with all closed.
     pub lists: u64 = 0
     /// How far the tool panel stands from its fixed place, in points. A new tool sets both to 0.
@@ -247,11 +256,15 @@ pub struct Shell {
     /// The pointer stands over the bottom line: its controls show beside the readout (owner rule 3,
     /// 31 Dec 2026). Idle in the old layout, which has no bottom line of its own.
     pub line_hover: bool = false
+    /// The bottom line stands revealed by the `/` key or a tap on it (`ShellMsg.LineToggle`), until one of
+    /// them comes again. The keyboard and touch way beside the pointer hover (owner rule 3 follow-up).
+    pub line_pin: bool = false
 }
 
 pub fn shell_new(move ses: Session) -> Shell {
     let cmds = ses_commands()
     let s = Shell { ses: move ses, view: shell_empty_view(), commands: move cmds, img: ui.ImageId.none() }
+    s.sel_key = shell_sel_key(s.ses)
     shell_sync(mut s)
     s
 }
@@ -361,6 +374,9 @@ pub enum ShellMsg {
     HkKey { id: u64, ch: u32, meta: bool, shift: bool }
     /// Every hotkey goes back to the table.
     HkReset
+    /// The `/` key or a tap on the bottom line toggles its pinned reveal: the controls stand until the
+    /// key or the tap comes again, with no pointer over the line.
+    LineToggle
 }
 
 pub const SHELL_CONFIRM_CANCEL: u8 = 0u8
@@ -629,6 +645,31 @@ fn shell_flush(mut s: Shell) {
     shell_commit_rename(mut s)
 }
 
+/// The selection the rail groups follow (owner rule 2, 31 Dec 2026): the running tool while a task or a sketch
+/// stands, plus whether the sketch stands at all. Two states with the same key are the same selection.
+priv fn shell_sel_key(s: Session) -> u64 {
+    let t = if s.live.on || s.sketching { s.tool } else { 0 }
+    if s.sketching { t | 0x4000000000000000 } else { t }
+}
+
+/// Owner rule 2 on ANY selection change: the group that holds the running tool opens by itself. A close by
+/// the hand (Esc or a click outside) stands until the selection changes, because nothing else re-opens: only
+/// a new key opens here. Every path that can move the session calls this: `shell_command`, the viewport
+/// pointer and the turn of the loop (after the pump and the tick, where session events land).
+pub fn shell_sel_watch(mut s: Shell) {
+    let k = shell_sel_key(s.ses)
+    let changed = k != s.sel_key
+    s.sel_key = k
+    if !changed || !s.ses.quiet { return }
+    if (s.ses.live.on || s.ses.sketching) && s.ses.tool != 0 {
+        if rail_where(s.ses.tool, s.ses.sketching) is .Some((gid, _)) {
+            s.fly = gid
+            s.fly_more = false
+            s.fly_row = 0
+        }
+    }
+}
+
 pub fn shell_command(mut s: Shell, id: u64) {
     shell_flush(mut s)
     s.last_cmd = id
@@ -657,15 +698,9 @@ pub fn shell_command(mut s: Shell, id: u64) {
             s.panel_dy = 0.0
             s.panel_look = true
         }
-        // The group that holds the running tool opens by itself (owner rule 2, 31 Dec 2026): groups start
-        // collapsed, and a close by the hand stands until the selection changes to another tool.
-        if s.ses.live.on && s.ses.tool != 0 {
-            if rail_where(s.ses.tool, s.ses.sketching) is .Some((gid, _)) {
-                s.fly = gid
-                s.fly_more = false
-                s.fly_row = 0
-            }
-        }
+        // The group that holds the running tool opens by itself on any selection change (owner rule 2,
+        // 31 Dec 2026); a close by the hand stands until the selection changes to another tool.
+        shell_sel_watch(mut s)
     }
     if s.ses.request == CMD_CANCEL {
         // Leaving the sketch loses what was drawn in it: ask in this frame.
@@ -778,6 +813,9 @@ fn shell_pointer(mut s: Shell, move ev: ui.InputEvent) {
                 s.fly_more = false
             }
             s.ses.pointer_down(x, y, mods, clicks.to_u64())
+            // A viewport click can change the selection (a sketch starts on the bed, a grab reopens a step):
+            // rule 2 watches every path, not only the commands (owner rule 2, 31 Dec 2026).
+            shell_sel_watch(mut s)
         }
         .Move => {
             s.n_move += 1
@@ -798,6 +836,8 @@ fn shell_pointer(mut s: Shell, move ev: ui.InputEvent) {
                 if s.palette { s.palette = false }
             }
             s.ses.pointer_up(x, y)
+            // The release of a click is where a sketch starts on the bed: watch the selection here too.
+            shell_sel_watch(mut s)
         }
         .Wheel { dx, dy, precise } => {
             s.n_wheel += 1
@@ -1163,6 +1203,10 @@ pub fn shell_on(mut s: Shell, move msg: ShellMsg, move cmds: ui.Cmds<ShellMsg>) 
         .HkBegin { id } => s.hk_cap = id
         .HkKey { id, ch, meta, shift } => swin_hk_set(mut s, id, ch, meta, shift)
         .HkReset => swin_hk_reset(mut s)
+        .LineToggle => {
+            // The keyboard and touch way beside the hover: the pin stands until one of them comes again.
+            if s.ses.quiet { s.line_pin = !s.line_pin }
+        }
     }
     shell_sync(mut s)
     fps_hand(mut s.fps, from)
@@ -1976,6 +2020,11 @@ fn shell_draw_steps(s: Shell, mut v: ui.View<ShellMsg>, steps: Vec<ShellStepRow>
         for i in 0..steps.len() {
             let id = steps[i].id
             let built = i < cursor && !steps[i].off
+            // Owner rule 1 (31 Dec 2026) hides controls that cannot run; every step row runs — it toggles,
+            // deletes, drags and selects — so no row stands hidden, and the faint ink below is the history
+            // state of the step (unbuilt or turned off), not a disabled control. The drag dimming that
+            // follows is the drop feedback the drag rule names. Both stay. This drawer stands in the Quiet
+            // window too (quiet.blood quiet_lists), so the decision reaches the layout that enforces rule 1.
             let ink = shell_rgb(if built { s.ses.theme.text } else { s.ses.theme.faint })
             // While a step is dragged, the steps it cannot pass are dim, and so is what the bar would switch off.
             if s.drag_on && s.drag == SHELL_DRAG_STEP && i != s.drag_from && (i < can.lo || i >= can.hi) { ink = shell_rgb(s.ses.theme.faint) }
@@ -2488,7 +2537,7 @@ fn shell_draw_frame(s: Shell, mut v: ui.View<ShellMsg>) {
 /// "Quick bar, export menu, message, tooltip and dialogs take their place from lay_of").
 pub fn shell_dlg_pad(s: Shell) -> ui.Insets {
     if !s.ses.quiet { return ui.Insets.zero() }
-    let l = lay_of(s.win_w, s.win_h, s.chrome_left > 0.0, true)
+    let l = lay_of_rail(s.win_w, s.win_h, s.chrome_left > 0.0, true, quiet_rail_w(s))
     ui.Insets { left: l.view.x, top: l.view.y, right: s.win_w - l.view.x - l.view.w, bottom: s.win_h - l.view.y - l.view.h }
 }
 
@@ -2715,7 +2764,7 @@ fn shell_draw_quick(s: Shell, mut v: ui.View<ShellMsg>) {
     let ox: f32 = SHELL_LEFT_W
     let oy: f32 = shell_top_h(s)
     if s.ses.quiet {
-        let l = lay_of(s.win_w, s.win_h, s.chrome_left > 0.0, true)
+        let l = lay_of_rail(s.win_w, s.win_h, s.chrome_left > 0.0, true, quiet_rail_w(s))
         view_w = l.view.w.to_f64()
         view_h = l.view.h.to_f64()
         ox = l.view.x
@@ -2780,7 +2829,7 @@ fn shell_draw_toast(s: Shell, mut v: ui.View<ShellMsg>) {
     let tw: f32 = s.win_w - 200.0
     let tb: f32 = 78.0
     if s.ses.quiet {
-        let l = lay_of(s.win_w, s.win_h, s.chrome_left > 0.0, true)
+        let l = lay_of_rail(s.win_w, s.win_h, s.chrome_left > 0.0, true, quiet_rail_w(s))
         tw = l.view.w - 108.0
         tb = s.win_h - l.foot.y + 24.0
     }
@@ -2828,6 +2877,9 @@ fn shell_keys(s: Shell, mut v: ui.View<ShellMsg>) {
         }
         shell_keys_plain(s, mut v)
         if rail_keys_on(s.ses) { quiet_group_keys(s, mut v) }
+        // The keyboard way to the bottom line: `/` pins its controls open, or lets them go (rule 3
+        // follow-up). No command or group key takes it; the fly-out keys stay off while one stands.
+        v.key(ui.KeyIn.Char { ch: '/' }, ui.Mods {}, ShellMsg.LineToggle)
         return
     }
     shell_keys_plain(s, mut v)
@@ -2974,7 +3026,9 @@ fn shell_hover_tip(mut s: Shell, w: ui.Scene<ShellMsg>) -> bool {
         let gs = rail_groups(s.ses.sketching)
         for ix in 0..tools.len() {
             let id = rail_id(ix)
-            if at == id && w.rect_of(id) is .Some(r) {
+            // The message of an entry stands on the button box two nodes down (`quiet_entry`), so the
+            // pointer resolves there; the container and the hit stack count as well, as for the rows below.
+            if (at == id || at == id.child("hit") || at == id.child("hit").child("b")) && w.rect_of(id) is .Some(r) {
                 let keys = quiet_row_keys(s, tools[ix])
                 let title = quiet_cmd_title(s, tools[ix])
                 tip = if keys.is_empty() { title } else { "$title ($keys)" }
@@ -2984,7 +3038,7 @@ fn shell_hover_tip(mut s: Shell, w: ui.Scene<ShellMsg>) -> bool {
         }
         for gi in 0..gs.len() {
             let id = rail_id(tools.len() + gi)
-            if at == id && w.rect_of(id) is .Some(r) {
+            if (at == id || at == id.child("hit") || at == id.child("hit").child("b")) && w.rect_of(id) is .Some(r) {
                 tip = "${gs[gi].title}: opens its fly-out"
                 x = r.x
                 y = r.y + r.h + 4.0
@@ -3474,6 +3528,10 @@ struct ShellShot {
     bench: bool = false
     /// Lay the window out as on macOS, with the strip for the window buttons.
     mac: bool = false
+    /// The glass look of variant B, from `--glass`: translucent surfaces with the frost behind them.
+    glass: bool = false
+    /// The sidebar candidate, from `--side-mock`: 1 to 3 pick a rail mock-up; anything else keeps 0.
+    mock: u64 = 0
     /// The layout of the picture and of the trace, from `--layout`: "old" or "quiet". Empty keeps the old
     /// layout, never the setting of the user.
     layout: str = ""
@@ -3511,6 +3569,13 @@ pub fn shell_shot_args(args: [str]) -> ShellShot {
             i += 1
         } else if a == "--mac" {
             o.mac = true
+        } else if a == "--glass" {
+            o.glass = true
+        } else if a == "--side-mock" {
+            // Only 1 to 3 name a sidebar mock-up; anything else keeps today's rail.
+            let n = std.num.parse_u64(next) ?? 0u64
+            o.mock = if n >= 1u64 && n <= 3u64 { n } else { 0u64 }
+            i += 1
         } else if a == "--layout" {
             // Only these two words name a layout; anything else keeps the old one.
             if next == "quiet" || next == "old" { o.layout = move next }
@@ -3615,7 +3680,7 @@ fn shell_save_png(sh: ui.Window, path: str) -> bool needs { ui.WindowHost, std.s
 }
 
 /// `--shot PATH [--demo] [--run "id,id"] [--size WxH] [--palette] [--confirm] [--hover "x,y"] [--theme NAME]
-/// [--photo PASSES] [--studio NAME] [--finish NAME] [--printed] [--bench] [--trace FILE]`, or `--trace FILE`
+/// [--photo PASSES] [--studio NAME] [--finish NAME] [--printed] [--bench] [--side-mock N] [--trace FILE]`, or `--trace FILE`
 /// first and no `--shot`: then no picture is made. Never touches the recovery file.
 /// One step of a `--run` script. Positions are in points inside the 3D view. More actions: `shell_trace.blood`.
 ///   `10`              run command 10
@@ -3780,6 +3845,10 @@ fn shell_shot(args: [str]) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdi
     defer sh.close()
     let s = shell_new(Session.new())
     s.ses.theme = thm_named(o.theme)
+    // The glass look of variant B stands for the picture when `--glass` names it (owner, 30 Dec 2026).
+    if o.glass { s.glass = true }
+    // A sidebar candidate stands for the picture when `--side-mock` names it (owner, 31 Dec 2026).
+    if o.mock > 0 { s.side_mock = o.mock }
     // --layout picks the layout for the picture and for the trace; without it the old one, whatever the setting says.
     if o.layout == "quiet" { s.ses.quiet = true }
     if o.mac { s.chrome_left = 66.0 }
@@ -3979,6 +4048,8 @@ fn shell_turn(mut l: ShellLoop, mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh:
     if shell_fit_viewport(mut s, mut w, sh) { changed = true }
     let now = std.perf.now_ns()
     l.moving = s.ses.tick(now)
+    // Session events land in the pump and the tick above: a tool they change opens its group here (rule 2).
+    shell_sel_watch(mut s)
     if s.ses.photo_on() {
         // One slice of the photo, then events again. The session limits how often the picture changes. The
         // panels do not show the pass: only a new picture, which has it in its chip, is worth a frame.
