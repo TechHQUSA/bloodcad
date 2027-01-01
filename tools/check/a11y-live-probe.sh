@@ -44,12 +44,18 @@ press_all() { # $1 = fixture HOME, $2 = transcript file
 with timeout of 300 seconds
   tell application "System Events"
     tell process "bloodcad_next"
-      repeat with b in (every button of entire contents of window 1)
-        if name of b is "$target" then
-          perform action "AXPress" of b
-          exit repeat
+      set foundIt to false
+      repeat with e in (entire contents of window 1)
+        if foundIt is false then
+          try
+            if (role of e is "AXButton") and (name of e is "$target") then
+              perform action "AXPress" of e
+              set foundIt to true
+            end if
+          end try
         end if
       end repeat
+      if foundIt is false then error "probe: no AXButton named $target in window 1"
     end tell
   end tell
 end timeout
