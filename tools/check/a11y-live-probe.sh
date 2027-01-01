@@ -7,8 +7,14 @@
 # Run it from a checkout on the Mac:  bash tools/check/a11y-live-probe.sh <out-dir> [external|native]
 # Engines: external (default) presses through System Events and needs assistive access for the
 # program running the script; native presses in-process via accessibilityPerformPress -- the same
-# ObjC entry an external AXUIElementPerformAction(kAXPress) reaches -- so it needs no grant and
+# ObjC entry an external AXUIElementPerformAction(kAXPressAction) reaches -- so it needs no grant and
 # runs over ssh. Evidence matching is identical either way: the app's own a11y log must answer.
+# Two churn rules keep the native engine honest where the tree legitimately moves under it:
+# a press that opens a native file dialog (Import/Export -> NSOpenPanel/NSSavePanel runModal) blocks
+# the app loop until cancelled, so the probe aborts any visible dialog window before the next press
+# (A11Y-NATIVE DISMISS); and a widget whose recorded rect moved a few points (a tab chip grows when
+# its count digit widens) is re-resolved on its row by nearest centre and says A11Y-NATIVE MOVED --
+# its label may have changed with the document, so the name gates apply only to exact-rect matches.
 # In native mode buttons-live.tsv carries idx, name, role, depth, kids, pressable instead of geometry.
 # Knobs (env): PROJECT (default examples/m6-bolt.bloodcad -- the app MUST launch with a project
 # file as its only argument or it opens an empty session with no UI tree: window mode never reads
@@ -190,6 +196,11 @@ if [ "$ENGINE" = "native" ]; then
         seen=$(sed -n "${press_ln},${seg_end}p" "$tr")
         pressline=$(printf '%s\n' "$seen" | grep -m1 '^a11y: press')
         ranline=$(printf '%s\n' "$seen" | grep -m1 '^a11y: ran')
+        # Identity under churn: when the recorded rect moved a few points (a tab chip grows when its
+        # count digit widens), the probe re-resolves the same widget on its row by nearest centre and
+        # says MOVED. The label may legitimately have changed with it ("Bodies 1" -> "Bodies 2"); the
+        # name-equality checks below then only apply to presses matched at their exact recorded rect.
+        moved=$(grep -c -F "A11Y-NATIVE MOVED idx=$i " "$tr" 2>/dev/null)
         lname=""
         [ -n "$pressline" ] && lname=$(printf '%s' "$pressline" | sed -e 's/^a11y: press on button "\([^"]*\)".*/\1/')
         # Identity: the app's log names the button it pressed. When enumeration saw no label,
@@ -198,7 +209,7 @@ if [ "$ENGINE" = "native" ]; then
         [ -n "$disp" ] || disp="${lname:-(unnamed #$i)}"
         repname="$disp"
         [ -n "$bframe" ] && repname="$disp @$bframe"
-        if [ -n "$name" ] && [ -n "$plabel" ] && [ "$plabel" != "$name" ]; then
+        if [ -n "$name" ] && [ -n "$plabel" ] && [ "$plabel" != "$name" ] && [ "${moved:-0}" = "0" ]; then
           verdict="CHANGED"   # the element's name moved between enumeration and press
         elif [ "$rcv" = "0" ]; then
           # pkg refused the press (disabled flag or stale handle): no event was emitted.
@@ -209,7 +220,7 @@ if [ "$ENGINE" = "native" ]; then
           fi
         elif [ -z "$pressline" ]; then
           verdict="NO-EVIDENCE"
-        elif [ -n "$name" ] && [ "$lname" != "$name" ]; then
+        elif [ -n "$name" ] && [ "$lname" != "$name" ] && [ "${moved:-0}" = "0" ]; then
           verdict="MISMATCH"
         elif printf '%s' "$pressline" | grep -q ': a message$'; then
           if printf '%s' "$ranline" | grep -q '^a11y: ran cmd '; then

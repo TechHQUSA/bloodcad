@@ -51,10 +51,20 @@ press on the same app-log evidence, so both engines prove the same thing.
 Native-engine details that matter for reading a verdict:
 
 - Identity under tree churn: each button is recorded by its screen frame at enumeration; before
-  every press the tree is re-walked and the element is re-found by frame (±1pt). A rect that no
-  longer exists is a loud `GONE`; a name that moved between enumeration and press is `CHANGED`.
-  Index alone is never trusted — mid-run the tree grows (toolbars appear), and index-targeted
-  presses would hit the wrong widget silently.
+  every press the tree is re-walked and the element is re-found by frame (±1pt). A rect that moved
+  a few points on its row (a tab chip grows when its count digit widens) is re-resolved by nearest
+  centre and says `MOVED` with the drift, never silently; a rect that no longer exists is a loud
+  `GONE`; a name that moved between enumeration and press is `CHANGED` -- except on a `MOVED`
+  press, where the label may legitimately have changed with the document (`Bodies 1` -> `Bodies 2`),
+  so the name gates apply only to exact-rect matches. Index alone is never trusted — mid-run the
+  tree grows (toolbars appear), and index-targeted presses would hit the wrong widget silently.
+- State left open by a press is cancelled before the next one, the way a person closes it: a native
+  dialog window (Import/Export -> `NSOpenPanel`/`NSSavePanel` `runModal`, which blocks the app loop
+  until answered) is aborted (`A11Y-NATIVE DISMISS`), and an in-app flyout is closed by injecting
+  the Escape keydown through `blood_ui_post_event` on the shell's own host slot
+  (`UiMetalView.shellHandle`) -- the same event the pump pushes for a real key, no CG event, no
+  AppKit routing, no TCC grant. Without this the NEXT press lands while the loop is blocked or the
+  tree is occluded, which is exactly how F23's `NO-EVIDENCE`/`GONE` class was manufactured.
 - The probe also dumps what an external AX client sees (`BRIDGEBTN` lines: role, title, position)
   so every button can be named even when the in-app label is empty.
 - The app runs against a COPY of the project (`out/<run>/project/`): presses execute real commands
@@ -74,6 +84,32 @@ Native-engine details that matter for reading a verdict:
   the document). Identical verdicts across three runs (run2/run4/run5) and two targeting schemes —
   this is a reproducible live-window drop, matching the silent route-miss / stale-nodeId drop point
   of `f23-axpress-trace.md`, confined to the Quiet top bar (rail tools and Save/Import answer fine).
+
+### Root cause and fix — 2027-01-01, harness-side, both classes
+
+The unproven set was manufactured by the harness leaving state open between presses, not by a
+route miss in the app or pkg:
+
+1. `NO-EVIDENCE` (Export, tab, Parameters 0, More commands): the Import press runs
+   `[panel runModal]` (pkg/ui `desktop_mac.m`), which blocks the app loop until the dialog is
+   answered; every later press is emitted into the shell inbox and never drained, so no `a11y:`
+   line ever answers. The window dump caught `NSOpenPanel 'Import a file'` open across the whole
+   tail of the failing run. The external engine cancels this with an Escape keystroke; the native
+   engine now aborts the dialog window (`DISMISS`) and injects Escape through
+   `blood_ui_post_event(host, EV_KEY, 0, named=27, hw=53)` for in-app flyouts (the export menu
+   otherwise occludes the chrome and the tree collapses to its rows).
+2. `GONE` (Bodies 1 / Steps 1 tabs): legitimate churn — the Box press grew the counts, the chips
+   widened and shifted 1-4pt; identity keyed on the pre-press rect found nothing. The probe now
+   re-resolves on the same row by nearest centre and says `MOVED` with the drift; the app side was
+   serving correct fresh nodes all along.
+
+Fixed run `/tmp/f23-afd-final` (same commit + harness fix, m6-bolt.bloodcad, isolated HOME,
+`BLOODCAD_LOG_A11Y=1`, engine native): **20/20 proven, zero unproven.** PROVEN: Sketch, Box 10,
+Push/Pull 22, Round edge 23, Shell 25, Hole 26, Move 31, Save 102, Import 104, Export 172.
+NOOP-OK (delivered, `ran no command` — each opens a menu/panel or re-selects the current tab, so
+it runs no table command by design): Add, Change, Maker, File, View, tab `m6-bolt.bloodcad`,
+Bodies, Steps, Parameters 0, More commands (`NOOP_ALLOW` declares exactly these). Transcript keeps
+the full chain: `DISMISS 'Import a file'`, `MOVED idx=16/17` with drifts, 20x `ESCAPE injected`.
 
 ## What comes out
 

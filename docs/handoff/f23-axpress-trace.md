@@ -119,3 +119,14 @@ Stage 1 sections) already fixed the button shape; this records its lifecycle rul
   / "ran no command") and absence. A missing log line localises the drop to points 1, 3
   or 4; a "press" line without a "ran" line localises it to point 2. osascript needs its
   assistive-access grant re-allowed first (lost after 30 Dec per handoff README §5).
+
+## Resolution — 2027-01-01 (live proof run)
+
+The reproduced `NO-EVIDENCE`/`GONE` set was NOT one of the ranked drop points above: no press ever
+reached a stale node. The native harness left state open between presses — Import's `[panel
+runModal]` blocked the app loop (later presses sat undrained in the inbox), and the export menu's
+occlusion collapsed the emitted tree — while tab-chip rects churned 1-4pt under legitimate document
+change. Both are harness-side; fixed in `tools/check/a11y_native_press.m` + `a11y-live-probe.sh`
+(DISMISS/MOVED/ESCAPE-injection, see `f23-live-evidence.md`). The chain itself
+(AXPress -> store -> inbox -> route -> command) proved sound on every button once each press was
+answered before the next one landed.

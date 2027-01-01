@@ -166,6 +166,55 @@ static NSMutableArray *an_recollect(void) {
     return fresh;
 }
 
+// A press can leave state open that hides the next button: a native file dialog (Import/Export ->
+// NSOpenPanel/NSSavePanel runModal) blocks the app loop until cancelled -- presses landing then are
+// emitted into the shell inbox and never drained, so no log line ever answers them; an in-app flyout
+// (the export menu) occludes the chrome, and the a11y tree stops emitting what the backdrop covers.
+// The external engine sends an Escape keystroke after every press for exactly this; this one does
+// both in-process, before each press: abort any visible native dialog window (the same cancel a user
+// pressing Cancel performs -- runModal returns Abort and the command sees no selection), then inject
+// the Escape keydown the way the event pump would, so Quiet popovers close as they close for a person.
+// Escape for the in-app flyouts goes through the package's own post API: kind 7 is the EV_KEY
+// keydown the pump pushes for a real key, a=27 is named_key_code(53) (Escape), b=53 the hardware
+// code, mods 0. UiMetalView.shellHandle is the host slot. Direct inbox injection -- no CG event,
+// no AppKit routing, no assistive-access grant involved.
+extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+
+static void an_send_escape(void) {
+    @try {
+        for (NSWindow *w in [NSApp windows]) {
+            if (!w.isVisible) continue;
+            NSString *cls = NSStringFromClass([w class]);
+            if ([cls isEqualToString:@"NSOpenPanel"] || [cls isEqualToString:@"NSSavePanel"]) continue;
+            for (NSView *v in w.contentView.subviews) {
+                if (![v isKindOfClass:NSClassFromString(@"UiMetalView")]) continue;
+                uint64_t h = ((uint64_t (*)(id, SEL))objc_msgSend)(v, @selector(shellHandle));
+                if (h == 0uLL) continue;
+                NSLog(@"A11Y-NATIVE ESCAPE injected ok=%llu",
+                      (unsigned long long)blood_ui_post_event(h, 7u, 0u, 27, 53));
+                return;
+            }
+        }
+        NSLog(@"A11Y-NATIVE ESCAPE no-host");
+    } @catch (__unused NSException *e) { NSLog(@"A11Y-NATIVE ESCAPE threw"); }
+}
+
+static void an_dismiss_modal(void) {
+    @try {
+        for (NSWindow *w in [NSApp windows]) {
+            if (!w.isVisible) continue;
+            NSString *cls = NSStringFromClass([w class]);
+            if ([cls isEqualToString:@"NSOpenPanel"] || [cls isEqualToString:@"NSSavePanel"]) {
+                NSLog(@"A11Y-NATIVE DISMISS class=%@ title='%@'", cls, [w.title length] > 0 ? w.title : @"");
+                [NSApp abortModal];
+            }
+        }
+    } @catch (__unused NSException *e) { NSLog(@"A11Y-NATIVE DISMISS threw"); }
+    an_send_escape();
+}
+
+static void an_collect_press(NSInteger i);
+
 static void an_press_at(NSInteger i) {
     if (i >= (NSInteger)g_btns.count) {
         // Cross-check: the same tree as an external client sees through the real AppKit AX bridge,
@@ -191,6 +240,15 @@ static void an_press_at(NSInteger i) {
         NSLog(@"A11Y-NATIVE END total=%lu bridge_buttons=%ld", (unsigned long)g_btns.count, bridge);
         return;
     }
+    // Phase 1: cancel whatever the previous press opened (native dialog / in-app flyout). The app's
+    // loop only acts on that between blocks, so phase 2 waits a beat before re-reading the tree --
+    // collecting in the same block would see the pre-Escape tree and call a living button GONE.
+    an_dismiss_modal();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{ an_collect_press(i); });
+}
+
+static void an_collect_press(NSInteger i) {
     NSMutableArray *fresh = an_recollect();
     NSRect want = [g_frames[(NSUInteger)i] rectValue];
     id el = nil;
@@ -200,9 +258,36 @@ static void an_press_at(NSInteger i) {
         if (fabs(r.origin.x - want.origin.x) < 1.0 && fabs(r.origin.y - want.origin.y) < 1.0
             && fabs(r.size.width - want.size.width) < 1.0 && fabs(r.size.height - want.size.height) < 1.0) { el = f; break; }
     }
+    // Under legitimate churn a widget's rect moves a few points (a tab chip grows when its count digit
+    // widens, and its neighbours shift with it). Identity is re-resolved on the same row by nearest
+    // centre, never silently: every fallback press says MOVED so the transcript keeps the record.
+    if (!el) {
+        id best = nil;
+        double best_d = 30.0;
+        CGFloat want_cy = NSMaxY(want) - want.size.height / 2.0;
+        CGFloat want_cx = NSMinX(want) + want.size.width / 2.0;
+        for (id f in fresh) {
+            NSRect r = NSZeroRect;
+            if (!an_frame(f, &r)) continue;
+            if (fabs(NSMinY(r) + r.size.height / 2.0 - want_cy) > 3.0) continue;
+            double d = fabs(NSMinX(r) + r.size.width / 2.0 - want_cx);
+            if (d <= best_d) { best_d = d; best = f; }
+        }
+        if (best) {
+            NSLog(@"A11Y-NATIVE MOVED idx=%ld from='%@' to='%@' drift=%.1f",
+                  (long)i, NSStringFromRect(want), NSStringFromRect([best accessibilityFrame]), best_d);
+            el = best;
+        }
+    }
     if (!el) {
         // The recorded rect is gone: the widget moved or left the tree. Loud, never a wrong-button pass.
         NSLog(@"A11Y-NATIVE GONE idx=%ld fresh=%lu", (long)i, (unsigned long)fresh.count);
+        for (id f in fresh) {
+            NSRect r = NSZeroRect;
+            if (!an_frame(f, &r)) continue;
+            if (fabs(r.origin.y - want.origin.y) <= 40.0)
+                NSLog(@"A11Y-NATIVE NEAR idx=%ld label='%@' frame='%@'", (long)i, an_label(f), NSStringFromRect(r));
+        }
     } else {
         NSLog(@"A11Y-NATIVE PRESS idx=%ld fresh=%lu label='%@'", (long)i, (unsigned long)fresh.count, an_label(el));
         BOOL rc = ((BOOL (*)(id, SEL))objc_msgSend)(el, @selector(accessibilityPerformPress));
