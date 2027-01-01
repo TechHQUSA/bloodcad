@@ -1,0 +1,412 @@
+/// The 3D gizmo: one manipulator on the selected bodies. Arrows move it along an axis, rings turn it
+/// about one, squares resize it along one, and the middle moves it in the view plane. A press takes the
+/// zone under the pointer and the drag works in that way; the release leaves the values and re-arms.
+/// The Move steps it writes are the ones Move, Turn and Scale write (ses_grab.blood), so panels, typed
+/// sizes, undo and replay all work as they do there. Design: docs/ideas-from-bendwright.md, "Move and
+/// resize like Plasticity". Prefix `sgz_` (and `ses_gizmo_start`, which ses_live.blood calls).
+namespace bw
+
+/// Zones: 1..3 move X/Y/Z, 4..6 turn about X/Y/Z, 7..9 scale along X/Y/Z, 10 the middle. 0 = none.
+priv const SGZ_FREE: u64 = 10
+
+/// The sizes in points at the middle: arrows reach 64, rings sit at 96, squares at 132.
+priv const SGZ_ARROW: f64 = 64.0
+priv const SGZ_RING: f64 = 96.0
+priv const SGZ_CUBE: f64 = 132.0
+
+/// Millimetres per point at the view depth, so the gizmo keeps its size on the screen.
+priv fn sgz_px(s: Session) -> f64 { rs_view(s.cam, s.vw, s.vh).pixel_mm(s.cam.dist) }
+
+/// The centre of what moves now: the pivot plus what the open step already translated.
+priv fn sgz_centre(s: Session) -> V3 {
+    if s.live.start_vals.len() < 7 { return s.live.pivot }
+    s.live.pivot.add(v3(s.live.start_vals[0], s.live.start_vals[1], s.live.start_vals[2]))
+}
+
+/// How far `p` is from the segment `a`..`b`, in points.
+priv fn sgz_seg(p: V2, a: V2, b: V2) -> f64 {
+    let d = b.sub(a)
+    let dd = d.dot(d)
+    if dd < 0.0001 { return p.dist(a) }
+    let t = clampf(p.sub(a).dot(d) / dd, 0.0, 1.0)
+    p.dist(a.add(d.scale(t)))
+}
+
+/// A world point in drawing units at density `q`, or none when it does not project.
+priv fn sgz_pt(s: Session, q: f64, p: V3) -> Option<V2> { ses_screen(s.cam, s.vw * q, s.vh * q, p) }
+
+/// The two directions a ring about axis `k` spans.
+priv fn sgz_side(k: u64) -> V3 {
+    if k == 0 { return V3.axis(1) }
+    if k == 1 { return V3.axis(2) }
+    V3.axis(0)
+}
+priv fn sgz_up2(k: u64) -> V3 {
+    if k == 0 { return V3.axis(2) }
+    if k == 1 { return V3.axis(0) }
+    V3.axis(1)
+}
+
+/// The points of the ring about axis `k` at radius `r`, in drawing units; empty when one does not project.
+priv fn sgz_ring_pts(s: Session, q: f64, c: V3, k: u64, r: f64) -> Vec<V2> {
+    let u = sgz_side(k)
+    let w = sgz_up2(k)
+    let out: Vec<V2> = []
+    for i in 0..49u64 {
+        let a = (i.to_f64() / 48.0) * TAU
+        if sgz_pt(s, q, c.add(u.scale(r * a.cos())).add(w.scale(r * a.sin()))) is .Some(at) { out.push(at) } else { out.clear() }
+    }
+    out
+}
+
+/// The zone the pointer takes hold of, or none. Arrows win over squares, squares over rings, and the
+/// middle only inside its own disc: an arrow counts past a dead zone around the middle, so the middle
+/// stays reachable even where an arrow points at the viewer.
+pub fn sgz_zone_at(s: Session, x: f64, y: f64) -> Option<u64> {
+    if !s.live.on || s.live.tool != CMD_GIZMO { return .None }
+    if ses_step_index(s) is .None { return .None }
+    let px = sgz_px(s)
+    let c = sgz_centre(s)
+    let p0 = s.cam.project(c, s.vw, s.vh)
+    let mid = v2(p0.x, p0.y)
+    let p = v2(x, y)
+    for k in 0..3u64 {
+        let tip = s.cam.project(c.madd(V3.axis(k), SGZ_ARROW * px), s.vw, s.vh)
+        let d = v2(tip.x - p0.x, tip.y - p0.y)
+        let dd = d.dot(d)
+        if dd < 1.0 { continue }
+        let t = p.sub(mid).dot(d) / dd
+        if t < 0.22 || t > 1.1 { continue }
+        if p.dist(mid.add(d.scale(t))) <= 9.0 { return .Some(1 + k) }
+    }
+    for k in 0..3u64 {
+        let at = s.cam.project(c.madd(V3.axis(k), SGZ_CUBE * px), s.vw, s.vh)
+        if p.dist(v2(at.x, at.y)) <= 8.0 { return .Some(7 + k) }
+    }
+    for k in 0..3u64 {
+        // At q 1 the drawing units are the pointer's own space.
+        let ring = sgz_ring_pts(s, 1.0, c, k, SGZ_RING * px)
+        for i in 1..ring.len() {
+            if sgz_seg(p, ring[i - 1], ring[i]) <= 7.0 { return .Some(4 + k) }
+        }
+    }
+    if p.dist(mid) <= 10.0 { return .Some(SGZ_FREE) }
+    .None
+}
+
+/// The hand takes a zone: the drag that follows works in that way about that axis, measured from the press.
+pub fn sgz_take(mut s: Session, z: u64, x: f64, y: f64, mods: SesMods) {
+    let ax: u64 = if z <= 3 { z - 1 } else if z <= 6 { z - 4 } else if z <= 9 { z - 7 } else { 3u64 }
+    s.live.grab = if z <= 3 { 1u8 } else if z <= 6 { 2u8 } else { 3u8 }
+    s.live.axis = ax
+    s.live.free_angle = mods.shift
+    s.live.gizmo_hold = z
+    s.typed = ""
+    s.ptr.mode = 11
+    if !s.live.have_start {
+        s.live.have_start = true
+        s.live.start = v2(x, y)
+    }
+    s.view_dirty = true
+}
+
+/// The hand lets a zone go: the values stay, and the next drag measures from them.
+pub fn sgz_release(mut s: Session) {
+    s.live.gizmo_hold = 0
+    s.live.grab = 0
+    ses_grab_restart(mut s)
+    s.view_dirty = true
+}
+
+/// The zone lit under the pointer (0 = none).
+pub fn sgz_hover(mut s: Session, x: f64, y: f64) {
+    let z = sgz_zone_at(s, x, y) ?? 0u64
+    if z != s.live.gizmo_hot {
+        s.live.gizmo_hot = z
+        s.view_dirty = true
+    }
+}
+
+// ---------------- opening ----------------
+
+/// Opens the gizmo on the selection: one Move step per body (a new one each time, never a reopened
+/// one), then the zones take over from the mouse. With nothing to grab it waits for the next click.
+pub fn ses_gizmo_start(mut s: Session) {
+    let id = ses_target(s)
+    if ses_find_body(s.doc.bodies, id) is .None {
+        // The next click gives the body.
+        ses_begin(mut s, CMD_GIZMO)
+        return
+    }
+    if geo_not_yet(mut s) { return }
+    // The selection when there is one, else the body the target found: a tool for whole bodies acts
+    // on the selected ones, or on the only body there is.
+    let ids = ses_selected_bodies(s)
+    let many = ids.len() > 1
+    let targets: Vec<u64> = []
+    if many {
+        for i in 0..ids.len() { targets.push(ids[i]) }
+    } else {
+        targets.push(id)
+    }
+    ses_begin(mut s, CMD_GIZMO)
+    let fs: Vec<Feature> = []
+    for i in 0..targets.len() {
+        let f = feat_new(FK_MOVE)
+        f.body = targets[i]
+        f.name = ses_grab_name(s, CMD_GIZMO, fs.len())
+        fs.push(move f)
+    }
+    if targets.len() == 1 {
+        let one = fs[0].clone()
+        if ses_add_step(mut s, move one) == 0 { return }
+    } else if ses_add_steps(mut s, move fs) == 0 { return }
+    s.sel.clear()
+    for i in 0..targets.len() { s.sel.push(ses_sel_body(targets[i])) }
+    sgz_arm(mut s)
+}
+
+/// The zones are live from here: the values as they are now are the base of the next drag.
+priv fn sgz_arm(mut s: Session) {
+    s.live.follow = true
+    s.live.grab = 0
+    s.live.axis = 3
+    s.live.gizmo_hot = 0
+    s.live.gizmo_hold = 0
+    ses_grab_restart(mut s)
+    s.view_dirty = true
+}
+
+// ---------------- drawing ----------------
+
+priv fn sgz_col(s: Session, k: u64) -> u32 {
+    if k == 0 { s.theme.axis_x } else if k == 1 { s.theme.axis_y } else { s.theme.axis_z }
+}
+
+/// The gizmo itself over the view: rings behind, arrows and squares over them, the middle on top.
+pub fn sgz_draw(mut s: Session, q: f64) {
+    if !s.live.on || s.live.tool != CMD_GIZMO { return }
+    if ses_step_index(s) is .None { return }
+    let px = sgz_px(s)
+    let c = sgz_centre(s)
+    let hot = s.live.gizmo_hot
+    let hold = s.live.gizmo_hold
+    for k in 0..3u64 {
+        let col = sgz_col(s, k)
+        let lit = hot == 4 + k || hold == 4 + k
+        let al: u8 = if lit { 235u8 } else { 85u8 }
+        let width = if lit { 2.2 * q } else { 1.4 * q }
+        let pts = sgz_ring_pts(s, q, c, k, SGZ_RING * px)
+        for i in 1..pts.len() { s.canvas.line2(pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y, col, al, width) }
+    }
+    for k in 0..3u64 {
+        let col = sgz_col(s, k)
+        let lit = hot == 1 + k || hold == 1 + k
+        let al: u8 = if lit { 255u8 } else { 175u8 }
+        let width = if lit { 3.0 * q } else { 2.2 * q }
+        if sgz_pt(s, q, c) is .Some(p0) {
+            if sgz_pt(s, q, c.madd(V3.axis(k), SGZ_ARROW * px)) is .Some(p1) {
+                s.canvas.line2(p0.x, p0.y, p1.x, p1.y, col, al, width)
+                let d = p1.sub(p0).norm()
+                let side = d.perp()
+                let back = p1.sub(d.scale(9.0 * q))
+                let l = back.add(side.scale(5.0 * q))
+                let r = back.sub(side.scale(5.0 * q))
+                s.canvas.line2(p1.x, p1.y, l.x, l.y, col, al, width)
+                s.canvas.line2(p1.x, p1.y, r.x, r.y, col, al, width)
+            }
+        }
+    }
+    for k in 0..3u64 {
+        let col = sgz_col(s, k)
+        let lit = hot == 7 + k || hold == 7 + k
+        if sgz_pt(s, q, c.madd(V3.axis(k), SGZ_CUBE * px)) is .Some(p) {
+            let r: f64 = if lit { 5.5 * q } else { 4.5 * q }
+            let al: u8 = if lit { 255u8 } else { 200u8 }
+            s.canvas.disc2(p.x, p.y, r, col, al)
+            let ra: u8 = if lit { 255u8 } else { 120u8 }
+            s.canvas.ring2(p.x, p.y, r + 1.5 * q, col, ra, 1.2 * q)
+        }
+    }
+    if sgz_pt(s, q, c) is .Some(p) {
+        let lit = hot == SGZ_FREE || hold == SGZ_FREE
+        let r: f64 = if lit { 6.0 * q } else { 5.0 * q }
+        let al: u8 = if lit { 255u8 } else { 190u8 }
+        s.canvas.disc2(p.x, p.y, r, s.theme.text, al)
+    }
+}
+
+// ---------------- tests ----------------
+
+/// A box on the bed, nothing selected, the document settled.
+priv fn sgz_t_box() -> Session {
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    s.command(CMD_BOX)
+    s.command(CMD_ACCEPT)
+    s.sel.clear()
+    ses_sync(mut s)
+    s
+}
+
+/// The box with the gizmo open on it.
+priv fn sgz_t_open() -> Session {
+    let s = sgz_t_box()
+    s.command(CMD_GIZMO)
+    s
+}
+
+/// The screen point `mm` millimetres from the centre along world axis `k`.
+priv fn sgz_at(s: Session, k: u64, mm: f64) -> V2 {
+    let c = sgz_centre(s)
+    let p = s.cam.project(c.madd(V3.axis(k), mm), s.vw, s.vh)
+    v2(p.x, p.y)
+}
+
+/// The unit screen direction of world axis `k` from the centre.
+priv fn sgz_dir(s: Session, k: u64) -> V2 {
+    let a = sgz_at(s, k, 0.0)
+    let b = sgz_at(s, k, 10.0)
+    b.sub(a).norm()
+}
+
+test "gizmo: it opens on the selection with a Move step and no zone held" {
+    let s = sgz_t_open()
+    let _ = s.render(true) // the draw pass runs over the open gizmo without a trap
+    assert s.live.on && s.tool == CMD_GIZMO && s.live.tool == CMD_GIZMO
+    assert s.live.follow && s.live.grab == 0 && s.live.gizmo_hot == 0 && s.live.gizmo_hold == 0
+    assert s.doc.d.features.len() == 2 && s.doc.d.features[1].name == "Move 1"
+    assert s.doc.d.features[1].kind == FK_MOVE && ses_step_index(s) is .Some(_)
+    // An empty bed says so and opens nothing.
+    let e = Session.new()
+    e.set_viewport(900.0, 600.0, 1.0)
+    e.command(CMD_GIZMO)
+    assert e.toast == "Add a shape first" && !e.live.on
+    // Two bodies with nothing selected: it waits for the click that gives one.
+    let w = sgz_t_box()
+    w.command(CMD_BOX)
+    w.command(CMD_ACCEPT)
+    w.sel.clear()
+    ses_sync(mut w)
+    w.command(CMD_GIZMO)
+    assert w.live.on && w.live.step == 0 && w.doc.d.features.len() == 2
+    ses_sync(mut w) // the fresh bodies settle before the click can take one
+    let b = ses_body_box(w.doc.bodies, w.doc.bodies[0].id).center()
+    let at = w.cam.project(b, w.vw, w.vh)
+    w.pointer_down(at.x, at.y, SesMods.none(), 1)
+    w.pointer_up(at.x, at.y)
+    assert w.live.on && w.live.step != 0
+}
+
+test "gizmo: the zones sit where they are drawn" {
+    let s = sgz_t_open()
+    let px = sgz_px(s)
+    let mid = sgz_at(s, 0, 0.0)
+    // The middle of each arrow.
+    for k in 0..3u64 {
+        let at = sgz_at(s, k, 0.6 * SGZ_ARROW * px)
+        assert (sgz_zone_at(s, at.x, at.y) ?? 0u64) == 1 + k
+    }
+    // A square beyond each ring.
+    for k in 0..3u64 {
+        let at = sgz_at(s, k, SGZ_CUBE * px)
+        assert (sgz_zone_at(s, at.x, at.y) ?? 0u64) == 7 + k
+    }
+    // The middle, and the dead zone around it, take the free move; a point on the ring turns (k 1's
+    // ring is hit first there, so zone 5), and far away nothing takes hold.
+    assert (sgz_zone_at(s, mid.x, mid.y) ?? 0u64) == SGZ_FREE
+    let near = sgz_at(s, 0, 5.0)
+    assert (sgz_zone_at(s, near.x, near.y) ?? 0u64) == SGZ_FREE
+    let ring = sgz_at(s, 0, 0.0 - SGZ_RING * px)
+    assert (sgz_zone_at(s, ring.x, ring.y) ?? 0u64) == 5
+    let far = v2(mid.x + 400.0, mid.y + 300.0)
+    assert sgz_zone_at(s, far.x, far.y) is .None
+    // The lit zone follows the pointer while no button is down.
+    s.pointer_move(ring.x, ring.y)
+    assert s.live.gizmo_hot == 5
+    s.pointer_move(far.x, far.y)
+    assert s.live.gizmo_hot == 0
+}
+
+test "gizmo: dragging an arrow moves the body along that axis" {
+    let s = sgz_t_open()
+    let px = sgz_px(s)
+    let at = sgz_at(s, 0, 0.6 * SGZ_ARROW * px)
+    let dir = sgz_dir(s, 0)
+    let was = s.doc.bbox()
+    s.pointer_down(at.x, at.y, SesMods.none(), 1)
+    assert s.ptr.mode == 11 && s.live.grab == 1 && s.live.axis == 0 && s.live.gizmo_hold == 1
+    for k in [25.0f64, 50.0] { s.pointer_move(at.x + dir.x * k, at.y + dir.y * k) }
+    let _ = s.render(true) // mid-drag: the held zone draws
+    s.pointer_up(at.x + dir.x * 50.0, at.y + dir.y * 50.0)
+    let i = ses_step_index(s) ?? 0u64
+    assert ses_slot_value(s, i, 0) > 0.0
+    let now = s.doc.bbox()
+    assert now.lo.x > was.lo.x && now.hi.x > was.hi.x
+    // The release leaves the tool open with no zone held.
+    assert s.live.on && s.live.grab == 0 && s.live.gizmo_hold == 0
+    s.command(CMD_ACCEPT)
+    assert !s.live.on && s.doc.d.features.len() == 2 && s.doc.d.features[1].name == "Move 1"
+}
+
+test "gizmo: dragging a ring turns about its axis and Cancel takes it back" {
+    let s = sgz_t_open()
+    let px = sgz_px(s)
+    let at = sgz_at(s, 0, 0.0 - SGZ_RING * px)
+    let was = s.doc.bbox()
+    s.pointer_down(at.x, at.y, SesMods.none(), 1)
+    assert s.ptr.mode == 11 && s.live.grab == 2 && s.live.axis == 1 && s.live.gizmo_hold == 5
+    for k in [40.0f64, 80.0] { s.pointer_move(at.x, at.y + k) }
+    s.pointer_up(at.x, at.y + 80.0)
+    let i = ses_step_index(s) ?? 0u64
+    // Zone 5 turns about Y: only its size moves.
+    assert ses_slot_value(s, i, 3) == 0.0 && ses_slot_value(s, i, 5) == 0.0 && ses_slot_value(s, i, 4) != 0.0
+    let now = s.doc.bbox()
+    assert now.lo.z != was.lo.z || now.hi.x != was.hi.x
+    s.command(CMD_CANCEL)
+    assert !s.live.on && s.doc.d.features.len() == 1
+    let back = s.doc.bbox()
+    assert back.lo.x == was.lo.x && back.lo.z == was.lo.z
+}
+
+test "gizmo: dragging a square resizes along its axis" {
+    let s = sgz_t_open()
+    let px = sgz_px(s)
+    let at = sgz_at(s, 0, SGZ_CUBE * px)
+    let dir = sgz_dir(s, 0)
+    let was = s.doc.bbox()
+    s.pointer_down(at.x, at.y, SesMods.none(), 1)
+    assert s.ptr.mode == 11 && s.live.grab == 3 && s.live.axis == 0 && s.live.gizmo_hold == 7
+    for k in [20.0f64, 45.0] { s.pointer_move(at.x + dir.x * k, at.y + dir.y * k) }
+    s.pointer_up(at.x + dir.x * 45.0, at.y + dir.y * 45.0)
+    let i = ses_step_index(s) ?? 0u64
+    assert ses_slot_value(s, i, 8) > 1.05
+    let now = s.doc.bbox()
+    assert now.hi.x - now.lo.x > (was.hi.x - was.lo.x) * 1.1
+    s.command(CMD_ACCEPT)
+    assert !s.live.on && s.doc.d.features.len() == 2
+}
+
+test "gizmo: two bodies move together with one drag" {
+    let s = sgz_t_box()
+    s.command(CMD_BOX)
+    s.set_field(3, "60")
+    s.command(CMD_ACCEPT)
+    s.sel.clear()
+    for i in 0..s.doc.bodies.len() { s.sel.push(ses_sel_body(s.doc.bodies[i].id)) }
+    s.command(CMD_GIZMO)
+    assert s.live.on && s.live.many.len() == 2 && s.doc.d.features.len() == 4
+    let px = sgz_px(s)
+    let at = sgz_at(s, 0, 0.6 * SGZ_ARROW * px)
+    let dir = sgz_dir(s, 0)
+    s.pointer_down(at.x, at.y, SesMods.none(), 1)
+    s.pointer_move(at.x + dir.x * 30.0, at.y + dir.y * 30.0)
+    s.pointer_up(at.x + dir.x * 30.0, at.y + dir.y * 30.0)
+    let m0 = s.doc.index_of(s.live.many[0]) ?? 0u64
+    let m1 = s.doc.index_of(s.live.many[1]) ?? 0u64
+    let t0 = s.doc.d.features[m0].x[0].clone()
+    let t1 = s.doc.d.features[m1].x[0].clone()
+    assert t0 != "0" && t0 == t1
+    s.command(CMD_CANCEL)
+    assert s.doc.d.features.len() == 2
+}
