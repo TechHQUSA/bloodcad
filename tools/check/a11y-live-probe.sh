@@ -4,7 +4,12 @@
 # arriving AND the command it runs. One button unproven -> the script fails loud and non-zero.
 # There are no skips: a button that cannot be found, pressed, or accounted for is a FAIL row.
 #
-# Run it from a checkout on the Mac:  bash tools/check/a11y-live-probe.sh <out-dir>
+# Run it from a checkout on the Mac:  bash tools/check/a11y-live-probe.sh <out-dir> [external|native]
+# Engines: external (default) presses through System Events and needs assistive access for the
+# program running the script; native presses in-process via accessibilityPerformPress -- the same
+# ObjC entry an external AXUIElementPerformAction(kAXPress) reaches -- so it needs no grant and
+# runs over ssh. Evidence matching is identical either way: the app's own a11y log must answer.
+# In native mode buttons-live.tsv carries idx, name, role, depth, kids, pressable instead of geometry.
 # Knobs (env): PROJECT (default examples/m6-bolt.bloodcad -- the app MUST launch with a project
 # file as its only argument or it opens an empty session with no UI tree: window mode never reads
 # settings.json and --layout is shot-mode only), SCAN_TIMEOUT s (default 180), PRESS_TIMEOUT s
@@ -38,6 +43,8 @@ SCAN_TIMEOUT="${SCAN_TIMEOUT:-180}"
 PRESS_TIMEOUT="${PRESS_TIMEOUT:-12}"
 SETTLE="${SETTLE:-1.5}"
 NOOP_ALLOW="${NOOP_ALLOW:-}"
+ENGINE="${2:-${ENGINE:-external}}"
+case "$ENGINE" in external|native) ;; *) echo "usage: a11y-live-probe.sh <out-dir> [external|native]" >&2; exit 2;; esac
 WT="$(cd "$(dirname "$0")/../.." && pwd)"
 BIN="out/bloodcad_next"
 PROC="bloodcad_next"
@@ -49,9 +56,12 @@ JTMP="$OUT/results.json.tmp"
 : > "$RESULTS"
 : > "$JTMP"
 APP_PID=""
+STAGED_PROBE=""
+STAGED_PKG_BAK=""
 
 log() { printf '[%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" | tee -a "$RUNLOG"; }
-cleanup() { [ -n "$APP_PID" ] && kill "$APP_PID" 2>/dev/null; }
+json_str() { printf '%s' "$1" | tr '\t\n\r' '   ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
+cleanup() { [ -n "$APP_PID" ] && kill "$APP_PID" 2>/dev/null; [ -n "$STAGED_PROBE" ] && rm -f "$STAGED_PROBE"; [ -n "$STAGED_PKG_BAK" ] && cp "$STAGED_PKG_BAK" package.blood; }
 trap cleanup EXIT INT TERM
 
 # ---- the environment -----------------------------------------------------------
@@ -59,6 +69,28 @@ cd "$WT" || exit 2
 if [ ! -f "$PROJECT" ]; then
   log "FAIL: project file not found: $PROJECT (set PROJECT=<path>); without a project argument the app opens an empty session and there is nothing to press"
   exit 2
+fi
+# Run against a COPY of the project: the presses execute real commands (including Save), and a
+# dirty document must never be written back into the repo's example files.
+mkdir -p "$OUT/project" || exit 2
+PROJECT_RUN="$OUT/project/$(basename "$PROJECT")"
+cp "$PROJECT" "$PROJECT_RUN" || { log "FAIL: could not copy $PROJECT to $PROJECT_RUN"; exit 2; }
+log "project run-copy: $PROJECT_RUN (repo file stays pristine)"
+if [ "$ENGINE" = "native" ]; then
+  # Stage the constructor-gated press probe into the build: copy it in AND register it in the
+  # macos Link block (c_sources is an explicit list, not a glob; frameworks must cover AppKit).
+  # Both edits are reverted by the EXIT trap, so the checkout stays clean.
+  [ -f tools/check/a11y_native_press.m ] || { log "FAIL: tools/check/a11y_native_press.m missing"; exit 2; }
+  cp tools/check/a11y_native_press.m src/render/a11y_native_press.m
+  STAGED_PROBE="src/render/a11y_native_press.m"
+  cp package.blood "$OUT/package.blood.orig"
+  STAGED_PKG_BAK="$OUT/package.blood.orig"
+  grep -q 'a11y_native_press' package.blood && { log "FAIL: package.blood already references the probe -- stale state, refusing to double-register"; exit 2; }
+  sed -i '' \
+    -e 's#c_sources: \["src/render/gpu_mac\.m"\]#c_sources: ["src/render/gpu_mac.m", "src/render/a11y_native_press.m"]#' \
+    -e 's#frameworks: \["Metal", "Foundation"\]#frameworks: ["Metal", "Foundation", "AppKit", "ApplicationServices"]#' \
+    package.blood
+  grep -q 'a11y_native_press' package.blood || { log "FAIL: could not register the probe in package.blood Link block"; exit 2; }
 fi
 {
   echo "# F23 live AXPress proof"
@@ -70,6 +102,7 @@ fi
   echo "commit: $(git rev-parse HEAD)"
   echo "project: $PROJECT"
   echo "noop_allow: ${NOOP_ALLOW:-<none>}"
+  echo "engine: $ENGINE"
 } > "$OUT/provenance.txt"
 log "start; out=$OUT project=$PROJECT"
 
@@ -79,6 +112,137 @@ blood build bw.main -o "$BIN" --release >> "$RUNLOG" 2>&1 || {
   log "FAIL: build failed; see run.log"; exit 4; }
 echo "binary sha256: $(shasum -a 256 "$BIN" | cut -d' ' -f1)" >> "$OUT/provenance.txt"
 
+# ---- the native engine -------------------------------------------------------------
+# The app walks its OWN a11y tree and calls accessibilityPerformPress on every button --
+# the same ObjC entry an external AXUIElementPerformAction(kAXPress) reaches through the
+# AppKit bridge -- so this engine needs no assistive-access grant and runs over ssh.
+# Evidence matching is identical to the external engine: the app's own log must answer.
+if [ "$ENGINE" = "native" ]; then
+  UNPROVEN=""; TOTAL=0; PROVEN=0
+  home="$OUT/home-native"; tr="$OUT/transcript-live.txt"; bts="$OUT/buttons-live.tsv"
+  mkdir -p "$home/.bloodcad" || exit 2
+  SETTLE_MS=$(awk -v s="$SETTLE" 'BEGIN{printf "%d", s*1000}')
+  log "[native] starting app with project $PROJECT (BLOODCAD_NATIVE_PRESS=1, settle ${SETTLE_MS}ms)"
+  rm -f "$tr"
+  HOME="$home" BLOODCAD_LOG_A11Y=1 BLOODCAD_NATIVE_PRESS=1 BLOODCAD_NATIVE_PRESS_SETTLE_MS="$SETTLE_MS" "./$BIN" "$PROJECT_RUN" 2> "$tr" &
+  APP_PID=$!
+  waited=0
+  while kill -0 "$APP_PID" 2>/dev/null; do
+    grep -q 'A11Y-NATIVE END' "$tr" 2>/dev/null && break
+    sleep 1; waited=$((waited + 1))
+    if [ "$waited" -ge "$SCAN_TIMEOUT" ]; then
+      log "[native] no END marker within ${SCAN_TIMEOUT}s -- judging what ran; anything unreached is a FAIL row"
+      break
+    fi
+  done
+  # Grace for late evidence: a press can open a menu that defers event consumption until it
+  # closes; without this window the trailing buttons would be judged on an incomplete transcript.
+  sleep 5
+  endline=$(grep -m1 'A11Y-NATIVE END' "$tr" 2>/dev/null)
+  eln=$(grep -n 'A11Y-NATIVE END' "$tr" 2>/dev/null | head -1 | cut -d: -f1)
+  [ -n "$eln" ] || eln=$(wc -l < "$tr" | tr -d ' ')
+  tlines=$(wc -l < "$tr" | tr -d ' ')
+  bridge=$(printf '%s' "$endline" | sed -n 's/.*bridge_buttons=\([-0-9]*\).*/\1/p')
+  echo "bridge_buttons: ${bridge:-unreached}" >> "$OUT/provenance.txt"
+
+  # Button inventory: one A11Y-NATIVE BTN line per enumerated element.
+  grep 'A11Y-NATIVE BTN' "$tr" > "$OUT/.btnlines" 2>/dev/null || : > "$OUT/.btnlines"
+  n_btn=$(wc -l < "$OUT/.btnlines" | tr -d ' ')
+  log "[native] enumerated $n_btn buttons${endline:+; probe: $endline}"
+  : > "$bts"
+  i=0
+  while [ "$i" -lt "$n_btn" ]; do
+    bl=$(sed -n "$((i + 1))p" "$OUT/.btnlines")
+    bname=$(printf '%s' "$bl" | sed -e "s/.* label='//" -e "s/' kids=.*//")
+    brole=$(printf '%s' "$bl" | sed -e 's/.* role=//' -e "s/ label='.*//")
+    bdepth=$(printf '%s' "$bl" | sed -e 's/.* depth=//' -e 's/ .*//')
+    bkids=$(printf '%s' "$bl" | sed -e 's/.* kids=//' -e 's/ pressable=.*//')
+    bpress=$(printf '%s' "$bl" | sed -e 's/.* pressable=//' -e "s/ frame='.*//")
+    bframe=$(printf '%s' "$bl" | sed -e "s/.* frame='//" -e "s/'$//")
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$i" "$bname" "$brole" "$bdepth" "$bkids" "$bpress" "$bframe" >> "$bts"
+    i=$((i + 1))
+  done
+
+  if [ "$n_btn" -eq 0 ]; then
+    log "[native] FAIL: the probe enumerated no buttons at all -- no UI tree, or the window never opened"
+    UNPROVEN=" [no-buttons]"
+  else
+    i=0
+    while [ "$i" -lt "$n_btn" ]; do
+      bl=$(sed -n "$((i + 1))p" "$OUT/.btnlines")
+      name=$(printf '%s' "$bl" | sed -e "s/.* label='//" -e "s/' kids=.*//")
+      pmark="A11Y-NATIVE PRESS idx=$i "
+      press_ln=$(grep -n -F "$pmark" "$tr" 2>/dev/null | head -1 | cut -d: -f1)
+      rcv=$(grep -m1 -F "A11Y-NATIVE RC idx=$i " "$tr" 2>/dev/null | sed -n 's/.*rc=\([0-9]*\).*/\1/p')
+      plabel=$(grep -m1 -F "$pmark" "$tr" 2>/dev/null | sed -e "s/.*label='//" -e "s/'.*//")
+      bframe=$(awk -F'\t' -v k="$i" '$1==k {print $7}' "$bts")
+      seen=""; verdict=""; cmd=""
+      disp="$name"; [ -n "$disp" ] || disp="(unnamed #$i)"
+      repname="$disp"; [ -n "$bframe" ] && repname="$disp @$bframe"
+      if [ -z "$press_ln" ]; then
+        verdict="GONE"   # enumerated but never pressed: probe died, timed out, or the tree churned
+      else
+        # Evidence window: this press marker up to the next press marker (or end of transcript --
+        # a late answer after END still counts for its button).
+        nxt=$(awk -v cur="$i" 'index($0, "A11Y-NATIVE PRESS idx=") { m = match($0, /idx=[0-9]+/); v = substr($0, RSTART + 4, RLENGTH - 4) + 0; if (v > cur) { print NR; exit } }' "$tr")
+        seg_end=${nxt:-$tlines}; seg_end=$((seg_end - 1))
+        [ "$seg_end" -ge "$press_ln" ] || seg_end="$press_ln"
+        seen=$(sed -n "${press_ln},${seg_end}p" "$tr")
+        pressline=$(printf '%s\n' "$seen" | grep -m1 '^a11y: press')
+        ranline=$(printf '%s\n' "$seen" | grep -m1 '^a11y: ran')
+        lname=""
+        [ -n "$pressline" ] && lname=$(printf '%s' "$pressline" | sed -e 's/^a11y: press on button "\([^"]*\)".*/\1/')
+        # Identity: the app's log names the button it pressed. When enumeration saw no label,
+        # the log name IS the button's name; only a non-empty disagreement is a finding.
+        disp="$name"
+        [ -n "$disp" ] || disp="${lname:-(unnamed #$i)}"
+        repname="$disp"
+        [ -n "$bframe" ] && repname="$disp @$bframe"
+        if [ -n "$name" ] && [ -n "$plabel" ] && [ "$plabel" != "$name" ]; then
+          verdict="CHANGED"   # the element's name moved between enumeration and press
+        elif [ "$rcv" = "0" ]; then
+          # pkg refused the press (disabled flag or stale handle): no event was emitted.
+          if [ -n "$NOOP_ALLOW" ] && printf '%s' "$disp" | grep -Eq "$NOOP_ALLOW"; then
+            verdict="NOOP-OK"
+          else
+            verdict="PRESS-ERROR"
+          fi
+        elif [ -z "$pressline" ]; then
+          verdict="NO-EVIDENCE"
+        elif [ -n "$name" ] && [ "$lname" != "$name" ]; then
+          verdict="MISMATCH"
+        elif printf '%s' "$pressline" | grep -q ': a message$'; then
+          if printf '%s' "$ranline" | grep -q '^a11y: ran cmd '; then
+            verdict="PROVEN"; cmd=$(printf '%s' "$ranline" | sed -e 's/^a11y: ran cmd //' -e 's/,.*//')
+          elif [ -n "$NOOP_ALLOW" ] && printf '%s' "$name" | grep -Eq "$NOOP_ALLOW"; then
+            verdict="NOOP-OK"   # delivered; the button legitimately runs no table command (menus open)
+          else
+            verdict="NO-MESSAGE"
+          fi
+        elif [ -n "$NOOP_ALLOW" ] && printf '%s' "$disp" | grep -Eq "$NOOP_ALLOW"; then
+          verdict="NOOP-OK"
+        else
+          verdict="NO-MESSAGE"
+        fi
+      fi
+      TOTAL=$((TOTAL + 1))
+      tsrow=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+      logjoin=$(printf '%s\n' "$seen" | tr '\n;' '  ' | tr '\t' ' ')
+      printf '%s\t%s\t\t\t%s\t%s\t%s\t%s\n' "$i" "$repname" "rc=${rcv:-na}" "$verdict" "$cmd" "$logjoin" >> "$RESULTS"
+      if [ -n "$cmd" ]; then jcmd="$cmd"; else jcmd="null"; fi
+      printf '{"index":%d,"name":"%s","x":null,"y":null,"axpress":"native rc=%s","verdict":"%s","cmd":%s,"ts":"%s","log":"%s"},\n' \
+        "$i" "$(json_str "$repname")" "${rcv:-na}" "$verdict" "$jcmd" "$tsrow" "$(json_str "$logjoin")" >> "$JTMP"
+      if [ "$verdict" = "PROVEN" ] || [ "$verdict" = "NOOP-OK" ]; then
+        PROVEN=$((PROVEN + 1)); log "[native] $i/$n_btn \"$repname\": $verdict${cmd:+ cmd $cmd}"
+      else
+        UNPROVEN="$UNPROVEN [#$i \"$repname\": $verdict]"
+        log "[native] $i/$n_btn \"$repname\": $verdict -- UNPROVEN (log saw: ${logjoin:-nothing})"
+      fi
+      i=$((i + 1))
+    done
+  fi
+  cleanup; APP_PID=""; wait 2>/dev/null
+else
 # Assistive access gate: a real UI query (Finder's first menu bar item), not just "can System
 # Events start" -- listing processes works without the grant, reading UI elements does not.
 # Fail here, not three minutes into a press loop.
@@ -145,8 +309,6 @@ EOF
 
 dismiss() { osascript -e 'tell application "System Events"' -e "tell process \"$PROC\" to set frontmost to true" -e 'keystroke escape' -e 'end tell' >/dev/null 2>&1; }
 
-json_str() { printf '%s' "$1" | tr '\t\n\r' '   ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
-
 # ---- one live session ------------------------------------------------------------
 UNPROVEN=""
 TOTAL=0
@@ -157,7 +319,7 @@ bts="$OUT/buttons-live.tsv"
 mkdir -p "$home/.bloodcad" || exit 2
 log "[live] starting app with project $PROJECT"
 rm -f "$tr"
-HOME="$home" BLOODCAD_LOG_A11Y=1 "./$BIN" "$PROJECT" 2> "$tr" &
+HOME="$home" BLOODCAD_LOG_A11Y=1 "./$BIN" "$PROJECT_RUN" 2> "$tr" &
 APP_PID=$!
 # Wait for a real window (this query needs the grant too: mid-run revocation exits 3 here).
 for _ in $(seq 1 60); do
@@ -224,6 +386,8 @@ else
       elif printf '%s' "$pressline" | grep -q ': a message$'; then
         if printf '%s' "$ranline" | grep -q '^a11y: ran cmd '; then
           verdict="PROVEN"; cmd=$(printf '%s' "$ranline" | sed -e 's/^a11y: ran cmd //' -e 's/,.*//')
+        elif [ -n "$NOOP_ALLOW" ] && printf '%s' "$name" | grep -Eq "$NOOP_ALLOW"; then
+          verdict="NOOP-OK"   # delivered; the button legitimately runs no table command (menus open)
         else
           verdict="NO-MESSAGE"
         fi
@@ -253,6 +417,7 @@ else
   fi
 fi
 cleanup; APP_PID=""; wait 2>/dev/null
+fi
 
 # ---- the verdict -----------------------------------------------------------------
 { echo '['; sed '$ s/,$//' "$JTMP"; echo ']'; } > "$OUT/results.json"

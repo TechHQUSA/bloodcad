@@ -35,6 +35,46 @@ leaves no trace in the app log (`NO-EVIDENCE`), answers with another button's na
 this is the stale-handle drop point of the trace showing up live) or has no message
 (`NO-MESSAGE`, unless declared in `NOOP_ALLOW`) fails the run.
 
+## Native engine — same proof without the TCC grant
+
+```sh
+bash tools/check/a11y-live-probe.sh out/f23-proof native
+```
+
+The second argument selects the press engine. `external` (default) drives System Events and needs
+the assistive grant described above. `native` stages `tools/check/a11y_native_press.m` into the
+build (constructor-gated by `BLOODCAD_NATIVE_PRESS=1`): the app walks its OWN accessibility tree,
+so no external client is involved and no TCC grant is needed — it runs over plain ssh. It presses
+through the very same `accessibilityPerformPress` an assistive client triggers, and judges every
+press on the same app-log evidence, so both engines prove the same thing.
+
+Native-engine details that matter for reading a verdict:
+
+- Identity under tree churn: each button is recorded by its screen frame at enumeration; before
+  every press the tree is re-walked and the element is re-found by frame (±1pt). A rect that no
+  longer exists is a loud `GONE`; a name that moved between enumeration and press is `CHANGED`.
+  Index alone is never trusted — mid-run the tree grows (toolbars appear), and index-targeted
+  presses would hit the wrong widget silently.
+- The probe also dumps what an external AX client sees (`BRIDGEBTN` lines: role, title, position)
+  so every button can be named even when the in-app label is empty.
+- The app runs against a COPY of the project (`out/<run>/project/`): presses execute real commands
+  including Save, and a dirty document must never be written back into the repo's example files.
+- Late answers count: the harness waits a grace period after the last press before judging, so a
+  menu that defers event consumption cannot steal evidence from its button.
+
+### Captured run — 2027-01-01, `fix/F23-a11y-live-proof` @ 6896fef + native engine
+
+`out/f23-native-run5` (m6-bolt.bloodcad, 20 buttons, NOOP_ALLOW=`^(Add|Change|Maker|File|View)$`):
+
+- PROVEN (cmd executed): Sketch 2, Box 10, Push/Pull 22, Round edge 23, Shell 25, Hole 26, Move 31,
+  Save 102, Import 104. NOOP-OK (delivered, menu opens): Add, Change, Maker, File, View.
+- UNPROVEN, all Quiet top-bar widgets: Export, tab `m6-bolt.bloodcad`, `Parameters 0`,
+  `More commands` = `NO-EVIDENCE` (pkg returned YES — the action was emitted — yet no `a11y:` line
+  ever answered); tabs `Bodies 1`/`Steps 1` = `GONE` (their frames moved when the Box press changed
+  the document). Identical verdicts across three runs (run2/run4/run5) and two targeting schemes —
+  this is a reproducible live-window drop, matching the silent route-miss / stale-nodeId drop point
+  of `f23-axpress-trace.md`, confined to the Quiet top bar (rail tools and Save/Import answer fine).
+
 ## What comes out
 
 | file | what it is |
@@ -87,7 +127,7 @@ in `docs/click-through.md` when the docs card regenerates the table.
 ## Reproducing on another Mac
 
 1. Clone/fetch this branch, `git checkout fix/F23-a11y-live-proof`.
-2. Grant assistive access as above; confirm with
+2. Grant assistive access as above (external engine only — `native` needs no grant); confirm with
    `osascript -e 'tell application "System Events" to get name of first process whose frontmost is true'`.
 3. Run the one command; archive `out/f23-proof/` (provenance + results + transcript are the
    machine-readable proof; the witness recording is the human one).
