@@ -208,6 +208,26 @@ pub fn shell_journal_due(mut s: Shell, now_ns: u64) -> bool {
     true
 }
 
+/// True when the window would write a copy of the unsaved work (the document or the open sketch) after this action. A
+/// script has no folder for the copy, so `shell_journal_due` gets a name that nothing uses. The window has its own state
+/// again after the question. (Design t_8714868d: the trace reads this named query instead of the journal fields.)
+pub fn shell_copy_would_write(mut s: Shell) -> bool {
+    let dir = std.mem.replace(mut s.jdir, "copy")
+    let key = std.mem.replace(mut s.j_key, "")
+    let at = s.j_at
+    let from = s.j_from
+    let was = s.j_due
+    // It sees the change, and later the hand rests.
+    let _ = shell_journal_due(mut s, 0)
+    let due = shell_journal_due(mut s, SHELL_JOURNAL_QUIET_NS)
+    s.jdir = move dir
+    s.j_key = move key
+    s.j_at = at
+    s.j_from = from
+    s.j_due = was
+    due
+}
+
 /// A write of the journal on a thread, so the window does not wait for the disk.
 pub linear struct ShellWriter { pub job: Option<std.sys.Thread<str>> }
 
@@ -556,5 +576,394 @@ pub fn shell_draw_offer(s: Shell, mut v: ui.View<ShellMsg>) {
             shell_button(mut v, "later", "Ask next time", false, .Hug, ShellMsg.Offer { choice: SHELL_CONFIRM_CANCEL }, s.ses.theme)
             shell_button(mut v, "open", "Recover", true, .Hug, ShellMsg.Offer { choice: SHELL_CONFIRM_SAVE }, s.ses.theme)
         }
+    }
+}
+
+// ==== moved from shell.blood per design t_9f6ba5c4 (t_b6da784e): this module owns every byte written under ~/.bloodcad ====
+
+// ---- files -------------------------------------------------------------------
+
+pub fn shell_base_name(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() { return path.clone() }
+    parts[parts.len() - 1].clone()
+}
+
+/// The name of the project without its ending, "part" before its first save.
+fn shell_project_stem(s: Shell) -> str {
+    if s.ses.path.is_empty() { return "part" }
+    let stem = shell_base_name(s.ses.path)
+    // An older version could save "part.bloodcad.bloodcad".
+    for _ in 0..4u64 { stem = doc_project_stem(stem) }
+    stem
+}
+
+/// The file name to offer in a save panel: the project name with a new ending.
+pub fn shell_default_name(s: Shell, ext: str) -> str { "${shell_project_stem(s)}.$ext" }
+
+/// `path` with the ending `ext`. A name that has it, or another one for the same files, stays as it is.
+fn shell_with_ending(path: str, ext: str) -> str {
+    let known: Vec<str> = if ext == "bloodcad" { ["bwproj"] } else if ext == "step" { ["stp"] } else if ext == "igs" { ["iges"] } else if ext == "brep" { ["brp"] } else { [] }
+    known.push(ext.clone())
+    for one in known { if doc_path_ends(path, ".$one") { return path.clone() } }
+    "$path.$ext"
+}
+
+/// The folder of the file `path`, "" when there is none or it is gone.
+fn shell_dir_of(path: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.parent(path) catch { std.NotFound { .. } => return "" }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir)) catch { std.sys.IoError { .. } => return "" }
+    if st.kind is .Dir { dir } else { "" }
+}
+
+/// The folder where a file panel starts: that of the project, else that of the last file. `.None`: macOS picks.
+fn shell_panel_dir(s: Shell) -> Option<str> needs { std.sys.Fs } {
+    for file in [s.ses.path.clone(), s.last_file.clone()] {
+        let dir = shell_dir_of(file)
+        if !dir.is_empty() { return .Some(dir) }
+    }
+    .None
+}
+
+pub struct ShellDialogError { pub msg: str }
+
+fn shell_ask_open(mut s: Shell, title: str, move exts: Vec<str>) -> Option<str> needs { ui.desktop.Host, std.sys.Fs } fails { ShellDialogError } {
+    try {
+        let picked = ui.desktop.Host.open_files(ui.desktop.OpenFileOptions { title: .Some(title.clone()), directory: shell_panel_dir(s), allowed_extensions: move exts })?
+        if picked is .Some(paths) {
+            if paths.len() > 0 {
+                s.last_file = paths[0].clone()
+                return .Some(paths[0].clone())
+            }
+        }
+        .None
+    } catch {
+        ui.desktop.Error.Unsupported => fail ShellDialogError { msg: "the file dialog is not available" }
+        ui.desktop.Error.InvalidUrl { message } => fail ShellDialogError { msg: message.clone() }
+        ui.desktop.Error.InvalidInput { message } => fail ShellDialogError { msg: message.clone() }
+        ui.desktop.Error.Failed { message } => fail ShellDialogError { msg: message.clone() }
+    }
+}
+
+/// Asks for a file to write. The panel gets no file type: macOS adds the ending of a type that no program on this Mac
+/// declares once more ("part.bloodcad.bloodcad"). So the file has the name that the panel shows, and `ext` is added here
+/// when the person left it out.
+fn shell_ask_save(mut s: Shell, title: str, move name: str, ext: str) -> Option<str> needs { ui.desktop.Host, std.sys.Fs } fails { ShellDialogError } {
+    let picked = try {
+        ui.desktop.Host.save_file(ui.desktop.SaveFileOptions { title: .Some(title.clone()), default_name: .Some(move name), directory: shell_panel_dir(s) })?
+    } catch {
+        ui.desktop.Error.Unsupported => fail ShellDialogError { msg: "the file dialog is not available" }
+        ui.desktop.Error.InvalidUrl { message } => fail ShellDialogError { msg: message.clone() }
+        ui.desktop.Error.InvalidInput { message } => fail ShellDialogError { msg: message.clone() }
+        ui.desktop.Error.Failed { message } => fail ShellDialogError { msg: message.clone() }
+    }
+    let .Some(path) = picked else { return .None }
+    s.last_file = path.clone()
+    let full = shell_with_ending(path, ext)
+    // The panel asked only whether to replace `path`.
+    if full != path && (std.sys.Fs.exists(full) catch { std.sys.IoError { .. } => false }) {
+        fail ShellDialogError { msg: "${shell_base_name(full)} is there already. Pick it in the panel to replace it, or type another name" }
+    }
+    .Some(full)
+}
+
+/// Where the recovery copy lives. "" when HOME is not set.
+fn shell_recovery_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { "" } else { "$home/.bloodcad" }
+}
+
+/// The folder of the program under its old name. See `shell_old.blood`.
+fn shell_old_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { "" } else { "$home/.bendwright" }
+}
+
+pub fn shell_recovery_delete(path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    try {
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+pub fn shell_recovery_write(mut s: Shell, dir: str) needs { std.sys.Fs } {
+    if dir.is_empty() { return }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        doc_save(s.ses.doc, "$dir/recover.bwproj")?
+    } catch {
+        DocError { msg } => s.ses.say("Could not write the recovery copy: $msg")
+        std.sys.IoError { .. } => s.ses.say("Could not write the recovery copy")
+    }
+}
+
+/// Opens the recovery copy left by an earlier run.
+pub fn shell_recover(mut s: Shell, path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    try {
+        if shell_plain_file(path) {
+            // The session runs the replay: a step with a fault must not close the window at every start.
+            let doc = doc_open(path)?
+            s.ses.open_doc(move doc, "")
+            s.ses.doc.dirty = true
+            s.ses.say(shell_with_mended("Recovered unsaved work", s.ses.doc))
+        }
+    } catch {
+        DocError { msg } => {
+            // Keep the unreadable copy: a clean quit deletes the recovery file.
+            std.sys.Fs.rename(path, "$path.bad") catch { _ => {} }
+            s.ses.say("Could not recover unsaved work: $msg")
+        }
+    }
+}
+
+/// Saves to `path`. Returns true on success.
+fn shell_save_to(mut s: Shell, path: str, recovery: str) -> bool needs { std.sys.Fs } {
+    try {
+        shell_write_project(mut s.ses, path)?
+        s.ses.saved(path.clone())
+        s.ses.say("Saved ${shell_base_name(path)}")
+        shell_forget(mut s, recovery)
+        shell_recent_add(mut s, path)
+        true
+    } catch {
+        DocError { msg } => {
+            s.ses.say("Could not save: $msg")
+            false
+        }
+    }
+}
+
+fn shell_save(mut s: Shell, ask: bool, recovery: str) -> bool needs { ui.desktop.Host, std.sys.Fs } {
+    if !ask && !s.ses.path.is_empty() {
+        let path = s.ses.path.clone()
+        return shell_save_to(mut s, path, recovery)
+    }
+    try {
+        let name = shell_default_name(s, "bloodcad")
+        let picked = shell_ask_save(mut s, "Save project", move name, "bloodcad")?
+        if picked is .Some(path) { return shell_save_to(mut s, path, recovery) }
+        false
+    } catch {
+        ShellDialogError { msg } => {
+            s.ses.say("Could not save: $msg")
+            false
+        }
+    }
+}
+
+/// The message for a project that does not open: another file is no help when the program is too old.
+pub fn shell_open_told(why: str) -> str {
+    let reason = if why.ends_with(".") { why[0..why.len() - 1].clone() } else { why.clone() }
+    "Could not open: $reason. ${if why.contains("newer") { "Update BloodCAD" } else { "Choose another file" }}"
+}
+
+/// `text`, and what the program had to put into the document when it opened the file.
+pub fn shell_with_mended(text: str, doc: Doc) -> str { if doc.mended == "" { text.clone() } else { "$text. ${doc.mended}" } }
+
+/// Opens the project file `path`. False, with a message, when it cannot be read: the session stays as it was.
+pub fn shell_open_file(mut s: Shell, path: str) -> bool needs { std.sys.Fs } {
+    try {
+        if (std.sys.Fs.exists(path) ?? false) && !shell_plain_file(path) { fail DocError { msg: "${shell_base_name(path)} is not a file" } }
+        // The session runs the replay.
+        let doc = doc_open(path)?
+        s.ses.open_doc(move doc, path.clone())
+        s.ses.say(shell_with_mended("Opened ${shell_base_name(path)}", s.ses.doc))
+        s.last_file = path.clone()
+        shell_recent_add(mut s, path)
+        true
+    } catch {
+        DocError { msg } => {
+            s.ses.say(shell_open_told(msg))
+            false
+        }
+    }
+}
+
+fn shell_open(mut s: Shell, recovery: str) needs { ui.desktop.Host, std.sys.Fs } {
+    try {
+        let picked = shell_ask_open(mut s, "Open project", ["bloodcad", "bwproj"])?
+        if picked is .Some(path) {
+            if shell_open_file(mut s, path) { shell_forget(mut s, recovery) }
+        }
+    } catch {
+        ShellDialogError { msg } => s.ses.say("Could not open: $msg")
+    }
+}
+
+/// Reads a file into the session: a 3D file as bodies, SVG and DXF as shapes of a sketch. A message says
+/// what happened.
+pub fn shell_import_file(mut s: Shell, path: str) needs { std.sys.Fs } {
+    try {
+        if !shell_plain_file(path) {
+            s.ses.say("Could not import ${shell_base_name(path)}: it is not a file")
+            return
+        }
+        let data = std.sys.Fs.read(path)?
+        let low = shell_lower(path)
+        if std.text.ends_with(low, ".svg") || std.text.ends_with(low, ".dxf") {
+            // A stray byte in a label must not stop the import.
+            let _ = s.ses.import_outline(shell_base_name(path), std.text.from_utf8_lossy(data))
+            return
+        }
+        if std.text.ends_with(low, ".dat") {
+            let _ = s.ses.import_airfoil(shell_base_name(path), std.text.from_utf8_lossy(data))
+            return
+        }
+        let _ = s.ses.import_file(path, data)
+    } catch {
+        std.sys.IoError { .. } => s.ses.say("Could not import ${shell_base_name(path)}: the file cannot be read")
+    }
+}
+
+/// Asks for a file to import. `flat`: only outlines for the open sketch.
+fn shell_import(mut s: Shell, id: u64) needs { ui.desktop.Host, std.sys.Fs } {
+    try {
+        let picked = if id == CMD_SK_DAT {
+            shell_ask_open(mut s, "Import an airfoil into the sketch", ["dat"])?
+        } else if id == CMD_SK_IMPORT {
+            shell_ask_open(mut s, "Import outlines into the sketch", ["svg", "dxf"])?
+        } else {
+            shell_ask_open(mut s, "Import a file", ["step", "stp", "iges", "igs", "brep", "brp", "stl", "3mf", "svg", "dxf", "dat"])?
+        }
+        if picked is .Some(path) { shell_import_file(mut s, path) }
+    } catch {
+        ShellDialogError { msg } => s.ses.say("Could not import: $msg")
+    }
+}
+
+/// Export and screenshot: build the bytes, ask for a name, write.
+fn shell_export(mut s: Shell, id: u64) needs { ui.desktop.Host, std.sys.Fs } {
+    // A file must not hold an older model.
+    if geo_not_yet(mut s.ses) { return }
+    let ext = if ses_format(id) is .Some(f) { f.ext.clone() } else { "png" }
+    let note = ""
+    try {
+        let data = if id == CMD_SCREENSHOT {
+            let _ = s.ses.render(true)
+            png_encode_rgba(s.ses.canvas.rgba.view_of(), s.ses.canvas.w, s.ses.canvas.h)?
+        } else {
+            ses_export_data(s.ses, id, mut note)?
+        }
+        let name = shell_default_name(s, ext)
+        let picked = shell_ask_save(mut s, "Export", move name, ext)?
+        let .Some(path) = picked else { return }
+        std.sys.Fs.write(path, data)?
+        s.ses.say("Saved ${shell_base_name(path)}${if note == "" { "" } else { ". $note" }}")
+    } catch {
+        ShellDialogError { msg } => s.ses.say("Could not export: $msg")
+        IoError { msg } => s.ses.say("Could not export: $msg")
+        std.sys.IoError { .. } => s.ses.say("Could not export: the file cannot be written")
+    }
+}
+
+/// The first free name `DIR/STEM-photo-N.png`.
+fn shell_photo_path(dir: str, stem: str) -> str needs { std.sys.Fs } {
+    let base = if dir.is_empty() { stem.clone() } else if dir.ends_with("/") { "$dir$stem" } else { "$dir/$stem" }
+    for n in 1..1000u64 {
+        let p = "$base-photo-$n.png"
+        let taken = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
+        if !taken { return p }
+    }
+    "$base-photo.png"
+}
+
+/// Writes the photo beside the project file, or asks where when there is none: a person does not know the working folder,
+/// and it is "/" for a program from the Finder.
+fn shell_photo_save(mut s: Shell) needs { ui.desktop.Host, std.sys.Fs } {
+    let png = s.ses.photo_png()
+    if png.is_empty() {
+        s.ses.say("The photo is not ready yet")
+        return
+    }
+    let stem = shell_project_stem(s)
+    let dir = shell_dir_of(s.ses.path)
+    let path = if dir.is_empty() {
+        let name = shell_base_name(shell_photo_path(shell_panel_dir(s) ?? "", stem))
+        let picked = shell_ask_save(mut s, "Save photo", move name, "png") catch {
+            ShellDialogError { msg } => {
+                s.ses.say("Could not save the photo: $msg")
+                return
+            }
+        }
+        let .Some(to) = picked else { return }
+        to
+    } else { shell_photo_path(dir, stem) }
+    try {
+        std.sys.Fs.write(path, png)?
+        s.ses.say("Saved photo: $path")
+    } catch {
+        std.sys.IoError { .. } => s.ses.say("Could not save the photo: $path cannot be written")
+    }
+}
+
+/// Exports a film through Photo mode: every sample time of the loop gets its own picture beside the project
+/// (`${stem}_f<i>.png`). The play head stands still for each picture; Save photo stays the way for one frame.
+fn shell_anim_film(mut s: Shell) needs { ui.desktop.Host, std.sys.Fs, std.tasks.Tasks } {
+    let times = s.ses.anim_film_times(ANIM_FILM_FRAMES)
+    if times.len() == 0 {
+        s.ses.say("No animation track yet")
+        return
+    }
+    let dir = shell_dir_of(s.ses.path)
+    if dir.is_empty() {
+        s.ses.say("Save the project first: the film goes beside the project file")
+        return
+    }
+    let stem = shell_base_name(shell_project_stem(s))
+    let ok = 0u64
+    for i in 0..times.len() {
+        s.ses.anim_frame(times[i])
+        ses_sync(mut s.ses)
+        let turns = 0u64
+        while s.ses.photo_end() == "" && turns < ANIM_FILM_TURNS {
+            let _ = s.ses.photo_step(ANIM_FILM_BUDGET_NS)
+            turns += 1
+        }
+        let png = s.ses.photo_png()
+        if png.is_empty() { break }
+        let path = "${dir}/${stem}_f$i.png"
+        try {
+            std.sys.Fs.write(path, png)?
+            ok += 1
+        } catch {
+            std.sys.IoError { .. } => s.ses.say("Could not write the film picture: $path")
+        }
+    }
+    s.ses.say(if ok == 0 { "The film did not come out: no picture was written" } else if ok < times.len() { "Film: $ok of ${times.len()} pictures beside the project" } else { "Film: $ok pictures beside the project" })
+}
+
+/// Carries out one file action. `recovery` is the recovery file, "" for none.
+pub fn shell_run_action(mut s: Shell, id: u64, recovery: str) needs { ui.desktop.Host, std.sys.Fs } {
+    if id == CMD_NEW {
+        s.ses.reset()
+        shell_forget(mut s, recovery)
+    } else if id == CMD_EXAMPLE {
+        s.ses.open_doc(ses_demo_doc(), "")
+        shell_forget(mut s, recovery)
+    } else if id == CMD_RECENT {
+        let path = s.recent_path.clone()
+        if shell_open_file(mut s, path) { shell_forget(mut s, recovery) }
+    } else if id == CMD_RECOVER {
+        shell_journal_recover(mut s)
+    } else if id == CMD_RECOVER_DROP {
+        shell_journal_drop(mut s)
+    } else if id == CMD_QUIT {
+        shell_forget(mut s, recovery)
+        s.leave = true
+    } else if id == CMD_OPEN {
+        shell_open(mut s, recovery)
+    } else if id == CMD_SAVE || id == CMD_SAVE_AS {
+        let ok = shell_save(mut s, id == CMD_SAVE_AS, recovery)
+        if ok && s.after_save != 0 { s.todo = s.after_save }
+        s.after_save = 0
+    } else if id == CMD_IMPORT || id == CMD_SK_IMPORT || id == CMD_SK_DAT {
+        shell_import(mut s, id)
+    } else if id == CMD_SCREENSHOT || ses_format(id) is .Some(_) {
+        shell_export(mut s, id)
+    } else if id == CMD_PHOTO_SAVE {
+        shell_photo_save(mut s)
     }
 }
