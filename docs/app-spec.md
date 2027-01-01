@@ -133,7 +133,13 @@ If the last regen took more than 60 ms, drags update a cheap ghost (lines) and r
 Until the kernel `ops` module is merged, the steps Round, Chamfer, Shell, Push/Pull, Hole, Grow/Shrink, Mirror,
 patterns, Split and Threaded hole fail with "This step is not available yet". The tools must still create them correctly.
 
-A build from before the fixes F8 and F20 (`docs/click-through.md`) ignores Scale X, Y and Z of a Move step and the new direction of a Cut or Intersect primitive on a face; `DOC_FORMAT` stays 2, because no older build is in public use.
+A build from before the fixes F8 and F20 (`docs/click-through.md`) ignores Scale X, Y and Z of a Move step and the new direction of a Cut or Intersect primitive on a face; no older build is in public use.
+
+The project format version is 1: the owner picked it on 2027-01-01 (t_e8430ce2), superseding the earlier note that
+`DOC_FORMAT` stays 2. New saves stamp 1. Files stamped 2 — every public pre-release (pre1..pre3) wrote 2 — open as
+compatible equivalents (`DOC_FORMAT_PRE`): the layout has not changed incompatibly since, every field added later
+is an `Option` that defaults when absent. A stamp past 2 is refused as "made by a newer BloodCAD". Older stamps
+(e.g. the Bendwright-era examples, stamped 1) keep opening; a save restamps to the current number.
 
 ## Selection, hover, readout
 
