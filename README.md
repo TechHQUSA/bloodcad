@@ -103,7 +103,7 @@ A picture of the app without a person at the keyboard (the script drives the rea
 
 ```sh
 out/bloodcad --shot out/app.png --demo                       # the example project
-out/bloodcad --shot out/box.png --run "10,113,c:390:321,26"  # box, OK, click the top, Hole
+out/bloodcad --shot out/box.png --run "10,113,c:600:340,26"  # box, OK, click the top, Hole
 ```
 
 `--run` takes command ids (see `CMD_*` in `src/app/session.blood`) and pointer steps: `c:x:y` click,
