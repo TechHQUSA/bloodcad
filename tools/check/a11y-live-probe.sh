@@ -5,19 +5,22 @@
 # There are no skips: a button that cannot be found, pressed, or accounted for is a FAIL row.
 #
 # Run it from a checkout on the Mac:  bash tools/check/a11y-live-probe.sh <out-dir>
-# Knobs (env): LAYOUTS (default "old quiet"), SCAN_TIMEOUT s (default 180), PRESS_TIMEOUT s
+# Knobs (env): PROJECT (default examples/m6-bolt.bloodcad -- the app MUST launch with a project
+# file as its only argument or it opens an empty session with no UI tree: window mode never reads
+# settings.json and --layout is shot-mode only), SCAN_TIMEOUT s (default 180), PRESS_TIMEOUT s
 # (default 12), SETTLE s between presses (default 1.5), NOOP_ALLOW (ERE; button names whose
 # press may legitimately log "ran no command" -- declare them, an undeclared one still fails).
 #
-# It builds out/bloodcad_next from this checkout, then for each layout starts the app once with an
-# isolated HOME and BLOODCAD_LOG_A11Y=1, enumerates the buttons of window 1, re-scans before every
-# press (the tree can change under you -- that is what F23 is about), presses by index after the
-# name was re-checked, sends Escape to close anything a press opened, and writes into <out-dir>:
-#   provenance.txt          date, macOS, branch, commit, binary sha256
+# It builds out/bloodcad_next from this checkout, then starts the app once WITH the project file
+# (isolated HOME, BLOODCAD_LOG_A11Y=1), raises it frontmost, waits for the UI tree, enumerates the
+# buttons of window 1, re-scans before every press (the tree can change under you -- that is what
+# F23 is about), presses by index after the name was re-checked, sends Escape to close anything a
+# press opened, and writes into <out-dir>:
+#   provenance.txt          date, macOS, branch, commit, project, binary sha256
 #   run.log                 timestamped narration of the whole run
-#   buttons-<layout>.tsv    idx, name, x, y, w, h as the first scan saw them
-#   transcript-<layout>.txt the app's own stderr (the a11y log lines live here)
-#   results.tsv / .json     one row per button: layout, idx, name, x, y, axpress, verdict, cmd, ts, log
+#   buttons-live.tsv        idx, name, x, y, w, h as the first scan saw them
+#   transcript-live.txt     the app's own stderr (the a11y log lines live here)
+#   results.tsv / .json     one row per button: idx, name, x, y, axpress, verdict, cmd, ts, log
 #   summary.txt             counts and the list of unproven buttons
 # Verdicts: PROVEN = the log says the press arrived on this button and "ran cmd N" followed.
 #   NOOP-OK = declared in NOOP_ALLOW and the log says "ran no command". Everything else FAILS:
@@ -30,7 +33,7 @@
 # docs/handoff/f23-live-evidence.md.
 set -u
 OUT="${1:?usage: a11y-live-probe.sh <out-dir>}"
-LAYOUTS="${LAYOUTS:-old quiet}"
+PROJECT="${PROJECT:-examples/m6-bolt.bloodcad}"
 SCAN_TIMEOUT="${SCAN_TIMEOUT:-180}"
 PRESS_TIMEOUT="${PRESS_TIMEOUT:-12}"
 SETTLE="${SETTLE:-1.5}"
@@ -53,6 +56,10 @@ trap cleanup EXIT INT TERM
 
 # ---- the environment -----------------------------------------------------------
 cd "$WT" || exit 2
+if [ ! -f "$PROJECT" ]; then
+  log "FAIL: project file not found: $PROJECT (set PROJECT=<path>); without a project argument the app opens an empty session and there is nothing to press"
+  exit 2
+fi
 {
   echo "# F23 live AXPress proof"
   echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -61,10 +68,10 @@ cd "$WT" || exit 2
   echo "repo: $WT"
   echo "branch: $(git rev-parse --abbrev-ref HEAD)"
   echo "commit: $(git rev-parse HEAD)"
-  echo "layouts: $LAYOUTS"
+  echo "project: $PROJECT"
   echo "noop_allow: ${NOOP_ALLOW:-<none>}"
 } > "$OUT/provenance.txt"
-log "start; out=$OUT layouts=$LAYOUTS"
+log "start; out=$OUT project=$PROJECT"
 
 export PATH="$HOME/.blood/toolchains/v0.0.23:$PATH"
 log "building $BIN (release)"
@@ -140,42 +147,52 @@ dismiss() { osascript -e 'tell application "System Events"' -e "tell process \"$
 
 json_str() { printf '%s' "$1" | tr '\t\n\r' '   ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'; }
 
-# ---- one layout ------------------------------------------------------------------
+# ---- one live session ------------------------------------------------------------
 UNPROVEN=""
 TOTAL=0
 PROVEN=0
-for layout in $LAYOUTS; do
-  home="$OUT/home-$layout"
-  tr="$OUT/transcript-$layout.txt"
-  bts="$OUT/buttons-$layout.tsv"
-  mkdir -p "$home/.bloodcad" || exit 2
-  printf '{"layout":"%s"}' "$layout" > "$home/.bloodcad/settings.json"
-  log "[$layout] starting app"
-  rm -f "$tr"
-  HOME="$home" BLOODCAD_LOG_A11Y=1 "./$BIN" 2> "$tr" &
-  APP_PID=$!
-  # Wait for a real window (this query needs the grant too: mid-run revocation exits 3 here).
-  for _ in $(seq 1 60); do
-    kill -0 "$APP_PID" 2>/dev/null || break
-    wcnt=$(osascript -e 'with timeout of 5 seconds' -e "tell application \"System Events\" to tell process \"$PROC\" to count windows" -e 'end timeout' 2>"$OUT/.waiterr-$layout")
-    if grep -Eq -- '-1719|-1743|not allowed assistive access' "$OUT/.waiterr-$layout" 2>/dev/null; then
-      log "[$layout] FAIL: assistive access was taken away mid-run (-1719). Re-grant and re-run; the proof is void."
-      cleanup; APP_PID=""; exit 3
-    fi
-    [ "${wcnt:-0}" -ge 1 ] && break
-    sleep 0.5
+home="$OUT/home-live"
+tr="$OUT/transcript-live.txt"
+bts="$OUT/buttons-live.tsv"
+mkdir -p "$home/.bloodcad" || exit 2
+log "[live] starting app with project $PROJECT"
+rm -f "$tr"
+HOME="$home" BLOODCAD_LOG_A11Y=1 "./$BIN" "$PROJECT" 2> "$tr" &
+APP_PID=$!
+# Wait for a real window (this query needs the grant too: mid-run revocation exits 3 here).
+for _ in $(seq 1 60); do
+  kill -0 "$APP_PID" 2>/dev/null || break
+  wcnt=$(osascript -e 'with timeout of 5 seconds' -e "tell application \"System Events\" to tell process \"$PROC\" to count windows" -e 'end timeout' 2>"$OUT/.waiterr")
+  if grep -Eq -- '-1719|-1743|not allowed assistive access' "$OUT/.waiterr" 2>/dev/null; then
+    log "[live] FAIL: assistive access was taken away mid-run (-1719). Re-grant and re-run; the proof is void."
+    cleanup; APP_PID=""; exit 3
+  fi
+  [ "${wcnt:-0}" -ge 1 ] && break
+  sleep 0.5
+done
+if ! kill -0 "$APP_PID" 2>/dev/null; then
+  log "[live] FAIL: the app died before any press (see transcript)"
+  UNPROVEN="$UNPROVEN [app-died]"
+  cleanup; APP_PID=""
+else
+  # Raise frontmost and give the UI tree a moment; then scan, retrying briefly while it populates.
+  osascript -e 'tell application "System Events"' -e "tell process \"$PROC\" to set frontmost to true" -e 'end tell' >/dev/null 2>&1
+  sleep "$SETTLE"
+  n=0
+  for attempt in 1 2 3 4 5 6; do
+    scan_as > "$bts.raw" 2>/dev/null
+    grep -v '^$' "$bts.raw" | sed 's/^\xef\xbb\xbf//' > "$bts"; rm -f "$bts.raw"
+    n=$(wc -l < "$bts" | tr -d ' ')
+    [ "$n" -gt 0 ] && break
+    log "[live] no AXButton yet (attempt $attempt); the UI tree may still be building -- retrying"
+    sleep 2
   done
-  if ! kill -0 "$APP_PID" 2>/dev/null; then
-    log "[$layout] FAIL: the app died before any press (see transcript)"; UNPROVEN="$UNPROVEN [$layout:app-died]"; cleanup; APP_PID=""; continue
-  fi
-  scan_as > "$bts.raw" 2>/dev/null
-  grep -v '^$' "$bts.raw" | sed 's/^\xef\xbb\xbf//' > "$bts"; rm -f "$bts.raw"
-  n=$(wc -l < "$bts" | tr -d ' ')
   if [ "$n" -eq 0 ]; then
-    log "[$layout] FAIL: the scan saw no AXButton at all -- assistive access denied mid-run, or no window"
-    UNPROVEN="$UNPROVEN [$layout:no-buttons]"; cleanup; APP_PID=""; continue
+    log "[live] FAIL: the scan saw no AXButton at all -- assistive access denied mid-run, or no UI tree"
+    UNPROVEN="$UNPROVEN [no-buttons]"
   fi
-  log "[$layout] $n buttons; pressing each with AXPress"
+  if [ "$n" -gt 0 ]; then
+  log "[live] $n buttons; pressing each with AXPress"
   i=1
   while [ "$i" -le "$n" ]; do
     name=$(awk -F'\t' -v k="$i" '$1==k {print $2}' "$bts")
@@ -219,22 +236,23 @@ for layout in $LAYOUTS; do
     TOTAL=$((TOTAL + 1))
     tsrow=$(date -u +%Y-%m-%dT%H:%M:%SZ)
     logjoin=$(printf '%s' "$seen" | tr '\n;' '  ' | tr '\t' ' ')
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$layout" "$i" "$name" "$x" "$y" "$axkind" "$verdict" "$cmd" "$logjoin" >> "$RESULTS"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$i" "$name" "$x" "$y" "$axkind" "$verdict" "$cmd" "$logjoin" >> "$RESULTS"
     if [ -n "$cmd" ]; then jcmd="$cmd"; else jcmd="null"; fi
-    printf '{"layout":"%s","index":%d,"name":"%s","x":%s,"y":%s,"axpress":"%s","verdict":"%s","cmd":%s,"ts":"%s","log":"%s"},\n' \
-      "$(json_str "$layout")" "$i" "$(json_str "$name")" "$x" "$y" "$(json_str "$axkind")" "$verdict" \
+    printf '{"index":%d,"name":"%s","x":%s,"y":%s,"axpress":"%s","verdict":"%s","cmd":%s,"ts":"%s","log":"%s"},\n' \
+      "$i" "$(json_str "$name")" "$x" "$y" "$(json_str "$axkind")" "$verdict" \
       "$jcmd" "$tsrow" "$(json_str "$logjoin")" >> "$JTMP"
     if [ "$verdict" = "PROVEN" ] || [ "$verdict" = "NOOP-OK" ]; then
-      PROVEN=$((PROVEN + 1)); log "[$layout] $i/$n \"$name\": $verdict${cmd:+ cmd $cmd}"
+      PROVEN=$((PROVEN + 1)); log "[live] $i/$n \"$name\": $verdict${cmd:+ cmd $cmd}"
     else
-      UNPROVEN="$UNPROVEN [$layout #$i \"$name\": $verdict]"
-      log "[$layout] $i/$n \"$name\": $verdict -- UNPROVEN (log saw: ${logjoin:-nothing})"
+      UNPROVEN="$UNPROVEN [#$i \"$name\": $verdict]"
+      log "[live] $i/$n \"$name\": $verdict -- UNPROVEN (log saw: ${logjoin:-nothing})"
     fi
     dismiss; sleep "$SETTLE"
     i=$((i + 1))
   done
-  cleanup; APP_PID=""; wait 2>/dev/null
-done
+  fi
+fi
+cleanup; APP_PID=""; wait 2>/dev/null
 
 # ---- the verdict -----------------------------------------------------------------
 { echo '['; sed '$ s/,$//' "$JTMP"; echo ']'; } > "$OUT/results.json"
@@ -245,6 +263,6 @@ if [ -n "$UNPROVEN" ]; then
   log "FAIL: unproven buttons remain; see summary.txt"
   exit 1
 fi
-{ echo "F23 live proof: PASS"; echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"; echo "all $TOTAL buttons proven across layouts: $LAYOUTS"; } | tee "$OUT/summary.txt"
+{ echo "F23 live proof: PASS"; echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"; echo "all $TOTAL buttons proven (project: $PROJECT)"; } | tee "$OUT/summary.txt"
 log "PASS: every button proven"
 exit 0

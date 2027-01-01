@@ -10,8 +10,10 @@ and the human-witnessed capture for what automation cannot reach.
 bash tools/check/a11y-live-probe.sh out/f23-proof
 ```
 
-from a checkout of this branch on the Mac. It builds `out/bloodcad_next`, then for each layout
-(`old` and `quiet` by default; set `LAYOUTS` to change) starts the app with an isolated HOME and
+from a checkout of this branch on the Mac. It builds `out/bloodcad_next`, then starts the app
+once **with a real project file** as its only argument (`examples/m6-bolt.bloodcad` by default;
+set `PROJECT` to change — window mode ignores `settings.json` and `--layout` is shot-mode only,
+so launching without a project opens an empty session with no UI tree), under an isolated HOME and
 `BLOODCAD_LOG_A11Y=1`, enumerates **every** AXButton of window 1 through System Events, presses
 each one with the assistive action `AXPress` — re-scanning the tree before every press and
 re-checking the name, because a tree that moved under the harness is itself a finding — sends
@@ -37,11 +39,11 @@ this is the stale-handle drop point of the trace showing up live) or has no mess
 
 | file | what it is |
 |---|---|
-| `provenance.txt` | date, macOS version, runner, branch, commit, binary sha256 |
+| `provenance.txt` | date, macOS version, runner, branch, commit, project, binary sha256 |
 | `run.log` | timestamped narration of every press and verdict |
-| `buttons-<layout>.tsv` | idx, name, x, y, w, h as the first scan saw them |
-| `transcript-<layout>.txt` | the app's own stderr — the `a11y:` lines are the evidence |
-| `results.tsv` / `results.json` | one row per button: layout, idx, name, position, axpress result, verdict, cmd number, timestamp, log lines seen |
+| `buttons-live.tsv` | idx, name, x, y, w, h as the first scan saw them |
+| `transcript-live.txt` | the app's own stderr — the `a11y:` lines are the evidence |
+| `results.tsv` / `results.json` | one row per button: idx, name, position, axpress result, verdict, cmd number, timestamp, log lines seen |
 | `summary.txt` | counts and the explicit list of unproven buttons |
 
 A button is PROVEN when the transcript shows, for that press:
@@ -63,7 +65,7 @@ evidence is comparable:
 
 1. Screen-record with QuickTime Player (File -> New Screen Recording, click the window area) or
    VoiceOver's own diagnostics; keep the recording next to the run folder
-   (`out/f23-proof/witness-<date>.mov`) and name the file after the layout.
+   (`out/f23-proof/witness-<date>.mov`).
 2. Turn on VoiceOver (Cmd-F5). Navigate to each button below with Ctrl-Option-Right Arrow until
    VoiceOver announces its name, press Ctrl-Option-Space, and let the recording show both the
    announcement and the window reacting (view change, panel opening, message line).
