@@ -36,6 +36,8 @@ pub const FK_MAGNET: u64 = 45
 pub const FK_MAGNET_BODY: u64 = 46
 pub const FK_UNFOLD: u64 = 47
 pub const FK_THREAD: u64 = 48
+/// Print supports under the overhangs of one body: fins, wedges, or a web that saves filament.
+pub const FK_SUPPORTS: u64 = 49
 pub const FK_IMPORT: u64 = 50
 /// Direct edits of faces.
 pub const FK_MOVE_FACE: u64 = 60
@@ -72,7 +74,11 @@ pub const DOC_SLOT_CHOICE: u8 = 4u8
 /// A step makes at most this many bodies beyond its own.
 pub const DOC_DERIVED_MAX: u64 = 64
 
-pub const DOC_FORMAT: u64 = 2
+/// The stamp every new save carries. The owner picked 1 on 2027-01-01 (t_e8430ce2); see docs/app-spec.md.
+pub const DOC_FORMAT: u64 = 1
+/// The stamp the public pre-releases (pre1..pre3) wrote. Their layout is the one this program reads: every field
+/// added since is an `Option` that defaults when absent, so a file stamped 2 opens as a compatible equivalent.
+pub const DOC_FORMAT_PRE: u64 = 2
 /// The value of `fit` in expressions: the gap between two printed parts that slide, in mm.
 pub const DOC_FIT: f64 = 0.2
 /// A body id that a step makes beyond its own is `DOC_DERIVED + step id * 64 + k`.
@@ -286,6 +292,14 @@ pub fn feat_slots(kind: u64) -> Vec<DocSlotDef> {
         return [doc_choice("Size", 0, doc_magnet_names()), doc_choice("Fit", 1, mg_fits()), doc_slot("Layer height", "layer", DOC_SLOT_MM, 0.04, 1.0)]
     }
     if kind == FK_MAGNET_BODY { return [doc_choice("Size", 0, doc_magnet_names())] }
+    if kind == FK_SUPPORTS {
+        return [
+            doc_choice("Style", 0, ["Auto", "Fin", "Wedge"]),
+            doc_slot("Fin thickness", "0.8", DOC_SLOT_MM, 0.4, 4.0),
+            doc_slot("Web cell", "0", DOC_SLOT_MM, 0.0, 30.0),
+            doc_slot("Tip gap", "0.2", DOC_SLOT_MM, 0.0, 2.0),
+        ]
+    }
     if kind == FK_MOVE_FACE { return [doc_any("X (or the distance)", "5"), doc_any("Y", "0"), doc_any("Z", "0")] }
     if kind == FK_SCALE_FACE { return [doc_slot("Factor", "1", DOC_SLOT_NUM, 0.05, 20.0)] }
     if kind == FK_RESIZE_CYL { return [doc_len("Diameter", "6")] }
@@ -365,6 +379,7 @@ pub fn feat_title(kind: u64) -> str {
     if kind == FK_THREAD { return "Threaded rod" }
     if kind == FK_MAGNET { return "Magnet pocket" }
     if kind == FK_MAGNET_BODY { return "Magnet" }
+    if kind == FK_SUPPORTS { return "Supports" }
     if kind == FK_MOVE_FACE { return "Move face" }
     if kind == FK_SCALE_FACE { return "Scale face" }
     if kind == FK_RESIZE_CYL { return "Resize cylinder" }
@@ -484,6 +499,12 @@ pub struct DocBodyProp { pub id: u64, pub name: str, pub color: u32, pub hidden:
 @derive(std.Json)
 pub struct DocRefSteps { pub id: u64, pub steps: Vec<u64> }
 
+/// One group node: an assembly's name and where the group as a whole stands. The members are the bodies whose
+/// `group` is the name. Moving the group (`Doc.move_group`) moves every member as one unit; each member keeps
+/// its own placement inside it. An older project has no nodes: `DocData.groups` is then `.None`.
+@derive(std.Json)
+pub struct DocGroup { pub name: str, pub place: Frame }
+
 /// Everything that is saved and that undo restores.
 @derive(std.Json)
 pub struct DocData {
@@ -501,6 +522,13 @@ pub struct DocData {
     /// A body in `refs` without an entry here was a reference body from the start, or is from an older project:
     /// then every step that changes it fails.
     pub ref_steps: Option<Vec<DocRefSteps>> = .None
+    /// The group nodes of the assemblies, in the order they were made. An older project has none.
+    pub groups: Option<Vec<DocGroup>> = .None
+    /// The mates of the assembly, in the order they were made. An older project has none.
+    pub mates: Option<Vec<Mate>> = .None
+    /// The animation studio tracks (`anim.blood`): key frames on mate values, camera and visibility, the
+    /// exploded view and the turntable. An older project has none.
+    pub anim: Option<Vec<AnimTrack>> = .None
 }
 
 pub struct DocSet { pub id: u64, pub solid: Solid }
@@ -1570,11 +1598,13 @@ priv fn doc_step_cons_hash(h0: u64, f: Feature, env: Env) -> u64 {
 pub fn doc_solve_sketch(mut sk: Sketch, env: Env) fails { DocError } {
     let cs = sk_cons(sk)
     if cs.len() == 0 { return }
+    // The named dimensions join the env first, so a check below sees their names too.
+    let seeded = sks_seed_names(cs, env)
     for i in 0..cs.len() {
         if !doc_con_has_value(cs[i].kind) { continue }
-        let _ = expr_eval(cs[i].value, env) catch { ExprError { msg } => fail DocError { msg: "${doc_con_name(cs[i].kind)} constraint of the sketch: $msg" } }
+        let _ = expr_eval(cs[i].value, seeded) catch { ExprError { msg } => fail DocError { msg: "${doc_con_name(cs[i].kind)} constraint of the sketch: $msg" } }
     }
-    let rep = sks_solve(mut sk, env, skr_none())
+    let rep = sks_solve(mut sk, seeded, skr_none())
     if rep.ok { return }
     let names = ""
     let n: u64 = 0
@@ -2102,6 +2132,53 @@ priv fn doc_eval_params(d: DocData, mut err: str) -> Env {
             doc_profile_env(d)
         }
     }
+}
+
+/// Where the name `name` is used: other values, sizes of steps and dimensions of sketches whose text
+/// refers to it. At most five places are named, then "+n more".
+pub fn doc_param_uses(d: DocData, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let total: u64 = 0
+    // A name can only be referred to when its letters stand in the text: the cheap check comes first.
+    for i in 0..d.params.len() {
+        if d.params[i].name == name || !d.params[i].expr.contains(name) { continue }
+        let used = expr_names(d.params[i].expr) catch { ExprError { .. } => [] }
+        if used.contains(name) {
+            total += 1
+            if out.len() < 5 { out.push(d.params[i].name.clone()) }
+        }
+    }
+    for i in 0..d.features.len() {
+        let kind = d.features[i].kind
+        let defs = feat_slots(kind)
+        for k in 0..d.features[i].x.len() {
+            if k >= defs.len() { break }
+            let text = d.features[i].x[k].clone()
+            if !text.contains(name) { continue }
+            let used = expr_names(text) catch { ExprError { .. } => [] }
+            if used.contains(name) {
+                total += 1
+                if out.len() < 5 { out.push("${feat_title(kind)} ${defs[k].label}") }
+            }
+        }
+        // The sketches of the step: its own, then those of its parts.
+        let sks: Vec<Sketch> = []
+        sks.push(d.features[i].sketch.clone())
+        if d.features[i].parts is .Some(ps) { for q in 0..ps.len() { sks.push(ps[q].sketch.clone()) } }
+        for q in 0..sks.len() {
+            let cs = sk_cons(sks[q])
+            for r in 0..cs.len() {
+                if !doc_con_has_value(cs[r].kind) || !cs[r].value.contains(name) { continue }
+                let used = expr_names(cs[r].value) catch { ExprError { .. } => [] }
+                if used.contains(name) {
+                    total += 1
+                    if out.len() < 5 { out.push("${feat_title(kind)} ${doc_con_name(cs[r].kind)}") }
+                }
+            }
+        }
+    }
+    if total > 5 { out.push("+${total - 5} more") }
+    out
 }
 
 /// By step: the reference bodies that the step goes on to build (`DocData.ref_steps`).
@@ -2724,7 +2801,8 @@ pub fn doc_read_bytes_most(data: [u8], most: DocMost) -> Doc fails { DocError } 
     let text = std.text.from_utf8(raw) catch { _ => fail DocError { msg: "The project file is damaged" } }
     if most.too_much(text) != "" { fail DocError { msg: doc_too_large() } }
     let d: DocData = std.json.decode(text) catch { _ => fail DocError { msg: "The project file is damaged or from a newer version" } }
-    if d.format > DOC_FORMAT { fail DocError { msg: "This project was made by a newer BloodCAD" } }
+    // A stamp above this program's own is refused, except the public pre-release stamp: its layout is the same (t_e8430ce2).
+    if d.format > DOC_FORMAT && d.format != DOC_FORMAT_PRE { fail DocError { msg: "This project was made by a newer BloodCAD" } }
     doc_check_data(mut d)?
     let mended = doc_fill_sizes(mut d)
     // What is saved from here on has the format of this program.

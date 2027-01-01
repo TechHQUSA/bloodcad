@@ -1,0 +1,801 @@
+/// The lifecycle half of the shell: command-line entry (`app_run`), shot/bench runners,
+/// the trace window loop and the live-window supervisor. Split out of `shell.blood` per
+/// design record t_e45db193; function names unchanged, one flat `bw` namespace.
+namespace bw
+
+// ---- screenshot --------------------------------------------------------------
+
+struct ShellShot {
+    path: str = ""
+    /// The file for the trace of the script (`shell_trace.blood`), "" = none.
+    trace: str = ""
+    demo: bool = false
+    palette: bool = false
+    confirm: bool = false
+    /// Command ids to run.
+    run: str = ""
+    /// Pointer position to hover, "x,y".
+    hover: str = ""
+    width: f32 = 1200.0
+    height: f32 = 800.0
+    /// The theme of the picture; the default stands with the startup theme (`THM_DEFAULT`).
+    theme: str = "Slate"
+    /// Photo mode with this many passes before the capture; 0 = the normal view.
+    photo: u64 = 0
+    studio: str = ""
+    finish: str = ""
+    printed: bool = false
+    /// Print timings of the view to stderr.
+    bench: bool = false
+    /// Lay the window out as on macOS, with the strip for the window buttons.
+    mac: bool = false
+    /// The glass look of variant B, from `--glass`: translucent surfaces with the frost behind them.
+    glass: bool = false
+    /// The sidebar candidate, from `--side-mock`: 1 to 3 pick a rail mock-up; anything else keeps 0.
+    mock: u64 = 0
+    /// The layout of the picture and of the trace, from `--layout`: "old" or "quiet". Stage 3: Quiet when
+    /// nothing else is said; `--layout old` is the one command away. Never the setting of the user.
+    layout: str = "quiet"
+    /// Show the window as while the geometry process works.
+    busy: bool = false
+    busy_secs: u64 = 0
+    /// `--compare`: after the picture, count the four limits of the study over the software and the chip view.
+    compare: bool = false
+    /// `--gpu` or `--renderer metal|gpu`: start the chip for this run.
+    gpu: bool = false
+}
+
+fn shell_number(text: str, fallback: f32) -> f32 {
+    let x = std.num.parse_f64(text) ?? fallback.to_f64()
+    x.to_f32()
+}
+
+pub fn shell_shot_args(args: [str]) -> ShellShot {
+    let o = ShellShot {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        if a == "--shot" {
+            o.path = move next
+            i += 1
+        } else if a == "--trace" {
+            o.trace = move next
+            i += 1
+        } else if a == "--run" {
+            o.run = move next
+            i += 1
+        } else if a == "--hover" {
+            o.hover = move next
+            i += 1
+        } else if a == "--mac" {
+            o.mac = true
+        } else if a == "--glass" {
+            o.glass = true
+        } else if a == "--side-mock" {
+            // Only 1 to 3 name a sidebar mock-up; anything else keeps today's rail.
+            let n = std.num.parse_u64(next) ?? 0u64
+            o.mock = if n >= 1u64 && n <= 3u64 { n } else { 0u64 }
+            i += 1
+        } else if a == "--layout" {
+            // Only these two words name a layout; anything else keeps the quiet default (stage 3).
+            if next == "quiet" || next == "old" { o.layout = move next }
+            i += 1
+        } else if a == "--busy" {
+            o.busy = true
+        } else if a == "--busy-slow" {
+            o.busy = true
+            o.busy_secs = 45
+        } else if a == "--theme" {
+            o.theme = thm_named(next).name
+            i += 1
+        } else if a == "--size" {
+            let parts = next.split("x")
+            if parts.len() == 2 {
+                // A size that is not a number, or is too small or too large, keeps the default.
+                let w = shell_number(parts[0], o.width)
+                let h = shell_number(parts[1], o.height)
+                if w >= 16.0 && w <= 8192.0 && h >= 16.0 && h <= 8192.0 {
+                    o.width = w
+                    o.height = h
+                }
+            }
+            i += 1
+        } else if a == "--photo" {
+            o.photo = clampf((std.num.parse_f64(next) ?? 16.0), 1.0, 4096.0).to_u64()
+            if !next.is_empty() && !next.starts_with("--") { i += 1 }
+        } else if a == "--studio" {
+            o.studio = move next
+            i += 1
+        } else if a == "--finish" {
+            o.finish = move next
+            i += 1
+        } else if a == "--printed" {
+            o.printed = true
+        } else if a == "--bench" {
+            o.bench = true
+        } else if a == "--demo" {
+            o.demo = true
+        } else if a == "--palette" {
+            o.palette = true
+        } else if a == "--confirm" {
+            o.confirm = true
+        } else if a == "--compare" {
+            o.compare = true
+        } else if a == "--gpu" {
+            o.gpu = true
+        } else if a == "--renderer" {
+            // The names of `app_run`, plus "gpu" as an alias of metal (design doc 4.2).
+            if next == "metal" || next == "gpu" { o.gpu = true }
+            i += 1
+        }
+        i += 1
+    }
+    o
+}
+
+/// One offscreen frame: tick, step, fit the viewport, step again, present offscreen.
+fn shell_frame(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, now_ns: u64) needs { ui.WindowHost } {
+    w.input_with(mut s, .Tick { now_ns }, shell_draw, shell_on)
+    let kind = w.step_host_with(s, mut sh, shell_draw)
+    if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present_offscreen(mut w, kind, false) }
+    let changed = shell_fit_viewport(mut s, mut w, sh)
+    // A screenshot shows the still view: sharp, with shadow, occlusion and smoothing.
+    if !s.fake && s.ses.settle() {
+        shell_upload(mut s, mut sh)
+        changed = true
+    }
+    if changed {
+        w.invalidate()
+        let again = w.step_host_with(s, mut sh, shell_draw)
+        if !(again is ui.engine.FrameKind.Idle) { let _ = sh.present_offscreen(mut w, again, false) }
+    }
+}
+
+/// Reads the last offscreen frame (BGRA8) and writes it as a PNG.
+fn shell_save_png(sh: ui.Window, path: str) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    let ps = sh.pixel_size()
+    if ps.is_empty() { return false }
+    let total = ps.byte_len()
+    let bgra: buf<u8> = std.buf.filled<u8>(total, 0u8)
+    let got = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut bgra, 0u64, total)
+        sh.read_pixels(mut dst)
+    }
+    if got != total { return false }
+    let rgba: Vec<u8> = Vec.with_capacity<u8>(total)
+    for i in 0..total / 4 {
+        rgba.push(bgra.get(i * 4 + 2))
+        rgba.push(bgra.get(i * 4 + 1))
+        rgba.push(bgra.get(i * 4))
+        rgba.push(255u8)
+    }
+    try {
+        let png = png_encode_rgba(rgba.view_of(), ps.w.to_u64(), ps.h.to_u64())?
+        std.sys.Fs.write(path, png)?
+        true
+    } catch {
+        IoError { .. } => false
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// `--shot PATH [--demo] [--run "id,id"] [--size WxH] [--palette] [--confirm] [--hover "x,y"] [--theme NAME]
+/// [--photo PASSES] [--studio NAME] [--finish NAME] [--printed] [--bench] [--side-mock N] [--trace FILE]`, or `--trace FILE`
+/// first and no `--shot`: then no picture is made. Never touches the recovery file.
+/// One step of a `--run` script. Positions are in points inside the 3D view. More actions: `shell_trace.blood`.
+///   `10`              run command 10
+///   `c:x:y`           click          `s:x:y` shift+click       `2:x:y` double-click
+///   `d:x0:y0:x1:y1`   drag           `m:x:y` move the pointer
+///   `f:i:text`        set field i    `g:i` toggle option i     `k:i:n` choice i, option n
+///   `i:path`          import a 3D file (only here: the step itself does no file work)
+///   `o:i:k`           move step i to place k      `h:i:k`  the same, still held
+///   `r:DIR`           the recent projects of DIR      `offer`  the question about unsaved work
+///   `t:text`          type keys      `b:n` click body n        `e:n` open step n (both count from 0)
+fn shell_script_step(mut s: Shell, text: str) {
+    let a = text.split(":")
+    let none = SesMods { shift: false, cmd: false, opt: false, ctrl: false }
+    if a.len() == 1 {
+        let id = std.num.parse_u64(text) ?? 0u64
+        if id != 0 { shell_command(mut s, id) }
+        return
+    }
+    let n: Vec<f64> = []
+    for i in 1..a.len() { n.push(std.num.parse_f64(a[i]) ?? 0.0) }
+    let op = a[0].clone()
+    if (op == "c" || op == "s" || op == "2") && n.len() >= 2 {
+        let mods = SesMods { shift: op == "s", ..none }
+        s.ses.pointer_move(n[0], n[1])
+        s.ses.pointer_down(n[0], n[1], mods, if op == "2" { 2u64 } else { 1u64 })
+        s.ses.pointer_up(n[0], n[1])
+    } else if op == "d" && n.len() >= 4 {
+        s.ses.pointer_move(n[0], n[1])
+        s.ses.pointer_down(n[0], n[1], none, 1)
+        for k in 1..9u64 {
+            let t = k.to_f64() / 8.0
+            s.ses.pointer_move(n[0] + (n[2] - n[0]) * t, n[1] + (n[3] - n[1]) * t)
+        }
+        s.ses.pointer_up(n[2], n[3])
+    } else if op == "m" && n.len() >= 2 {
+        s.ses.pointer_move(n[0], n[1])
+    } else if op == "f" && a.len() >= 3 {
+        s.ses.set_field(n[0].to_u64(), a[2])
+    } else if (op == "o" || op == "h") && n.len() >= 2 {
+        let i = n[0].to_u64()
+        if i < s.ses.doc.d.features.len() {
+            if op == "o" {
+                let _ = s.ses.move_step(s.ses.doc.d.features[i].id, n[1].to_u64())
+            } else {
+                shell_drag_start(mut s, SHELL_DRAG_STEP, i, 0.0)
+                s.drag_slot = n[1].to_u64()
+                s.drag_on = true
+            }
+        }
+    } else if op == "g" {
+        s.ses.toggle_flag(n[0].to_u64())
+    } else if op == "k" && n.len() >= 2 {
+        s.ses.choose(n[0].to_u64(), n[1].to_u64())
+    } else if op == "t" {
+        for c in a[1].chars() { s.ses.type_char(c) }
+    } else if op == "b" {
+        let i = n[0].to_u64()
+        if i < s.ses.doc.bodies.len() { s.ses.click_body(s.ses.doc.bodies[i].id, false) }
+    } else if op == "e" {
+        let i = n[0].to_u64()
+        if i < s.ses.doc.d.features.len() { s.ses.click_step(s.ses.doc.d.features[i].id) }
+    }
+}
+
+/// Redraws of a sketch with 390 outlines of 48 sides while the pointer moves, with Pick and with Trim.
+fn shell_bench_trim() needs { std.sys.Stdio } {
+    let s = Session.new()
+    s.set_viewport(700.0, 700.0, 1.0)
+    s.command(CMD_SKETCH)
+    s.pointer_down(600.0, 600.0, SesMods.none(), 1)
+    s.pointer_up(600.0, 600.0)
+    for i in 0..390u64 {
+        let pts: Vec<V2> = []
+        let c = v2((i % 20).to_f64() * 9.0 - 90.0, (i / 20).to_f64() * 9.0 - 90.0)
+        for k in 0..48u64 { pts.push(c.add(v2((k.to_f64() * TAU / 48.0).cos() * 5.0, (k.to_f64() * TAU / 48.0).sin() * 5.0))) }
+        let _ = s.sk.sk.add(sk_path(pts))
+    }
+    for tool in [CMD_SK_PICK, CMD_SK_TRIM] {
+        s.command(tool)
+        let _ = s.render(true)
+        let t0 = std.perf.now_ns()
+        for i in 0..40u64 {
+            s.pointer_move(300.0 + i.to_f64(), 300.0 + i.to_f64() * 0.7)
+            s.view_dirty = true
+            let _ = s.render(false)
+        }
+        std.sys.Stdio.eprintln("${if tool == CMD_SK_TRIM { "Trim" } else { "Pick" }}: ${ses_num((std.perf.now_ns() - t0).to_f64() / 40000000.0)} ms for each pointer move, 390 outlines")
+    }
+}
+
+/// Timings of the view on the document that is open, to stderr.
+fn shell_bench(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window) needs { ui.WindowHost, std.sys.Stdio, std.tasks.Tasks } {
+    let ms = 1000000.0
+    // Orbit: the low-resolution draw of every pointer move.
+    let t0 = std.perf.now_ns()
+    let frames: u64 = 40
+    for i in 0..frames {
+        s.ses.cam.orbit(3.0, if i % 2 == 0 { 1.0 } else { 0.0 - 1.0 })
+        s.ses.view_dirty = true
+        let _ = s.ses.render(false)
+    }
+    let orbit = (std.perf.now_ns() - t0).to_f64() / ms / frames.to_f64()
+    let t1 = std.perf.now_ns()
+    let _ = s.ses.settle()
+    let settle = (std.perf.now_ns() - t1).to_f64() / ms
+    // A redraw that keeps the masks: a hover.
+    s.ses.view_dirty = true
+    let t2 = std.perf.now_ns()
+    let _ = s.ses.settle()
+    let again = (std.perf.now_ns() - t2).to_f64() / ms
+    std.sys.Stdio.eprintln("view ${s.ses.canvas.w} x ${s.ses.canvas.h} px, scale ${s.ses.scale}")
+    std.sys.Stdio.eprintln("orbit frame ${ses_num(orbit)} ms (${ses_num(1000.0 / maxf(orbit, 0.001))} frames per second)")
+    std.sys.Stdio.eprintln("settle ${ses_num(settle)} ms, of which masks ${ses_num(s.ses.fx.mask_ms)} ms; redraw with kept masks ${ses_num(again)} ms")
+    // Photo mode while the camera moves: one preview each frame.
+    s.ses.command(CMD_PHOTO)
+    let _ = s.ses.photo_step(1)
+    let t3 = std.perf.now_ns()
+    for i in 0..10u64 {
+        s.ses.cam.orbit(3.0, 0.0)
+        let _ = s.ses.photo_step(1)
+    }
+    let pre = (std.perf.now_ns() - t3).to_f64() / ms / 10.0
+    while s.ses.photo_passes() < 4 { let _ = s.ses.photo_step(200000000) }
+    std.sys.Stdio.eprintln("photo film ${s.ses.fx.film.w} x ${s.ses.fx.film.h}: preview frame ${ses_num(pre)} ms, one pass ${ses_num(ses_photo_pass_ms(s.ses))} ms, its grain ${ses_num(ses_photo_meter_ms(s.ses))} ms")
+    // What the window does with each picture: the copy to the graphics card, the panels, the frame.
+    let copy: f64 = 0.0
+    let panels: f64 = 0.0
+    let frame: f64 = 0.0
+    for i in 0..10u64 {
+        let a = std.perf.now_ns()
+        shell_upload(mut s, mut sh)
+        let b = std.perf.now_ns()
+        shell_sync(mut s)
+        w.invalidate()
+        let kind = w.step_host_with(s, mut sh, shell_draw)
+        let c = std.perf.now_ns()
+        let _ = sh.present_offscreen(mut w, kind, false)
+        let d = std.perf.now_ns()
+        copy += (b - a).to_f64() / ms / 10.0
+        panels += (c - b).to_f64() / ms / 10.0
+        frame += (d - c).to_f64() / ms / 10.0
+    }
+    let shown = s.ses.fx.show_ns.to_f64() / ms / maxf(s.ses.fx.shows.to_f64(), 1.0)
+    std.sys.Stdio.eprintln("each picture of the photo in the window: tone and HUD ${ses_num(shown)} ms, copy ${ses_num(copy)} ms, panels ${ses_num(panels)} ms, frame ${ses_num(frame)} ms")
+    s.ses.command(CMD_PHOTO)
+}
+
+fn shell_shot(args: [str]) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ShgChip } {
+    let o = shell_shot_args(args)
+    if o.path.is_empty() && o.trace.is_empty() {
+        std.sys.Stdio.eprintln("--shot and --trace need a file name")
+        return 2u8
+    }
+    if o.compare && o.path.is_empty() {
+        std.sys.Stdio.eprintln("--compare needs --shot PATH")
+        return 2u8
+    }
+    // Without a picture no window opens.
+    let mode = if o.path.is_empty() { ui.SurfaceMode.Headless { scale: .Retina2x } } else { ui.SurfaceMode.Standard {} }
+    let sh = ui.Window.open(o.width, o.height, "BloodCAD", shell_token(thm_named(o.theme)), mode)
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let s = shell_new(Session.new())
+    s.ses.theme = thm_named(o.theme)
+    // The glass look of variant B stands for the picture when `--glass` names it (owner, 30 Dec 2026).
+    if o.glass { s.glass = true }
+    // A sidebar candidate stands for the picture when `--side-mock` names it (owner, 31 Dec 2026).
+    if o.mock > 0 { s.side_mock = o.mock }
+    // --layout picks the layout for the picture and for the trace; stage 3: without it Quiet, whatever the setting says.
+    if o.layout == "quiet" { s.ses.quiet = true }
+    if o.mac { s.chrome_left = 66.0 }
+    s.win_w = o.width
+    s.win_h = o.height
+    let w = ui.Scene.open<ShellMsg>(2048, o.width, o.height)
+    // The first frame lays out the window, so the session knows its viewport size before it frames a view.
+    shell_frame(mut s, mut w, mut sh, 100_000_000)
+    if o.demo { s.ses.open_doc(ses_demo_doc(), "") }
+    // `--renderer gpu`: the chip starts here and the program waits for it, before the script (design doc 4.2).
+    // The picture stays the software one; only `--compare` asks the chip for its own.
+    if o.gpu { let _ = shg_start(mut s) }
+    if !sht_run(mut s, mut w, mut sh, o.run, o.trace) {
+        std.sys.Stdio.eprintln("the trace ${o.trace} cannot be written")
+        return 3u8
+    }
+    if o.path.is_empty() { return 0u8 }
+    if o.bench {
+        // First, before photo mode heats the machine. The gate of the quiet layout reads this line (`gate.sh`).
+        let turn = sht_bench(mut s, mut w, mut sh)
+        std.sys.Stdio.eprintln(if turn > 0.0 { "turn ${ses_num(turn)} ms" } else { "no time of a turn: the drag did not turn the view, or its new picture did not show" })
+        let swipe = sht_bench_swipe(mut s, mut w, mut sh, 100)
+        std.sys.Stdio.eprintln(sht_swipe_line(100, swipe))
+        shell_bench(mut s, mut w, mut sh)
+        shell_bench_trim()
+    }
+    if o.photo > 0 {
+        if !o.studio.is_empty() { s.ses.set_studio(o.studio) }
+        if !o.finish.is_empty() { s.ses.set_finish(o.finish) }
+        s.ses.set_printed(o.printed)
+        if !s.ses.photo_on() { s.ses.command(CMD_PHOTO) }
+        s.ses.photo_exact(o.photo)
+        // The picture changes only between frames here, so each step may take long.
+        let guard: u64 = 0
+        while s.ses.photo_on() && s.ses.photo_end() == "" && guard < 100000 {
+            let _ = s.ses.photo_step(250000000)
+            guard += 1
+        }
+        s.ses.view_dirty = true
+        if s.ses.photo_step(1) { shell_upload(mut s, mut sh) }
+    }
+    // The time of the last replay shows in two places, and each run has another one. Two pictures of the same
+    // script must be equal.
+    s.ses.doc.regen_ms = 0.0
+    s.ses.view_dirty = true
+    shell_sync(mut s)
+    // A script can have opened the command list itself.
+    if o.palette { s.palette = true }
+    if o.confirm { s.confirm = CMD_NEW }
+    if o.busy {
+        s.ses.geo.busy = true
+        s.ses.geo.secs = if o.busy_secs > 0 { o.busy_secs } else { 3u64 }
+        let n = s.ses.doc.d.features.len()
+        if n > 0 { s.ses.geo.step = s.ses.doc.d.features[n / 2].id }
+        if s.ses.geo.secs > 30 { s.ses.geo.slow = s.ses.geo.step }
+    }
+    w.invalidate()
+    // Ticks 200 ms apart let enter animations finish before the capture.
+    for i in 0..6u64 { shell_frame(mut s, mut w, mut sh, (i + 1) * 200_000_000) }
+    let at = o.hover.split(",")
+    if at.len() == 2 {
+        let x = shell_number(at[0], 0.0)
+        let y = shell_number(at[1], 0.0)
+        let ev = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: (x * 16.0).to_i32(), b: (y * 16.0).to_i32(), t_ns: 1_400_000_000 }
+        let _ = sh.route_event_with(ev, mut w, mut s, shell_draw, shell_on)
+        shell_frame(mut s, mut w, mut sh, 1_600_000_000)
+        if shell_hover_tip(mut s, w) { w.invalidate() }
+        for i in 8..11u64 { shell_frame(mut s, mut w, mut sh, (i + 1) * 200_000_000) }
+    }
+    if !shell_save_png(sh, o.path) { return 3u8 }
+    // `--compare`: the four limits of the study over the software and the chip picture (design doc 4.2).
+    if o.compare { return shg_compare(mut s, mut w, mut sh) }
+    0u8
+}
+
+// ---- the live loop -----------------------------------------------------------
+
+/// How long the loop may sleep waiting for input.
+fn shell_wait_ms(w: ui.Scene<ShellMsg>, now_ns: u64, idle_ms: u64) -> u64 {
+    if w.wants_frame_now() { return 0 }
+    if w.next_deadline_ns() is .Some(due) {
+        if due <= now_ns { return 0 }
+        let ms = (due - now_ns) / 1_000_000 + 1
+        return if ms < idle_ms { ms } else { idle_ms }
+    }
+    idle_ms
+}
+
+/// A frame that the window had no place for comes again after this time.
+const SHELL_AGAIN_NS: u64 = 5_000_000_000
+const SHELL_CAPTURE_TIMEOUT_NS: u64 = 10_000_000_000
+
+/// Shows the frame that waits, if one does. True when the window took it. Only this function shows and counts the frames
+/// of the loop. `offscreen`: the loop of a script (`shell_trace.blood`), whose window has no place on the screen.
+///
+/// On the screen the last frame shows again in two cases. The window had no place for it: `ui` forgets such a frame, and
+/// the picture before it would stay until the next change. Or it said that something still moves, and now nothing does:
+/// without a frame that says so the screen wakes the loop at each refresh, also when the hand rests.
+fn shell_show(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, offscreen: bool) -> bool needs { ui.WindowHost } {
+    let moves = !offscreen && w.wants_frame()
+    let again = !offscreen && ((s.awake && !moves) || (s.lost_ns != 0 && std.perf.now_ns() >= s.lost_ns + SHELL_AGAIN_NS))
+    let waits = if offscreen { sh.has_pending_offscreen() } else { sh.has_pending_submit() }
+    if !waits && !again { return false }
+    // The window knows the kind of the frame that waits, so `.Idle` adds nothing. The answer is the time of the frame in
+    // microseconds, 0 = no frame.
+    let us = if offscreen { sh.present_offscreen(mut w, .Idle, false) } else { sh.present(mut w, .Idle, moves) }
+    if !offscreen {
+        // `ui` keeps a frame that it could not give to the window: that one waits, and the next turn shows it.
+        if us == 0 && sh.has_pending_submit() { return false }
+        s.awake = moves
+        s.lost_ns = if us == 0 { std.perf.now_ns() } else { 0 }
+    }
+    if us == 0 { return false }
+    s.n_frame += 1
+    true
+}
+
+/// The first part of a turn of the loop, after the events of the hand. It lays out the panels as the events left them
+/// and returns the file action to run now, or 0. The frame of the panels waits for `shell_turn_close`: each frame waits
+/// for the screen, so a second one in a turn halves the pictures in a second. It shows first only when the loop can stand
+/// for a long time now: a file action runs (a file panel, an import), Photo mode works on its picture, or the loop makes
+/// a slow picture (`slow`, see `shell_slow`).
+fn shell_turn_open(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, offscreen: bool, slow: bool, mut changed: bool) -> u64 needs { ui.WindowHost } {
+    let _ = w.step_host_with(s, mut sh, shell_draw)
+    if slow || shell_waits(s) != 0 || s.ses.photo_slow() { let _ = shell_show(mut s, mut w, mut sh, offscreen) }
+    shell_next_action(mut s, mut changed)
+}
+
+/// The last part of a turn. The panels follow the session when something `changed`, then the frame that waits shows: that
+/// one, or the one of `shell_turn_open` when only a panel changed. True when the window took it.
+fn shell_turn_close(mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, offscreen: bool, changed: bool) -> bool needs { ui.WindowHost } {
+    if changed {
+        shell_sync(mut s)
+        w.invalidate()
+        let _ = w.step_host_with(s, mut sh, shell_draw)
+    }
+    shell_show(mut s, mut w, mut sh, offscreen)
+}
+
+/// What the loop of the window keeps from one turn to the next.
+linear struct ShellLoop {
+    /// The second process, which runs the heavy steps (`geo_link.blood`), and the thread that writes the journal.
+    link: GeoLink
+    writer: ShellWriter
+    /// The folder of the settings ("" = none are kept), and the recovery copy of an older version ("" = none).
+    dir: str
+    recovery: str
+    /// The settings as the folder has them.
+    theme: str
+    quality: str
+    pad: PadSet
+    rate: bool
+    /// The pinch setting and the hotkeys as the folder has them (`settings_win.blood`). Defaults for
+    /// a loop that keeps no file: pinch on, no hotkey text.
+    pinch: bool = true
+    hk: str = ""
+    /// The layout as the folder has it ("old" or "quiet"); "" until the window reads it (`shell_live`).
+    layout: str = ""
+    /// The title that the window has.
+    title: str = ""
+    /// The view moves by itself.
+    moving: bool = false
+    /// When the last low-resolution picture was drawn; 0 = the picture is sharp.
+    soft_since: u64 = 0
+}
+
+/// The view is still for this long before its sharp picture comes.
+const SHELL_REST_NS: u64 = 200_000_000
+
+/// True when this turn makes a picture that takes longer than a frame of the screen: the first one of the window, or the
+/// sharp one (`rests`: its time has come). The picture of a view that moves is not slow: it shows in one frame with the
+/// panels.
+fn shell_slow(s: Shell, rests: bool) -> bool {
+    s.n_frame == 0 || (rests && !s.ses.view_dirty && s.ses.mot is .None && !s.ses.photo_on())
+}
+
+/// One turn of the window's loop, after the events of the hand. `offscreen`: as in `shell_show`.
+fn shell_turn(mut l: ShellLoop, mut s: Shell, mut w: ui.Scene<ShellMsg>, mut sh: ui.Window, offscreen: bool) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Process, std.sys.Threads, std.tasks.Tasks, ShgChip } {
+    let from = std.perf.now_ns()
+    let changed = false
+    // One answer for the whole turn: the panels show before the sharp picture, or that picture waits for the next turn.
+    let rests = l.soft_since != 0 && from >= l.soft_since + SHELL_REST_NS
+    let action = shell_turn_open(mut s, mut w, mut sh, offscreen, shell_slow(s, rests), mut changed)
+    if action == CMD_ANIM_FILM {
+        // The film drives Photo mode itself, picture by picture; it stays inside this turn (the loop carries Tasks).
+        let _ = shell_writer_end(mut l.writer, mut s, true)
+        shell_anim_film(mut s)
+        changed = true
+    } else if action != 0 {
+        let _ = shell_writer_end(mut l.writer, mut s, true)
+        shell_run_action(mut s, action, l.recovery)
+        changed = true
+    }
+    // A heavy answer holds the loop too. The look stands next to the pump: an answer that comes in between is not seen.
+    if geo_heavy(mut l.link, s.ses) { let _ = shell_show(mut s, mut w, mut sh, offscreen) }
+    if geo_pump(mut l.link, mut s.ses) { changed = true }
+    if shell_fit_viewport(mut s, mut w, sh) { changed = true }
+    let now = std.perf.now_ns()
+    l.moving = s.ses.tick(now)
+    // Session events land in the pump and the tick above: a tool they change opens its group here (rule 2).
+    shell_sel_watch(mut s)
+    if s.ses.photo_on() {
+        // One slice of the photo, then events again. The session limits how often the picture changes. The
+        // panels do not show the pass: only a new picture, which has it in its chip, is worth a frame.
+        l.soft_since = 0
+        if s.ses.photo_step(SES_PHOTO_STEP_NS) {
+            shell_upload(mut s, mut sh)
+            changed = true
+        }
+        if !s.ses.photo_on() { changed = true }
+    } else if s.chip.on && shg_live(mut s, mut sh) {
+        // The moving picture, by the chip when it runs (`shell_gpu.blood`, design doc 2.4).
+        l.soft_since = now
+        s.fps.drew = FPS_MOVE
+        changed = true
+    } else if s.ses.render(false) {
+        // The software moving picture, as before the chip (design doc 1, second point).
+        shell_upload(mut s, mut sh)
+        l.soft_since = now
+        s.fps.drew = FPS_MOVE
+        changed = true
+    } else if rests {
+        // The view rests: the sharp picture with shadow, occlusion and smoothing.
+        l.soft_since = 0
+        if s.ses.settle() {
+            shell_upload(mut s, mut sh)
+            s.fps.drew = FPS_SHARP
+            changed = true
+        }
+    }
+    // Unsaved work goes to the journal after each change, when the hand rests.
+    if shell_writer_end(mut l.writer, mut s, false) { shell_recovery_delete(l.recovery) }
+    shell_writer_tick(mut l.writer, mut s, now)
+    if shell_recent_step(mut s, mut sh) { changed = true }
+    if shell_tick_toast(mut s, now) { changed = true }
+    if shell_hover_tip(mut s, w) { changed = true }
+    // A new photo quality and a new theme are kept for the next start.
+    shell_quality_keep(s.ses, l.dir, mut l.quality)
+    shp_keep(s.ses, l.dir, mut l.pad)
+    fps_keep(s.ses, l.dir, mut l.rate)
+    if s.ses.pinch != l.pinch { l.pinch = s.ses.pinch; thm_pinch_save(l.dir, l.pinch) }
+    if s.hk_text != l.hk { l.hk = s.hk_text.clone(); thm_hotkeys_save(l.dir, l.hk.clone()) }
+    if fps_tick(mut s, now) { changed = true }
+    if s.ses.theme.name != l.theme {
+        l.theme = s.ses.theme.name.clone()
+        thm_settings_save(l.dir, l.theme)
+        let _ = sh.set_theme(shell_token(s.ses.theme))
+        changed = true
+    }
+    // The layout is kept for the next start too, as the theme is (`thm_layout_load` / `thm_layout_save`).
+    let layout_now = if s.ses.quiet { "quiet" } else { "old" }
+    if !l.layout.is_empty() && layout_now != l.layout {
+        l.layout = layout_now.clone()
+        thm_layout_save(l.dir, l.layout.clone())
+        changed = true
+    }
+    let t = s.ses.title()
+    if t != l.title {
+        let _ = sh.set_title(t)
+        l.title = move t
+        changed = true
+    }
+    // The picture of this turn is complete before the frame shows (design doc 2.8).
+    let _ = shg_settle_live(mut s, mut sh)
+    let _ = shell_turn_close(mut s, mut w, mut sh, offscreen, changed)
+    fps_end(mut s.fps, from, std.perf.now_ns())
+}
+
+/// Ends the second process and waits for the writer.
+fn shell_loop_close(move l: ShellLoop) needs { std.sys.Fs, std.sys.Process } {
+    let ShellLoop { link, writer, dir: _, recovery: _, theme: _, quality: _, pad: _, rate: _, pinch: _, hk: _, layout: _, title: _, moving: _, soft_since: _ } = move l
+    geo_link_close(move link)
+    shell_writer_close(move writer)
+}
+
+/// Gives the session the photo quality of the last run. Returns the one it has now.
+fn shell_quality_load(mut s: Session, dir: str) -> str needs { std.sys.Fs } {
+    s.set_quality(thm_quality_load(dir))
+    s.quality()
+}
+
+/// Saves the photo quality when it is not `saved` any more.
+fn shell_quality_keep(s: Session, dir: str, mut saved: str) needs { std.sys.Fs } {
+    if s.quality() == saved { return }
+    saved = s.quality()
+    thm_quality_save(dir, saved)
+}
+
+/// True when the arguments are one project file and nothing else: the window opens it.
+pub fn app_opens(args: [str]) -> bool { args.len() == 1 && !args[0].starts_with("-") && doc_is_project(args[0]) }
+
+fn shell_live(file: str, own: bool, capture: str, gpu: bool) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Threads, std.tasks.Tasks, ShgChip } {
+    // A script that measures the loop below (`turn_bench.blood`).
+    let bench = tub_new(file)
+    if bench.no != "" {
+        std.sys.Stdio.eprintln("BLOODCAD_TURN_BENCH: ${bench.no}")
+        return 2u8
+    }
+    // The theme of the last run. The settings file lives beside the recovery copy. The script keeps no file.
+    let dir = if bench.on { "" } else { shell_recovery_dir() }
+    shell_old_take(shell_old_dir(), dir)
+    let theme_name = thm_settings_load(dir)
+    // The layout of the last run: Quiet stays until the person switches it back (CMD_LAYOUT, or the View group).
+    let layout_name = thm_layout_load(dir)
+    let sh = ui.Window.open(1280.0, 800.0, "BloodCAD", shell_token(thm_named(theme_name)), ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    let _ = sh.set_min_size(1000.0, 640.0)
+    let s = shell_new(Session.new())
+    // The graphics chip when this run asks for it (`--gpu`, design doc 4.1). Where there is no chip it stays off
+    // and every path below draws in software, as before (design doc 1, second point).
+    if gpu {
+        s.chip.on = shg_start(mut s)
+        // One line of proof that the run asked the chip and what came of it (design doc 4.1).
+        std.sys.Stdio.eprintln(if s.chip.on { "gpu: chip on (${ShgChip.text()})" } else { "gpu: software (${ShgChip.text()})" })
+    }
+    s.ses.theme = thm_named(theme_name)
+    if layout_name == "quiet" { s.ses.quiet = true }
+    let quality = shell_quality_load(mut s.ses, dir)
+    let pad = shp_load(mut s.ses, dir)
+    let rate = fps_load(mut s.ses, dir)
+    // The pinch setting and the hotkeys of the last run (`settings_win.blood`, `ses_hotkeys.blood`).
+    s.ses.pinch = thm_pinch_load(dir)
+    s.hk_text = thm_hotkeys_load(dir)
+    let _ = hk_apply(mut s.commands, hk_decode(s.hk_text))
+    if std.os.macos() { s.chrome_left = 66.0 }
+    // An estimate until the first layout: the window without the side panels and bars.
+    let ps = sh.pixel_size()
+    let scale = ps.w.to_f64() / 1280.0
+    s.ses.set_viewport(780.0, 730.0, if scale > 0.0 { scale } else { 1.0 })
+    s.home = dir.clone()
+    shell_recent_load(mut s, dir)
+    // The locks are held until the window closes.
+    let journals = shell_journals(dir)
+    s.jdir = journals.mine.clone()
+    // Heavy steps run in a second process (`geo_link.blood`), and the journal is written on a thread.
+    s.ses.doc.geo.away = !own
+    let link = geo_link_open(s.jdir)
+    // An older version kept one copy in this file. With a project to open it waits for the next start.
+    let recovery = if dir.is_empty() || !file.is_empty() { "" } else { "$dir/recover.bwproj" }
+    if file.is_empty() { shell_recover(mut s, recovery) } else {
+        // The whole path: the recovery copy can be opened from another working folder.
+        let full = std.sys.Fs.resolve(file) catch { std.sys.IoError { .. } => file.clone() }
+        let _ = shell_open_file(mut s, full)
+    }
+    if !s.ses.doc.dirty { shell_offer_left(mut s, mut journals) }
+    shell_sync(mut s)
+    let w = ui.Scene.open<ShellMsg>(2048, 1280.0, 800.0)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let unused = ui.OutlineText {}
+    let open = true
+    let result = 0u8
+    let capture_deadline = std.perf.now_ns() + SHELL_CAPTURE_TIMEOUT_NS
+    // What assistive tools send, for fault F23 (`btn_log.blood`).
+    let told = btn_log_on()
+    if told { std.sys.Stdio.eprintln("a11y: the log is on") }
+    let said: Vec<str> = []
+    // The view moves to a new view, unless the person asked the system for less motion.
+    s.ses.glide = mot_wanted()
+    let l = ShellLoop { link: move link, writer: shell_writer_new(), dir, recovery, theme: theme_name, quality, pad, rate, pinch: s.ses.pinch, hk: s.hk_text.clone(), layout: layout_name }
+    w.invalidate()
+    while open {
+        // Photo mode works between the events: no wait while passes remain. The same while the view moves.
+        let idle: u64 = if s.todo != 0 || l.moving || s.ses.photo_busy() { 0 } else if geo_busy(l.link, s.ses) { 8 } else { 100 }
+        let wait = shell_wait_ms(w, w.now_ns, idle)
+        open = if told {
+            let on = btn_log_poll(wait, mut ev, mut w, mut sh, mut s, mut said)
+            let seen: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, std.buf.len(ev))
+            shp_seen(mut s.ses, mut seen)
+            on
+        } else {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, std.buf.len(ev))
+            let on = sh.poll_inputs_with(wait, mut into, mut w, mut s, unused, shell_draw, shell_on)
+            shp_seen(mut s.ses, mut into)
+            on
+        }
+        for i in 0..said.len() { std.sys.Stdio.eprintln(said[i]) }
+        if !open {
+            open = shell_close_guard(mut l.writer, mut s, l.recovery, bench.on)
+            if !open { break }
+            shell_sync(mut s)
+            w.invalidate()
+        }
+        shell_turn(mut l, mut s, mut w, mut sh, false)
+        if !capture.is_empty() && s.n_frame >= 2 {
+            if sh.screenshot(capture) {
+                open = false
+            } else if std.perf.now_ns() >= capture_deadline {
+                std.sys.Stdio.eprintln("window capture failed: $capture")
+                result = 3u8
+                open = false
+            }
+        }
+        if !capture.is_empty() && open && std.perf.now_ns() >= capture_deadline {
+            std.sys.Stdio.eprintln("window capture timed out: $capture")
+            result = 3u8
+            open = false
+        }
+        if s.leave || (bench.on && !tub_turn(mut bench, mut s, w, sh)) { break }
+    }
+    let old = l.recovery.clone()
+    shell_loop_close(move l)
+    shell_leave(mut s, old)
+    shell_journals_close(move journals)
+    sh.close()
+    result
+}
+
+/// The window application. `args` are the program's arguments without its name: none, `--shot ...`,
+/// `--trace ...`, `--window-shot PATH [--no-worker]`, or one project file.
+pub fn app_run(args: [str]) -> u8 needs { ui.WindowHost, ui.desktop.Host, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Threads, std.tasks.Tasks, ShgChip } {
+    // `--gpu` asks the window for the graphics chip; `--renderer sw|gl|metal` names it. Stage 0 has software and
+    // Metal only; both stay in software where there is no Apple chip. They may stand before any other argument.
+    let gpu = false
+    let own = false
+    let rest: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--gpu" {
+            gpu = true
+        } else if args[i] == "--no-worker" {
+            // `--no-worker`: all steps run in the window's process. It may stand anywhere now.
+            own = true
+        } else if args[i] == "--renderer" {
+            let name = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+            if name == "sw" {
+            } else if name == "metal" || name == "gpu" {
+                gpu = true
+            } else if name == "gl" {
+                std.sys.Stdio.eprintln("--renderer gl: the OpenGL chip is a later stage; this run stays in software")
+            } else {
+                std.sys.Stdio.eprintln("--renderer takes sw, gl or metal")
+                return 2u8
+            }
+            i += 1
+        } else {
+            rest.push(args[i].clone())
+        }
+        i += 1
+    }
+    if rest.len() > 0 && rest[0] == "--window-shot" {
+        if rest.len() < 2 || rest[1].starts_with("--") || rest.len() > 3 {
+            std.sys.Stdio.eprintln("usage: bloodcad --window-shot PATH [--gpu]")
+            return 2u8
+        }
+        return shell_live("", own, rest[1].clone(), gpu)
+    }
+    if rest.len() > 0 && (rest[0] == "--shot" || rest[0] == "--trace") { return shell_shot(args) }
+    shell_live(if app_opens(rest.view_of()) { rest[0].clone() } else { "" }, own, "", gpu)
+}

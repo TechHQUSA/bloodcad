@@ -124,6 +124,22 @@ test "session: click selects a face, Shift adds, double-click takes the body" {
     assert s.readout == "Everything: 40 x 30 x 20 mm"
 }
 
+test "session: Delete with one face selected takes the whole body, and Undo brings it back" {
+    // Owner, 31 Dec (t_369972d5): keep current — the whole body deletes, Undo brings it back. This
+    // pins that semantics until the move from triangles to solids decides the highlighted object.
+    let s = ses_t_box()
+    ses_t_click(mut s, v3(0.0, 0.0, 20.0))
+    assert s.sel.len() == 1 && s.sel[0].kind == SES_FACE
+    let id = s.doc.bodies[0].id
+    s.command(CMD_DELETE)
+    assert s.doc.error_count() == 0
+    // Not the face alone: one Delete step on the body of the selection, and no body is left.
+    assert s.doc.bodies.len() == 0
+    assert s.doc.d.features.len() == 2 && s.doc.d.features[1].kind == FK_DELETE && s.doc.d.features[1].body == id
+    s.command(CMD_UNDO)
+    assert s.doc.bodies.len() == 1 && s.doc.d.features.len() == 1 && s.doc.error_count() == 0
+}
+
 test "session: an edge near the pointer wins over the face" {
     let s = ses_t_box()
     ses_t_click(mut s, v3(0.0, 0.0 - 14.8, 20.0))
@@ -587,6 +603,63 @@ test "session: print check lines, choices and named values" {
     assert ses_t_near(ses_t_vol(s), 12000.0, 0.01)
 }
 
+test "params: a change that breaks a later step says which step and why" {
+    let s = ses_t_box()
+    assert s.set_param("wall_t", "1.5")
+    s.command(CMD_SHELL)
+    s.command(CMD_ACCEPT)
+    assert s.doc.error_count() == 0 && s.doc.d.features.len() == 2
+    // The wall of the Shell takes its number from the value.
+    s.click_step(s.doc.d.features[1].id)
+    s.set_field(0, "wall_t")
+    s.command(CMD_ACCEPT)
+    assert s.doc.error_count() == 0
+    // A wall thicker than the box breaks the step: the message names the change and the step.
+    assert s.set_param("wall_t", "80")
+    assert s.toast.starts_with("wall_t = 80 breaks Step 2")
+    assert s.doc.error_count() == 1
+    // A step that failed before stays failed quietly: only a new failure speaks.
+    s.toast = ""
+    assert s.set_param("wall_t", "90")
+    assert s.toast == ""
+}
+
+test "params: the uses of a name list the values and sizes that stand in it" {
+    let s = ses_t_box()
+    assert s.set_param("wide", "30") && s.set_param("half", "wide / 2")
+    s.click_step(s.doc.d.features[0].id)
+    s.set_field(0, "wide")
+    s.command(CMD_ACCEPT)
+    let used = doc_param_uses(s.doc.d, "wide")
+    assert used.len() == 2 && used[0] == "half" && used[1].starts_with("Box")
+    // The width of the box is not a use of itself.
+    assert doc_param_uses(s.doc.d, "no_such_name").len() == 0
+}
+
+test "params: a field that stands in a name wears the mark" {
+    let s = ses_t_box()
+    assert s.set_param("wide", "30") && s.set_param("half", "wide / 2")
+    s.click_step(s.doc.d.features[0].id)
+    s.set_field(0, "wide / 2")
+    let fields = ses_fields(s)
+    let marked = false
+    let plain = false
+    for i in 0..fields.len() {
+        if fields[i].value == "wide / 2" && fields[i].driven { marked = true }
+        if fields[i].value == "30" && !fields[i].driven { plain = true }
+    }
+    assert marked && plain
+}
+
+test "steps: the tree knows which step picks from which" {
+    let s = ses_t_box()
+    s.command(CMD_SHELL)
+    s.command(CMD_ACCEPT)
+    assert s.doc.error_count() == 0
+    // The Shell picks the body of the Box: it stands under it, and the Box stands under nothing.
+    assert ses_step_owns(s, 1, 0) && !ses_step_owns(s, 0, 1) && ses_step_needs(s, 1, 0)
+}
+
 test "session: the example replays without errors" {
     let doc = ses_demo_doc()
     for i in 0..doc.errors.len() {
@@ -795,6 +868,45 @@ test "session: Move keeps expressions it does not change, and axis lock keeps a 
     assert s.typed == "2" && s.doc.d.features[1].x[0] == "9"
     ses_t_type(mut s, "1")
     assert s.typed == "21" && s.doc.d.features[1].x[0] == "28"
+}
+
+// ---------------- owner pick Q3: digits and view keys ----------------
+
+test "session: digits type a size whenever a numeric panel field is open, also for a step the old whitelist missed" {
+    // Click an existing Box step: click_step -> ses_open_step opens the x/y/z fields, and FK_BOX was never whitelisted.
+    let doc = Doc.new()
+    let id = doc.push(feat_new(FK_BOX))
+    let s = Session.new()
+    s.set_viewport(900.0, 600.0, 1.0)
+    s.open_doc(move doc, "")
+    let cam = s.cam
+    s.click_step(id)
+    assert ses_entering(s) && s.panel().fields.len() == 3
+    // The digits are the sizes, not view keys: the view does not turn under them.
+    ses_t_type(mut s, "30")
+    assert s.doc.d.features[0].x[0] == "30" && ses_t_near(ses_t_vol(s), 30.0 * 30.0 * 20.0, 0.001)
+    ses_t_type(mut s, ",12")
+    assert s.doc.d.features[0].x[1] == "12" && ses_t_near(ses_t_vol(s), 30.0 * 12.0 * 20.0, 0.001)
+    assert s.cam.yaw == cam.yaw && s.cam.pitch == cam.pitch && s.cam.dist == cam.dist && s.cam.ortho == cam.ortho
+}
+
+test "session: view keys are inert while a tool is open, and work again once it is closed" {
+    let s = ses_t_new()
+    // With no tool open the view keys turn the view.
+    s.type_char('7')
+    assert s.cam.pitch > 1.5
+    // A tool that waits for its first click (Hole on a box): the keys do nothing while it is open.
+    let s = ses_t_box()
+    s.command(CMD_HOLE)
+    assert s.live.on && s.live.step == 0
+    let cam = s.cam
+    for ch in "13705-".chars() { s.type_char(ch) }
+    assert s.typed == "" && s.cam.yaw == cam.yaw && s.cam.pitch == cam.pitch && s.cam.dist == cam.dist && s.cam.ortho == cam.ortho
+    // Cancel closes the tool: the keys work again.
+    s.command(CMD_CANCEL)
+    assert !s.live.on
+    s.type_char('7')
+    assert s.cam.pitch > 1.5
 }
 
 test "session: distance between two hole edges is between their centres" {
@@ -1039,6 +1151,42 @@ test "session: lay flat turns a body where it stands" {
     assert ses_t_near(after.center().x, before.x, 0.00001)
     assert ses_t_near(after.center().y, before.y, 0.00001)
     assert s.doc.bodies[1].solid.is_closed()
+}
+
+test "session: lay flat puts the picked face on the bed" {
+    let s = ses_t_box()
+    // A plate that already lies flat: the auto turn finds nothing better, but the picked side
+    // face must still come down to the bed.
+    s.import_mesh("plate", prim_box(v3(0.0, 0.0, 0.0), v3(40.0, 30.0, 10.0)))
+    s.command(CMD_ACCEPT)
+    assert s.doc.bodies.len() == 2
+    let b = s.doc.bodies[1].clone()
+    // The +Y side face: the planar face whose normal points most along +Y.
+    let fi = NONE
+    for i in 0..b.solid.faces.len() {
+        if b.solid.faces[i].kind != PLANE { continue }
+        if b.solid.faces[i].n.y > 0.9 && (fi == NONE || b.solid.faces[i].n.y > b.solid.faces[fi].n.y) { fi = i }
+    }
+    assert fi != NONE
+    let p = zero3()
+    for t in 0..b.solid.ntri() { if b.solid.tface[t] == fi { p = b.solid.tri_center(t) } }
+    s.sel = [ses_sel_face(b, fi, p)]
+    s.command(CMD_ORIENT)
+    assert s.toast == "Turned for printing"
+    let after = s.doc.bodies[1].solid
+    let box = after.bbox()
+    // It rests on the bed, and the old Y extent now stands up.
+    assert ses_t_near(box.lo.z, 0.0, 0.00001)
+    assert ses_t_near(box.size().z, 30.0, 0.00001)
+    assert ses_t_near(box.size().y, 10.0, 0.00001)
+    assert after.is_closed()
+    // The picked face lies on the bed: every point of it at z = 0.
+    let down = NONE
+    for i in 0..after.faces.len() { if after.faces[i].kind == PLANE && after.faces[i].n.z < -0.9 { down = i } }
+    assert down != NONE
+    let hi: f64 = 0.0 - 1000000000.0
+    for t in 0..after.ntri() { if after.tface[t] == down { hi = maxf(hi, after.tri_center(t).z) } }
+    assert ses_t_near(hi, 0.0, 0.00001)
 }
 
 test "session: the meshes of one file keep their places and stand beside the model" {

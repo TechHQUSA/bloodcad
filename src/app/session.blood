@@ -34,6 +34,8 @@ pub const CMD_NUT: u64 = 43
 pub const CMD_THREAD_HOLE: u64 = 44
 pub const CMD_DROP: u64 = 45
 pub const CMD_ORIENT: u64 = 46
+/// Generate supports under the overhangs of the selected bodies.
+pub const CMD_SUPPORTS: u64 = 49
 // Sketch tools
 pub const CMD_SK_RECT: u64 = 60
 pub const CMD_SK_CIRCLE: u64 = 61
@@ -105,6 +107,16 @@ pub const CMD_FPS: u64 = 149
 /// Toggles the Quiet layout (stage 2; `lay.blood`, `rail.blood`). No hotkey: the View fly-out and
 /// the prompt carry it. The number stays clear of every command above.
 pub const CMD_LAYOUT: u64 = 300
+/// Opens the settings window (`settings_win.blood`). Its own number after the layout toggle, for the
+/// same reason; the row stands under View's "More" and the hotkey is Cmd+,.
+pub const CMD_SETTINGS: u64 = 301
+// Animation studio (`ses_anim.blood`): playback and the tracks. No hotkeys in this wave; the rows live
+// under View, and the film export runs through Photo mode like Save photo does.
+pub const CMD_ANIM_PLAY: u64 = 240
+pub const CMD_ANIM_KEY: u64 = 241
+pub const CMD_ANIM_TURNTABLE: u64 = 242
+pub const CMD_ANIM_EXPLODE: u64 = 243
+pub const CMD_ANIM_FILM: u64 = 244
 
 // Shape and face tools
 pub const CMD_LOFT: u64 = 150
@@ -182,6 +194,8 @@ pub const CMD_SK_BRIDGE: u64 = 216
 /// Buttons of an open curve, in 3D and in a sketch.
 pub const CMD_CURVE_RAISE: u64 = 217
 pub const CMD_CURVE_REBUILD: u64 = 218
+/// One 3D gizmo on the selection: arrows, rings and squares in one manipulator (ses_gizmo.blood).
+pub const CMD_GIZMO: u64 = 184
 pub const CMD_EXPORT_STEP: u64 = 187
 pub const CMD_EXPORT_IGES: u64 = 188
 pub const CMD_EXPORT_BREP: u64 = 189
@@ -201,8 +215,8 @@ pub struct SesTool { pub cmd: u64, pub label: str, pub icon: str, pub active: bo
 pub struct SesGroup { pub title: str, pub tools: Vec<SesTool> }
 
 /// `slot` is the size slot of the open step that the field changes. `text`: it holds words, not a number. `nud`: what
-/// the arrow keys do in it.
-pub struct SesField { pub label: str, pub value: str, pub suffix: str, pub error: str, pub slot: u64 = 0, pub text: bool = false, pub nud: NudRule = NudRule {} }
+/// the arrow keys do in it. `driven`: the text is or uses a named value, so the field takes its number from a name.
+pub struct SesField { pub label: str, pub value: str, pub suffix: str, pub error: str, pub slot: u64 = 0, pub text: bool = false, pub nud: NudRule = NudRule {}, pub driven: bool = false }
 pub struct SesFlag { pub label: str, pub on: bool }
 pub struct SesChoice { pub label: str, pub options: Vec<str>, pub current: u64 }
 /// `on`: the button is a switch, and what it switches is on.
@@ -275,6 +289,9 @@ pub struct Session {
     /// drops a step). The list never forgets an id: the same failure coming back after a restore or
     /// a replay is not said again. Design item 9.
     pub failed: Vec<u64>
+    /// The change a later step may break on: "wall = 8", set by a value edit and spent by the next
+    /// message that says a step failed, so that message names what caused it. "" when nothing is owed.
+    pub cause: str = ""
 
     // --- added after the contract fields ---
     /// One per body of `doc.bodies`, rebuilt when `doc.rev` changes.
@@ -300,6 +317,8 @@ pub struct Session {
     /// What two fingers on the touch pad do (`ses_pad.blood`).
     pub pad: PadSet = PadSet {}
     pub swipe: PadSwipe = PadSwipe {}
+    /// A pinch zooms the view (`ses_pinch`). The settings window and `settings.json` carry it.
+    pub pinch: bool = true
     /// The window shows the frame rate (`shell_fps.blood`).
     pub fps: bool = false
     pub checks: Vec<SesLine>
@@ -320,6 +339,14 @@ pub struct Session {
     pub geo_down: bool
     /// The comb of a curve, and the points of the 3D curves.
     pub curves: SescView
+    /// Animation studio playback (`ses_anim.blood`): playing, the play head, the clock of the last turn,
+    /// and the snapshot (props, mate offsets, camera) that a stop restores.
+    pub anim_play: bool = false
+    pub anim_t_ns: u64 = 0
+    pub anim_last_ns: u64 = 0
+    pub anim_snap: Option<Vec<DocBodyProp>> = .None
+    pub anim_ds: Option<Vec<f64>> = .None
+    pub anim_cam: Option<Camera> = .None
 }
 
 pub fn Session.new() -> Session {
@@ -477,12 +504,14 @@ pub fn Session.record(mut s: Session) -> bool {
 /// One turn of the window's loop at the time `now_ns` (`std.perf.now_ns`): call it before `render`. True while the view
 /// moves: then the loop must not wait for an event.
 pub fn Session.tick(mut s: Session, now_ns: u64) -> bool {
-    let .Some(m) = s.mot else { return false }
+    // The animation plays on its own clock: it keeps the loop turning while it runs.
+    let anim = ses_anim_tick(mut s, now_ns)
+    let .Some(m) = s.mot else { return anim }
     s.view_dirty = true
     // The first turn starts the clock, so the work of the command itself is no slow turn.
     let start_ns = if m.start_ns == 0 { now_ns } else { m.start_ns }
     s.mot = if mot_done(m, now_ns) { .None } else { .Some(Mot { start_ns, last_ns: now_ns, ..m }) }
-    s.mot is .Some(_)
+    s.mot is .Some(_) || anim
 }
 /// The still view: call 200 ms after the last change. Computes the floor shadow and the ambient
 /// occlusion once per camera and geometry, and draws the sharp, smoothed picture. True when
@@ -600,6 +629,174 @@ pub fn Session.doc_title(s: Session) -> str {
 pub fn Session.title(s: Session) -> str {
     let doc = s.doc_title()
     if doc == "" { "BloodCAD" } else if s.path == "" { "BloodCAD - $doc" } else { "$doc - BloodCAD" }
+}
+
+// --- named state queries for the trace (design t_8714868d) ---
+
+/// The mode switches of the view as one query: the trace reads this instead of the leaf fields.
+pub struct SesModesView {
+    pub edges: bool
+    pub snap: bool
+    pub check: bool
+    pub comb: bool
+    pub photo: bool
+    pub studio: u64
+    pub finish: u64
+    pub printed: bool
+    pub theme: str
+    pub two_fingers: str
+    pub reverse: bool
+    pub rate: bool
+}
+
+pub fn ses_modes(s: Session) -> SesModesView {
+    SesModesView {
+        edges: s.show_edges
+        snap: s.snap_on
+        check: s.check_on
+        comb: s.curves.comb
+        photo: s.photo_on()
+        studio: s.fx.studio
+        finish: s.fx.finish
+        printed: s.fx.printed
+        theme: s.theme.name.clone()
+        two_fingers: pad_name(s.pad.two)
+        reverse: s.pad.reverse
+        rate: s.fps
+    }
+}
+
+/// Where the view stands, by its name and numbers, as one query.
+pub struct SesSeenView { pub name: str, pub flat: bool, pub w: f64, pub h: f64, pub target: V3, pub yaw: f64, pub pitch: f64, pub dist: f64 }
+
+pub fn ses_seen_view(s: Session) -> SesSeenView {
+    SesSeenView { name: ses_view_name(s.cam), flat: s.cam.ortho, w: s.vw, h: s.vh, target: s.cam.target, yaw: s.cam.yaw, pitch: s.cam.pitch, dist: s.cam.dist }
+}
+
+/// One step of the history as the trace sees it (design t_8714868d): named queries so reshuffles of `Doc`
+/// do not break the pass suite.
+pub struct SesStepSeen { pub id: u64, pub off: bool, pub kind: u64, pub note: str }
+/// One body of the document as the trace sees it, with the numbers its methods give and the solid to hash.
+pub struct SesBodySeen {
+    pub id: u64
+    pub name: str
+    pub hidden: bool
+    pub reference: bool
+    pub group: str
+    pub placed: bool
+    pub solid: Solid
+    pub tris: u64
+    pub volume: f64
+    pub lo: V3
+    pub hi: V3
+    pub problem: str
+    pub gap: str
+}
+/// What the trace reads of the document: the state text, the cursor, the steps, the bodies, and the marks.
+pub struct SesDocSeen { pub data: str, pub cursor: u64, pub steps: Vec<SesStepSeen>, pub bodies: Vec<SesBodySeen>, pub dirty: bool, pub undo: u64, pub redo: u64 }
+
+pub fn ses_doc_seen(s: Session) -> SesDocSeen {
+    let steps: Vec<SesStepSeen> = []
+    for i in 0..s.doc.d.features.len() {
+        let note = if i < s.doc.notes.len() { s.doc.notes[i].clone() } else { "" }
+        steps.push(SesStepSeen { id: s.doc.d.features[i].id, off: s.doc.d.features[i].off, kind: s.doc.d.features[i].kind, note })
+    }
+    let bodies: Vec<SesBodySeen> = []
+    for i in 0..s.doc.bodies.len() {
+        let box = ses_shown_box(s.doc.bodies[i])
+        bodies.push(SesBodySeen {
+            id: s.doc.bodies[i].id
+            name: s.doc.bodies[i].name.clone()
+            hidden: s.doc.bodies[i].hidden
+            reference: s.doc.bodies[i].reference
+            group: s.doc.bodies[i].group.clone()
+            placed: s.doc.bodies[i].is_placed()
+            solid: s.doc.bodies[i].solid.clone()
+            tris: s.doc.bodies[i].solid.ntri()
+            volume: s.doc.bodies[i].solid.volume()
+            lo: box.lo
+            hi: box.hi
+            problem: s.doc.bodies[i].solid.problem()
+            gap: s.doc.bodies[i].solid.closed_problem()
+        })
+    }
+    SesDocSeen { data: std.json.encode(s.doc.d), cursor: s.doc.d.cursor, steps, bodies, dirty: s.doc.dirty, undo: s.doc.undo_stack.len(), redo: s.doc.redo_stack.len() }
+}
+
+/// The live state of one trace line as one query (design t_8714868d): the leaves `sht_line` reads of the
+/// session, so reshuffles do not break the pass suite. `checks` holds them ready to print.
+pub struct SesLineSeen {
+    pub tool: u64
+    pub hint: str
+    pub readout: str
+    pub typed: str
+    pub path: str
+    pub toast: str
+    pub toast_seq: u64
+    pub live_on: bool
+    pub live_step: u64
+    pub quiet: bool
+    pub sketching: bool
+    pub vw: f64
+    pub scale: f64
+    pub checks: Vec<str>
+}
+
+pub fn ses_line_seen(s: Session) -> SesLineSeen {
+    let checks: Vec<str> = []
+    if s.check_on { for i in 0..s.checks.len() { checks.push("${s.checks[i].level} ${s.checks[i].text}") } }
+    SesLineSeen {
+        tool: s.tool
+        hint: s.hint.clone()
+        readout: s.readout.clone()
+        typed: s.typed.clone()
+        path: s.path.clone()
+        toast: s.toast.clone()
+        toast_seq: s.toast_seq
+        live_on: s.live.on
+        live_step: s.live.step
+        quiet: s.quiet
+        sketching: s.sketching
+        vw: s.vw
+        scale: s.scale
+        checks
+    }
+}
+
+/// The open sketch as one query (design t_8714868d): .None when no sketch is open. `data` is the state text,
+/// unmarked; the trace marks it.
+pub struct SesSketchSeen {
+    pub tool: u64
+    pub shapes: u64
+    pub constraints: u64
+    pub clicked: u64
+    pub selected: u64
+    pub free: u64
+    pub conflicts: u64
+    pub undo: u64
+    pub redo: u64
+    pub o: V3
+    pub normal: V3
+    pub data: str
+}
+
+pub fn ses_sketch_seen(s: Session) -> Option<SesSketchSeen> {
+    if !s.sketching { return .None }
+    let cons = if s.sk.sk.cons is .Some(c) { c.len() } else { 0u64 }
+    .Some(SesSketchSeen {
+        tool: s.sk.tool
+        shapes: s.sk.sk.shapes.len()
+        constraints: cons
+        clicked: s.sk.pts.len()
+        selected: s.sk.sel.len()
+        free: s.sk.solve.free
+        conflicts: s.sk.solve.failed.len()
+        undo: s.sk.undo.len()
+        redo: s.sk.redo.len() + s.sk.taken.len()
+        o: s.sk.frame.o
+        normal: s.sk.frame.z
+        data: std.json.encode(s.sk.sk)
+    })
 }
 
 // --- lists ---

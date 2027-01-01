@@ -83,6 +83,9 @@ pub struct SesLive {
     pub copied: Option<SesCopied>
     /// The command that opened the tool. Its button does nothing more while the step is open.
     pub by: u64
+    /// Gizmo: the zone the hand holds while it drags, and the one lit under the pointer. 0 = none.
+    pub gizmo_hold: u64 = 0
+    pub gizmo_hot: u64 = 0
     /// The 3D curve and the 3D bridge tool.
     pub curve: SescLive
 }
@@ -110,7 +113,7 @@ pub fn ses_kind_of_tool(cmd: u64) -> u64 {
     if cmd == CMD_HOLE { return FK_HOLE }
     if cmd == CMD_OFFSET { return FK_OFFSET }
     if cmd == CMD_COMBINE { return FK_COMBINE }
-    if cmd == CMD_MOVE || cmd == CMD_ROTATE || cmd == CMD_SCALE { return FK_MOVE }
+    if cmd == CMD_MOVE || cmd == CMD_ROTATE || cmd == CMD_SCALE || cmd == CMD_GIZMO { return FK_MOVE }
     if cmd == CMD_MIRROR { return FK_MIRROR }
     if cmd == CMD_PATTERN { return FK_PATTERN }
     if cmd == CMD_CIRCULAR { return FK_CIRCULAR }
@@ -817,15 +820,15 @@ pub fn ses_live_click(mut s: Session, x: f64, y: f64) {
 
 /// Starts a tool from the toolbar, a hotkey or the palette.
 pub fn ses_start_tool(mut s: Session, cmd: u64) {
-    let grabs = cmd == CMD_MOVE || cmd == CMD_ROTATE || cmd == CMD_SCALE
+    let grabs = cmd == CMD_MOVE || cmd == CMD_ROTATE || cmd == CMD_SCALE || cmd == CMD_GIZMO
     if !grabs && ses_still_open(mut s, cmd) { return }
     if cmd == CMD_SWEEP {
         // An open Extrude gives its sketch, so it must still be open here.
         ses_sweep_start(mut s)
         return
     }
-    if grabs && s.live.grab != 0 && (s.live.many.len() > 0 || s.live.copied is .Some(_)) {
-        // Several bodies or a new copy are being moved: the same steps go on.
+    if grabs && cmd != CMD_GIZMO && s.live.grab != 0 && (s.live.many.len() > 0 || s.live.copied is .Some(_)) {
+        // Several bodies or a new copy are being moved: the same steps go on. The gizmo always arms its own zones.
         ses_grab_mode(mut s, cmd)
         return
     }
@@ -847,6 +850,10 @@ pub fn ses_start_tool(mut s: Session, cmd: u64) {
     }
     if s.doc.bodies.len() == 0 {
         s.say("Add a shape first")
+        return
+    }
+    if cmd == CMD_GIZMO {
+        ses_gizmo_start(mut s)
         return
     }
     if grabs {
@@ -1134,6 +1141,38 @@ pub fn ses_drop(mut s: Session) {
     s.view_dirty = true
 }
 
+/// Generate supports: one Supports step per selected body, adding fins or wedges under its
+/// overhangs. Faces selected with it are painted in: they are supported whatever the check says.
+pub fn ses_support_cmd(mut s: Session) {
+    ses_accept(mut s)
+    if geo_not_yet(mut s) { return }
+    let ids = ses_targets(s)
+    if ids.len() == 0 {
+        s.say("Select a body to generate supports")
+        return
+    }
+    let turn: Vec<u64> = []
+    let fixed: Vec<str> = []
+    for i in 0..ids.len() { if s.doc.is_reference(ids[i]) { fixed.push(ses_body_name(s, ids[i])) } else { turn.push(ids[i]) } }
+    if turn.len() == 0 {
+        s.say("${std.text.join(fixed, ", ")}: A reference body is not printed: it needs no supports")
+        return
+    }
+    let faces = ses_faces_at(s)
+    let any = false
+    for id in turn {
+        let f = feat_new(FK_SUPPORTS)
+        f.body = id
+        for i in 0..faces.len() { if faces[i].r.body == id { f.faces.push(faces[i].r) } }
+        if !any { s.doc.checkpoint() }
+        any = true
+        let _ = s.doc.add(move f)
+    }
+    s.doc.regen()
+    s.view_dirty = true
+    if fixed.len() > 0 { s.say("Supports generated. Not turned, a reference body: ${std.text.join(fixed, ", ")}") } else { s.say("Supports generated") }
+}
+
 /// A number written with enough decimals to replay exactly.
 pub fn ses_exact(x: f64) -> str {
     let s = ""
@@ -1176,18 +1215,41 @@ pub fn ses_lay_flat(mut s: Session) {
     s.view_dirty = true
 }
 
-/// Adds the Move step that turns body `id` for printing. False, and the document is as it was, when the
-/// step does not give that turn. No checkpoint.
-priv fn ses_lay_flat_one(mut s: Session, id: u64) -> bool {
-    let .Some(bi) = ses_find_body(s.doc.bodies, id) else { return false }
-    let before = s.doc.bodies[bi].placed()
-    let m = pc_auto_orient(before, ses_material_of(s.doc.d.material).max_overhang)
+/// The direction lay flat turns body `id` by: its first picked face's normal, straight down.
+/// Zero when no face of it is picked: then the auto-orient scoring decides the turn.
+pub fn ses_lay_dir(s: Session, id: u64) -> V3 {
+    for k in 0..s.sel.len() {
+        if s.sel[k].kind != SES_FACE || s.sel[k].body != id { continue }
+        if ses_resolve_face(s.doc.bodies, s.sel[k].fr) is .Some((bi, fi)) {
+            let n = s.doc.bodies[bi].placed().faces[fi].n
+            if n.len() > 0.000000001 { return n.norm() }
+        }
+    }
+    zero3()
+}
+
+/// The lay-flat transform of one body where it stands: the direction `dir` straight down when a
+/// face was picked, else the `pc_auto_orient` scoring. Both rest the box on the bed in place.
+pub fn ses_lay_matrix(before: Solid, dir: V3, max_overhang: f64) -> M4 {
+    if dir.len() > 0.0 {
+        let c = before.bbox().center()
+        return pc_lay_on(before, dir, c.x, c.y)
+    }
+    let m = pc_auto_orient(before, max_overhang)
     // Turn the body and put it down where it stands, not at the middle of the bed.
     let turned = before.clone()
     turned.transform(m)
     let c0 = before.bbox().center()
     let c1 = turned.bbox().center()
-    m = M4.translate(v3(c0.x - c1.x, c0.y - c1.y, 0.0)).mul(m)
+    M4.translate(v3(c0.x - c1.x, c0.y - c1.y, 0.0)).mul(m)
+}
+
+/// Adds the Move step that turns body `id` for printing. False, and the document is as it was, when the
+/// step does not give that turn. No checkpoint.
+priv fn ses_lay_flat_one(mut s: Session, id: u64) -> bool {
+    let .Some(bi) = ses_find_body(s.doc.bodies, id) else { return false }
+    let before = s.doc.bodies[bi].placed()
+    let m = ses_lay_matrix(before, ses_lay_dir(s, id), ses_material_of(s.doc.d.material).max_overhang)
     // Split the rotation into turns about X, then Y, then Z, about the body centre.
     let rx: f64 = 0.0
     let ry: f64 = 0.0

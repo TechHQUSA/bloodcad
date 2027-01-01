@@ -1,0 +1,1379 @@
+/// Picture to Gridfinity cutouts: a photo of a paper sheet with tool outlines drawn on it becomes
+/// grid-snapped bins with pockets, chamfers, finger scoops, an engraved label and a contrast
+/// insert, split across beds and exported as one 3MF body per colour.
+///
+/// The pipeline is pure: decode -> find the sheet's corners -> warn (too close, cut off, low
+/// contrast) -> rectify to the paper raster -> trace ink loops to millimetre outlines -> lay the
+/// outlines out on the 42 mm grid -> build the bin solids on `gf_bin_opt` -> pack the beds.
+namespace bw
+
+/// Raster pixels per millimetre of the rectified paper.
+pub const PB_RES: f64 = 4.0
+/// Bin body colour in the 3MF.
+pub const PB_BIN_COLOR: u32 = 0x4A6E8Au32
+/// Contrast insert colour in the 3MF.
+pub const PB_INSERT_COLOR: u32 = 0xF2A03Du32
+
+/// Height of the Gridfinity foot (GF_FOOT over in gridfinity.blood, which keeps it private).
+priv const PB_FOOT: f64 = 4.75
+/// Least material under a pocket (GF_POCKET_FLOOR over there).
+priv const PB_POCKET_FLOOR: f64 = 0.6
+/// Pockets stay this far inside the outer edge (the lip inset is 2.6 plus margin).
+priv const PB_INSET_LIM: f64 = 3.5
+/// Largest grid one packed bin may grow to, per axis.
+priv const PB_MAX_BIN: u64 = 6
+/// Smallest traced loop kept, square millimetres.
+priv const PB_MIN_AREA: f64 = 0.75
+/// Douglas-Peucker epsilon for traced loops, millimetres.
+priv const PB_LOOP_EPS: f64 = 0.2
+/// Point budget of one traced loop after simplification.
+priv const PB_MAX_LOOP_PTS: u64 = 400
+/// Contrast insert thickness, millimetres.
+priv const PB_INSERT_T: f64 = 1.2
+/// Label engraving depth, millimetres.
+priv const PB_ENGRAVE_D: f64 = 0.8
+/// Extra gap between two packed pockets beyond half the clearance on each side.
+priv const PB_PACK_GAP: f64 = 0.3
+
+/// A paper sheet in millimetres.
+pub struct PbPaper { pub name: str, pub w: f64, pub h: f64 }
+
+/// The four sheets the specification names, in order.
+pub fn pb_papers() -> Vec<PbPaper> {
+    [PbPaper { name: "A4", w: 210.0, h: 297.0 }, PbPaper { name: "Letter", w: 215.9, h: 279.4 }, PbPaper { name: "A3", w: 297.0, h: 420.0 }, PbPaper { name: "Tabloid", w: 279.4, h: 431.8 }]
+}
+
+/// The sheet named `name`, case insensitive. `.None` when no sheet has that name.
+pub fn pb_paper(name: str) -> Option<PbPaper> {
+    let ps = pb_papers()
+    for i in 0..ps.len() {
+        if pb_name_eq(name, ps[i].name) { return .Some(ps[i].clone()) }
+    }
+    .None
+}
+
+priv fn pb_low(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32u8 } else { b } }
+
+priv fn pb_name_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if pb_low(a.byte(i)) != pb_low(b.byte(i)) { return false }
+    }
+    true
+}
+
+/// Straight-alpha RGBA8 pixels, row 0 at the top.
+pub struct PbImage { pub w: u64, pub h: u64, pub px: Vec<u8> }
+
+/// Decodes a PNG. `.None` when it is not one or its size is out of range.
+pub fn pb_image(png: [u8]) -> Option<PbImage> {
+    let img = image.png_decode(png, image.Caps { max_pixels: 16000000 }, .Libpng) catch { _ => return .None }
+    if img.w == 0u32 || img.h == 0u32 || img.w > 8000u32 || img.h > 8000u32 { return .None }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    if img.pixels.len() != w * h * 4 { return .None }
+    .Some(PbImage { w, h, px: img.pixels })
+}
+
+/// Perceptual luma (0..255) of every pixel, row major.
+pub fn pb_luma(img: PbImage) -> Vec<f64> {
+    let n = img.w * img.h
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n {
+        let j = i * 4
+        out.push(0.299 * img.px[j].to_f64() + 0.587 * img.px[j + 1].to_f64() + 0.114 * img.px[j + 2].to_f64())
+    }
+    out
+}
+
+/// Otsu's threshold of a luma list: the split that maximises between-class variance.
+pub fn pb_otsu(l: [f64]) -> f64 {
+    let hist = Vec.filled<u64>(256, 0)
+    for v in l {
+        let b = clampf(v.floor(), 0.0, 255.0).to_u64()
+        hist[b] = hist[b] + 1
+    }
+    let total = l.len()
+    if total == 0 { return 128.0 }
+    let sum: f64 = 0.0
+    for i in 0..256u64 { sum = sum + i.to_f64() * hist[i].to_f64() }
+    let wb: f64 = 0.0
+    let sum_b: f64 = 0.0
+    let best: f64 = 0.0 - 1.0
+    let thr: f64 = 128.0
+    for t in 0..256u64 {
+        wb = wb + hist[t].to_f64()
+        if wb <= 0.0 { continue }
+        sum_b = sum_b + t.to_f64() * hist[t].to_f64()
+        let wc = total.to_f64() - wb
+        if wc <= 0.0 { break }
+        let mu_b = sum_b / wb
+        let mu_c = (sum - sum_b) / wc
+        let between = wb * wc * (mu_b - mu_c) * (mu_b - mu_c)
+        if between > best {
+            best = between
+            thr = t.to_f64()
+        }
+    }
+    thr
+}
+
+/// The four corners of the sheet in pixel coordinates (y down): top-left, top-right, bottom-right,
+/// bottom-left.
+pub struct PbQuad { pub tl: V2, pub tr: V2, pub br: V2, pub bl: V2 }
+
+/// What one scan of the picture says about the sheet.
+priv struct PbScan {
+    count: u64,
+    cover: f64,
+    touch_l: bool,
+    touch_r: bool,
+    touch_t: bool,
+    touch_b: bool,
+    contrast: f64,
+    quad: Option<PbQuad>,
+}
+
+priv fn pb_scan(img: PbImage) -> PbScan {
+    let w = img.w
+    let h = img.h
+    let none = PbScan { count: 0, cover: 0.0, touch_l: false, touch_r: false, touch_t: false, touch_b: false, contrast: 0.0, quad: .None }
+    if w < 8 || h < 8 { return none }
+    let l = pb_luma(img)
+    // Which side is the paper on: brighter middle or brighter border?
+    let bsum: f64 = 0.0
+    for x in 0..w {
+        bsum = bsum + l[x] + l[(h - 1) * w + x]
+    }
+    for y in 1..(h - 1) {
+        bsum = bsum + l[y * w] + l[y * w + w - 1]
+    }
+    let bn = (2 * w + 2 * (h - 2)).to_f64()
+    let cx0 = w / 4
+    let cy0 = h / 4
+    let csum: f64 = 0.0
+    for y in cy0..(h - cy0) {
+        for x in cx0..(w - cx0) { csum = csum + l[y * w + x] }
+    }
+    let cn = ((w - 2 * cx0) * (h - 2 * cy0)).to_f64()
+    let bright = cn > 0.0 && bn > 0.0 && csum / cn > bsum / bn
+    let t = pb_otsu(l)
+    // Pass 1: count, border touches, diagonal extrema, both class means.
+    let count: u64 = 0
+    let msum: f64 = 0.0
+    let nsum: f64 = 0.0
+    let nls: f64 = 0.0
+    let touch_l = false
+    let touch_r = false
+    let touch_t = false
+    let touch_b = false
+    let smin: f64 = 1.0e300
+    let smax: f64 = 0.0 - 1.0e300
+    let dmin: f64 = 1.0e300
+    let dmax: f64 = 0.0 - 1.0e300
+    for y in 0..h {
+        for x in 0..w {
+            let v = l[y * w + x]
+            let ink = if bright { v > t } else { v < t }
+            if !ink {
+                nsum = nsum + 1.0
+                nls = nls + v
+                continue
+            }
+            count = count + 1
+            msum = msum + v
+            let s = (x + y).to_f64()
+            let d = x.to_f64() - y.to_f64()
+            if s < smin { smin = s }
+            if s > smax { smax = s }
+            if d < dmin { dmin = d }
+            if d > dmax { dmax = d }
+            if x == 0 { touch_l = true }
+            if x == w - 1 { touch_r = true }
+            if y == 0 { touch_t = true }
+            if y == h - 1 { touch_b = true }
+        }
+    }
+    if count == 0 { return none }
+    let total = (w * h).to_f64()
+    let cover = count.to_f64() / total
+    let contrast = if nsum > 0.0 { absf(msum / count.to_f64() - nls / nsum) } else { 255.0 }
+    if count.to_f64() < 0.02 * total {
+        return PbScan { count, cover, touch_l, touch_r, touch_t, touch_b, contrast, quad: .None }
+    }
+    // Pass 2: average the pixels at each diagonal extreme.
+    let tol = maxf(1.5, 0.004 * maxf(w.to_f64(), h.to_f64()))
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let sn: f64 = 0.0
+    let tx: f64 = 0.0
+    let ty: f64 = 0.0
+    let tn: f64 = 0.0
+    let bx: f64 = 0.0
+    let by: f64 = 0.0
+    let bnn: f64 = 0.0
+    let lx: f64 = 0.0
+    let ly: f64 = 0.0
+    let ln: f64 = 0.0
+    for y in 0..h {
+        for x in 0..w {
+            let v = l[y * w + x]
+            let ink = if bright { v > t } else { v < t }
+            if !ink { continue }
+            let s = (x + y).to_f64()
+            let d = x.to_f64() - y.to_f64()
+            if absf(s - smin) <= tol {
+                sx = sx + x.to_f64()
+                sy = sy + y.to_f64()
+                sn = sn + 1.0
+            }
+            if absf(d - dmin) <= tol {
+                lx = lx + x.to_f64()
+                ly = ly + y.to_f64()
+                ln = ln + 1.0
+            }
+            if absf(d - dmax) <= tol {
+                tx = tx + x.to_f64()
+                ty = ty + y.to_f64()
+                tn = tn + 1.0
+            }
+            if absf(s - smax) <= tol {
+                bx = bx + x.to_f64()
+                by = by + y.to_f64()
+                bnn = bnn + 1.0
+            }
+        }
+    }
+    let q = PbQuad {
+        tl: v2(sx / maxf(sn, 1.0), sy / maxf(sn, 1.0)),
+        tr: v2(tx / maxf(tn, 1.0), ty / maxf(tn, 1.0)),
+        br: v2(bx / maxf(bnn, 1.0), by / maxf(bnn, 1.0)),
+        bl: v2(lx / maxf(ln, 1.0), ly / maxf(ln, 1.0)),
+    }
+    let area = absf(poly_area([q.tl, q.tr, q.br, q.bl]))
+    let ok = q.tl.dist(q.tr) >= 8.0 && q.tr.dist(q.br) >= 8.0 && q.br.dist(q.bl) >= 8.0 && q.bl.dist(q.tl) >= 8.0 && area >= 0.005 * total
+    if !ok {
+        return PbScan { count, cover, touch_l, touch_r, touch_t, touch_b, contrast, quad: .None }
+    }
+    PbScan { count, cover, touch_l, touch_r, touch_t, touch_b, contrast, quad: .Some(q) }
+}
+
+/// The corner quad of the sheet, or `.None` when none is found.
+pub fn pb_corners(img: PbImage) -> Option<PbQuad> { pb_scan(img).quad }
+
+/// The specification's warnings, in order: camera too close, paper cut off, low contrast.
+pub fn pb_warnings(img: PbImage) -> Vec<str> {
+    let out: Vec<str> = []
+    let sc = pb_scan(img)
+    if sc.count == 0 || sc.cover <= 0.0 { return out }
+    let cut = (sc.touch_l && sc.touch_r) || (sc.touch_t && sc.touch_b) || sc.cover > 0.985
+    let close = !cut && (sc.cover > 0.85 || sc.touch_l || sc.touch_r || sc.touch_t || sc.touch_b)
+    if close { out.push("camera too close") }
+    if cut { out.push("paper cut off") }
+    if sc.contrast < 35.0 && sc.cover > 0.0 && sc.cover < 1.0 { out.push("low contrast") }
+    out
+}
+
+/// Gauss-Jordan on an augmented system: one row-major list of `n` rows of `n + 1` floats.
+priv fn pb_gauss(a: Vec<f64>, n: u64) -> Option<Vec<f64>> {
+    let stride = n + 1
+    let m = a.clone()
+    for col in 0..n {
+        let piv = col
+        let best = absf(m[col * stride + col])
+        for row in (col + 1)..n {
+            let v = absf(m[row * stride + col])
+            if v > best {
+                best = v
+                piv = row
+            }
+        }
+        if best < 1.0e-12 { return .None }
+        if piv != col {
+            for j in 0..stride {
+                let tmp = m[piv * stride + j]
+                m[piv * stride + j] = m[col * stride + j]
+                m[col * stride + j] = tmp
+            }
+        }
+        let d = m[col * stride + col]
+        for j in col..stride { m[col * stride + j] = m[col * stride + j] / d }
+        for row in 0..n {
+            if row == col { continue }
+            let f = m[row * stride + col]
+            if f == 0.0 { continue }
+            for j in col..stride { m[row * stride + j] = m[row * stride + j] - f * m[col * stride + j] }
+        }
+    }
+    let out = Vec.with_capacity<f64>(n)
+    for i in 0..n { out.push(m[i * stride + n]) }
+    .Some(out)
+}
+
+/// The homography (h0..h7, h8 = 1) mapping each `a[k]` to `b[k]`. `.None` when degenerate.
+priv fn pb_homography(a: [V2], b: [V2]) -> Option<Vec<f64>> {
+    let m = Vec.filled<f64>(72, 0.0)
+    for k in 0..4u64 {
+        let sx = a[k].x
+        let sy = a[k].y
+        let tx = b[k].x
+        let ty = b[k].y
+        let rx = k * 18
+        let ry = rx + 9
+        m[rx] = sx
+        m[rx + 1] = sy
+        m[rx + 2] = 1.0
+        m[rx + 6] = 0.0 - tx * sx
+        m[rx + 7] = 0.0 - tx * sy
+        m[rx + 8] = tx
+        m[ry + 3] = sx
+        m[ry + 4] = sy
+        m[ry + 5] = 1.0
+        m[ry + 6] = 0.0 - ty * sx
+        m[ry + 7] = 0.0 - ty * sy
+        m[ry + 8] = ty
+    }
+    pb_gauss(m, 8)
+}
+
+/// Applies a homography to one point (projective divide).
+priv fn pb_proj(h: [f64], x: f64, y: f64) -> V2 {
+    let d = h[6] * x + h[7] * y + 1.0
+    if absf(d) < 1.0e-12 { return v2(1.0e300, 1.0e300) }
+    v2((h[0] * x + h[1] * y + h[2]) / d, (h[3] * x + h[4] * y + h[5]) / d)
+}
+
+priv fn pb_byte_at(img: PbImage, x: u64, y: u64, c: u64) -> f64 { img.px[(y * img.w + x) * 4 + c].to_f64() }
+
+/// Bilinear sample of one channel; coordinates clamp at the edges.
+priv fn pb_sample(img: PbImage, x: f64, y: f64, c: u64) -> f64 {
+    let cx = clampf(x, 0.0, img.w.to_f64() - 1.0)
+    let cy = clampf(y, 0.0, img.h.to_f64() - 1.0)
+    let x0 = cx.floor().to_u64()
+    let y0 = cy.floor().to_u64()
+    let x1 = if x0 + 1 < img.w { x0 + 1 } else { img.w - 1 }
+    let y1 = if y0 + 1 < img.h { y0 + 1 } else { img.h - 1 }
+    let fx = cx - x0.to_f64()
+    let fy = cy - y0.to_f64()
+    let a = pb_byte_at(img, x0, y0, c)
+    let b = pb_byte_at(img, x1, y0, c)
+    let e = pb_byte_at(img, x0, y1, c)
+    let g = pb_byte_at(img, x1, y1, c)
+    (a * (1.0 - fx) + b * fx) * (1.0 - fy) + (e * (1.0 - fx) + g * fx) * fy
+}
+
+priv fn pb_u8(v: f64) -> u8 { clampf(v.floor(), 0.0, 255.0).to_u64().to_u8() }
+
+/// Resamples the picture so the sheet fills a raster of `PB_RES` pixels per millimetre of `paper`.
+/// `.None` when the quad is degenerate or the raster would be huge.
+pub fn pb_rectify(img: PbImage, q: PbQuad, paper: PbPaper) -> Option<PbImage> {
+    let rw = (paper.w * PB_RES + 0.999999).floor().to_u64()
+    let rh = (paper.h * PB_RES + 0.999999).floor().to_u64()
+    if rw < 8 || rh < 8 || rw * rh > 20000000 { return .None }
+    let src = [q.tl, q.tr, q.br, q.bl]
+    let dst = [v2(0.0, 0.0), v2(rw.to_f64(), 0.0), v2(rw.to_f64(), rh.to_f64()), v2(0.0, rh.to_f64())]
+    let back = pb_homography(dst, src)
+    let .Some(hh) = back else { return .None }
+    let out = Vec.with_capacity<u8>(rw * rh * 4)
+    for ty in 0..rh {
+        for tx in 0..rw {
+            let p = pb_proj(hh, tx.to_f64() + 0.5, ty.to_f64() + 0.5)
+            if !(p.x == p.x) || absf(p.x) > 1.0e290 {
+                out.push(255u8)
+                out.push(255u8)
+                out.push(255u8)
+                out.push(255u8)
+                continue
+            }
+            out.push(pb_u8(pb_sample(img, p.x, p.y, 0)))
+            out.push(pb_u8(pb_sample(img, p.x, p.y, 1)))
+            out.push(pb_u8(pb_sample(img, p.x, p.y, 2)))
+            out.push(255u8)
+        }
+    }
+    .Some(PbImage { w: rw, h: rh, px: out })
+}
+
+/// Traces the ink of a rectified raster (at `PB_RES` pixels per millimetre) to closed outlines in
+/// millimetres, centred on the paper, y up, counter-clockwise. Threshold: Otsu by default.
+pub fn pb_trace(img: PbImage) -> Vec<Vec<V2>> { pb_trace_at(img, pb_otsu(pb_luma(img))) }
+
+pub fn pb_trace_at(img: PbImage, thresh: f64) -> Vec<Vec<V2>> {
+    let out: Vec<Vec<V2>> = []
+    let w = img.w
+    let h = img.h
+    if w < 3 || h < 3 { return out }
+    let l = pb_luma(img)
+    // Directed boundary edges with the ink on their right (y-down pixel coordinates):
+    // top edge runs +x, bottom -x, left up, right down. Corners are lattice points.
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    for y in 0..h {
+        for x in 0..w {
+            if !(l[y * w + x] < thresh) { continue }
+            let up = y == 0 || !(l[(y - 1) * w + x] < thresh)
+            let dn = y == h - 1 || !(l[(y + 1) * w + x] < thresh)
+            let lf = x == 0 || !(l[y * w + x - 1] < thresh)
+            let rt = x == w - 1 || !(l[y * w + x + 1] < thresh)
+            if up {
+                starts.push((x << 32) | y)
+                ends.push(((x + 1) << 32) | y)
+            }
+            if dn {
+                starts.push(((x + 1) << 32) | (y + 1))
+                ends.push((x << 32) | (y + 1))
+            }
+            if lf {
+                starts.push((x << 32) | (y + 1))
+                ends.push((x << 32) | y)
+            }
+            if rt {
+                starts.push(((x + 1) << 32) | y)
+                ends.push(((x + 1) << 32) | (y + 1))
+            }
+        }
+    }
+    let n_edges = starts.len()
+    if n_edges == 0 { return out }
+    // Adjacency by start node holding EDGE INDICES (unique keys; node pairs would collide).
+    let adj: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..n_edges {
+        let vv: Vec<u64> = adj.lookup(starts[i]) ?? []
+        vv.push(i)
+        adj.insert(starts[i], vv)
+    }
+    let used: Map<u64, u64> = Map.new()
+    let hx = w.to_f64() * 0.5
+    let hy = h.to_f64() * 0.5
+    for i in 0..n_edges {
+        let s0 = starts[i]
+        if used.contains(i) { continue }
+        used.insert(i, 1)
+        let pts: Vec<u64> = [s0]
+        let cur = ends[i]
+        let closed = false
+        let guard = 0u64
+        while guard <= n_edges + 1 {
+            guard = guard + 1
+            if cur == s0 {
+                closed = true
+                break
+            }
+            pts.push(cur)
+            let next = 0u64
+            let found = false
+            let outs: Vec<u64> = adj.lookup(cur) ?? []
+            for k in 0..outs.len() {
+                if !used.contains(outs[k]) {
+                    used.insert(outs[k], 1)
+                    next = ends[outs[k]]
+                    found = true
+                    break
+                }
+            }
+            if !found { break }
+            cur = next
+        }
+        if !closed || pts.len() < 3 { continue }
+        // Lattice corners to millimetres, paper centred, y up.
+        let mm: Vec<V2> = []
+        for k in 0..pts.len() {
+            let cx = (pts[k] >> 32).to_f64()
+            let cy = (pts[k] & 4294967295u64).to_f64()
+            mm.push(v2((cx - hx) / PB_RES, (hy - cy) / PB_RES))
+        }
+        let clean: Vec<V2> = []
+        for k in 0..mm.len() {
+            if clean.len() > 0 && clean[clean.len() - 1].dist(mm[k]) < 0.000001 { continue }
+            clean.push(mm[k])
+        }
+        if clean.len() > 1 && clean[0].dist(clean[clean.len() - 1]) < 0.000001 { let _ = clean.pop() ?? v2(0.0, 0.0) }
+        if clean.len() < 3 { continue }
+        if absf(poly_area(clean)) < PB_MIN_AREA { continue }
+        let eps = PB_LOOP_EPS
+        let sim = pb_simplify(clean, eps)
+        while sim.len() > PB_MAX_LOOP_PTS {
+            eps = eps * 1.6
+            sim = pb_simplify(clean, eps)
+        }
+        if sim.len() < 3 || absf(poly_area(sim)) < PB_MIN_AREA { continue }
+        out.push(pb_outline_ccw(sim))
+    }
+    out
+}
+
+/// Point-segment distance in 2D.
+priv fn pb_seg_dist(p: V2, a: V2, b: V2) -> f64 {
+    let ab = b.sub(a)
+    let l2 = ab.dot(ab)
+    if l2 < 1.0e-12 { return p.dist(a) }
+    let t = clampf(p.sub(a).dot(ab) / l2, 0.0, 1.0)
+    p.dist(a.add(ab.scale(t)))
+}
+
+/// Douglas-Peucker with an explicit stack.
+pub fn pb_simplify(pts: [V2], eps: f64) -> Vec<V2> {
+    let n = pts.len()
+    if n < 3 {
+        let small: Vec<V2> = []
+        for p in pts { small.push(p) }
+        return small
+    }
+    let keep = Vec.filled<bool>(n, false)
+    keep[0] = true
+    keep[n - 1] = true
+    let stack: Vec<(u64, u64)> = []
+    stack.push((0u64, n - 1))
+    while stack.len() > 0 {
+        let (a, b) = stack.pop() ?? (0u64, 0u64)
+        if b <= a + 1 { continue }
+        let idx = a
+        let best = 0.0 - 1.0
+        for k in (a + 1)..b {
+            let d = pb_seg_dist(pts[k], pts[a], pts[b])
+            if d > best {
+                best = d
+                idx = k
+            }
+        }
+        if best > eps {
+            keep[idx] = true
+            stack.push((a, idx))
+            stack.push((idx, b))
+        }
+    }
+    let out: Vec<V2> = []
+    for i in 0..n {
+        if keep[i] { out.push(pts[i]) }
+    }
+    out
+}
+
+/// True when `p` is inside `poly` (ray cast).
+priv fn pb_inside_poly(p: V2, poly: [V2]) -> bool {
+    let n = poly.len()
+    let inside = false
+    let j = n - 1
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[j]
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { inside = !inside }
+        j = i
+    }
+    inside
+}
+
+/// The outlines of a tool, counter-clockwise.
+pub fn pb_outline_ccw(pts: [V2]) -> Vec<V2> {
+    let n = pts.len()
+    if poly_area(pts) >= 0.0 {
+        let out: Vec<V2> = []
+        for i in 0..n { out.push(pts[i]) }
+        return out
+    }
+    let out: Vec<V2> = []
+    for i in 0..n { out.push(pts[n - 1 - i]) }
+    out
+}
+
+/// The outline moved by `d`.
+pub fn pb_outline_move(pts: [V2], d: V2) -> Vec<V2> {
+    let out: Vec<V2> = []
+    for p in pts { out.push(p.add(d)) }
+    out
+}
+
+/// The outline scaled by `s` about `c`.
+pub fn pb_outline_scale(pts: [V2], c: V2, s: f64) -> Vec<V2> {
+    let out: Vec<V2> = []
+    for p in pts { out.push(c.add(p.sub(c).scale(s))) }
+    out
+}
+
+/// The outline rotated by `ang` radians about `c`.
+pub fn pb_outline_rot(pts: [V2], c: V2, ang: f64) -> Vec<V2> {
+    let out: Vec<V2> = []
+    for p in pts { out.push(c.add(p.sub(c).rot(ang))) }
+    out
+}
+
+/// The bounding box (lo, hi) of an outline. `.None` when empty.
+pub fn pb_outline_bbox(pts: [V2]) -> Option<(V2, V2)> {
+    if pts.len() == 0 { return .None }
+    let lo = pts[0]
+    let hi = pts[0]
+    for p in pts {
+        lo = v2(minf(lo.x, p.x), minf(lo.y, p.y))
+        hi = v2(maxf(hi.x, p.x), maxf(hi.y, p.y))
+    }
+    .Some((lo, hi))
+}
+
+/// The outward normal of a counter-clockwise edge direction: the right-hand perpendicular.
+priv fn pb_out_n(d: V2) -> V2 { v2(d.y, 0.0 - d.x) }
+
+/// The outline offset outward by `d` millimetres along the vertex bisectors (inward for `d` < 0).
+/// Vertex count is preserved, so it pairs with the original for a lofted chamfer flare.
+pub fn pb_outline_offset(pts: [V2], d: f64) -> Vec<V2> {
+    let q = pb_outline_ccw(pts)
+    let n = q.len()
+    let out: Vec<V2> = []
+    for i in 0..n {
+        let prev = q[(i + n - 1) % n]
+        let cur = q[i]
+        let next = q[(i + 1) % n]
+        let d1 = V2.norm(cur.sub(prev))
+        let d2 = V2.norm(next.sub(cur))
+        let n1 = pb_out_n(d1)
+        let n2 = pb_out_n(d2)
+        let m = n1.add(n2)
+        if m.len() < 1.0e-9 {
+            out.push(cur.add(n1.scale(d)))
+            continue
+        }
+        let mn = m.norm()
+        let cos = mn.dot(n1)
+        out.push(cur.add(mn.scale(d / maxf(cos, 0.35))))
+    }
+    out
+}
+
+/// One tool of the library: a closed outline in millimetres around the origin.
+pub struct PbTool { pub name: str, pub outline: Vec<V2> }
+
+/// The starter library, in millimetres. Every outline is closed and centred near the origin.
+pub fn pb_tool_library() -> Vec<PbTool> {
+    let out: Vec<PbTool> = []
+    out.push(PbTool { name: "hex key", outline: pb_outline_ccw(loop_polygon(v2(0.0, 0.0), 5.0, 6, 0.0, 0).pts) })
+    let sd: [V2; 8] = [v2(-45.0, -4.0), v2(5.0, -4.0), v2(5.0, -9.0), v2(45.0, -9.0), v2(45.0, 9.0), v2(5.0, 9.0), v2(5.0, 4.0), v2(-45.0, 4.0)]
+    out.push(PbTool { name: "screwdriver", outline: pb_outline_ccw(sd) })
+    let wr: [V2; 8] = [v2(-45.0, -7.0), v2(45.0, -7.0), v2(45.0, -3.0), v2(33.0, -3.0), v2(33.0, 3.0), v2(45.0, 3.0), v2(45.0, 7.0), v2(-45.0, 7.0)]
+    out.push(PbTool { name: "wrench", outline: pb_outline_ccw(wr) })
+    out.push(PbTool { name: "spudger", outline: pb_outline_ccw(loop_rounded_rect(v2(-35.0, -6.0), v2(35.0, 6.0), 5.0, 0).pts) })
+    out.push(PbTool { name: "ruler 150", outline: pb_outline_ccw(loop_rect(v2(-75.0, -12.5), v2(75.0, 12.5), 0).pts) })
+    out.push(PbTool { name: "bit round", outline: pb_outline_ccw(loop_circle(v2(0.0, 0.0), 15.0, 0).pts) })
+    out
+}
+
+/// What every bin of one picture gets. Millimetres throughout.
+pub struct PbOpts {
+    /// Gap around each tool outline; half of it on each side between two pockets.
+    pub clearance: f64,
+    /// Pocket depth below the flat top of the solid bin.
+    pub depth: f64,
+    /// Finger scoop diameter (0 hides it).
+    pub finger: f64,
+    /// 45 degree chamfer on the pocket rim (0 hides it).
+    pub chamfer: f64,
+    /// Text engraved on the front wall ("" hides it).
+    pub label: str,
+    /// Mill the recess and build the contrast insert plate.
+    pub insert: bool,
+    /// Print bed sizes for the split.
+    pub bed_w: f64,
+    pub bed_h: f64,
+}
+
+/// Clearance 1.0, depth 20, finger 12, chamfer 0.6, no label, insert on, 250 x 250 beds: the
+/// specification's numbers.
+pub fn pb_opts_default() -> PbOpts { PbOpts { clearance: 1.0, depth: 20.0, finger: 12.0, chamfer: 0.6, label: "", insert: true, bed_w: 250.0, bed_h: 250.0 } }
+
+/// One packed bin: its grid size, height unit and pockets (bin-local millimetres, origin middle).
+pub struct PbBinPlan { pub nx: u64, pub ny: u64, pub u: u64, pub pockets: Vec<GfPocket>, pub tools: Vec<u64> }
+
+/// The whole picture laid out as bins.
+pub struct PbLayout { pub bins: Vec<PbBinPlan> }
+
+/// A bin while it is being packed.
+priv struct PbBinW { nx: u64, ny: u64, outs: Vec<Vec<V2>>, los: Vec<V2>, his: Vec<V2>, tools: Vec<u64> }
+
+priv fn pb_ceil(x: f64) -> f64 { let f = x.floor(); if x > f { f + 1.0 } else { f } }
+
+priv fn clampu(x: u64, lo: u64, hi: u64) -> u64 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+/// The bin height unit that leaves room for a pocket of `depth`.
+priv fn pb_units(depth: f64) -> u64 {
+    let need = clampf(depth, 0.5, 30.0) + PB_FOOT + PB_POCKET_FLOOR + 0.3
+    clampu(pb_ceil(need / 7.0).to_u64(), 1, 12)
+}
+
+/// True when the two boxes overlap once each is inflated by `g`.
+priv fn pb_hit(a: (V2, V2), b: (V2, V2), g: f64) -> bool {
+    a.0.x - g < b.1.x && b.0.x - g < a.1.x && a.0.y - g < b.1.y && b.0.y - g < a.1.y
+}
+
+/// Tries every grid anchor of bin `b` and places the outline at the first that fits inside the
+/// flat top without touching a placed pocket. `.Some` carries the updated bin. `ef` extends the
+/// bounding box on every side for the bounds check (the finger scoop stands proud of it).
+priv fn pb_bin_anchor(b: PbBinW, pts: [V2], lo: V2, hi: V2, opts: PbOpts, ef: f64, ti: u64) -> Option<PbBinW> {
+    let bcx = (lo.x + hi.x) * 0.5
+    let bcy = (lo.y + hi.y) * 0.5
+    let xlim = b.nx.to_f64() * GF_PITCH * 0.5 - PB_INSET_LIM
+    let ylim = b.ny.to_f64() * GF_PITCH * 0.5 - PB_INSET_LIM
+    let sw = minf(12.0, 2.0 * maxf(ylim, 1.0) * 0.3)
+    let y_hi = if opts.insert { ylim - sw - 0.5 } else { ylim }
+    let y_lo = 0.0 - ylim
+    let g = opts.clearance * 0.5 + PB_PACK_GAP
+    let cw = maxf(1.0, pb_ceil((hi.x - lo.x + 2.0 * ef) / GF_PITCH)).to_u64()
+    let ch = maxf(1.0, pb_ceil((hi.y - lo.y + 2.0 * ef) / GF_PITCH)).to_u64()
+    let i = 0u64
+    while i + cw <= b.nx {
+        let j = 0u64
+        while j + ch <= b.ny {
+            let xc = 0.0 - b.nx.to_f64() * GF_PITCH * 0.5 + i.to_f64() * GF_PITCH + cw.to_f64() * GF_PITCH * 0.5
+            let yc = 0.0 - b.ny.to_f64() * GF_PITCH * 0.5 + j.to_f64() * GF_PITCH + ch.to_f64() * GF_PITCH * 0.5
+            let t = v2(xc - bcx, yc - bcy)
+            let nlo = lo.add(t)
+            let nhi = hi.add(t)
+            let ok = nlo.x - ef >= 0.0 - xlim && nhi.x + ef <= xlim && nlo.y - ef >= y_lo && nhi.y + ef <= y_hi
+            let hit = !ok
+            if !hit {
+                for k in 0..b.outs.len() {
+                    if pb_hit((b.los[k], b.his[k]), (nlo, nhi), g) {
+                        hit = true
+                        break
+                    }
+                }
+            }
+            if hit {
+                j = j + 1
+                continue
+            }
+            let moved = pb_outline_move(pts, t)
+            let nb = b.clone()
+            nb.outs.push(moved)
+            nb.los.push(nlo)
+            nb.his.push(nhi)
+            nb.tools.push(ti)
+            return .Some(nb)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+/// Lays tool outlines out on the 42 mm grid: biggest first, existing bins grow before new ones,
+/// anchors snap to cell regions. Fails when a tool cannot fit any bin of at most PB_MAX_BIN cells.
+pub fn pb_layout(tools: [Vec<V2>], opts: PbOpts) -> PbLayout fails { CsgError } {
+    let n = tools.len()
+    if n == 0 { return PbLayout { bins: [] } }
+    // Offset by the clearance and measure; the finger scoop extends the bounds check.
+    let ef = if opts.finger > 0.0 { opts.finger * 0.5 } else { 0.0 }
+    let offs: Vec<Vec<V2>> = []
+    let los: Vec<V2> = []
+    let his: Vec<V2> = []
+    let areas: Vec<f64> = []
+    for k in 0..n {
+        let o = pb_outline_offset(tools[k], opts.clearance)
+        let (lo, hi) = pb_outline_bbox(o) ?? (v2(0.0, 0.0), v2(0.0, 0.0))
+        let ar = absf(poly_area(o))
+        offs.push(o)
+        los.push(lo)
+        his.push(hi)
+        areas.push(ar)
+    }
+    // Stable order: area down, then input order.
+    let ord: Vec<u64> = []
+    for k in 0..n { ord.push(k) }
+    for i in 1..n {
+        let j = ord[i]
+        let k = i
+        while k > 0 && (areas[ord[k - 1]] < areas[j] || (areas[ord[k - 1]] == areas[j] && ord[k - 1] > j)) {
+            ord[k] = ord[k - 1]
+            k = k - 1
+        }
+        ord[k] = j
+    }
+    let u = pb_units(opts.depth)
+    let bins: Vec<PbBinW> = []
+    for oi in 0..n {
+        let ti = ord[oi]
+        let pts = offs[ti]
+        let lo = los[ti]
+        let hi = his[ti]
+        let ew = hi.x - lo.x + 2.0 * ef
+        let eh = hi.y - lo.y + 2.0 * ef
+        let cw = maxf(1.0, pb_ceil(ew / GF_PITCH)).to_u64()
+        let ch = maxf(1.0, pb_ceil(eh / GF_PITCH)).to_u64()
+        if cw > PB_MAX_BIN || ch > PB_MAX_BIN { fail CsgError { msg: "a tool is too large for one bin" } }
+        let placed = false
+        for bi in 0..bins.len() {
+            if placed { break }
+            let nx0 = maxf(cw.to_f64(), bins[bi].nx.to_f64()).to_u64()
+            let ny0 = maxf(ch.to_f64(), bins[bi].ny.to_f64()).to_u64()
+            let nx = nx0
+            while nx <= PB_MAX_BIN && !placed {
+                let ny = ny0
+                while ny <= PB_MAX_BIN && !placed {
+                    let cand = bins[bi].clone()
+                    cand.nx = nx
+                    cand.ny = ny
+                    let got = pb_bin_anchor(cand, pts, lo, hi, opts, ef, ti)
+                    if got is .Some(nb) {
+                        bins[bi] = nb
+                        placed = true
+                    }
+                    ny = ny + 1
+                }
+                nx = nx + 1
+            }
+        }
+        if !placed {
+            // A fresh bin starts at the tool's cell span and grows until an anchor takes it.
+            let nx = cw
+            while nx <= PB_MAX_BIN && !placed {
+                let ny = ch
+                while ny <= PB_MAX_BIN && !placed {
+                    let empty = PbBinW { nx, ny, outs: [], los: [], his: [], tools: [] }
+                    let got = pb_bin_anchor(empty, pts, lo, hi, opts, ef, ti)
+                    if got is .Some(nb) {
+                        bins.push(nb)
+                        placed = true
+                    }
+                    ny = ny + 1
+                }
+                nx = nx + 1
+            }
+            if !placed { fail CsgError { msg: "a tool is too large for one bin" } }
+        }
+    }
+    let out_bins: Vec<PbBinPlan> = []
+    for b in bins {
+        let pockets: Vec<GfPocket> = []
+        for k in 0..b.outs.len() { pockets.push(GfPocket { outline: b.outs[k].clone(), depth: opts.depth, finger: opts.finger }) }
+        out_bins.push(PbBinPlan { nx: b.nx, ny: b.ny, u, pockets, tools: b.tools.clone() })
+    }
+    PbLayout { bins: out_bins }
+}
+
+/// What one bin plan builds: the solid bin and, when it fits, the contrast insert plate.
+pub struct PbBinOut { pub bin: Solid, pub insert: Option<Solid> }
+
+/// The pocket rim flare subtracted for a chamfer: a loft from the outline at depth to the offset
+/// outline above the surface, tagged with the pocket face locals like gf's own tools.
+priv fn pb_flare(pts: [V2], big: [V2], z_s: f64, ch: f64) -> Solid {
+    let r0: Vec<V3> = []
+    for p in pts { r0.push(v3(p.x, p.y, z_s - ch)) }
+    let r1: Vec<V3> = []
+    for p in big { r1.push(v3(p.x, p.y, z_s + 0.2)) }
+    let rings: Vec<Vec<V3>> = [r0, r1]
+    let flare = prim_loft(rings)
+    for f in mut flare.faces {
+        let floor = f.kind == PLANE && f.n.z < 0.0 - 0.5
+        f = Face { local: if floor { 12u64 } else { 11u64 }, ..f }
+    }
+    flare
+}
+
+/// Builds one planned bin: `gf_bin_opt` pockets, optional chamfer flares, engraved label and
+/// contrast-insert recess on the solid top of a u-unit bin.
+pub fn pb_bin_bodies(plan: PbBinPlan, opts: PbOpts) -> PbBinOut fails { CsgError } {
+    let spec = GfBin { nx: plan.nx, ny: plan.ny, u: plan.u, lip: true, magnets: false, solid: true, wall: 0.95, floor: 2.25, div_x: 1, div_y: 1 }
+    let pk = plan.pockets.clone()
+    let opt = GfOpt { clearance: 0.25, depth: 0.0, pockets: pk }
+    let s = gf_bin_opt(spec, opt)?
+    let z_s = 7.0 * plan.u.to_f64()
+    let left = CSG_WORK_STEP
+    if opts.chamfer > 0.05 {
+        for k in 0..plan.pockets.len() {
+            let pts = plan.pockets[k].outline.clone()
+            let big = pb_outline_offset(pts, opts.chamfer + 0.2)
+            let flare = pb_flare(pts, big, z_s, opts.chamfer)
+            s = csg_boolean_in(s, flare, CSG_SUBTRACT, mut left)?
+        }
+    }
+    let wall_h = z_s - PB_FOOT
+    if opts.label.len() > 0 && wall_h >= 7.0 {
+        let th = minf(8.0, wall_h - 4.0)
+        let loops = skt_loops(opts.label, th, th * 0.15)
+        if loops.len() > 0 {
+            // Centre the ink box on the origin and fit the width.
+            let lox = 1.0e300
+            let hix = 0.0 - 1.0e300
+            let loy = 1.0e300
+            let hiy = 0.0 - 1.0e300
+            for lp in loops {
+                for p in lp {
+                    lox = minf(lox, p.x)
+                    hix = maxf(hix, p.x)
+                    loy = minf(loy, p.y)
+                    hiy = maxf(hiy, p.y)
+                }
+            }
+            let cx = (lox + hix) * 0.5
+            let cy = (loy + hiy) * 0.5
+            let width = hix - lox
+            let limit = plan.nx.to_f64() * GF_PITCH - 10.0
+            let factor = if width > limit && width > 0.001 { limit / width } else { 1.0 }
+            let prof = Profile.new()
+            let idc = 0u64
+            for lp in loops {
+                let l = Loop2.new()
+                for p in lp {
+                    let q = v2((p.x - cx) * factor, (p.y - cy) * factor)
+                    l.push(q, pedge_line(idc))
+                    idc = idc + 1
+                }
+                prof.add(l)
+            }
+            let yw = 0.0 - (plan.ny.to_f64() * GF_PITCH * 0.5 - 0.25)
+            let fr = Frame { o: v3(0.0, yw, PB_FOOT + wall_h * 0.5), x: V3.axis(0), y: V3.axis(2), z: V3.axis(1).neg() }
+            let tool = prim_extrude(prof, fr, 0.0 - PB_ENGRAVE_D, 0.3)
+            s = csg_boolean_in(s, tool, CSG_SUBTRACT, mut left)?
+        }
+    }
+    let insert: Option<Solid> = .None
+    if opts.insert {
+        let half_x = plan.nx.to_f64() * GF_PITCH * 0.5 - PB_INSET_LIM
+        let ylim = plan.ny.to_f64() * GF_PITCH * 0.5 - PB_INSET_LIM
+        let sw = minf(12.0, 2.0 * maxf(ylim, 1.0) * 0.3)
+        let y0 = ylim - sw
+        let rarea = (v2(0.0 - half_x, y0 - 0.5), v2(half_x, ylim + 0.5))
+        let clash = sw < 4.0
+        for k in 0..plan.pockets.len() {
+            let (plo, phi) = pb_outline_bbox(plan.pockets[k].outline) ?? (v2(0.0, 0.0), v2(0.0, 0.0))
+            if pb_hit((plo, phi), rarea, 0.5) {
+                clash = true
+                break
+            }
+        }
+        if !clash {
+            let cut = prim_box(v3(0.0 - half_x, y0, z_s - PB_INSERT_T), v3(half_x, ylim, z_s + 0.2))
+            s = csg_boolean_in(s, cut, CSG_SUBTRACT, mut left)?
+            let ih = sw - 0.3
+            insert = .Some(prim_box(v3(0.0 - half_x + 0.15, 0.0 - ih * 0.5, 0.0), v3(half_x - 0.15, ih * 0.5, PB_INSERT_T)))
+        }
+    }
+    PbBinOut { bin: s, insert }
+}
+
+/// One printable body with its 3MF colour.
+pub struct PbBody { pub name: str, pub color: u32, pub solid: Solid }
+
+/// Shelf-packs bodies onto beds of `bed_w` x `bed_h`: biggest height first along a row, a new row
+/// when it does not fit, a new bed when the row ends. Bodies wider than the bed get a bed alone.
+pub fn pb_bed_pack(bodies: [PbBody], bed_w: f64, bed_h: f64, margin: f64 = 4.0, gap: f64 = 6.0) -> Vec<Vec<PbBody>> {
+    let n = bodies.len()
+    let hs: Vec<f64> = []
+    for b in bodies {
+        let bb = b.solid.bbox()
+        hs.push(bb.hi.y - bb.lo.y)
+    }
+    let ord: Vec<u64> = []
+    for k in 0..n { ord.push(k) }
+    for i in 1..n {
+        let j = ord[i]
+        let k = i
+        while k > 0 && (hs[ord[k - 1]] < hs[j] || (hs[ord[k - 1]] == hs[j] && ord[k - 1] > j)) {
+            ord[k] = ord[k - 1]
+            k = k - 1
+        }
+        ord[k] = j
+    }
+    let beds: Vec<Vec<PbBody>> = []
+    let cur: Vec<PbBody> = []
+    let x = margin
+    let y = margin
+    let row_h = 0.0
+    for oi in 0..n {
+        let b = bodies[oi].clone()
+        let bb = b.solid.bbox()
+        let w = bb.hi.x - bb.lo.x
+        let h = bb.hi.y - bb.lo.y
+        if w > bed_w - 2.0 * margin || h > bed_h - 2.0 * margin {
+            if cur.len() > 0 {
+                beds.push(cur)
+                cur = []
+            }
+            let one: Vec<PbBody> = [b]
+            beds.push(one)
+            continue
+        }
+        if x + w > bed_w - margin {
+            y = y + row_h + gap
+            x = margin
+            row_h = 0.0
+            if y + h > bed_h - margin && cur.len() > 0 {
+                beds.push(cur)
+                cur = []
+                y = margin
+            }
+        }
+        let m = M4.translate(v3(x - bb.lo.x, y - bb.lo.y, 0.0 - bb.lo.z))
+        b.solid.transform(m)
+        cur.push(b)
+        x = x + w + gap
+        row_h = maxf(row_h, h)
+    }
+    if cur.len() > 0 { beds.push(cur) }
+    beds
+}
+
+/// All beds of one picture as 3MF bytes: one coloured part per body.
+pub fn pb_tmf(beds: [Vec<PbBody>], title: str) -> Vec<u8> fails { IoError } {
+    let parts: Vec<TmfPart> = []
+    for bed in beds {
+        for b in bed { parts.push(TmfPart { name: b.name.clone(), color: b.color, solid: b.solid.clone() }) }
+    }
+    tmf_encode(parts, title)?
+}
+
+/// Everything one picture builds: warnings, traced outlines (millimetres, paper centred), the
+/// layout and the packed, coloured beds.
+pub struct PbBuilt { pub warns: Vec<str>, pub outlines: Vec<Vec<V2>>, pub layout: PbLayout, pub beds: Vec<Vec<PbBody>> }
+
+/// The indices of the loops that are not inside a bigger loop (holes are skipped).
+priv fn pb_pocket_loops(loops: [Vec<V2>]) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for i in 0..loops.len() {
+        let ai = absf(poly_area(loops[i]))
+        let nested = false
+        for j in 0..loops.len() {
+            if j == i { continue }
+            if absf(poly_area(loops[j])) <= ai { continue }
+            if pb_inside_poly(loops[i][0], loops[j]) {
+                nested = true
+                break
+            }
+        }
+        if !nested { kept.push(i) }
+    }
+    kept
+}
+
+/// The whole specification in one call: a PNG photo, a paper name and the options become the
+/// warnings, the traced outlines, the bin layout and the packed, coloured beds.
+pub fn pb_build(png: [u8], paper_name: str, opts: PbOpts) -> PbBuilt fails { CsgError } {
+    let .Some(im) = pb_image(png) else { fail CsgError { msg: "not a PNG picture" } }
+    let .Some(pp) = pb_paper(paper_name) else { fail CsgError { msg: "unknown paper size" } }
+    let warns = pb_warnings(im)
+    let quad = pb_corners(im)
+    let .Some(q) = quad else { fail CsgError { msg: "no sheet of paper found in the picture" } }
+    let rect = pb_rectify(im, q, pp)
+    let .Some(ras) = rect else { fail CsgError { msg: "the paper corners are degenerate" } }
+    let loops = pb_trace(ras)
+    let outer = pb_pocket_loops(loops)
+    if outer.len() == 0 { fail CsgError { msg: "nothing traced on the paper" } }
+    let tools: Vec<Vec<V2>> = []
+    for k in outer { tools.push(loops[k].clone()) }
+    let layout = pb_layout(tools, opts)?
+    let all: Vec<PbBody> = []
+    for bi in 0..layout.bins.len() {
+        let plan = layout.bins[bi].clone()
+        let out = pb_bin_bodies(plan, opts)?
+        let bn = bi + 1
+        all.push(PbBody { name: "bin ${bn}", color: PB_BIN_COLOR, solid: out.bin })
+        if out.insert is .Some(ins) { all.push(PbBody { name: "insert ${bn}", color: PB_INSERT_COLOR, solid: ins }) }
+    }
+    let beds = pb_bed_pack(all, opts.bed_w, opts.bed_h)
+    PbBuilt { warns, outlines: loops, layout, beds }
+}
+
+// A stable report of where every pocket landed, for determinism checks.
+priv fn pb_rep_layout(lay: PbLayout) -> str {
+    let acc = ""
+    for b in lay.bins {
+        for p in b.pockets {
+            let (lo, hi) = pb_outline_bbox(p.outline) ?? (v2(0.0, 0.0), v2(0.0, 0.0))
+            let cx = ((lo.x + hi.x) * 5.0).floor()
+            let cy = ((lo.y + hi.y) * 5.0).floor()
+            acc = "${acc}${b.nx}x${b.ny}:${cx},${cy};"
+        }
+    }
+    acc
+}
+
+priv fn pb_test_img(w: u64, h: u64, v: f64) -> PbImage {
+    let px = Vec.with_capacity<u8>(w * h * 4)
+    let b = clampf(v, 0.0, 255.0).to_u64().to_u8()
+    for i in 0..(w * h * 4) {
+        if i % 4 == 3 { px.push(255u8) } else { px.push(b) }
+    }
+    PbImage { w, h, px }
+}
+
+priv fn pb_test_fill(mut img: PbImage, x0: u64, y0: u64, x1: u64, y1: u64, v: f64) {
+    let b = clampf(v, 0.0, 255.0).to_u64().to_u8()
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let j = (y * img.w + x) * 4
+            img.px[j] = b
+            img.px[j + 1] = b
+            img.px[j + 2] = b
+        }
+    }
+}
+
+test "pb papers are the four standard sheets" {
+    let ps = pb_papers()
+    assert ps.len() == 4
+    let a4 = pb_paper("a4") ?? PbPaper { name: "?", w: 0.0, h: 0.0 }
+    assert a4.name == "A4" && absf(a4.w - 210.0) < 0.001 && absf(a4.h - 297.0) < 0.001
+    let lt = pb_paper("Letter") ?? PbPaper { name: "?", w: 0.0, h: 0.0 }
+    assert absf(lt.w - 215.9) < 0.001 && absf(lt.h - 279.4) < 0.001
+    let a3 = pb_paper("A3") ?? PbPaper { name: "?", w: 0.0, h: 0.0 }
+    assert absf(a3.w - 297.0) < 0.001 && absf(a3.h - 420.0) < 0.001
+    let tb = pb_paper("TABLOID") ?? PbPaper { name: "?", w: 0.0, h: 0.0 }
+    assert absf(tb.w - 279.4) < 0.001 && absf(tb.h - 431.8) < 0.001
+    assert pb_paper("B5") is .None
+}
+
+test "pb corners find an axis-aligned sheet" {
+    let im = pb_test_img(300, 200, 40.0)
+    pb_test_fill(mut im, 40, 30, 260, 170, 250.0)
+    let q = pb_corners(im) ?? PbQuad { tl: v2(-9.0, -9.0), tr: v2(-9.0, -9.0), br: v2(-9.0, -9.0), bl: v2(-9.0, -9.0) }
+    assert absf(q.tl.x - 40.0) <= 2.5 && absf(q.tl.y - 30.0) <= 2.5
+    assert absf(q.tr.x - 259.0) <= 2.5 && absf(q.tr.y - 30.0) <= 2.5
+    assert absf(q.br.x - 259.0) <= 2.5 && absf(q.br.y - 169.0) <= 2.5
+    assert absf(q.bl.x - 40.0) <= 2.5 && absf(q.bl.y - 169.0) <= 2.5
+}
+
+test "pb warnings fire on close, cut-off and low-contrast pictures" {
+    let good = pb_test_img(300, 200, 40.0)
+    pb_test_fill(mut good, 40, 30, 260, 170, 250.0)
+    assert pb_warnings(good).len() == 0
+    let close = pb_test_img(300, 200, 40.0)
+    pb_test_fill(mut close, 5, 5, 295, 195, 250.0)
+    let w1 = pb_warnings(close)
+    assert w1.len() == 1 && w1[0] == "camera too close"
+    let cut = pb_test_img(300, 200, 40.0)
+    pb_test_fill(mut cut, 0, 20, 300, 180, 250.0)
+    let w2 = pb_warnings(cut)
+    assert w2.len() == 1 && w2[0] == "paper cut off"
+    let soft = pb_test_img(300, 200, 120.0)
+    pb_test_fill(mut soft, 40, 30, 260, 170, 140.0)
+    let w3 = pb_warnings(soft)
+    assert w3.len() == 1 && w3[0] == "low contrast"
+}
+
+test "pb rectify maps the sheet to the millimetre raster exactly" {
+    let im = pb_test_img(400, 300, 40.0)
+    pb_test_fill(mut im, 100, 50, 300, 250, 240.0)
+    pb_test_fill(mut im, 140, 90, 180, 130, 30.0)
+    let a4 = pb_paper("A4") ?? PbPaper { name: "A4", w: 210.0, h: 297.0 }
+    let q = pb_corners(im) ?? PbQuad { tl: v2(100.0, 50.0), tr: v2(300.0, 50.0), br: v2(300.0, 250.0), bl: v2(100.0, 250.0) }
+    let r = pb_rectify(im, q, a4) ?? pb_test_img(1, 1, 0.0)
+    assert r.w == 840 && r.h == 1188
+    let loops = pb_trace_at(r, 128.0)
+    assert loops.len() <= 2
+    let best = loops.len()
+    let bdist = 1.0e300
+    for k in 0..loops.len() {
+        let (lo, hi) = pb_outline_bbox(loops[k]) ?? (v2(0.0, 0.0), v2(0.0, 0.0))
+        let d = v2((lo.x + hi.x) * 0.5 + 42.0, (lo.y + hi.y) * 0.5 - 59.4).len()
+        if d < bdist {
+            bdist = d
+            best = k
+        }
+    }
+    assert bdist < 6.0
+    if best < loops.len() {
+        let (lo, hi) = pb_outline_bbox(loops[best]) ?? (v2(0.0, 0.0), v2(0.0, 0.0))
+        assert absf((lo.x + hi.x) * 0.5 + 42.0) < 2.5
+        assert absf((lo.y + hi.y) * 0.5 - 59.4) < 2.5
+        assert absf((hi.x - lo.x) - 42.0) < 4.0
+        assert absf((hi.y - lo.y) - 59.4) < 4.0
+    }
+}
+
+test "pb rectify handles a tilted sheet" {
+    let im = pb_test_img(400, 300, 40.0)
+    let q0 = PbQuad { tl: v2(80.0, 40.0), tr: v2(320.0, 60.0), br: v2(300.0, 260.0), bl: v2(100.0, 240.0) }
+    for y in 0..300u64 {
+        for x in 0..400u64 {
+            if pb_inside_poly(v2(x.to_f64(), y.to_f64()), [q0.tl, q0.tr, q0.br, q0.bl]) {
+                let j = (y * 400 + x) * 4
+                im.px[j] = 240u8
+                im.px[j + 1] = 240u8
+                im.px[j + 2] = 240u8
+            }
+        }
+    }
+    pb_test_fill(mut im, 150, 100, 170, 120, 30.0)
+    pb_test_fill(mut im, 230, 170, 250, 190, 30.0)
+    assert pb_warnings(im).len() == 0
+    let q = pb_corners(im) ?? q0
+    assert q.tl.dist(q0.tl) < 5.0 && q.tr.dist(q0.tr) < 5.0 && q.br.dist(q0.br) < 5.0 && q.bl.dist(q0.bl) < 5.0
+    let a4 = pb_paper("A4") ?? PbPaper { name: "A4", w: 210.0, h: 297.0 }
+    let r = pb_rectify(im, q, a4) ?? pb_test_img(1, 1, 0.0)
+    let loops = pb_trace(r)
+    assert loops.len() >= 2
+    for lp in loops {
+        assert absf(poly_area(lp)) > 5.0 && absf(poly_area(lp)) < 5000.0
+    }
+}
+
+test "pb trace finds rectangles in millimetres with y up" {
+    let im = pb_test_img(840, 1188, 250.0)
+    pb_test_fill(mut im, 60, 100, 140, 180, 30.0)
+    pb_test_fill(mut im, 300, 500, 500, 560, 30.0)
+    let loops = pb_trace_at(im, 128.0)
+    assert loops.len() == 2
+    let area_sum = 0.0
+    for lp in loops {
+        assert poly_area(lp) > 0.0
+        assert lp.len() <= 8
+        area_sum = area_sum + absf(poly_area(lp))
+    }
+    assert absf(area_sum - 1150.0) < 25.0
+    // The first loop found (row-major scan) is the upper rectangle: centre (-80, 113.5), 20 x 20.
+    let (lo, hi) = pb_outline_bbox(loops[0]) ?? (v2(0.0, 0.0), v2(0.0, 0.0))
+    let cx = (lo.x + hi.x) * 0.5
+    let cy = (lo.y + hi.y) * 0.5
+    assert cx < 0.0 && cy > 50.0
+    assert absf((hi.x - lo.x) - 20.0) < 0.6 && absf((hi.y - lo.y) - 20.0) < 0.6
+}
+
+test "pb simplify collapses collinear points and keeps corners" {
+    let flat: [V2; 4] = [v2(0.0, 0.0), v2(5.0, 0.0), v2(10.0, 0.0), v2(15.0, 0.0)]
+    assert pb_simplify(flat, 0.2).len() == 2
+    let step: [V2; 6] = [v2(0.0, 0.0), v2(10.0, 0.0), v2(10.0, 1.0), v2(20.0, 1.0), v2(20.0, 0.0), v2(30.0, 0.0)]
+    assert pb_simplify(step, 2.0).len() == 2
+    let spike: [V2; 3] = [v2(0.0, 0.0), v2(5.0, 10.0), v2(10.0, 0.0)]
+    assert pb_simplify(spike, 1.0).len() == 3
+}
+
+test "pb offset grows and shrinks a rectangle exactly" {
+    let r: [V2; 4] = [v2(-10.0, -5.0), v2(10.0, -5.0), v2(10.0, 5.0), v2(-10.0, 5.0)]
+    let o = pb_outline_offset(r, 1.5)
+    assert o.len() == 4
+    let (lo, hi) = pb_outline_bbox(o) ?? (v2(0.0, 0.0), v2(0.0, 0.0))
+    assert absf(lo.x + 11.5) < 0.001 && absf(hi.x - 11.5) < 0.001
+    assert absf(lo.y + 6.5) < 0.001 && absf(hi.y - 6.5) < 0.001
+    assert absf(poly_area(o) - 299.0) < 0.001
+    let inner = pb_outline_offset(r, -2.0)
+    let (lo2, hi2) = pb_outline_bbox(inner) ?? (v2(0.0, 0.0), v2(0.0, 0.0))
+    assert absf((hi2.x - lo2.x) - 16.0) < 0.001 && absf((hi2.y - lo2.y) - 6.0) < 0.001
+}
+
+test "pb tool library shapes are valid millimetre outlines" {
+    let tools = pb_tool_library()
+    assert tools.len() >= 6
+    for t in tools {
+        assert t.outline.len() >= 3
+        assert poly_area(t.outline) > 1.0
+        let (lo, hi) = pb_outline_bbox(t.outline) ?? (v2(0.0, 0.0), v2(0.0, 0.0))
+        assert hi.x - lo.x < 300.0 && hi.y - lo.y < 300.0
+    }
+}
+
+test "pb layout packs tools on the grid deterministically" {
+    let opts = pb_opts_default()
+    let o2 = PbOpts { insert: false, ..opts.clone() }
+    let a = gf_pocket_rect(v2(0.0, 0.0), 20.0, 20.0, 0.0)
+    let b = gf_pocket_rect(v2(0.0, 0.0), 80.0, 30.0, 0.0)
+    let c = gf_pocket_rect(v2(0.0, 0.0), 20.0, 20.0, 0.0)
+    let tools: Vec<Vec<V2>> = [a, b, c]
+    let lay = pb_layout(tools, o2)?
+    assert lay.bins.len() == 1
+    let bin = lay.bins[0].clone()
+    assert bin.nx <= PB_MAX_BIN && bin.ny <= PB_MAX_BIN
+    assert bin.u == 4
+    assert bin.pockets.len() == 3 && bin.tools.len() == 3
+    let half_x = bin.nx.to_f64() * GF_PITCH * 0.5 - 2.9
+    let half_y = bin.ny.to_f64() * GF_PITCH * 0.5 - 2.9
+    for k in 0..bin.pockets.len() {
+        let (lo, hi) = pb_outline_bbox(bin.pockets[k].outline) ?? (v2(0.0, 0.0), v2(0.0, 0.0))
+        assert lo.x >= 0.0 - half_x && hi.x <= half_x
+        assert lo.y >= 0.0 - half_y && hi.y <= half_y
+        assert hi.x - lo.x > 20.0 && hi.y - lo.y > 18.0
+    }
+    for i in 0..bin.pockets.len() {
+        for j in (i + 1)..bin.pockets.len() {
+            let (l1, h1) = pb_outline_bbox(bin.pockets[i].outline) ?? (v2(0.0, 0.0), v2(0.0, 0.0))
+            let (l2, h2) = pb_outline_bbox(bin.pockets[j].outline) ?? (v2(0.0, 0.0), v2(0.0, 0.0))
+            assert !pb_hit((l1, h1), (l2, h2), 0.8)
+        }
+    }
+    let lay2 = pb_layout(tools, o2)?
+    assert pb_rep_layout(lay) == pb_rep_layout(lay2)
+}
+
+test "pb bins cut pockets, chamfer rims, labels and the insert recess" {
+    let opts = pb_opts_default()
+    let o_ni = PbOpts { insert: false, ..opts.clone() }
+    let a = gf_pocket_rect(v2(0.0, 0.0), 20.0, 20.0, 0.0)
+    let b = gf_pocket_rect(v2(0.0, 0.0), 80.0, 30.0, 0.0)
+    let tools: Vec<Vec<V2>> = [a.clone(), b]
+    let lay = pb_layout(tools, o_ni)?
+    assert lay.bins.len() == 1
+    let plan = lay.bins[0].clone()
+    assert plan.pockets.len() == 2 && plan.u == 4
+    let out = pb_bin_bodies(plan.clone(), o_ni)?
+    assert out.bin.problem() == ""
+    assert out.bin.volume() > 0.0
+    let spec = GfBin { nx: plan.nx, ny: plan.ny, u: plan.u, lip: true, magnets: false, solid: true, wall: 0.95, floor: 2.25, div_x: 1, div_y: 1 }
+    let base = gf_bin_opt(spec, GfOpt { clearance: 0.25, depth: 0.0, pockets: [] })?
+    assert base.volume() - out.bin.volume() > 5000.0
+    // The chamfer flare takes a measurable rim off every pocket.
+    let o_ch = PbOpts { chamfer: 0.8, ..o_ni.clone() }
+    let out_ch = pb_bin_bodies(plan.clone(), o_ch)?
+    assert out_ch.bin.problem() == ""
+    assert out.bin.volume() - out_ch.bin.volume() > 3.0
+    // The label engraves the front wall.
+    let o_lb = PbOpts { label: "A7", chamfer: 0.0, ..o_ni.clone() }
+    let o_nl = PbOpts { label: "", chamfer: 0.0, ..o_ni.clone() }
+    let out_lb = pb_bin_bodies(plan.clone(), o_lb)?
+    let out_nl = pb_bin_bodies(plan.clone(), o_nl)?
+    assert out_lb.bin.problem() == "" && out_nl.bin.problem() == ""
+    assert out_nl.bin.volume() - out_lb.bin.volume() > 3.0
+    // With the insert reserved in the layout, the recess is milled and the plate exists.
+    let lay_i = pb_layout(tools.clone(), opts)?
+    let plan_i = lay_i.bins[0].clone()
+    let out_i = pb_bin_bodies(plan_i.clone(), opts)?
+    assert out_i.insert is .Some(_)
+    if out_i.insert is .Some(ins) {
+        let bb = ins.bbox()
+        assert absf(bb.lo.z) < 0.001 && absf(bb.hi.z - PB_INSERT_T) < 0.001
+        assert bb.hi.x - bb.lo.x > 40.0 && bb.hi.y - bb.lo.y > 3.0
+    }
+    let o_ni2 = PbOpts { insert: false, ..opts.clone() }
+    let out_ni2 = pb_bin_bodies(plan_i, o_ni2)?
+    assert out_ni2.bin.volume() - out_i.bin.volume() > 100.0
+}
+
+test "pb bed packing keeps bodies on the bed" {
+    let b1 = PbBody { name: "a", color: 0xFF0000u32, solid: prim_box(v3(0.0, 0.0, 0.0), v3(60.0, 30.0, 10.0)) }
+    let b2 = PbBody { name: "b", color: 0xFF0000u32, solid: prim_box(v3(0.0, 0.0, 0.0), v3(40.0, 40.0, 10.0)) }
+    let b3 = PbBody { name: "c", color: 0x00FF00u32, solid: prim_box(v3(0.0, 0.0, 0.0), v3(200.0, 10.0, 10.0)) }
+    let bodies: Vec<PbBody> = [b1, b2, b3]
+    let beds = pb_bed_pack(bodies, 100.0, 60.0)
+    let total = 0u64
+    for bed in beds {
+        for b in bed {
+            total = total + 1
+            let bb = b.solid.bbox()
+            assert bb.lo.z >= -0.001
+            if b.name != "c" {
+                assert bb.lo.x >= 3.9 && bb.hi.x <= 96.1
+                assert bb.lo.y >= 3.9 && bb.hi.y <= 56.1
+            }
+        }
+    }
+    assert total == 3
+    assert beds.len() >= 2
+}
+
+test "pb build turns a photo of a sheet into beds and 3mf" {
+    let im = pb_test_img(420, 320, 40.0)
+    pb_test_fill(mut im, 60, 50, 360, 270, 250.0)
+    pb_test_fill(mut im, 120, 100, 180, 140, 30.0)
+    pb_test_fill(mut im, 220, 160, 300, 220, 30.0)
+    let png = png_encode_rgba(im.px, im.w, im.h)?
+    let built = pb_build(png, "A4", pb_opts_default())?
+    assert built.warns.len() == 0
+    assert built.outlines.len() >= 2
+    assert built.layout.bins.len() >= 1
+    assert built.beds.len() >= 1
+    let nbodies = 0u64
+    for bed in built.beds {
+        for b in bed {
+            nbodies = nbodies + 1
+            assert b.solid.problem() == ""
+            assert b.solid.volume() > 0.0
+        }
+    }
+    assert nbodies >= built.layout.bins.len()
+    let tmf = pb_tmf(built.beds, "picture bins")?
+    assert std.bytes.starts_with(tmf, b"PK\x03\x04")
+}

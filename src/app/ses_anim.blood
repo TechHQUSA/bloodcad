@@ -1,0 +1,253 @@
+/// Animation studio playback (`doc/anim.blood` holds the tracks): the play head, the snapshot a stop
+/// restores, and the commands. While `Session.tick` runs, every turn advances the play head and applies the
+/// tracks: mate values through `Doc.mate_set`, visibility through `set_body_hidden`, the camera through
+/// `anim_cam_at`, and the exploded view through `anim_exploded` — offsets read from the snapshot base, so a
+/// tick never compounds on the last one. A film export samples the same play head through Photo mode.
+namespace bw
+
+/// The pictures of a film export: a fixed count across the whole loop (`shell_anim_film` writes them).
+pub const ANIM_FILM_FRAMES: u64 = 12
+/// The budget of one photo step of the film, in ns.
+priv const ANIM_FILM_BUDGET_NS: u64 = 120000000
+/// The most steps one film picture may take before it is written as it stands.
+priv const ANIM_FILM_TURNS: u64 = 4000
+
+/// Starts the playback: snapshots the props, the mate offsets and the camera so a stop can restore them.
+/// Says why when there is no track to play.
+pub fn ses_anim_start(mut s: Session) {
+    if s.anim_play { return }
+    let tracks = s.doc.anim_tracks()
+    if tracks.len() == 0 || anim_span(tracks) == 0 {
+        s.say("No animation track yet: the turntable, the exploded view or a key frame makes one")
+        return
+    }
+    s.doc.checkpoint()
+    s.anim_snap = .Some(s.doc.d.props.clone())
+    let ml = s.doc.d.mates.clone() ?? []
+    let ds: Vec<f64> = []
+    for i in 0..ml.len() { ds.push(ml[i].d) }
+    s.anim_ds = .Some(ds)
+    s.anim_cam = .Some(s.cam)
+    s.anim_t_ns = 0
+    s.anim_last_ns = 0
+    s.anim_play = true
+    s.view_dirty = true
+}
+
+/// Stops the playback and puts every body, mate offset and the camera back where the start found them.
+pub fn ses_anim_stop(mut s: Session) {
+    if !s.anim_play { return }
+    let .Some(props) = s.anim_snap else {
+        s.anim_play = false
+        s.anim_t_ns = 0
+        s.anim_last_ns = 0
+        return
+    }
+    for i in 0..props.len() {
+        let p = props[i]
+        s.doc.set_body_hidden(p.id, p.hidden)
+        let .Some(f) = p.place else {
+            s.doc.place(p.id, Frame.world())
+            continue
+        }
+        s.doc.place(p.id, f)
+    }
+    let ds = s.anim_ds.clone() ?? []
+    if ds.len() > 0 {
+        let ml = s.doc.d.mates.clone() ?? []
+        for i in 0..ml.len() {
+            if i >= ds.len() { break }
+            let m0 = ml[i].clone()
+            ml[i] = Mate { kind: m0.kind, a: m0.a, b: m0.b, d: ds[i] }
+        }
+        s.doc.d.mates = .Some(ml)
+    }
+    // The camera of the start, or this one when there was none.
+    s.cam = s.anim_cam ?? s.cam
+    s.anim_play = false
+    s.anim_t_ns = 0
+    s.anim_last_ns = 0
+    s.anim_snap = .None
+    s.anim_ds = .None
+    s.anim_cam = .None
+    s.view_dirty = true
+}
+
+/// Applies every track at the current play head. Mates and visibility go through the document; the camera
+/// and the explode happen here. Called by `ses_anim_tick` and by a film frame.
+pub fn ses_anim_apply_now(mut s: Session) {
+    let t = s.anim_t_ns
+    let tracks = s.doc.anim_tracks()
+    let _ = s.doc.anim_apply(t)
+    for i in 0..tracks.len() {
+        let tr = tracks[i].clone()
+        if tr.kind == ANIM_CAM {
+            let base = s.anim_cam ?? s.cam
+            s.cam = anim_cam_at(tr, t, base)
+        }
+    }
+    for i in 0..tracks.len() {
+        let tr = tracks[i].clone()
+        if tr.kind == ANIM_EXPLODE {
+            let f = anim_val(tr, t)
+            let .Some(props) = s.anim_snap else { continue }
+            let bb = s.doc.bbox()
+            let spread = anim_spread(bb)
+            let places = anim_exploded(props, bb.center(), spread, f)
+            for k in 0..places.len() { let _ = s.doc.try_place(places[k].id, places[k].place) }
+        }
+    }
+    s.view_dirty = true
+}
+
+/// One turn of playback at `now_ns`: advances the play head by the time since the last turn and applies the
+/// tracks. True while it plays, so the window keeps turning without events.
+pub fn ses_anim_tick(mut s: Session, now_ns: u64) -> bool {
+    if !s.anim_play { return false }
+    let span = anim_span(s.doc.anim_tracks())
+    if span == 0 {
+        s.anim_play = false
+        return false
+    }
+    let dt = if s.anim_last_ns == 0 { 0u64 } else if now_ns > s.anim_last_ns { now_ns - s.anim_last_ns } else { 0u64 }
+    s.anim_last_ns = now_ns
+    s.anim_t_ns = (s.anim_t_ns + dt) % span
+    ses_anim_apply_now(mut s)
+    true
+}
+
+/// The sample times of a film of `n` pictures across the loop: none when there is no track.
+pub fn Session.anim_film_times(s: Session, n: u64) -> Vec<u64> {
+    let span = anim_span(s.doc.anim_tracks())
+    let out: Vec<u64> = []
+    if span == 0 || n == 0 { return out }
+    for i in 0..n { out.push(span * i / n) }
+    out
+}
+
+/// Puts the play head at `t_ns` and applies the tracks without playing: one frame of a film export.
+pub fn Session.anim_frame(mut s: Session, t_ns: u64) {
+    s.anim_play = false
+    s.anim_last_ns = 0
+    s.anim_t_ns = t_ns
+    ses_anim_apply_now(mut s)
+}
+
+/// What the key command says about a session, without keying anything: the camera always, the visibility
+/// and the mate value when a selected body carries them. The handler and the table read the same words.
+pub fn ses_anim_key_words(s: Session) -> str {
+    let ids = ses_selected_bodies(s)
+    let vis = false
+    let mate = false
+    if ids.len() > 0 {
+        let id = ids[0]
+        let bi = s.doc.body_index(id)
+        if bi is .Some(_) {
+            let .Some(_b2) = bi else { return "Key framed: the camera" }
+            vis = true
+            let touch = s.doc.mates_of(id)
+            if touch.len() > 0 {
+                let ml = s.doc.d.mates.clone() ?? []
+                if touch[0] < ml.len() { mate = true }
+            }
+        }
+    }
+    let ms = (s.anim_t_ns.to_f64() / 1000000.0).floor().to_i64()
+    if !vis && !mate { "Key framed at $ms ms: the camera" } else if vis && !mate { "Key framed at $ms ms: the camera and the visibility" } else if !vis && mate { "Key framed at $ms ms: the camera and the mate value" } else { "Key framed at $ms ms: the camera, the visibility and the mate value" }
+}
+
+/// Carries out one animation command.
+pub fn ses_anim_do(mut s: Session, cmd: u64) {
+    if cmd == CMD_ANIM_PLAY {
+        if s.anim_play {
+            ses_anim_stop(mut s)
+            s.say("Animation stopped")
+        } else {
+            ses_anim_start(mut s)
+            if s.anim_play { s.say("Animation playing") }
+        }
+    } else if cmd == CMD_ANIM_TURNTABLE || cmd == CMD_ANIM_EXPLODE {
+        // A fresh run keys from where the view stands now: stop an old playback first so its restore cannot undo it.
+        if s.anim_play { ses_anim_stop(mut s) }
+        let tr = if cmd == CMD_ANIM_TURNTABLE { anim_turntable(s.cam, ANIM_TT_DUR_NS) } else { anim_explode_track(ANIM_TT_DUR_NS) }
+        let why = s.doc.anim_set_one(tr)
+        if why != "" { s.say(why); return }
+        s.doc.checkpoint()
+        ses_anim_start(mut s)
+        s.say(if s.anim_play { if cmd == CMD_ANIM_TURNTABLE { "Turntable: one turn in 6 s" } else { "Exploded view: opening over 3 s" } } else { "The animation did not start" })
+    } else if cmd == CMD_ANIM_KEY {
+        let t = s.anim_t_ns
+        let _ = s.doc.anim_cam_key(t, s.cam)
+        let ids = ses_selected_bodies(s)
+        if ids.len() > 0 {
+            let id = ids[0]
+            let bi = s.doc.body_index(id)
+            if bi is .Some(_) {
+                let .Some(b2) = bi else { return }
+                let hid = s.doc.bodies[b2].hidden
+                let _ = s.doc.anim_key(ANIM_VIS, id, t, if hid { 0.0 } else { 1.0 })
+                let touch = s.doc.mates_of(id)
+                if touch.len() > 0 {
+                    let mi = touch[0]
+                    let ml = s.doc.d.mates.clone() ?? []
+                    if mi < ml.len() {
+                        let _ = s.doc.anim_key(ANIM_MATE, mi, t, ml[mi].d)
+                    }
+                }
+            }
+        }
+        s.say(ses_anim_key_words(s))
+    } else if cmd == CMD_ANIM_FILM {
+        if s.fx.photo {
+            // The film stands the play head still: an open playback would move bodies under every picture.
+            if s.anim_play { ses_anim_stop(mut s) }
+            s.request = CMD_ANIM_FILM
+        } else { s.say("Open Photo mode first (Shift+P)") }
+    }
+}
+
+test "anim play: the exploded view opens on the tick and the stop puts every body back" {
+    let s = Session.new()
+    let _b = s.doc.push(feat_new(FK_BOX))
+    assert s.doc.bodies.len() == 1
+    let id = s.doc.bodies[0].id
+    let base = s.doc.bodies[0].place.o
+    s.doc.place(id, Frame { o: base.add(v3(20.0, 0.0, 0.0)), ..s.doc.bodies[0].place })
+    // Nothing to play yet: the start says so.
+    ses_anim_start(mut s)
+    assert !s.anim_play
+    assert s.toast.contains("No animation track")
+    let why = s.doc.anim_set_one(anim_explode_track(ANIM_TT_DUR_NS))
+    assert why == ""
+    ses_anim_start(mut s)
+    assert s.anim_play
+    assert s.anim_snap is .Some(_)
+    // The first turn starts the clock; the second one moves the play head a quarter of the way: the ramp
+    // is half open, so the placed body stands somewhere off its base.
+    ses_anim_tick(mut s, 1000)
+    assert s.anim_t_ns == 0
+    ses_anim_tick(mut s, 1000 + ANIM_TT_DUR_NS / 4)
+    assert s.anim_t_ns == ANIM_TT_DUR_NS / 4
+    let bi = s.doc.body_index(id)
+    let .Some(b2) = bi else { return }
+    let now_o = s.doc.bodies[b2].place.o
+    assert now_o.sub(base.add(v3(20.0, 0.0, 0.0))).len() > 0.000001
+    ses_anim_stop(mut s)
+    assert !s.anim_play && s.anim_snap is .None
+    let bi2 = s.doc.body_index(id)
+    let .Some(b3) = bi2 else { return }
+    assert s.doc.bodies[b3].place.o.dist(base.add(v3(20.0, 0.0, 0.0))) < 0.000001
+    let _ = ()
+}
+
+test "anim play: the film samples the loop evenly" {
+    let s = Session.new()
+    let _b = s.doc.push(feat_new(FK_BOX))
+    let times = s.anim_film_times(ANIM_FILM_FRAMES)
+    assert times.len() == 0
+    let _ = s.doc.anim_set_one(anim_turntable(s.cam, ANIM_TT_DUR_NS))
+    let ft = s.anim_film_times(ANIM_FILM_FRAMES)
+    assert ft.len() == ANIM_FILM_FRAMES
+    assert ft[0] == 0 && ft[1] == ANIM_TT_DUR_NS / ANIM_FILM_FRAMES && ft[ANIM_FILM_FRAMES - 1] == ANIM_TT_DUR_NS - ANIM_TT_DUR_NS / ANIM_FILM_FRAMES
+    let _ = ()
+}

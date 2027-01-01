@@ -131,14 +131,9 @@ priv fn doc_place_reach(fr: Frame, p: V3) -> f64 {
     maxf(absf(t.x), maxf(absf(t.y), absf(t.z)))
 }
 
-/// Sets where a body is shown, printed and exported. No step is replayed: the body's mesh stays
-/// where the history made it, and steps still read it there. Call `checkpoint` first for undo.
-/// A placement that `try_place` refuses changes nothing.
-pub fn Doc.place(mut doc: Doc, id: u64, frame: Frame) { let _ = doc.try_place(id, frame) }
-
-/// The same. Returns "", or why the placement was refused: a later step can turn a placement into
+/// Why body `id` cannot stand at frame `frame`, or "" when it can: a later step can turn a placement into
 /// a Move step, and that moves a body by at most 100,000 mm in each direction.
-pub fn Doc.try_place(mut doc: Doc, id: u64, frame: Frame) -> str {
+priv fn doc_place_refusal(doc: Doc, id: u64, frame: Frame) -> str {
     let far = "A body cannot be placed more than 100,000 mm away"
     if !doc_frame_near(frame) { return far }
     let fr = doc_square_frame(frame)
@@ -151,7 +146,19 @@ pub fn Doc.try_place(mut doc: Doc, id: u64, frame: Frame) -> str {
             if reach > DOC_BIG * 0.5 { reach = doc_place_reach(fr, doc.bodies[b].solid.bbox().center()) }
         }
     }
-    if reach > DOC_BIG { return far }
+    if reach > DOC_BIG { return far } else { "" }
+}
+
+/// Sets where a body is shown, printed and exported. No step is replayed: the body's mesh stays
+/// where the history made it, and steps still read it there. Call `checkpoint` first for undo.
+/// A placement that `try_place` refuses changes nothing.
+pub fn Doc.place(mut doc: Doc, id: u64, frame: Frame) { let _ = doc.try_place(id, frame) }
+
+/// The same. Returns "", or why the placement was refused.
+pub fn Doc.try_place(mut doc: Doc, id: u64, frame: Frame) -> str {
+    let why = doc_place_refusal(doc, id, frame)
+    if why != "" { return why }
+    let fr = doc_square_frame(frame)
     let i = doc_prop_index(mut doc, id)
     doc.d.props[i].place = if doc_frame_same(fr, Frame.world()) { .None } else { .Some(fr) }
     if doc.body_index(id) is .Some(b) { doc.bodies[b].place = fr }
@@ -159,12 +166,93 @@ pub fn Doc.try_place(mut doc: Doc, id: u64, frame: Frame) -> str {
     ""
 }
 
-/// Puts a body in a group. "" takes it out.
+/// Puts a body in a group. "" takes it out. The first body of a name makes its group node at the world;
+/// the last body leaving a name takes the node away.
 pub fn Doc.set_body_group(mut doc: Doc, id: u64, group: str) {
     let g = if group.len() > DOC_MAX_GROUP { "" } else { group.clone() }
     let i = doc_prop_index(mut doc, id)
+    let was = if doc.d.props[i].group is .Some(w) { w.clone() } else { "" }
     doc.d.props[i].group = if g == "" { .None } else { .Some(g.clone()) }
     if doc.body_index(id) is .Some(b) { doc.bodies[b].group = g.clone() }
+    if was != g {
+        if g != "" { doc_grp_ensure(mut doc, g) }
+        doc_grp_drop_empty(mut doc, was)
+    }
+}
+
+/// The index of group node `name` in `doc.d.groups`, or NONE.
+priv fn doc_grp_index(doc: Doc, name: str) -> u64 {
+    if doc.d.groups is .Some(gs) {
+        for i in 0..gs.len() { if gs[i].name == name { return i } }
+    }
+    NONE
+}
+
+/// Gives group `name` a node at the world when it has none.
+priv fn doc_grp_ensure(mut doc: Doc, name: str) {
+    if doc_grp_index(doc, name) != NONE { return }
+    let list: Vec<DocGroup> = []
+    if doc.d.groups is .Some(gs) { for i in 0..gs.len() { list.push(gs[i].clone()) } }
+    list.push(DocGroup { name: name.clone(), place: Frame.world() })
+    doc.d.groups = .Some(list)
+}
+
+/// Takes the node of `name` away when no body is in it.
+priv fn doc_grp_drop_empty(mut doc: Doc, name: str) {
+    if name == "" { return }
+    for i in 0..doc.bodies.len() { if doc.bodies[i].group == name { return } }
+    if doc_grp_index(doc, name) == NONE { return }
+    let list: Vec<DocGroup> = []
+    if doc.d.groups is .Some(gs) { for i in 0..gs.len() { if gs[i].name != name { list.push(gs[i].clone()) } } }
+    doc.d.groups = .Some(list)
+}
+
+/// Where group `name` stands as a whole: its node's frame, or `.None` when it has no node.
+pub fn Doc.group_frame(doc: Doc, name: str) -> Option<Frame> {
+    if doc.d.groups is .Some(gs) {
+        for i in 0..gs.len() { if gs[i].name == name { return .Some(gs[i].place) } }
+    }
+    .None
+}
+
+/// The frame of a matrix: its origin and its three axes.
+priv fn doc_grp_frame(m: M4) -> Frame {
+    Frame { o: M4.point(m, zero3()), x: M4.dir(m, V3.axis(0)), y: M4.dir(m, V3.axis(1)), z: M4.dir(m, V3.axis(2)) }
+}
+
+/// Moves every body of group `name` by `delta`, as one unit: each placement composes with the delta, so the
+/// parts keep their places among themselves and the assembly stands at a new place. The group node records
+/// the same move. Call `checkpoint` first for undo. Nothing changes when one body would end too far away:
+/// then its reason comes back instead, and the group is not touched. Returns "" when the group moved.
+pub fn Doc.move_group(mut doc: Doc, name: str, delta: M4) -> str {
+    // Every composed placement is checked before any body moves: the group stands or falls as one.
+    let ids: Vec<u64> = []
+    let frames: Vec<Frame> = []
+    for i in 0..doc.bodies.len() {
+        if doc.bodies[i].group != name { continue }
+        let fr = doc_square_frame(doc_grp_frame(M4.mul(delta, Frame.matrix(doc.bodies[i].place))))
+        let why = doc_place_refusal(doc, doc.bodies[i].id, fr)
+        if why != "" { return why }
+        ids.push(doc.bodies[i].id)
+        frames.push(fr)
+    }
+    if ids.len() == 0 { return "This group has no bodies" }
+    doc_grp_ensure(mut doc, name)
+    for k in 0..ids.len() { let _ = doc.try_place(ids[k], frames[k]) }
+    if doc.d.groups is .Some(_) {
+        let gi = doc_grp_index(doc, name)
+        if gi != NONE {
+            let next: Vec<DocGroup> = []
+            if doc.d.groups is .Some(gs) {
+                let np = doc_square_frame(doc_grp_frame(M4.mul(delta, Frame.matrix(gs[gi].place))))
+                for i in 0..gs.len() {
+                    if i == gi { next.push(DocGroup { name: gs[i].name.clone(), place: np }) } else { next.push(gs[i].clone()) }
+                }
+            }
+            doc.d.groups = .Some(next)
+        }
+    }
+    ""
 }
 
 /// The names of the groups that have a body, in body order.

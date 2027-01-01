@@ -39,9 +39,10 @@ They go into fix batch 2 or later. "Proven" means a test, trace or script showed
 - `docs/app-spec.md` needs the new Esc steps in a sketch, the hidden-body message and the refused axis lock.
 - File format: a build before these fixes opens new files without a message and ignores the Loft and Revolve marks and Scale X/Y/Z. Decide the format number before the first public release.
 
-## Owner decisions still open
-- Two corners of one path joined through another shape are now a conflict; the old program built a body.
-- Which theme the program starts with (Blood today).
+## Owner decisions (resolved 31 Dec, card t_aa7e9965)
+Owner pick verbatim: "Slate neutral app-wide". One neutral slate behaviour app-wide, both rows closed.
+- Startup theme: the program starts with Slate everywhere; `THM_DEFAULT` (`src/app/theme.blood`) and the `--shot` default stand with it. A saved theme still wins.
+- Joined paths: two corners of one path joined through another shape stay a conflict; the old body is not built. Pinned by test in `src/doc/sk_tests.blood`.
 
 ## Reported during batch 2 (2026-12-28)
 
@@ -120,7 +121,7 @@ State: "open" unless a branch is named.
 - The first push after Undo with 100 redo states of 400 steps and 10 shapes each takes 38.6 ms in the window.
 
 ### Decisions that wait for the first public release
-- `DOC_FORMAT` stays 2. An older build does not know `Sketch.rule` and `ref_steps`; if it opens and saves a new project it drops them, and a hole that touches the wall comes back filled (with a note). Not verified that the older build skips unknown keys. Raise the format number before the release.
+- `DOC_FORMAT` stays 2. An older build does not know `Sketch.rule` and `ref_steps`; if it opens and saves a new project it drops them, and a hole that touches the wall comes back filled (with a note). Not verified that the older build skips unknown keys. Raise the format number before the release. *(Resolved 2027-01-01, t_e8430ce2: the owner picked 1; pre-release files stamped 2 open leniently — see docs/app-spec.md.)*
 - A hole that breaks through the wall by more than 0.00001 mm is joined to the outline, not cut, without a note (the documented sketch rule).
 
 ### Tests

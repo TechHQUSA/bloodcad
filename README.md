@@ -12,7 +12,9 @@ OpenCASCADE. The shapes are exact triangle meshes that stay closed (watertight),
 
 ## Build and run
 
-Needs Blood 0.0.23 (`~/.blood/bin/blood`). Built and tested on macOS 15+ (Apple Silicon). Linux is not tested: the buttons take their icons from macOS system symbols.
+Needs Blood 0.0.23 (`~/.blood/bin/blood`). Built and tested on macOS 15+ (Apple Silicon) and Linux x86_64.
+The GPU view is a macOS slice: elsewhere the window keeps its software picture. The buttons take their icons
+from macOS system symbols; other hosts draw them from the ui package's Unicode table, so some read as plain glyphs.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
@@ -101,7 +103,7 @@ A picture of the app without a person at the keyboard (the script drives the rea
 
 ```sh
 out/bloodcad --shot out/app.png --demo                       # the example project
-out/bloodcad --shot out/box.png --run "10,113,c:390:321,26"  # box, OK, click the top, Hole
+out/bloodcad --shot out/box.png --run "10,113,c:600:340,26"  # box, OK, click the top, Hole
 ```
 
 `--run` takes command ids (see `CMD_*` in `src/app/session.blood`) and pointer steps: `c:x:y` click,

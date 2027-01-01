@@ -1,20 +1,116 @@
 name: release
+
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build from and publish assets to'
+        required: true
+        type: string
+
 permissions:
   contents: write
+
+env:
+  BLOOD_VERSION: v0.0.23  # pinned by package.lock / AGENTS.md; toolchain tarballs come from anomalyco/blood releases
+
 jobs:
-  publish:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest        # Apple Silicon runner; guarded below with uname
+            slice: macos-arm64
+            asset: bloodcad-macos-arm64
+            arch: arm64
+          - os: ubuntu-latest
+            slice: linux-x86_64
+            asset: bloodcad-linux-x86_64
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Publish tagged prebuilt set
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} toolchain (${{ matrix.slice }})
+        run: |
+          set -eu
+          mkdir -p "$HOME/.blood/toolchains/v0.0.23"
+          curl -fsSL -o blood-toolchain.tar.gz \
+            "https://github.com/anomalyco/blood/releases/download/${BLOOD_VERSION}/blood-0.0.23-${{ matrix.slice }}.tar.gz"
+          tar -xzf blood-toolchain.tar.gz -C "$HOME/.blood/toolchains/v0.0.23"
+          export PATH="$HOME/.blood/toolchains/v0.0.23:$PATH"
+          echo "$HOME/.blood/toolchains/v0.0.23" >> "$GITHUB_PATH"
+          blood --version
+
+      - name: Guard runner architecture
+        run: |
+          set -eu
+          got=$(uname -m)
+          want=${{ matrix.arch }}
+          if [ "$got" != "$want" ]; then
+            echo "runner arch $got != expected $want" >&2
+            exit 1
+          fi
+
+      - name: Fetch locked packages
+        run: blood pkg fetch
+
+      - name: Build release binary
+        run: |
+          set -eu
+          if [ '${{ matrix.os }}' = 'ubuntu-latest' ]; then
+            # GNU-style inline asm in the ui package needs clang without -fno-gnu-inline-asm
+            # (proven per releases/README.md Linux prebuilt provenance, card t_601d86bd).
+            cat > "$RUNNER_TEMP/blood-cc-shim.sh" <<'EOF'
+          #!/usr/bin/env bash
+          args=()
+          for a in "$@"; do
+            [ "$a" = "-fno-gnu-inline-asm" ] && continue
+            args+=("$a")
+          done
+          exec clang "${args[@]}"
+          EOF
+            chmod +x "$RUNNER_TEMP/blood-cc-shim.sh"
+            export BLOOD_CC="$RUNNER_TEMP/blood-cc-shim.sh"
+          fi
+          blood build bw.main -o out/bloodcad --release
+          # The artifact NAME does not rename the file inside it; publish expects per-OS names.
+          mv out/bloodcad "out/${{ matrix.asset }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: out/${{ matrix.asset }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bloodcad-*
+          path: dist
+          merge-multiple: true
+
+      - name: Compute SHA256SUMS from the built artifacts
+        run: |
+          set -eu
+          cd dist
+          sha256sum bloodcad-macos-arm64 bloodcad-linux-x86_64 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish tagged release assets
         uses: softprops/action-gh-release@v2
         with:
-          prerelease: ${{ contains(github.ref_name, '-pre') }}
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          prerelease: ${{ contains(github.event.inputs.tag || github.ref_name, '-pre') }}
           files: |
-            releases/macos-arm64/bloodcad
-            releases/linux-x86_64/bloodcad
-            releases/SHA256SUMS.txt
+            dist/bloodcad-macos-arm64
+            dist/bloodcad-linux-x86_64
+            dist/SHA256SUMS.txt
           generate_release_notes: true
