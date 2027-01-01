@@ -1,0 +1,91 @@
+# F23 live proof: how to run it, what counts as evidence
+
+Date: 1 Jan 2027. Branch `fix/F23-a11y-live-proof`. The trace of where a press can be lost is in
+`f23-axpress-trace.md`; this file is the other half: the repeatable proof against a REAL window,
+and the human-witnessed capture for what automation cannot reach.
+
+## One command
+
+```sh
+bash tools/check/a11y-live-probe.sh out/f23-proof
+```
+
+from a checkout of this branch on the Mac. It builds `out/bloodcad_next`, then for each layout
+(`old` and `quiet` by default; set `LAYOUTS` to change) starts the app with an isolated HOME and
+`BLOODCAD_LOG_A11Y=1`, enumerates **every** AXButton of window 1 through System Events, presses
+each one with the assistive action `AXPress` — re-scanning the tree before every press and
+re-checking the name, because a tree that moved under the harness is itself a finding — sends
+Escape to close anything a press opened, and requires the app's own log to answer for every press.
+
+Requirements:
+
+- toolchain v0.0.23 in `~/.blood/toolchains/v0.0.23` (the script puts it on PATH itself);
+- **assistive access**: System Settings -> Privacy & Security -> Accessibility must allow the
+  program that runs the script (Terminal.app when run from Terminal; over ssh it is the shell's
+  responsible app). Without the grant every press dies with `-1719` and the proof is void — the
+  script's pre-check says so and exits 3 instead of pretending. This grant was lost after 30 Dec
+  2026; re-allow it first.
+
+Exit codes: `0` every button proven; `1` at least one unproven (the list is in `summary.txt` and
+on stderr); `2` usage; `3` no assistive access; `4` build failed. There are no skips by design:
+a button that vanishes (`GONE`), changes name (`CHANGED`), cannot be pressed (`PRESS-ERROR`),
+leaves no trace in the app log (`NO-EVIDENCE`), answers with another button's name (`MISMATCH` —
+this is the stale-handle drop point of the trace showing up live) or has no message
+(`NO-MESSAGE`, unless declared in `NOOP_ALLOW`) fails the run.
+
+## What comes out
+
+| file | what it is |
+|---|---|
+| `provenance.txt` | date, macOS version, runner, branch, commit, binary sha256 |
+| `run.log` | timestamped narration of every press and verdict |
+| `buttons-<layout>.tsv` | idx, name, x, y, w, h as the first scan saw them |
+| `transcript-<layout>.txt` | the app's own stderr — the `a11y:` lines are the evidence |
+| `results.tsv` / `results.json` | one row per button: layout, idx, name, position, axpress result, verdict, cmd number, timestamp, log lines seen |
+| `summary.txt` | counts and the explicit list of unproven buttons |
+
+A button is PROVEN when the transcript shows, for that press:
+
+```
+a11y: press on button "<name>" (id ...): a message
+a11y: ran cmd <n>
+```
+
+(the formats come from `src/app/btn_log.blood`, whose tests pin them). `NOOP-OK` is for buttons
+declared in `NOOP_ALLOW` whose press legitimately logs `ran no command`; keep the declaration
+visible in `provenance.txt`.
+
+## Human-witnessed evidence (for what automation cannot reach)
+
+The harness proves the chain `AXPress -> store -> inbox -> route -> command` for every button a
+script can enumerate. These cases need a person; capture them the same way every time so the
+evidence is comparable:
+
+1. Screen-record with QuickTime Player (File -> New Screen Recording, click the window area) or
+   VoiceOver's own diagnostics; keep the recording next to the run folder
+   (`out/f23-proof/witness-<date>.mov`) and name the file after the layout.
+2. Turn on VoiceOver (Cmd-F5). Navigate to each button below with Ctrl-Option-Right Arrow until
+   VoiceOver announces its name, press Ctrl-Option-Space, and let the recording show both the
+   announcement and the window reacting (view change, panel opening, message line).
+3. Say the button name and the outcome aloud in the recording — the audio is the witness.
+
+Manual checklist (one line per case; tick, date, initials, recording file):
+
+| case | why automation misses it | how to witness |
+|---|---|---|
+| Rail buttons hidden under the collapsed "View:" more-menu (Quiet) | they are not in the emitted tree until the menu opens | open the menu by VO-navigating to the more button, then VO-press each row inside |
+| Recent-project cards | need a real opened project; an empty document shows none | open any recent project first (`HOME` fixture), then press the card; expect the file to load |
+| Focus and cursor events (`A11Y_ACT_FOCUS`, `A11Y_ACT_VOICE`) | System Events performs actions, not VO's focus/cursor | move the VO cursor over a button and record the announcement; that is the focus path a screen reader uses |
+| Presses while a modal/panel is open | the harness Escapes between presses by design | open a panel by hand, VO-press a visible control inside it, record |
+| Buttons that exist only in error states (e.g. a field error) | state cannot be staged from outside | type an invalid value, then VO-press OK and watch the refusal message |
+
+If a witnessed case fails, that is F23 evidence too: attach the recording path to the fault row
+in `docs/click-through.md` when the docs card regenerates the table.
+
+## Reproducing on another Mac
+
+1. Clone/fetch this branch, `git checkout fix/F23-a11y-live-proof`.
+2. Grant assistive access as above; confirm with
+   `osascript -e 'tell application "System Events" to get name of first process whose frontmost is true'`.
+3. Run the one command; archive `out/f23-proof/` (provenance + results + transcript are the
+   machine-readable proof; the witness recording is the human one).
