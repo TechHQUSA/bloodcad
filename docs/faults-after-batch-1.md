@@ -39,9 +39,10 @@ They go into fix batch 2 or later. "Proven" means a test, trace or script showed
 - `docs/app-spec.md` needs the new Esc steps in a sketch, the hidden-body message and the refused axis lock.
 - File format: a build before these fixes opens new files without a message and ignores the Loft and Revolve marks and Scale X/Y/Z. Decide the format number before the first public release.
 
-## Owner decisions still open
-- Two corners of one path joined through another shape are now a conflict; the old program built a body.
-- Which theme the program starts with (Blood today).
+## Owner decisions (resolved 31 Dec, card t_aa7e9965)
+Owner pick verbatim: "Slate neutral app-wide". One neutral slate behaviour app-wide, both rows closed.
+- Startup theme: the program starts with Slate everywhere; `THM_DEFAULT` (`src/app/theme.blood`) and the `--shot` default stand with it. A saved theme still wins.
+- Joined paths: two corners of one path joined through another shape stay a conflict; the old body is not built. Pinned by test in `src/doc/sk_tests.blood`.
 
 ## Reported during batch 2 (2026-12-28)
 
