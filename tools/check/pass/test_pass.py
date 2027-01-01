@@ -28,8 +28,8 @@ import json, os, sys
 a = sys.argv[1:]
 opt = lambda k: a[a.index(k) + 1]
 script = opt("--run").split(",")
-# --layout quiet is the Quiet layout; anything else keeps the old one, as the real program does.
-quiet = "--layout" in a and a.index("--layout") + 1 < len(a) and a[a.index("--layout") + 1] == "quiet"
+# --layout quiet is the Quiet layout; without it the real program is Quiet too (stage 3), and --layout old keeps the old one.
+quiet = not any(x == "--layout" and y == "old" for x, y in zip(a, a[1:]))
 if "949" in script or "946" in script and not os.path.exists(opt("--trace") + ".once"):
     open(opt("--trace") + ".once", "w").close()
     os.kill(os.getpid(), 9)
@@ -520,15 +520,15 @@ class Pass(unittest.TestCase):
         finally:
             del os.environ["LAYOUT"], os.environ["ARGV_LOG"]
 
-    def test_without_layout_nothing_changes(self):
-        """Without LAYOUT the program starts as always: no --layout argument at all."""
+    def test_without_layout_the_default_is_quiet(self):
+        """Stage 3: without LAYOUT a single run is Quiet: every start carries --layout quiet."""
         log = os.path.join(tempfile.mkdtemp(prefix="argv-"), "argv.log")
         os.environ["ARGV_LOG"] = log
         try:
             code, out = self.go({"faults": STILL}, "faults")
             self.assertEqual(code, 0, out)
             calls = [json.loads(x) for x in open(log)]
-            self.assertTrue(calls and all("--layout" not in c for c in calls), calls)
+            self.assertTrue(calls and all("--layout" in c and c[c.index("--layout") + 1] == "quiet" for c in calls), calls)
         finally:
             del os.environ["ARGV_LOG"]
 
@@ -552,8 +552,13 @@ class Pass(unittest.TestCase):
             self.assertNotIn(what, self.findings)
         compared, only = self.totals["layouts"]
         self.assertTrue(compared > 0 and only == 1, self.totals["layouts"])
-        # In a single old run the miss stands, as always.
-        code, out = self.go({"one": ONE + extra}, "one")
+        # In a single run of the old layout the miss stands, as always. Stage 3 makes Quiet the default,
+        # so this run names the old one itself.
+        os.environ["LAYOUT"] = "--mac --layout old"
+        try:
+            code, out = self.go({"one": ONE + extra}, "one")
+        finally:
+            del os.environ["LAYOUT"]
         self.assertEqual(code, 2, out)
         self.assertIn("MISS", self.findings)
 

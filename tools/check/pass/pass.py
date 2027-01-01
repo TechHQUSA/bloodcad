@@ -14,13 +14,15 @@
     tools/check/pass/run.sh --strict --shots --expect-gone 12,13   every group, every fault, the pictures and both gates:
                                                  the run that gen/mkdoc.py makes docs/click-through.md from
 
---layouts runs every script twice, once in the old layout and once with ``--layout quiet``, and compares the two
+--layouts runs every script twice, once in the old layout (its own side, whatever LAYOUT says) and once with
+``--layout quiet``, and compares the two
 traces line by line. These fields must be equal: title, hint, toast, tool, live, typed, panel, quick, lit, doc,
 dirty, copy, path, undo, redo, sel, readout, sketch, modes, check, asked, files, and the name, flat, yaw and pitch
 of the view. Not compared: off, hint_room, seen, dialog, presses, miss, and the width, height, target and dist of
 the view. A scenario that presses a button the old layout does not have runs only in Quiet: one whose old run
 misses on such a button, or whose `want` holds only in Quiet. A scenario whose name starts with "in Quiet " or
-"in the old layout " belongs to that layout alone, also in a single run, which follows LAYOUT. The numbers of both
+"in the old layout " belongs to that layout alone, also in a single run, which follows LAYOUT. Stage 3: a single
+run is Quiet unless LAYOUT names the old layout. The numbers of both
 kinds go into totals.json as "layouts".
 
 Exit code: 0. 1 when --strict or --expect-gone does not hold. 2 when nothing ran or a script could not run (the program
@@ -104,9 +106,11 @@ OUT = os.path.abspath(os.environ.get("OUT", os.path.join(ROOT, "out", "pass")))
 # The window of the scripts of faults.txt.
 NORMAL = ("1280x800", ["--mac"])
 SIZE = os.environ.get("SIZE", NORMAL[0])
-# The layout of the macOS window (its three buttons take room in the top bar). LAYOUT= gives the other one.
-LAYOUT = os.environ.get("LAYOUT", "--mac").split()
-# The Quiet layout, and whether a single run is one: then only the scenarios of that layout run.
+# The layout of the macOS window (its three buttons take room in the top bar). Stage 3: a single run is
+# Quiet unless LAYOUT says otherwise; LAYOUT="--mac --layout old" gives the old one.
+LAYOUT = os.environ.get("LAYOUT", "--mac --layout quiet").split()
+# The two fixed sides: --layouts compares the old layout (its own side, whatever LAYOUT says) with Quiet.
+OLD_LAYOUT = ["--mac", "--layout", "old"]
 QUIET_LAYOUT = ["--mac", "--layout", "quiet"]
 QUIET_RUN = "quiet" in LAYOUT
 # A script may change files only in the folder of its trace, which is OUT: all of these are in it.
@@ -510,8 +514,10 @@ def start(args, trace):
 
 
 def run(case):
-    # Fault blocks keep their own size, but take LAYOUT like every other block (design #17).
-    size, layout = (NORMAL[0], LAYOUT) if case.block.get("kind") == "fault" else (SIZE, LAYOUT)
+    # Fault blocks keep their own size, but take LAYOUT like every other block (design #17). With --layouts the
+    # primary side is the old one whatever LAYOUT says: the comparison is old against Quiet.
+    side = OLD_LAYOUT if case.layouts else LAYOUT
+    size, layout = (NORMAL[0], side) if case.block.get("kind") == "fault" else (SIZE, side)
     code, err, case.lost = start(["--run", case.script, "--size", size, *layout], case.file)
     if not os.path.exists(case.file):
         case.bad("TRAP", f"exit {code} before the first action, {'two times' if case.lost else 'no trace'}: {err[-400:]}")
@@ -1197,7 +1203,7 @@ def lacks(o, groups, wanted, loose):
     out = [f"no group {g}" for g in groups if g not in wanted] + [f"only a part of {g}" for g in groups if wanted.get(g)]
     out += [f"no --{k}" for k, v in (("strict", o.strict), ("shots", o.shots), ("expect-gone", o.expect_gone)) if not v]
     out += [f"no commit with {', '.join(loose)}"] if loose else []
-    return out + ([] if (SIZE, LAYOUT) == NORMAL else [f"another window: {SIZE} {' '.join(LAYOUT)}"])
+    return out + ([] if (SIZE, LAYOUT) == (NORMAL[0], QUIET_LAYOUT) else [f"another window: {SIZE} {' '.join(LAYOUT)}"])
 
 
 def stale():
