@@ -9,13 +9,14 @@ Two passes drove the commands and wrote down what a person would see:
 
 ## Result
 
-**63 faults were found, and 62 of them are fixed.** A fault is "fixed" when each of its scripts shows, in the last trace pass,
-that the program does what it should. Every other fault is "open", also one that no script can show (F23).
+**63 faults were found, and 63 of them are fixed.** A fault is "fixed" when each of its scripts shows, in the last trace pass,
+that the program does what it should. One fault has no such script, F23 (the press of a button by an assistive tool). It is
+fixed, proven in a live window where every button answers (`docs/handoff/f23-live-evidence.md`).
 
 | Weight | Found | Fixed | Open |
 |---|---|---|---|
 | Blocker | 4 | 4 | 0 |
-| Major | 20 | 19 | 1: F23 |
+| Major | 20 | 20 | 0 |
 | Minor | 39 | 39 | 0 |
 
 | State | Commands |

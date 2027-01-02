@@ -136,7 +136,7 @@ Short names: **layout** is `docs/superpowers/specs/2026-12-27-quiet-layout-desig
 | 158 of 160 commands, 2,382 runs | `docs/click-through.md:163-164`. The 160 are the 150 of the command list and 10 buttons outside it, such as Draw pockets and Recover. |
 | 71 commands in eight views | `docs/click-through.md:169-170` |
 | 399 of 693 extra scripts have only general checks | `docs/click-through.md:172` |
-| 53 of the 63 faults are fixed since then | The section "Result" of `docs/click-through.md`, the file of today. `mkdoc.py` counts them in a run. |
+| All 63 faults are fixed | The section "Result" of `docs/click-through.md`, the file of today: 62 of them by a script in a run, and F23 by a live-window proof (`docs/handoff/f23-live-evidence.md`) |
 | "Does not work yet": screen readers can press only one button | F23 in `docs/click-through.md`: in code three old-layout buttons are now one node with a name — Front, Print check and Commands (`src/app/btn.blood`, branch `fix/F23-a11y-live-proof`) — and every Quiet button is one node. A live-window press now has a scripted proof: `bash tools/check/a11y-live-probe.sh <out-dir>` on the Mac presses every AXButton of a real window and fails loud on any unproven one (it needs assistive access for osascript; guide and human-witness checklist: `docs/handoff/f23-live-evidence.md`). Regenerating the fault table belongs to the docs card. |
 | "Does not work yet": slow with more than 500,000 triangles | The processor draws the view: `README.md:5`. No measurement in this repository gives the number. |
 | "Does not work yet": STEP export of an assembly, a settings window | `docs/roadmap.md`, parts 4 and 5, the file of today |

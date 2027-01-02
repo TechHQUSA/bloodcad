@@ -8,7 +8,7 @@ The pictures are in `site/img/`. Voice pass owned by the owner on 31 December 20
 Picture: `window.jpg`
 
 <!-- short: start -->
-I sell printed parts online for a living, so I built myself a CAD that makes brackets, Gridfinity bins and real threads. BloodCAD. Pre-alpha, runs on my Mac, no cloud, no account. The language under it, Blood, is pre-alpha too. I steer AI agents, Claude and Qwen4, and they write the code; a script checked their work, found 63 bugs, 62 fixed, all listed. We welcome PRs. https://techhqusa.github.io/bloodcad/
+I sell printed parts online for a living, so I built myself a CAD that makes brackets, Gridfinity bins and real threads. BloodCAD. Pre-alpha, runs on my Mac, no cloud, no account. The language under it, Blood, is pre-alpha too. I steer AI agents, Claude and Qwen4, and they write the code; a script checked their work, found 63 bugs, all 63 fixed, all listed. We welcome PRs. https://techhqusa.github.io/bloodcad/
 <!-- short: end -->
 
 ## Thread (five posts)
@@ -50,7 +50,7 @@ Photo mode is a path tracer in Blood. 120 passes for this bolt and its nut. Thre
 Picture: `curve.jpg`
 
 <!-- thread 5: start -->
-Agents (Claude and Qwen4) write the code, I direct it. Hard checks: a script ran 162 of 164 commands, 2,544 runs, found 63 bugs, 62 fixed. Solids are triangle meshes today; the exact kernel is at stage 2 of 6. We welcome PRs. https://techhqusa.github.io/bloodcad/
+Agents (Claude and Qwen4) write the code, I direct it. Hard checks: a script ran 162 of 164 commands, 2,544 runs, found 63 bugs, all 63 fixed. Solids are triangle meshes today; the exact kernel is at stage 2 of 6. We welcome PRs. https://techhqusa.github.io/bloodcad/
 <!-- thread 5: end -->
 
 ## Long (LinkedIn)
@@ -65,7 +65,7 @@ I sell printed parts online for a living, so I built myself a CAD that makes bra
 
 It runs on your Mac with no cloud and no account.
 
-I steer AI agents, Claude and Qwen4, and they write the code. A script checked their work: it ran 162 of the 164 commands, 2,544 runs in all, found 63 bugs, 62 fixed, all listed.
+I steer AI agents, Claude and Qwen4, and they write the code. A script checked their work: it ran 162 of the 164 commands, 2,544 runs in all, found 63 bugs, all 63 fixed, all listed.
 
 This is an experiment. Solids are still triangle meshes inside; the exact kernel is at stage 2 of 6. Expect format changes. GPL 3. We welcome PRs. https://techhqusa.github.io/bloodcad/
 

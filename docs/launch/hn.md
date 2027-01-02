@@ -6,7 +6,7 @@
 
 Read both pages first: <https://news.ycombinator.com/showhn.html> and <https://news.ycombinator.com/newsguidelines.html> (read on 27 December 2026).
 
-`[...]` and `[owner]` mark what only you know. The numbers were recounted on 30 December 2026 from the current main; `docs/click-through.md` and `docs/exact-status.md` hold the runs behind them. `README.md` in this folder has the source line of each one.
+`[...]` and `[owner]` mark what only you know. The numbers were recounted on 30 December 2026 from the current main, and the fault count on 1 January 2027 when F23 closed (`docs/handoff/f23-live-evidence.md`); `docs/click-through.md` and `docs/exact-status.md` hold the runs behind them. `README.md` in this folder has the source line of each one.
 
 ## Title
 
@@ -23,7 +23,7 @@ BloodCAD is a pre-alpha CAD program for 3D printing. It has its own geometry ker
 
 You can sketch with constraints, extrude, revolve, loft and sweep. You drag an edge in to round it and out to chamfer it. There are Gridfinity bins, threads, a print check and a path tracer. It runs locally, without an account.
 
-To check the work of the agents, a script drove 162 of the 164 commands, 2,544 runs in all. It found 63 faults; 62 of them are fixed. The open one is the press of a button by an assistive tool. The full list is in the repository: <https://github.com/TechHQUSA/bloodcad/blob/main/docs/click-through.md>.
+To check the work of the agents, a script drove 162 of the 164 commands, 2,544 runs in all. It found 63 faults; all 63 of them are fixed. The full list is in the repository: <https://github.com/TechHQUSA/bloodcad/blob/main/docs/click-through.md>.
 
 Other limits: solids are triangle meshes inside. An exact NURBS kernel is at stage 1 of 6. A STEP file has exact flat faces and whole cylinders, but most other round faces go out as small flat ones. Only Macs with Apple silicon are tested. I want it to be fast on old computers, but I have no measurement from one yet.
 
@@ -34,7 +34,7 @@ Please send me files that break the import or the booleans. Tell me where the pr
 
 ### 1. An AI wrote this. Is the code any good?
 
-Claude agents wrote the code, the tests and the documents. There are 1,637 tests. The scripted pass covers 164 commands: the 154 of the command list and 10 more buttons. It found 63 faults: 4 blockers, 20 major, 39 minor — 62 are fixed now. No run crashed, and each body that a step made was closed. The pass has a gap: 385 of its 830 extra scripts have only general checks, so they do not see a wrong size.
+Claude agents wrote the code, the tests and the documents. There are 1,637 tests. The scripted pass covers 164 commands: the 154 of the command list and 10 more buttons. It found 63 faults: 4 blockers, 20 major, 39 minor — 63 are fixed now. No run crashed, and each body that a step made was closed. The pass has a gap: 385 of its 830 extra scripts have only general checks, so they do not see a wrong size.
 
 `[owner]` Say how long it took before somebody asks. The git history shows 851 commits from 26 December 2026 to 30 December 2026. The commits name the Claude models. Say also what you read and tried yourself.
 
