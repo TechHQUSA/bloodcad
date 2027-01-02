@@ -223,7 +223,8 @@ macOS sends no right mouse button to the program, so a right click does nothing.
 ## Commands
 
 FAULT: an open fault of the table belongs to this command. "fixed": it had faults, and all of them are fixed. The note has
-the numbers. Faults of the whole window do not count here: open F23; fixed F15, F27, F32, F45, F46, F48, F51, F59, F62.
+the numbers. Faults of the whole window do not count here: all ten are fixed, F15, F23, F27, F32, F45, F46, F48, F51, F59,
+F62. The proof for F23 is docs/handoff/f23-live-evidence.md (witness commit 1b2cfb1).
 "8 views": also in Front, Right, Top and Iso, in perspective and flat. "live": seen in the real window too. The last
 10 rows have no name in the command list.
 
