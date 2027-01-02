@@ -27,6 +27,9 @@ pub fn cli_help() -> str {
       bloodcad                        open the app
       bloodcad help                   show this text (also --help, -h)
       bloodcad version                show the version
+      --exact on|off                  with any command: make true surfaces for STEP, IGES
+                                      and BREP, or not. Without it the setting of the
+                                      window counts
 
     Look at a model (.bloodcad, .bwproj, .stl, .3mf, .step, .iges or .brep)
       bloodcad info FILE [--faces]    bodies, groups, reference bodies, sizes, volume,
@@ -148,7 +151,13 @@ priv fn cli_doc_parts(doc: Doc, refs: bool) -> Vec<TmfPart> {
     for i in 0..doc.bodies.len() {
         if doc.bodies[i].hidden { continue }
         if doc.bodies[i].reference && !refs { continue }
-        out.push(TmfPart { name: doc.bodies[i].name.clone(), color: doc.bodies[i].color, solid: doc.bodies[i].placed() })
+        // The exact body goes out where the body is shown; `why` says why there is none (P15).
+        let nm = doc.bodies[i].name.clone()
+        let col = doc.bodies[i].color
+        let sol = doc.bodies[i].placed()
+        let why = ""
+        let ex = Body.placed_exact(doc.bodies[i].clone(), mut why)
+        out.push(TmfPart { name: nm, color: col, solid: sol, exact: ex, faceted: why })
     }
     out
 }
@@ -286,14 +295,17 @@ priv fn cli_write_flat(loops: [Vec<V2>], marks: [Vec<V2>], to: str, mut out: str
 /// the reference bodies), .stl, .3mf, .step, .iges, .brep.
 pub fn cli_load(path: str) -> Vec<TmfPart> needs { std.sys.Fs } fails { DocError } {
     let notes: Vec<str> = []
-    cli_load_parts(path, true, mut notes)?
+    cli_load_parts(path, true, false, mut notes)?
 }
 
 /// As `cli_load`; without `refs` the reference bodies of a project are left out. `notes` gets what
-/// is not in the parts: steps that failed, and faces of a file that cannot be read.
-priv fn cli_load_parts(path: str, refs: bool, mut notes: Vec<str>) -> Vec<TmfPart> needs { std.sys.Fs } fails { DocError } {
+/// is not in the parts: steps that failed, and faces of a file that cannot be read. With `on` a project
+/// opens with true surfaces where it can make them.
+priv fn cli_load_parts(path: str, refs: bool, on: bool, mut notes: Vec<str>) -> Vec<TmfPart> needs { std.sys.Fs } fails { DocError } {
     if doc_is_project(path) {
         let doc = doc_load(path)?
+        // The switch of the command line wins over the one the file was saved with (P16b).
+        if doc.exact != on { dex_switch(mut doc, on); doc.regen() }
         if doc.mended != "" { notes.push(doc.mended.clone()) }
         for i in 0..doc.errors.len() {
             if doc.errors[i] != "" { notes.push("Step '${doc.d.features[i].name}' failed: ${doc.errors[i]}") }
@@ -315,9 +327,9 @@ priv fn cli_load_parts(path: str, refs: bool, mut notes: Vec<str>) -> Vec<TmfPar
 }
 
 /// Loads a model that must have something in it. The notes go to `out`.
-priv fn cli_load_shown(path: str, refs: bool, mut out: str) -> Vec<TmfPart> needs { std.sys.Fs } fails { CliError } {
+priv fn cli_load_shown(path: str, refs: bool, on: bool, mut out: str) -> Vec<TmfPart> needs { std.sys.Fs } fails { CliError } {
     let notes: Vec<str> = []
-    let parts = cli_load_parts(path, refs, mut notes) catch { DocError { msg } => fail cli_failed(msg) }
+    let parts = cli_load_parts(path, refs, on, mut notes) catch { DocError { msg } => fail cli_failed(msg) }
     for i in 0..notes.len() { cli_line(mut out, "Note: ${notes[i]}") }
     if parts.len() == 0 { fail cli_failed("$path has no visible bodies") }
     parts
@@ -327,6 +339,7 @@ priv fn cli_load_shown(path: str, refs: bool, mut out: str) -> Vec<TmfPart> need
 priv fn cli_write_model(parts: [TmfPart], path: str, mut out: str) needs { std.sys.Fs } fails { CliError } {
     let bytes: Vec<u8> = []
     let tris: u64 = 0
+    let told = ""
     for i in 0..parts.len() { tris += parts[i].solid.ntri() }
     if doc_path_ends(path, ".stl") {
         let note = xlim_stl_note(tris)
@@ -339,25 +352,35 @@ priv fn cli_write_model(parts: [TmfPart], path: str, mut out: str) needs { std.s
     } else if doc_path_ends(path, ".glb") {
         bytes = gltf_encode(cli_xparts(parts))
     } else if cli_is_exact(path) {
-        xlim_check(tris, if doc_is_step(path) { "STEP" } else if doc_is_iges(path) { "IGES" } else { "BREP" }) catch { IoError { msg } => fail cli_failed(msg) }
-        // These formats hold closed bodies: say which body is not in the file.
+        // The last look before the file (P15): true forms that fit the limit and pass their check go out exact.
+        let fname = if doc_is_step(path) { "STEP" } else if doc_is_iges(path) { "IGES" } else { "BREP" }
+        let xps: Vec<XPart> = []
+        for i in 0..parts.len() { xps.push(XPart { name: parts[i].name.clone(), color: parts[i].color, solid: parts[i].solid.clone(), exact: parts[i].exact.clone() }) }
+        let seen = xlim_parts(mut xps, fname) catch { IoError { msg } => fail cli_failed(msg) }
+        // These formats hold closed bodies: say which body is not in the file. Only the parts without a true form.
         let good: Vec<XPart> = []
-        for i in 0..parts.len() {
-            let b = stpo_brep(parts[i].solid)
+        for i in 0..xps.len() {
+            if xps[i].exact.is_some() { good.push(xps[i].clone()); continue }
+            let b = stpo_brep(xps[i].solid.clone())
             if b.ok {
-                good.push(XPart { name: parts[i].name.clone(), color: parts[i].color, solid: parts[i].solid.clone() })
+                good.push(xps[i].clone())
             } else {
-                cli_line(mut out, "Note: '${parts[i].name}' is left out: ${b.why}")
+                cli_line(mut out, "Note: '${xps[i].name}' is left out: ${b.why}")
             }
         }
         if good.len() == 0 { fail cli_failed("Nothing was written to $path: it can hold closed bodies only") }
         let text = if doc_is_step(path) { stpo_encode(good) } else if doc_is_iges(path) { igso_encode(good) } else { brpo_encode(good) }
         bytes = std.bytes.of_str(text)
+        // The message only with the switch on: when a part has a true form or a reason for none (P15).
+        for i in 0..parts.len() {
+            if parts[i].exact.is_some() || parts[i].faceted != "" { told = xlim_told(seen, parts.len()); break }
+        }
     } else {
         bytes = tmf_encode(parts, doc_path_stem(path)) catch { IoError { msg } => fail cli_failed(msg) }
     }
     cli_write(path, bytes)?
     cli_line(mut out, "Wrote $path")
+    if told != "" { cli_line(mut out, told) }
 }
 
 priv fn cli_xparts(parts: [TmfPart]) -> Vec<XPart> {
@@ -441,7 +464,7 @@ priv fn cli_faces(s: Solid, mut out: str) {
     }
 }
 
-priv fn cli_cmd_info(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+priv fn cli_cmd_info(args: [str], on: bool, mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
     let a = cli_parse(args, 2, [], ["--faces"])?
     cli_need(a, 1, "FILE")?
     let path = a.pos[0].clone()
@@ -455,6 +478,8 @@ priv fn cli_cmd_info(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails
     let groups: Vec<str> = []
     if project {
         doc = doc_load(path) catch { DocError { msg } => fail cli_failed(msg) }
+        // The switch of the command line wins over the one the file was saved with (P16b).
+        if doc.exact != on { dex_switch(mut doc, on); doc.regen() }
         if doc.mended != "" { notes.push(doc.mended.clone()) }
         parts = cli_doc_parts(doc, false)
         for i in 0..doc.bodies.len() {
@@ -467,7 +492,7 @@ priv fn cli_cmd_info(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails
             }
         }
     } else {
-        parts = cli_load_parts(path, true, mut notes) catch { DocError { msg } => fail cli_failed(msg) }
+        parts = cli_load_parts(path, true, on, mut notes) catch { DocError { msg } => fail cli_failed(msg) }
     }
     cli_line(mut out, path)
     cli_line(mut out, "Bodies: ${parts.len()}")
@@ -478,7 +503,7 @@ priv fn cli_cmd_info(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails
         volume = volume + v
         tris += parts[i].solid.ntri()
         let group = if i < groups.len() && groups[i] != "" { " [group ${groups[i]}]" } else { "" }
-        cli_line(mut out, "  ${parts[i].name}$group: ${cli_size_text(parts[i].solid.bbox())}, ${cli_num(v)} cm3, ${parts[i].solid.ntri()} triangles${if project || parts[i].solid.is_closed() { "" } else { ", an open surface" }}")
+        cli_line(mut out, "  ${parts[i].name}$group: ${cli_size_text(parts[i].solid.bbox())}, ${cli_num(v)} cm3, ${parts[i].solid.ntri()} triangles${if project || parts[i].solid.is_closed() { "" } else { ", an open surface" }}${if parts[i].exact.is_some() { ", exact" } else if parts[i].faceted != "" { ", faceted: ${parts[i].faceted}" } else { "" }}")
         if a.has("--faces") { cli_faces(parts[i].solid, mut out) }
     }
     if hidden > 0 { cli_line(mut out, "Hidden bodies (not counted): $hidden") }
@@ -540,7 +565,7 @@ priv fn cli_cmd_info(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails
     0u8
 }
 
-priv fn cli_cmd_export(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+priv fn cli_cmd_export(args: [str], on: bool, mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
     let a = cli_parse(args, 2, ["-o", "--section"], ["--outline"])?
     cli_need(a, 1, "FILE")?
     let to = cli_out_path(a)?
@@ -549,7 +574,7 @@ priv fn cli_cmd_export(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fai
     for k in ["--section", "--outline"] {
         if a.has(k) { fail cli_usage("The option $k needs a .dxf or .svg file") }
     }
-    let parts = cli_load_shown(a.pos[0], false, mut out)?
+    let parts = cli_load_shown(a.pos[0], false, on, mut out)?
     cli_write_model(parts, to, mut out)?
     0u8
 }
@@ -573,7 +598,7 @@ priv fn cli_export_flat(a: CliArgs, to: str, mut out: str) -> u8 needs { std.sys
     if a.has("--section") && a.has("--outline") { fail cli_usage("Use --section or --outline, not both") }
     let cut = a.has("--section")
     let fr = if cut { cli_section_frame(a.value("--section") ?? "")? } else { Frame.world() }
-    let parts = cli_load_shown(a.pos[0], false, mut out)?
+    let parts = cli_load_shown(a.pos[0], false, false, mut out)?
     let loops: Vec<Vec<V2>> = []
     let left = SEC_WORK
     for i in 0..parts.len() {
@@ -592,7 +617,7 @@ priv fn cli_export_flat(a: CliArgs, to: str, mut out: str) -> u8 needs { std.sys
 }
 
 /// `import`: a project with one Import step per body of the file.
-priv fn cli_cmd_import(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+priv fn cli_cmd_import(args: [str], on: bool, mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
     let a = cli_parse(args, 2, ["-o", "--tolerance"], ["--reference"])?
     cli_need(a, 1, "FILE")?
     let path = a.pos[0].clone()
@@ -609,6 +634,7 @@ priv fn cli_cmd_import(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fai
     }
     let data = cli_read(path) catch { DocError { msg } => fail cli_failed(msg) }
     let doc = Doc.new()
+    doc.exact = on
     let got = doc.import_file_at(path, data, if a.has("--reference") { DOC_IN_REF } else { DOC_IN_AUTO }, tol)
     if got.err != "" { fail cli_failed("$path: ${doc_heavy_advice(got.err, "Use a larger --tolerance (up to 2 mm).")}") }
     for i in 0..got.notes.len() { cli_line(mut out, "Note: ${got.notes[i]}") }
@@ -691,7 +717,7 @@ priv fn cli_cmd_unfold(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fai
     let paper = a.has("--paper")
     if paper && a.has("-k") { fail cli_usage("The option -k does not apply to a paper net") }
     let k = cli_number(a.value("-k") ?? "0.4", "-k", 0.0, 1.0)?
-    let parts = cli_load_shown(a.pos[0], false, mut out)?
+    let parts = cli_load_shown(a.pos[0], false, false, mut out)?
     let at: u64 = 0
     if a.value("--body") is .Some(text) {
         let n = std.num.parse_u64(text) catch { _ => fail cli_usage("--body must be a number from 1, not '$text'") }
@@ -821,7 +847,7 @@ priv fn cli_cmd_render(args: [str], mut out: str) -> u8 needs { std.sys.Fs, std.
     let studio = cli_name_index(rt_studio_names(), a.value("--studio") ?? "Blood", "studio")?
     let finishes = rt_finish_names()
     let finish = finishes[cli_name_index(finishes, a.value("--finish") ?? "Satin", "finish")?].clone()
-    let parts = cli_load_shown(a.pos[0], true, mut out)?
+    let parts = cli_load_shown(a.pos[0], true, false, mut out)?
     let png: Vec<u8> = []
     if photo {
         let t0 = std.perf.now_ns()
@@ -877,7 +903,7 @@ priv fn cli_cmd_check(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fail
         broken = cli_problems(doc, mut out)
         if parts.len() == 0 { fail cli_failed("$path has no visible bodies") }
     } else {
-        parts = cli_load_shown(path, false, mut out)?
+        parts = cli_load_shown(path, false, false, mut out)?
     }
     printer = asked_printer ?? printer
     material = asked_material ?? material
@@ -901,8 +927,9 @@ priv fn cli_cmd_check(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fail
 }
 
 /// Builds a project with this one step and writes it (or its body) to `to`.
-priv fn cli_make(move f: Feature, to: str, mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+priv fn cli_make(move f: Feature, to: str, on: bool, mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
     let doc = Doc.new()
+    doc.exact = on
     let _ = doc.push(move f)
     cli_make_doc(doc, to, mut out)?
 }
@@ -929,7 +956,7 @@ priv fn cli_make_target(a: CliArgs) -> str fails { CliError } {
     to
 }
 
-priv fn cli_cmd_gridfinity(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+priv fn cli_cmd_gridfinity(args: [str], on: bool, mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
     let a = cli_parse(args, 2, ["-o", "--x", "--y", "--u", "--div-x", "--div-y", "--clearance", "--depth", "--pocket", "--pocket-svg", "--pocket-depth", "--finger"], ["--magnets", "--no-lip", "--solid", "--hollow", "--baseplate"])?
     cli_need(a, 0, "nothing")?
     let to = cli_make_target(a)?
@@ -942,7 +969,7 @@ priv fn cli_cmd_gridfinity(args: [str], mut out: str) -> u8 needs { std.sys.Fs }
         p.x[1] = "1"
         cli_slot(mut p, a, "--x", 0)?
         cli_slot(mut p, a, "--y", 1)?
-        return cli_make(move p, to, mut out)?
+        return cli_make(move p, to, on, mut out)?
     }
     let f = feat_new(FK_GF_BIN)
     cli_slot(mut f, a, "--x", 0)?
@@ -964,7 +991,7 @@ priv fn cli_cmd_gridfinity(args: [str], mut out: str) -> u8 needs { std.sys.Fs }
         cli_slot(mut f, a, "--finger", 10)?
         f.flag[3] = true
     }
-    cli_make(move f, to, mut out)?
+    cli_make(move f, to, on, mut out)?
 }
 
 /// "60x20x12" as numbers above 0; `what` shows the form in the message.
@@ -1091,7 +1118,7 @@ priv fn cli_thread(name: str) -> str fails { CliError } {
 }
 
 /// `bolt` and `nut`: a thread size and one optional number.
-priv fn cli_cmd_thread(args: [str], kind: u64, option: str, mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+priv fn cli_cmd_thread(args: [str], kind: u64, option: str, on: bool, mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
     let a = cli_parse(args, 2, ["-o", option.clone(), "--form"], [])?
     cli_need(a, 1, "thread size (for example M5)")?
     let f = feat_new(kind)
@@ -1099,11 +1126,11 @@ priv fn cli_cmd_thread(args: [str], kind: u64, option: str, mut out: str) -> u8 
     cli_slot(mut f, a, option, 0)?
     cli_form(mut f, a, 1)?
     let to = cli_make_target(a)?
-    cli_make(move f, to, mut out)?
+    cli_make(move f, to, on, mut out)?
 }
 
 /// `thread`: a threaded rod.
-priv fn cli_cmd_rod(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+priv fn cli_cmd_rod(args: [str], on: bool, mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
     let a = cli_parse(args, 2, ["-o", "--form", "--d", "--pitch", "--length"], [])?
     cli_need(a, 0, "nothing")?
     let f = feat_new(FK_THREAD)
@@ -1112,11 +1139,11 @@ priv fn cli_cmd_rod(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails 
     cli_slot(mut f, a, "--length", 2)?
     cli_form(mut f, a, 3)?
     let to = cli_make_target(a)?
-    cli_make(move f, to, mut out)?
+    cli_make(move f, to, on, mut out)?
 }
 
 /// `magnet`: a small block with a pocket for a disc magnet in its top, to test the fit.
-priv fn cli_cmd_magnet(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+priv fn cli_cmd_magnet(args: [str], on: bool, mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
     let a = cli_parse(args, 2, ["-o", "--fit"], ["--sealed"])?
     cli_need(a, 1, "magnet size (for example 6x2)")?
     let table = mg_table()
@@ -1143,7 +1170,7 @@ priv fn cli_cmd_magnet(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fai
 }
 
 /// `naca`: a wing with a NACA 4-digit section, the chord along X and the span along Z.
-priv fn cli_cmd_naca(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+priv fn cli_cmd_naca(args: [str], on: bool, mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
     let a = cli_parse(args, 2, ["-o", "--chord", "--span", "--points"], [])?
     cli_need(a, 1, "NACA code (for example 2412)")?
     let chord = cli_number(a.value("--chord") ?? "100", "--chord", 1.0, 10000.0)?
@@ -1155,10 +1182,10 @@ priv fn cli_cmd_naca(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails
     f.x[0] = "200"
     cli_slot(mut f, a, "--span", 0)?
     let to = cli_make_target(a)?
-    cli_make(move f, to, mut out)?
+    cli_make(move f, to, on, mut out)?
 }
 
-priv fn cli_cmd_box(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
+priv fn cli_cmd_box(args: [str], on: bool, mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
     let a = cli_parse(args, 2, ["-o"], [])?
     cli_need(a, 3, "size: give width, depth and height")?
     let f = feat_new(FK_BOX)
@@ -1168,7 +1195,7 @@ priv fn cli_cmd_box(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails 
         f.x[i] = a.pos[i].clone()
     }
     let to = cli_make_target(a)?
-    cli_make(move f, to, mut out)?
+    cli_make(move f, to, on, mut out)?
 }
 
 priv fn cli_cmd_set(args: [str], mut out: str) -> u8 needs { std.sys.Fs } fails { CliError } {
@@ -1239,7 +1266,7 @@ priv fn cli_cmd_list(args: [str], printers: bool, mut out: str) -> u8 fails { Cl
     0u8
 }
 
-priv fn cli_dispatch(args: [str], mut out: str) -> u8 needs { std.sys.Fs, std.tasks.Tasks } fails { CliError } {
+priv fn cli_dispatch(args: [str], on: bool, mut out: str) -> u8 needs { std.sys.Fs, std.tasks.Tasks } fails { CliError } {
     if args.len() < 2 {
         cli_line(mut out, cli_help())
         return 0u8
@@ -1253,29 +1280,29 @@ priv fn cli_dispatch(args: [str], mut out: str) -> u8 needs { std.sys.Fs, std.ta
         cli_line(mut out, "BloodCAD $CLI_VERSION")
         return 0u8
     }
-    if cmd == "info" { return cli_cmd_info(args, mut out)? }
-    if cmd == "import" { return cli_cmd_import(args, mut out)? }
+    if cmd == "info" { return cli_cmd_info(args, on, mut out)? }
+    if cmd == "import" { return cli_cmd_import(args, on, mut out)? }
     if cmd == "unfold" { return cli_cmd_unfold(args, mut out)? }
-    if cmd == "export" { return cli_cmd_export(args, mut out)? }
+    if cmd == "export" { return cli_cmd_export(args, on, mut out)? }
     if cmd == "render" { return cli_cmd_render(args, mut out)? }
     if cmd == "check" { return cli_cmd_check(args, mut out)? }
-    if cmd == "gridfinity" { return cli_cmd_gridfinity(args, mut out)? }
-    if cmd == "bolt" { return cli_cmd_thread(args, FK_BOLT, "--length", mut out)? }
-    if cmd == "nut" { return cli_cmd_thread(args, FK_NUT, "--clearance", mut out)? }
-    if cmd == "thread" { return cli_cmd_rod(args, mut out)? }
-    if cmd == "magnet" { return cli_cmd_magnet(args, mut out)? }
-    if cmd == "naca" { return cli_cmd_naca(args, mut out)? }
-    if cmd == "box" { return cli_cmd_box(args, mut out)? }
+    if cmd == "gridfinity" { return cli_cmd_gridfinity(args, on, mut out)? }
+    if cmd == "bolt" { return cli_cmd_thread(args, FK_BOLT, "--length", on, mut out)? }
+    if cmd == "nut" { return cli_cmd_thread(args, FK_NUT, "--clearance", on, mut out)? }
+    if cmd == "thread" { return cli_cmd_rod(args, on, mut out)? }
+    if cmd == "magnet" { return cli_cmd_magnet(args, on, mut out)? }
+    if cmd == "naca" { return cli_cmd_naca(args, on, mut out)? }
+    if cmd == "box" { return cli_cmd_box(args, on, mut out)? }
     if cmd == "set" { return cli_cmd_set(args, mut out)? }
     if cmd == "printers" { return cli_cmd_list(args, true, mut out)? }
     if cmd == "materials" { return cli_cmd_list(args, false, mut out)? }
     fail cli_usage("Unknown command '$cmd'")
 }
 
-/// Runs one command line and collects what it prints. `args[0]` is the program name. Returns the exit code
-/// (0 ok, 1 the command failed, 2 bad usage). Testable: no Stdio.
-pub fn cli_exec(args: [str], mut out: str) -> u8 needs { std.sys.Fs, std.tasks.Tasks } {
-    cli_dispatch(args, mut out) catch {
+/// Runs one command line with the `--exact` choice of the command line and collects what it prints. `args[0]` is the
+/// program name. Returns the exit code (0 ok, 1 the command failed, 2 bad usage). Testable: no Stdio.
+pub fn cli_exec_with(args: [str], on: bool, mut out: str) -> u8 needs { std.sys.Fs, std.tasks.Tasks } {
+    cli_dispatch(args, on, mut out) catch {
         CliError { code, msg } => {
             cli_line(mut out, msg)
             if code == 2 { cli_line(mut out, "Run 'bloodcad help' for the list of commands.") }
@@ -1284,10 +1311,15 @@ pub fn cli_exec(args: [str], mut out: str) -> u8 needs { std.sys.Fs, std.tasks.T
     }
 }
 
+/// As `cli_exec_with` without a choice: the switch stays as it is (DOC_EXACT_START). All tests of today call it.
+pub fn cli_exec(args: [str], mut out: str) -> u8 needs { std.sys.Fs, std.tasks.Tasks } {
+    cli_exec_with(args, DOC_EXACT_START, mut out)
+}
+
 /// Calls cli_exec and prints `out` (to stdout when the code is 0, else to stderr with `eprintln`).
-pub fn cli_run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+pub fn cli_run(args: [str], on: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let out = ""
-    let code = cli_exec(args, mut out)
+    let code = cli_exec_with(args, on, mut out)
     if code == 0 {
         std.sys.Stdio.write_out(std.bytes.of_str(out)) catch { std.sys.IoError { .. } => return 1u8 }
     } else {

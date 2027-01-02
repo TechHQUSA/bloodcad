@@ -41,6 +41,101 @@ pub fn xlim_check(tris: u64, name: str) fails { IoError } {
     fail IoError { msg: "The model has ${xlim_thousands(tris)} triangles, and a file of the format $name takes at most ${xlim_thousands(max)}. Export it as $less, or make the model simpler." }
 }
 
+/// What the last look before a STEP, IGES or BREP file found: the parts that go out with true surfaces, the parts that
+/// go out as flat faces, and why the first of those did.
+pub struct XlimSeen { pub exact: u64, pub dropped: u64, pub why: str }
+
+/// The triangle limit of one format name ("STEP", "IGES" or "BREP").
+priv fn xlim_max(name: str) -> u64 {
+    if name == "STEP" { XLIM_STEP_TRIS } else if name == "BREP" { XLIM_BREP_TRIS } else { XLIM_IGES_TRIS }
+}
+
+/// One part counts by its true faces and control points when it has them (D36), else by its triangles.
+priv fn xlim_cost(p: XPart) -> u64 {
+    if p.exact.is_none() { return p.solid.ntri() }
+    let Some(b) = p.exact.clone() else { return p.solid.ntri() }
+    ex_cost(b)
+}
+
+/// The text of `ex_check` on one form, or "" when it passes with its own work budget.
+priv fn xlim_fits(b: ExBody) -> str {
+    let w = EX_WORK
+    let _got = ex_check(b, mut w) catch { ExError { msg } => return msg.clone() }
+    ""
+}
+
+/// The last look before a file of the format `name`: a true form that fits the limit and passes its check goes out;
+/// the others become flat faces, and `seen` says what happened. Steps 1 and 2 (the limit, dropping the form that
+/// counts most above its triangles) run once more when step 3 (the check) dropped a form.
+pub fn xlim_parts(mut parts: Vec<XPart>, name: str) -> XlimSeen fails { IoError } {
+    let seen = XlimSeen { exact: 0u64, dropped: 0u64, why: "" }
+    let max = xlim_max(name)
+    let round = 0u64
+    while round < 2u64 {
+        round += 1
+        // Step 1: the limit. An exact body counts by its faces; drop the form that counts most above its triangles.
+        let sum = 0u64
+        for i in 0..parts.len() { sum += xlim_cost(parts[i].clone()) }
+        while sum > max {
+            let at = 0u64
+            let best = 0i64
+            let found = false
+            for i in 0..parts.len() {
+                if parts[i].exact.is_none() { continue }
+                let over = xlim_cost(parts[i].clone()).to_i64() - parts[i].solid.ntri().to_i64()
+                if over <= 0 { continue }
+                if !found || over > best { found = true; best = over; at = i }
+            }
+            if !found { break }
+            sum -= best.to_u64()
+            parts[at].exact = .None
+            seen.dropped += 1
+            if seen.why == "" { seen.why = "the file would be too large" }
+        }
+        // Step 2: still over the limit without an exact form left, the text of today; else the same with true faces.
+        let sum2 = 0u64
+        let any_exact = false
+        for i in 0..parts.len() {
+            sum2 += xlim_cost(parts[i].clone())
+            if parts[i].exact.is_some() { any_exact = true }
+        }
+        if sum2 > max {
+            if !any_exact { xlim_check(sum2, name)? }
+            let less = if sum2 <= XLIM_STEP_TRIS { "STEP, STL, 3MF or glTF" } else if sum2 <= XLIM_MESH_TRIS { "STL, 3MF or glTF" } else { "STL or glTF" }
+            fail IoError { msg: "The model has ${xlim_thousands(sum2)} triangles and true faces, and a file of the format $name takes at most ${xlim_thousands(max)}. Export it as $less, or make the model simpler." }
+        }
+        // Step 3: each true form passes its own check. A form that fails becomes flat faces. (BREP also asks
+        // `brpx_fits` when the BREP writer has true curves; until then there is nothing to ask.)
+        let dropped_any = false
+        for i in 0..parts.len() {
+            if parts[i].exact.is_none() { continue }
+            let Some(b) = parts[i].exact.clone() else { continue }
+            let why = xlim_fits(b)
+            if why == "" { continue }
+            parts[i].exact = .None
+            dropped_any = true
+            seen.dropped += 1
+            if seen.why == "" { seen.why = why.clone() }
+        }
+        // Step 4: once more when step 3 dropped a form.
+        if !dropped_any { break }
+    }
+    let n = 0u64
+    for i in 0..parts.len() { if parts[i].exact.is_some() { n += 1 } }
+    seen.exact = n
+    seen
+}
+
+/// "3 of 4 bodies have true surfaces", and what became of the dropped ones.
+pub fn xlim_told(seen: XlimSeen, of: u64) -> str {
+    let out = "${seen.exact} of $of bodies have true surfaces"
+    if seen.dropped > 0 {
+        out.push(".")
+        out.push(" ${seen.dropped} exact ${if seen.dropped == 1 { "body" } else { "bodies" }} went out as flat faces: ${seen.why}")
+    }
+    out
+}
+
 test "export limit: the message has the numbers and what to do" {
     assert xlim_thousands(0) == "0" && xlim_thousands(999) == "999" && xlim_thousands(1000) == "1,000" && xlim_thousands(4260000) == "4,260,000"
     let why: Vec<str> = []
@@ -62,4 +157,19 @@ test "export limit: the message has the numbers and what to do" {
 test "export limit: an STL file has none, and one that BloodCAD cannot read again says so" {
     assert xlim_stl_note(0) == "" && xlim_stl_note(XLIM_MESH_TRIS) == ""
     assert xlim_stl_note(XLIM_MESH_TRIS + 1) == "BloodCAD itself cannot read this file: it has 5,000,001 triangles, and the most is 5,000,000"
+}
+
+test "p15 the last look keeps the true forms that fit, and the text says what became of the rest" {
+    // Within the limit and passing their checks, every true form goes out as it came.
+    let box = prim_box(v3(0.0, 0.0, 0.0), v3(10.0, 5.0, 10.0))
+    let cy = exm_cylinder(Frame.world(), 5.0, 20.0)?
+    let parts: Vec<XPart> = []
+    parts.push(XPart { name: "Box", color: 16711680, solid: box.clone(), exact: .None })
+    parts.push(XPart { name: "Cyl", color: 255, solid: box.clone(), exact: .Some(cy) })
+    let seen = xlim_parts(mut parts, "STEP")?
+    assert seen.exact == 1 && seen.dropped == 0 && seen.why == ""
+    // The text of the told line: none dropped, one dropped, more than one.
+    assert xlim_told(XlimSeen { exact: 3u64, dropped: 0u64, why: "" }, 4) == "3 of 4 bodies have true surfaces"
+    assert xlim_told(XlimSeen { exact: 3u64, dropped: 1u64, why: "the file would be too large" }, 4) == "3 of 4 bodies have true surfaces. 1 exact body went out as flat faces: the file would be too large"
+    assert xlim_told(XlimSeen { exact: 0u64, dropped: 2u64, why: "it trapped" }, 2) == "0 of 2 bodies have true surfaces. 2 exact bodies went out as flat faces: it trapped"
 }
