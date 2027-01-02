@@ -1215,9 +1215,14 @@ pub fn doc_sketch_solid(f: Feature, v: [f64], bodies: [Body], mut step: DocStep)
         way.widen(maxf(absf(z0), absf(z1)), v[1])
     }
     if !way.met && way.left > 0 && way.bad == "" {
-        let s = doc_way_solid(f, v, bodies, way)?
+        let s = doc_way_solid(f, v, bodies, way.clone())?
+        doc_seed(f, v, bodies, way, mut step)
         if doc_has_text(f.sketch) { doc_split_bent(mut s) }
         return s
+    }
+    // P5: an outline that touches or crosses has no exact form, even when the mesh is good (3.7).
+    if step.want && (f.kind == FK_EXTRUDE || f.kind == FK_REVOLVE) {
+        step.why = "${feat_title(f.kind)} of outlines that touch or cross has no exact form yet"
     }
     let why = if way.bad != "" { "${way.bad}. Move a point first" } else if way.left == 0 { doc_meet_full().msg } else { "" }
     if why != "" && f.sketch.rule.is_some() { fail DocError { msg: why } }
@@ -1313,13 +1318,13 @@ priv fn doc_extrude(f: Feature, v: [f64], bodies: [Body], max: u64, way: DocWay)
     out
 }
 
-priv fn doc_revolve(f: Feature, v: [f64], bodies: [Body], way: DocWay) -> Solid fails { DocError } {
-    let profs = way.profs
-    if profs.len() == 0 { fail DocError { msg: "The sketch has no closed shape to revolve" } }
-    if absf(v[0]) < 0.005 { fail DocError { msg: "The angle is 0. Type another angle" } }
-    let fr = doc_frame(f, bodies)
+/// How a Revolve lays one profile about its axis (3.7). `rf.z` is the turning axis.
+priv struct DocTurn { rf: Frame, about_x: bool, far_side: bool, down: bool, turned: bool }
+
+/// The turn of one profile: the frame it revolves in and the mirrors the mesh path needs. The side
+/// scan walks the profile in its own order, so no bit of the mesh changes (3.7).
+priv fn doc_turn_of(f: Feature, v: [f64], fr: Frame, p: Profile) -> DocTurn {
     let about_x = f.flag_on(0)
-    let ang = deg(absf(v[0]))
     // A full turn has no start and no direction. It keeps the mesh that it always had, and an old step keeps its body.
     let full = doc_full_turn(v[0])
     let old = doc_old_turn(f)
@@ -1329,50 +1334,77 @@ priv fn doc_revolve(f: Feature, v: [f64], bodies: [Body], way: DocWay) -> Solid 
     // The profile must be in (radius, height) about the turning axis: `out_x` across the axis, `along` on it.
     let out_x = if about_x { fr.y } else { fr.x }
     let along = if about_x { fr.x } else { fr.y }
+    let side = 0.0
+    for l in 0..p.loops.len() {
+        let src = p.loops[l]
+        for k in 0..src.pts.len() {
+            let q = src.pts[k]
+            let rad = if about_x { q.y } else { q.x }
+            if absf(rad) > absf(side) { side = rad }
+        }
+    }
+    // The radius of a shape on the far side of the axis is negative there. The turn starts at the shape.
+    let far_side = side < 0.0
+    let back = far_side && !full && !old
+    // The axis points so that the turn runs from the shape towards `up`.
+    let down_axis = (up != back) != about_x
+    let rf = Frame {
+        o: fr.o,
+        x: if back { out_x.neg() } else { out_x },
+        y: if up { fr.z } else { fr.z.neg() },
+        z: if down_axis { along.neg() } else { along },
+    }
+    // Each mirrored direction turns the outline round: an odd number of them needs it backwards.
+    let turned = (far_side != down_axis) != about_x
+    DocTurn { rf: rf, about_x: about_x, far_side: far_side, down: down_axis, turned: turned }
+}
+
+/// A sketch point as (radius, height) about the axis, the radius not cut at 0 (3.7).
+priv fn doc_turn_pt(t: DocTurn, q: V2) -> V2 {
+    let rad = if t.about_x { q.y } else { q.x }
+    let hgt = if t.about_x { q.x } else { q.y }
+    V2 { x: if t.far_side { 0.0 - rad } else { rad }, y: if t.down { 0.0 - hgt } else { hgt } }
+}
+
+/// The point and the edge of the sketch that stand at place k of a turned loop (3.7).
+priv fn doc_turn_ix(t: DocTurn, n: u64, k: u64) -> (u64, u64) {
+    let pi = if t.turned { n - 1 - k } else { k }
+    let ei = if t.turned { (n + n - 2 - k) % n } else { k }
+    (pi, ei)
+}
+
+priv fn doc_revolve(f: Feature, v: [f64], bodies: [Body], way: DocWay) -> Solid fails { DocError } {
+    let profs = way.profs
+    if profs.len() == 0 { fail DocError { msg: "The sketch has no closed shape to revolve" } }
+    if absf(v[0]) < 0.005 { fail DocError { msg: "The angle is 0. Type another angle" } }
+    let fr = doc_frame(f, bodies)
+    let ang = deg(absf(v[0]))
     let out = Solid.new()
     let boxes: Vec<Aabb> = []
     let budget: u64 = 0
     let left = CSG_WORK_STEP
     for i in 0..profs.len() {
-        let p = Profile.new()
+        let t = doc_turn_of(f, v, fr, profs[i])
+        // The farthest radius of the profile decides how many segments the turn needs.
         let far = 0.0
-        let side = 0.0
         for l in 0..profs[i].loops.len() {
             let src = profs[i].loops[l]
-            let dst = Loop2.new()
             for k in 0..src.pts.len() {
                 let q = src.pts[k]
-                let rad = if about_x { q.y } else { q.x }
-                let hgt = if about_x { q.x } else { q.y }
-                if absf(rad) > absf(side) { side = rad }
-                dst.push(V2 { x: rad, y: hgt }, pedge_line(src.edges[k].id))
+                let rad = if t.about_x { q.y } else { q.x }
                 if absf(rad) > far { far = absf(rad) }
             }
-            p.add(move dst)
         }
-        // The radius of a shape on the far side of the axis is negative there. The turn starts at the shape.
-        let far_side = side < 0.0
-        let back = far_side && !full && !old
-        // The axis points so that the turn runs from the shape towards `up`.
-        let down_axis = (up != back) != about_x
-        let rf = Frame {
-            o: fr.o,
-            x: if back { out_x.neg() } else { out_x },
-            y: if up { fr.z } else { fr.z.neg() },
-            z: if down_axis { along.neg() } else { along },
-        }
-        // Each mirrored direction turns the outline round: an odd number of them needs it backwards.
-        let turned = (far_side != down_axis) != about_x
         let q2 = Profile.new()
-        for l in 0..p.loops.len() {
+        for l in 0..profs[i].loops.len() {
+            let src = profs[i].loops[l]
+            let n = src.pts.len()
             let lp = Loop2.new()
-            let n = p.loops[l].pts.len()
             for k in 0..n {
-                let pt = p.loops[l].pts[if turned { n - 1 - k } else { k }]
-                let rad = if far_side { 0.0 - pt.x } else { pt.x }
-                if rad < 0.0 - 0.000001 { fail DocError { msg: "The shape crosses the turning axis. Draw it on one side of the axis." } }
-                let ek = if turned { (n + n - 2 - k) % n } else { k }
-                lp.push(V2 { x: maxf(rad, 0.0), y: if down_axis { 0.0 - pt.y } else { pt.y } }, pedge_line(p.loops[l].edges[ek].id))
+                let (pi, ei) = doc_turn_ix(t, n, k)
+                let pt = doc_turn_pt(t, src.pts[pi])
+                if pt.x < 0.0 - 0.000001 { fail DocError { msg: "The shape crosses the turning axis. Draw it on one side of the axis." } }
+                lp.push(V2 { x: maxf(pt.x, 0.0), y: pt.y }, pedge_line(src.edges[ei].id))
             }
             q2.add(move lp)
         }
@@ -1383,7 +1415,7 @@ priv fn doc_revolve(f: Feature, v: [f64], bodies: [Body], way: DocWay) -> Solid 
         if budget > DOC_MAX_TRIS { fail DocError { msg: "This step makes more than 5,000,000 triangles" } }
         let split = meet_split(q2, way.meets[i])
         let bits: Vec<Solid> = []
-        for k in 0..split.len() { bits.push(prim_revolve(split[k], rf, ang, segs)) }
+        for k in 0..split.len() { bits.push(prim_revolve(split[k], t.rf, ang, segs)) }
         let part = way.join(i, bits, mut left)?
         if part.is_empty() { continue }
         // Parts whose boxes are apart cannot touch: they join without a boolean.
@@ -1403,6 +1435,49 @@ priv fn doc_revolve(f: Feature, v: [f64], bodies: [Body], way: DocWay) -> Solid 
     }
     if !out.is_empty() && out.volume() < 0.0 { out.flip() }
     out
+}
+
+/// The seed the exact path of an Extrude or a Revolve needs from the sketch that ran, or the text
+/// that says why there is none (3.7). It never fails the step: a seed it leaves unset is reason 5.
+priv fn doc_seed(f: Feature, v: [f64], bodies: [Body], way: DocWay, mut step: DocStep) {
+    if !step.want { return }
+    if f.kind == FK_SWEEP { return }
+    // The table of 3.9 already has words for another operation; dex_why wins over any seed text.
+    if f.op != FOP_NEW { return }
+    let tool = feat_title(f.kind)
+    if doc_has_text(f.sketch) { step.why = "${tool} of text has no exact form"; return }
+    if way.profs.len() > 1 { step.why = "${tool} of several shapes has no exact form yet"; return }
+    if way.profs.len() == 0 { return }
+    let p = way.profs[0]
+    if f.kind == FK_EXTRUDE && v.len() > 1 && absf(v[1]) > 0.000000001 {
+        step.why = "Extrude with a draft angle has no exact form yet"
+        return
+    }
+    let w = ske_why(f.sketch, p)
+    if w != "" { step.why = "${tool} of ${w} has no exact form yet"; return }
+    let fr = doc_frame(f, bodies)
+    if f.kind == FK_EXTRUDE {
+        let span: (f64, f64) = doc_extrude_span(f, v, bodies) catch { DocError { .. } => (0.0, 0.0) }
+        let (z0, z1) = span
+        step.seed = .Some(DocSeed { p: p.clone(), f: fr, z0: z0, z1: z1, turn: 0.0 })
+        return
+    }
+    // A Revolve seed carries the outline with its arcs in the frame of the turn, not lines.
+    let t = doc_turn_of(f, v, fr, p)
+    let sp = Profile.new()
+    for l in 0..p.loops.len() {
+        let src = p.loops[l]
+        let n = src.pts.len()
+        let lp = Loop2.new()
+        for k in 0..n {
+            let (pi, ei) = doc_turn_ix(t, n, k)
+            let q = doc_turn_pt(t, src.pts[pi])
+            let e = src.edges[ei]
+            lp.push(V2 { x: maxf(q.x, 0.0), y: q.y }, PEdge { c: doc_turn_pt(t, e.c), ..e })
+        }
+        sp.add(move lp)
+    }
+    step.seed = .Some(DocSeed { p: sp, f: t.rf, z0: 0.0, z1: 0.0, turn: deg(absf(v[0])) })
 }
 
 /// The pitch of a thread size in a thread form: the size's own pitch for metric, the usual pitch
