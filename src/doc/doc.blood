@@ -1416,7 +1416,7 @@ pub fn doc_size(f: Feature) -> FsSize fails { DocError } {
     fail DocError { msg: "Choose a thread size (M2 to M12)" }
 }
 
-priv fn doc_asset(assets: [DocAsset], key: str) -> u64 fails { DocError } {
+pub fn doc_asset(assets: [DocAsset], key: str) -> u64 fails { DocError } {
     for i in 0..assets.len() { if assets[i].key == key { return i } }
     fail DocError { msg: "The imported file is missing from the project" }
 }
@@ -1705,7 +1705,7 @@ priv fn doc_pocket_depth(s: Solid) -> f64 {
     if hi > lo { hi - lo } else { 0.0 }
 }
 
-priv fn doc_exec(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], env: Env, mut step: DocStep) fails { DocError } {
+pub fn doc_exec(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], env: Env, mut step: DocStep) fails { DocError } {
     if !doc_in_reach(f) { fail DocError { msg: "This step holds a position that is not a number or is too far away" } }
     let why = doc_sketch_limit(f)
     if why != "" { fail DocError { msg: why } }
@@ -1844,7 +1844,9 @@ priv fn doc_exec_kind(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], 
         let ai = doc_asset(assets, f.text)?
         let s = assets[ai].solid.clone()
         let fr = doc_frame(f, bodies)
-        s.transform(fr.matrix().mul(M4.scale(v3(v[0], v[0], v[0]))))
+        let m = fr.matrix().mul(M4.scale(v3(v[0], v[0], v[0])))
+        s.transform(m)
+        if step.want { step.moved.push(m) }
         if assets[ai].baked && f.op == FOP_NEW {
             // A baked body keeps its face tags, so that later steps find their faces and edges.
             if s.is_empty() { fail DocError { msg: "This step makes no shape" } }
@@ -1883,6 +1885,7 @@ priv fn doc_exec_kind(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], 
             if f.plane.is_none() { fail DocError { msg: "Choose an axis to turn about" } }
             m = M4.rotate_about(f.frame.o, f.frame.z, deg(v[7])).mul(m)
         }
+        if step.want { step.moved.push(m) }
         let old = s.faces.clone()
         s.transform(m)
         if v[8] != 1.0 || v[9] != 1.0 || v[10] != 1.0 { doc_round_faces(mut s, old, m) }
@@ -2043,9 +2046,15 @@ pub fn doc_tag(key: u64, k: u64) -> u64 {
     if t == 0 { 1u64 } else { t }
 }
 
-priv fn doc_step_tris(st: DocStep) -> u64 {
+/// The count a cached result holds: its meshes plus the cost of their exact bodies. Public because
+/// the geometry wire path and the tests count with it too (rule 4.1.13).
+pub fn doc_step_tris(st: DocStep) -> u64 {
     let n: u64 = 0
-    for k in 0..st.set.len() { n += st.set[k].solid.ntri() }
+    for k in 0..st.set.len() {
+        n += st.set[k].solid.ntri()
+        // The exact body counts as its cost, so stripping takes the same number off.
+        if st.set[k].exact is .Some(b) { n += ex_cost(b) }
+    }
     n
 }
 
@@ -2060,12 +2069,16 @@ priv fn doc_step_light(doc: Doc, key: u64) -> bool {
 }
 
 /// Drops one mesh of a cached result. The entry stays, so a later replay still knows what the step did.
-priv fn doc_cache_strip(mut doc: Doc, key: u64, slot: u64) {
+/// Public for the tests that walk the strip path (rule 4.1.13).
+pub fn doc_cache_strip(mut doc: Doc, key: u64, slot: u64) {
     if !doc.cache.contains(key) { return }
     let st = doc.cache.remove(key) ?? DocStep.new()
     if slot < st.set.len() && !st.set[slot].solid.is_empty() {
         let n = st.set[slot].solid.ntri()
+        // The exact body leaves with the mesh, and its cost leaves with it.
+        if st.set[slot].exact is .Some(b) { n += ex_cost(b) }
         st.set[slot].solid = Solid.new()
+        st.set[slot].exact = .None
         doc.cache_tris = if doc.cache_tris > n { doc.cache_tris - n } else { 0 }
     }
     doc.cache.insert(key, move st)
@@ -2078,11 +2091,38 @@ priv fn doc_walk_fetch(doc: Doc, mut w: DocWalk, b: u64) -> bool {
         let k = w.slots[b]
         if k < st.set.len() && !st.set[k].solid.is_empty() {
             w.bodies[b].solid = st.set[k].solid.clone()
+            // The exact body travels with its mesh.
+            w.bodies[b].exact = st.set[k].exact.clone()
             w.have[b] = true
             return true
         }
     }
     false
+}
+
+/// True when the cache holds a rough result for one of the places `rb`.
+priv fn doc_walk_rough(doc: Doc, w: DocWalk, rb: [u64]) -> bool {
+    for r in 0..rb.len() {
+        if doc.cache.get_view(w.keys[r]) is .Some(st) && st.rough { return true }
+    }
+    false
+}
+
+/// Drops every rough result of the cache with its share of the triangle count. True when any went.
+pub fn doc_drop_rough(mut doc: Doc) -> bool {
+    let dropped = false
+    let keys = doc.cache.keys()
+    for i in 0..keys.len() {
+        let rough_now = false
+        if doc.cache.get_view(keys[i]) is .Some(st) && st.rough { rough_now = true }
+        if !rough_now { continue }
+        let n: u64 = 0
+        if doc.cache.get_view(keys[i]) is .Some(st) { n = doc_step_tris(st) }
+        let _ = doc.cache.remove(keys[i])
+        doc.cache_tris = if doc.cache_tris > n { doc.cache_tris - n } else { 0 }
+        dropped = true
+    }
+    dropped
 }
 
 /// Body `b` gets a new result or goes away: its old result leaves the cache when memory is short
@@ -2272,6 +2312,8 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
     }
     let builds = doc_ref_builds(doc.d)
     let n = if doc.d.cursor < doc.d.features.len() { doc.d.cursor } else { doc.d.features.len() }
+    // The exact time does not count for the replay limit: it joins a local copy of the clock.
+    let tclock = t0
     for i in 0..n {
         if doc.d.features[i].off { continue }
         let vals: Vec<f64> = []
@@ -2344,6 +2386,8 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
         }
         fh = doc_step_cons_hash(fh, doc.d.features[i], doc.env)
         let key = doc_step_key(doc.d.features[i], vals, w, reads, all, doc.assets, fh)
+        // The exact part of the step joins the key when the switch is on. Plane, Axis and Curve keep their keys.
+        if doc.exact && kind != FK_PLANE && kind != FK_AXIS && kind != FK_CURVE { key = dex_key(key, doc.d.features[i], doc.assets) }
         if kind == FK_PLANE || kind == FK_AXIS {
             if doc.frame_cache.lookup(key) is .Some(fr) {
                 w.frames.push(DocFrame { id: fid, axis: kind == FK_AXIS, frame: fr })
@@ -2393,7 +2437,7 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
                 w.stop = true
                 return w
             }
-            if (std.perf.now_ns() - t0) / 1000000 >= doc.replay_ms {
+            if (std.perf.now_ns() - tclock) / 1000000 >= doc.replay_ms {
                 doc.errors[i] = "This project takes too long to build. Make a step simpler or switch it off."
                 continue
             }
@@ -2443,7 +2487,7 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
                     return w
                 }
             }
-            if (std.perf.now_ns() - t0) / 1000000 >= doc.replay_ms {
+            if (std.perf.now_ns() - tclock) / 1000000 >= doc.replay_ms {
                 doc.errors[i] = "This project takes too long to build. Make a step simpler or switch it off."
                 continue
             }
@@ -2469,21 +2513,34 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
             // Sew, Patch and Fill ask the bodies themselves.
             for r in 0..rb.len() { w.bodies[rb[r]].reference = doc_has(refs, w.bodies[rb[r]].id) }
             let st = DocStep.new()
+            st.want = doc.exact
+            st.ex_work = doc.ex_work
+            let gex = doc.d.features[i].clone()
             let from = std.perf.now_ns()
-            if has_base || leads.len() > 0 {
-                let g = doc.d.features[i].clone()
-                if has_base { g.frame = doc_frame_in(base, doc_square_frame(g.frame)) }
-                if leads.len() > 0 { g.pts3 = .Some(skn_points(w.curves[leads[0]].curve, CHORD_TOL, DOC_MAX_PATH)) }
-                doc_exec(g, vals, w.bodies, doc.assets, doc.env, mut st) catch { DocError { msg } => { st.err = msg.clone() } }
-            } else {
-                doc_exec(doc.d.features[i], vals, w.bodies, doc.assets, doc.env, mut st) catch { DocError { msg } => { st.err = msg.clone() } }
-            }
+            if has_base { gex.frame = doc_frame_in(base, doc_square_frame(gex.frame)) }
+            if leads.len() > 0 { gex.pts3 = .Some(skn_points(w.curves[leads[0]].curve, CHORD_TOL, DOC_MAX_PATH)) }
+            doc_exec(gex.clone(), vals, w.bodies, doc.assets, doc.env, mut st) catch { DocError { msg } => { st.err = msg.clone() } }
             // A result that the cache dropped is made again in the same replay: both times count.
             doc.step_ms[i] += (std.perf.now_ns() - from).to_f64() / 1000000.0
             if st.err == "" { st.err = doc_step_limit(st) }
             if st.err != "" {
                 st.set.clear()
                 st.del.clear()
+            }
+            // The exact part of the step, with the switch on and the step whole.
+            if st.want && st.err == "" && st.set.len() > 0 {
+                let from_x = std.perf.now_ns()
+                if dex_why(gex) == "" && !beat(fid | DEX_PART) {
+                    w.stop = true
+                    return w
+                }
+                dex_finish(gex, vals, w.bodies, doc.assets, mut st)
+                let el_x = std.perf.now_ns() - from_x
+                doc.step_ms[i] += el_x.to_f64() / 1000000.0
+                tclock += el_x
+                let was_rough = false
+                for k in 0..st.set.len() { if st.set[k].faceted == DEX_WAS { was_rough = true } }
+                if was_rough && doc_walk_rough(doc, w, rb) { st.rough = true }
             }
             for k in 0..st.set.len() { st.tris.push(st.set[k].solid.ntri()) }
             if again {
@@ -2498,6 +2555,8 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
         let ids: Vec<u64> = []
         let tris: Vec<u64> = []
         let dels: Vec<u64> = []
+        let facs: Vec<str> = []
+        let exs: Vec<Option<ExBody>> = []
         let serr = ""
         if doc.cache.get_view(key) is .Some(st) {
             serr = st.err.clone()
@@ -2505,6 +2564,8 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
             for k in 0..st.set.len() {
                 ids.push(st.set[k].id)
                 tris.push(if k < st.tris.len() { st.tris[k] } else { st.set[k].solid.ntri() })
+                facs.push(st.set[k].faceted.clone())
+                exs.push(st.set[k].exact.clone())
             }
             for k in 0..st.del.len() { dels.push(st.del[k]) }
         }
@@ -2535,6 +2596,15 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
         }
         doc.errors[i] = move serr
         let fresh = !known
+        // The text of the first body of the step's reads that has one, before any drop takes it away.
+        let first = ""
+        for r in 0..rb.len() {
+            if w.bodies[rb[r]].faceted != "" {
+                first = w.bodies[rb[r]].faceted.clone()
+                break
+            }
+        }
+        let sname = if doc.d.features[i].name != "" { doc.d.features[i].name.clone() } else { feat_title(kind) }
         for k in 0..dels.len() { doc_walk_drop(mut doc, mut w, dels[k]) }
         for k in 0..ids.len() {
             let id = ids[k]
@@ -2544,7 +2614,11 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
             if at != NONE {
                 doc_walk_retire(mut doc, w, at)
                 w.live = if w.live > w.tris[at] { w.live - w.tris[at] } else { 0 }
+                let had = w.bodies[at].faceted.clone()
                 w.bodies[at].solid = Solid.new()
+                // The walk empties the mesh of an old body: its exact goes with it, until the new result gives one.
+                w.bodies[at].exact = .None
+                w.bodies[at].faceted = dex_cause(had, facs[k], first, sname)
                 w.tags[at] = tag
                 w.keys[at] = key
                 w.slots[at] = k
@@ -2564,7 +2638,7 @@ priv fn doc_walk(mut doc: Doc, need: Map<u64, bool>, strict: bool, t0: u64, beat
                         if doc.d.features[fi].kind == FK_UNFOLD { name = if nth == 2 { doc.d.features[fi].name.clone() } else { "${doc.d.features[fi].name} (${nth - 1})" } }
                     }
                 }
-                w.bodies.push(Body { id, name, color: doc_palette(w.bodies.len()), hidden: false, solid: Solid.new(), group: "", reference: false, place: Frame.world() })
+                w.bodies.push(Body { id, name, color: doc_palette(w.bodies.len()), hidden: false, solid: Solid.new(), group: "", reference: false, place: Frame.world(), faceted: dex_cause("", facs[k], first, sname) })
                 w.tags.push(tag)
                 w.keys.push(key)
                 w.slots.push(k)
@@ -2649,7 +2723,8 @@ priv fn doc_walk_whole(doc: Doc, w: DocWalk, old: [Body], old_tags: [u64]) -> bo
         if w.have[b] { continue }
         let found = false
         for o in 0..old.len() {
-            if o < old_tags.len() && old[o].id == w.bodies[b].id && old_tags[o] == w.tags[b] && !old[o].solid.is_empty() { found = true }
+            if o < old_tags.len() && old[o].id == w.bodies[b].id && old_tags[o] == w.tags[b] && !old[o].solid.is_empty()
+                && (!doc.exact || old[o].exact.is_some() == (w.bodies[b].faceted == "")) { found = true }
         }
         if !found && doc.cache.get_view(w.keys[b]) is .Some(st) {
             if w.slots[b] < st.set.len() && !st.set[w.slots[b]].solid.is_empty() { found = true }
@@ -2687,8 +2762,11 @@ pub fn doc_replay(mut doc: Doc, beat: (u64) -> bool from { beat }) -> bool {
             for b in 0..w.bodies.len() {
                 if w.have[b] { continue }
                 for o in 0..old.len() {
-                    if o < old_tags.len() && old[o].id == w.bodies[b].id && old_tags[o] == w.tags[b] && !old[o].solid.is_empty() {
+                    if o < old_tags.len() && old[o].id == w.bodies[b].id && old_tags[o] == w.tags[b] && !old[o].solid.is_empty()
+                        && (!doc.exact || old[o].exact.is_some() == (w.bodies[b].faceted == "")) {
                         w.bodies[b].solid = std.mem.replace(mut old[o].solid, Solid.new())
+                        // The exact state of the last replay fits this body: it comes along.
+                        if doc.exact { w.bodies[b].exact = old[o].exact.clone() }
                         w.have[b] = true
                     }
                 }

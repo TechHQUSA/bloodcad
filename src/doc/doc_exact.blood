@@ -1,0 +1,210 @@
+/// The exact-form step layer (stage 2 P11a): dex_finish fills the exact bodies of a step that ran
+/// with the switch on, and marks the ones it could not make with a reason text. It never fails a
+/// step and it reads no sketch: the seed came from the sketch that ran.
+namespace bw
+
+/// The reasons shared by the cache, the replay and the writers (3.9).
+pub const DEX_WAS: str = "The body was already faceted"
+pub const DEX_LONG: str = "the work limit was reached"
+/// How long a stored reason text may be, in bytes.
+pub const DEX_WHY_MAX: u64 = 400
+/// The high half of an id: a beat that hears this one hears the exact part of the step.
+pub const DEX_PART: u64 = 9223372036854775808
+
+/// The tool word of a reason text: the title of the kind, and "Import" for an Import step.
+pub fn dex_tool(kind: u64) -> str {
+    if kind == FK_IMPORT { return "Import" }
+    feat_title(kind)
+}
+
+/// Why a step has no exact form, or "" when it can have one. The kinds of the table of 3.9 give ""
+/// when f.op is New, and Move, Align and Copy always give "". The same kinds with another operation
+/// say which operation; every other kind says it has no exact form yet.
+pub fn dex_why(f: Feature) -> str {
+    let t = dex_tool(f.kind)
+    let k = f.kind
+    let table = k == FK_BOX || k == FK_CYLINDER || k == FK_SPHERE || k == FK_CONE || k == FK_TORUS
+        || k == FK_EXTRUDE || k == FK_REVOLVE || k == FK_IMPORT
+    if k == FK_MOVE || k == FK_ALIGN || k == FK_COPY { return "" }
+    if table {
+        if f.op == FOP_NEW { return "" }
+        let op = if f.op == FOP_CUT { "Cut" } else if f.op == FOP_COMMON { "Intersect" } else { "Add" }
+        return "${t} with ${op} has no exact form yet"
+    }
+    return "${t} has no exact form yet"
+}
+
+/// One result of a step: the exact body, or the text that says why there is none.
+pub struct DexOut { pub exact: Option<ExBody>, pub faceted: str, pub rough: bool }
+
+/// The failure text of a reason: DEX_WAS stands alone, the raw baked-faceted line stands alone,
+/// a spent budget is reason 4 and every other message is reason 5 with the tool in front.
+pub fn dex_fail_text(msg: str, spent: bool, tool: str) -> str {
+    if msg == DEX_WAS { return DEX_WAS }
+    if msg.starts_with("the baked body was faceted") { return msg.clone() }
+    if spent { return "${tool} took too long as exact" }
+    return "${tool} could not do this exactly: ${msg}"
+}
+
+/// The body of one Import entry, per the table of 3.9.
+priv fn dex_asset_body(f: Feature, assets: [DocAsset]) -> ExBody fails { ExError } {
+    let ai = 0u64
+    let found = false
+    for i in 0..assets.len() { if assets[i].key == f.text { ai = i; found = true } }
+    if !found { fail ExError { msg: "the project has no exact form of this file. Import it again" } }
+    let a = assets[ai]
+    if !a.baked { fail ExError { msg: "the file holds triangles only" } }
+    if a.exact is .Some(b) { return b.clone() }
+    // A work limit is reason 4 whether it came from the bake or from the bytes; any other bad is reason 5.
+    if a.why == DEX_LONG || a.bad == DEX_LONG { fail ExError { msg: DEX_LONG, spent: true } }
+    if a.bad != "" { fail ExError { msg: a.bad } }
+    let bakey = a.key.starts_with("bake-") && a.key.len() == 21
+    if bakey && a.why != "" { fail ExError { msg: "the baked body was faceted (${a.why})" } }
+    if a.why != "" { fail ExError { msg: a.why } }
+    if bakey { fail ExError { msg: "the project has no exact form of this baked body" } }
+    fail ExError { msg: "the project has no exact form of this file. Import it again" }
+}
+
+/// The body one entry of `set` starts from, before any moved matrix.
+priv fn dex_made(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], seed: Option<DocSeed>, id: u64) -> ExBody fails { ExError } {
+    let k = f.kind
+    if k == FK_BOX {
+        if v.len() < 3 { fail ExError { msg: "the step holds no numbers" } }
+        return exm_box(v3(0.0 - v[0] * 0.5, 0.0 - v[1] * 0.5, 0.0), v3(v[0] * 0.5, v[1] * 0.5, v[2]), doc_frame(f, bodies))?
+    }
+    if k == FK_CYLINDER {
+        if v.len() < 2 { fail ExError { msg: "the step holds no numbers" } }
+        return exm_cylinder(doc_frame(f, bodies), v[0] * 0.5, v[1])?
+    }
+    if k == FK_CONE {
+        if v.len() < 3 { fail ExError { msg: "the step holds no numbers" } }
+        return exm_cone(doc_frame(f, bodies), v[0] * 0.5, v[1] * 0.5, v[2])?
+    }
+    if k == FK_SPHERE {
+        if v.len() < 1 { fail ExError { msg: "the step holds no numbers" } }
+        let fr = doc_frame(f, bodies)
+        return exm_sphere(fr.at(0.0, 0.0, v[0] * 0.5), v[0] * 0.5)?
+    }
+    if k == FK_TORUS {
+        if v.len() < 2 { fail ExError { msg: "the step holds no numbers" } }
+        let fr = doc_frame(f, bodies)
+        return exm_ring(Frame { o: fr.at(0.0, 0.0, v[1] * 0.5), ..fr }, v[0] * 0.5, v[1] * 0.5)?
+    }
+    if k == FK_EXTRUDE || k == FK_REVOLVE {
+        // P5 (sketch sides and seeds) has not landed: no step carries a seed yet. When it does,
+        // this is where ske_all(seed.p) feeds exm_extrude and exm_revolve.
+        let _ = seed
+        fail ExError { msg: "the outline is missing" }
+    }
+    if k == FK_IMPORT { return dex_asset_body(f, assets)? }
+    // Move and Align take the body the set entry names; Copy takes f.body. No exact body: DEX_WAS.
+    let src = if k == FK_COPY { f.body } else { id }
+    let ix = doc_body_at(bodies, src) catch { DocError { .. } => fail ExError { msg: DEX_WAS } }
+    if bodies[ix].exact.is_none() { fail ExError { msg: DEX_WAS } }
+    if bodies[ix].exact is .Some(b) { return b.clone() }
+    fail ExError { msg: DEX_WAS }
+}
+
+/// The face order of a built body against its mesh, and the tags taken from the mesh table.
+priv fn dex_order(mut b: ExBody, s: Solid) fails { ExError } {
+    if b.tags.len() != s.faces.len() { fail ExError { msg: "the faces are in another order" } }
+    for i in 0..b.tags.len() {
+        if b.tags[i].local != s.faces[i].local { fail ExError { msg: "the faces are in another order" } }
+        b.tags[i] = ExTag { feat: s.faces[i].feat, local: s.faces[i].local }
+    }
+}
+
+/// Fills the exact form of every entry of `step` that ran with the switch on, or the text that says
+/// why there is none. All results of the step share one budget. It never fails.
+pub fn dex_finish(f: Feature, v: [f64], bodies: [Body], assets: [DocAsset], mut step: DocStep) {
+    let seed = std.mem.replace(mut step.seed, .None)
+    let moved = std.mem.replace(mut step.moved, [])
+    let why = std.mem.replace(mut step.why, "")
+    let tool = dex_tool(f.kind)
+    let fixed = dex_why(f)
+    let moved_kind = f.kind == FK_MOVE || f.kind == FK_ALIGN || f.kind == FK_IMPORT
+    let left = step.ex_work
+    for k in 0..step.set.len() {
+        if fixed != "" {
+            step.set[k].faceted = dex_plain(fixed)
+            continue
+        }
+        if why != "" {
+            step.set[k].faceted = dex_plain(why)
+            continue
+        }
+        let solid = step.set[k].solid.clone()
+        let out = try {
+            ex_spend(mut left, 100)?
+            let b = dex_made(f, v, bodies, assets, seed, step.set[k].id)?
+            let b = if moved_kind {
+                let m = if k < moved.len() { moved[k] } else { M4.identity() }
+                ex_spend(mut left, ex_cost(b))?
+                ex_xf(b, m)?
+            } else { b }
+            dex_order(mut b, solid)?
+            let size = if moved_kind || f.kind == FK_COPY { ex_measure(b, mut left)? } else { ex_check(b, mut left)? }
+            let ag = ex_agree(b, size, solid, .None)
+            if ag != "" { fail ExError { msg: ag } }
+            DexOut { exact: .Some(b), faceted: "", rough: false }
+        } catch { ExError { msg, spent } => DexOut { exact: .None, faceted: dex_fail_text(msg, spent, tool), rough: spent && step.ex_work > 0 && step.ex_work <= EX_WORK_DRAG } }
+        step.set[k].exact = out.exact
+        step.set[k].faceted = dex_plain(out.faceted)
+        if out.rough { step.rough = true }
+    }
+}
+
+/// The text of a body in the list: `had` wins over everything, a first body with text wins over
+/// DEX_WAS, and the rest says which step it came from.
+pub fn dex_cause(had: str, why: str, first: str, step: str) -> str {
+    if why == "" { return "" }
+    if had != "" { return had.clone() }
+    if why == DEX_WAS && first != "" { return first.clone() }
+    return "Step ${step}: ${why}"
+}
+
+/// The cache key of a step with the exact part mixed in. For an Import step the stamp of the asset
+/// joins it. Never 0.
+pub fn dex_key(key: u64, f: Feature, assets: [DocAsset]) -> u64 {
+    let h = doc_mix(key, 90210)
+    if f.kind == FK_IMPORT {
+        for i in 0..assets.len() { if assets[i].key == f.text { h = doc_mix(h, assets[i].bstamp) } }
+    }
+    if h == 0 { 1 } else { h }
+}
+
+/// A stored reason text: control characters, '[', ']', '"' and backslash dropped, cut at
+/// DEX_WHY_MAX bytes on a whole character boundary.
+pub fn dex_plain(text: str) -> str {
+    let out = std.text.Builder.new()
+    let n: u64 = 0
+    for c in text.chars() {
+        if c < 32 || c == 127 || c == 91 || c == 93 || c == 34 || c == 92 { continue }
+        let w = std.text.from_scalar(c).len()
+        if n + w > DEX_WHY_MAX { break }
+        n += w
+        let _ = out.push_scalar(c)
+    }
+    out.finish()
+}
+
+/// The stamp of the stored exact form of an asset: 0 when there are no bytes and no text, and a
+/// hash of both otherwise. Never 0 when either side is there.
+pub fn dex_stamp(brx: [u8], why: str) -> u64 {
+    if brx.len() == 0 && why == "" { return 0 }
+    let h: u64 = 14695981039346656037
+    for i in 0..brx.len() { h = doc_mix(h, brx[i].to_u64()) }
+    h = doc_mix(h, brx.len())
+    for c in why.chars() { h = doc_mix(h, c.to_u64()) }
+    if h == 0 { 1 } else { h }
+}
+
+/// Sets the switch on a document. On: stored forms would be taken back (BRX storage lands with
+/// P6/P12b, so until then there is nothing to take). Off: every exact goes away. It does not replay.
+pub fn dex_switch(mut doc: Doc, on: bool) {
+    doc.exact = on
+    for i in 0..doc.assets.len() {
+        doc.assets[i].bad = ""
+        if !on { doc.assets[i].exact = .None }
+    }
+}
